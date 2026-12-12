@@ -6,7 +6,30 @@ export type ModuleId =
   | 'P-01' | 'P-02' | 'P-03' | 'P-04' | 'P-05' | 'P-06' | 'P-07' | 'P-08' | 'P-09'
   | 'E-01' | 'E-02' | 'E-03' | 'E-04' | 'E-05' | 'E-06' | 'E-07' | 'E-08';
 
-export type UserRole = 'OWNER' | 'MANAGER' | 'CASHIER' | 'WAITER' | 'KITCHEN';
+export type UserRole = 'PLATFORM_ADMIN' | 'OWNER' | 'MANAGER' | 'CASHIER' | 'WAITER' | 'KITCHEN';
+export type CurrencyCode = 'PKR' | 'AED' | 'SAR' | 'GBP';
+
+export interface TenantSummary {
+  id: string;
+  slug: string;
+  name: string;
+  branchName: string;
+  currency: CurrencyCode;
+  packageTier: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
+  status: 'ACTIVE' | 'SUSPENDED';
+  monthlyMrrPkr: number;
+  createdAt: string;
+}
+
+export interface SendqonMessage {
+  id: string;
+  recipientPhone: string;
+  recipientName: string;
+  category: 'RECEIPT' | 'WAITLIST' | 'RIDER_PIN' | 'UDHAAR' | 'REVIEW' | 'SUPPLIER_PO' | 'PAYSLIP' | 'AI_BOT';
+  messageBody: string;
+  status: 'SENT' | 'QUEUED' | 'FAILED';
+  createdAt: string;
+}
 
 export type TenderMethod =
   | 'CASH'
@@ -142,6 +165,7 @@ export interface OrderItem {
   unitPricePaisa: number;
   discountPaisa: number;
   seatNo?: number;
+  courseNo?: 1 | 2 | 3;
   note?: string;
   modifiers: CartLineModifier[];
   comboChoices?: string[];
@@ -204,7 +228,9 @@ export interface KdsTicket {
   tableName?: string;
   waiterOrCashier: string;
   stationFilter: string;
-  status: 'ACTIVE' | 'HOLD_FOR_RIDER' | 'BUMPED';
+  status: 'ACTIVE' | 'HOLD_FOR_RIDER' | 'HELD_COURSE' | 'BUMPED';
+  courseNo?: 1 | 2 | 3;
+  servedByWaiter?: boolean;
   createdAt: string;
   elapsedSecondsOffset: number;
   items: OrderItem[];
@@ -457,6 +483,7 @@ export interface EnterpriseState {
     predictedTonightUnits: number;
     recommendedPrepQty: number;
     confidencePct: number;
+    reason?: string;
   }[];
   lanMeshNodes: {
     id: string;
@@ -483,12 +510,16 @@ export interface EnterpriseState {
 }
 
 export interface SystemContextPayload {
+  tenantId: string;
+  tenantName: string;
+  tenants: TenantSummary[];
   branchName: string;
   currency: string;
   user: {
     id: string;
     name: string;
     role: UserRole;
+    email?: string;
   } | null;
   shift: ShiftState | null;
   modules: ModuleManifest[];
@@ -510,6 +541,7 @@ export interface SystemContextPayload {
   staff: StaffMember[];
   aggregators: AggregatorChannel[];
   feedbacks: FeedbackEntry[];
+  sendqonOutbox: SendqonMessage[];
   enterprise: EnterpriseState;
   happyHourActive: boolean;
 }

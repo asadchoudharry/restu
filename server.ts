@@ -1,98 +1,176 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
-import fs from 'fs';
+import http from 'http';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { createInitialDatabase, type RektrsDatabase } from './server/seed.ts';
 import { computeDualTax, splitNWayPaisa } from './src/utils/money.ts';
 import type {
   AuditLogEntry,
+  CurrencyCode,
   JournalEntry,
   ModuleId,
   Order,
   OrderChannel,
   OrderItem,
+  SendqonMessage,
+  TenantSummary,
   TenderLine,
   UserRole,
 } from './src/types/rektrs.ts';
+import {
+  createTenantInSql,
+  ensureTenantsSeeded,
+  listSendqonOutboxFromSql,
+  listTenantsFromSql,
+  loadTenantSnapshotFromSql,
+  logSendqonMessageToSql,
+  saveTenantSnapshotToSql,
+  setTenantStatusInSql,
+  upsertFirebaseUserInSql,
+} from './src/db/repository.ts';
+import {
+  attachSessionUser,
+  clearSessionCookies,
+  requireRoles,
+  setSessionCookies,
+  signSessionToken,
+  type AuthedRequest,
+} from './src/middleware/auth.ts';
+import { adminAuth } from './src/lib/firebase-admin.ts';
+import {
+  generateMenuEngineeringAdviceWithGemini,
+  generatePrepForecastWithGemini,
+  parseWhatsAppOrderWithGemini,
+} from './src/lib/gemini-server.ts';
+import {
+  broadcastTenantEvent,
+  getTenantPresence,
+  registerSseClient,
+  updateSseClientSurface,
+} from './src/lib/realtime-broker.ts';
+import { computeMenuEngineeringReport } from './src/lib/menu-engineering.ts';
 
 const PORT = 3000;
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DB_FILE = path.resolve(DATA_DIR, 'rektrs-db.json');
+const DEFAULT_TENANT_ID = 'rektrs-flagship';
 
-function loadDb(): RektrsDatabase {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
+function createSeedForTenant(opts: {
+  tenantId: string;
+  tenantName: string;
+  branchName: string;
+  currency: CurrencyCode;
+  packageTier: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
+}): RektrsDatabase {
   const fresh = createInitialDatabase();
-  if (fs.existsSync(DB_FILE)) {
-    try {
-      const raw = fs.readFileSync(DB_FILE, 'utf-8');
-      const parsed = JSON.parse(raw) as RektrsDatabase;
-      // Backfill new schema properties cleanly if upgrading existing snapshot
-      if (!parsed.reservations) parsed.reservations = fresh.reservations;
-      if (!parsed.giftCards) parsed.giftCards = fresh.giftCards;
-      if (!parsed.ingredients.some((i) => i.id === 'ing-pkg')) {
-        const pkg = fresh.ingredients.find((i) => i.id === 'ing-pkg');
-        if (pkg) parsed.ingredients.push(pkg);
-      }
-      parsed.staff = parsed.staff.map((st) => {
-        if (st.weeklyRoster) return st;
-        const seeded = fresh.staff.find((f) => f.id === st.id);
-        return { ...st, weeklyRoster: seeded?.weeklyRoster };
-      });
-      parsed.catalog = parsed.catalog.map((it) => {
-        const seeded = fresh.catalog.find((f) => f.id === it.id);
-        let next = it;
-        if (!next.platingSpec && seeded?.platingSpec) {
-          next = { ...next, platingSpec: seeded.platingSpec };
-        }
-        if (seeded?.imageUrl && (!next.imageUrl || (next.id === 'item-deal-family' && next.imageUrl.includes('zinger_burger_studio')))) {
-          next = { ...next, imageUrl: seeded.imageUrl };
-        }
-        return next;
-      });
-      if (parsed.enterprise) {
-        if (typeof parsed.enterprise.kdsQueueThrottled !== 'boolean') {
-          parsed.enterprise.kdsQueueThrottled = fresh.enterprise.kdsQueueThrottled;
-        }
-        if (!parsed.enterprise.prepForecasts) {
-          parsed.enterprise.prepForecasts = fresh.enterprise.prepForecasts;
-        }
-        if (!parsed.enterprise.lanMeshNodes) {
-          parsed.enterprise.lanMeshNodes = fresh.enterprise.lanMeshNodes;
-        }
-        if (!parsed.enterprise.supplierPOs) {
-          parsed.enterprise.supplierPOs = fresh.enterprise.supplierPOs;
-        }
-      }
-      return parsed;
-    } catch {
-      fs.writeFileSync(DB_FILE, JSON.stringify(fresh, null, 2));
-      return fresh;
-    }
-  }
-  fs.writeFileSync(DB_FILE, JSON.stringify(fresh, null, 2));
+  fresh.branchName = opts.branchName;
+  fresh.currency = opts.currency;
+  const sets: Record<typeof opts.packageTier, ModuleId[]> = {
+    STARTER: ['P-01'],
+    GROWTH: ['M-01', 'M-02', 'M-03', 'M-05', 'M-08', 'M-14', 'P-01', 'P-04', 'P-07'],
+    SCALE: ['M-01', 'M-02', 'M-03', 'M-04', 'M-05', 'M-06', 'M-07', 'M-08', 'M-09', 'M-10', 'M-11', 'M-12', 'M-13', 'M-14', 'P-01', 'P-04', 'P-05', 'P-06', 'P-07', 'P-08'],
+    ENTERPRISE: fresh.modules.map((m) => m.id),
+  };
+  const activeSet = sets[opts.packageTier] || sets.SCALE;
+  fresh.modules.forEach((m) => {
+    m.active = activeSet.includes(m.id);
+    if (opts.currency === 'SAR' && m.id === 'P-09') m.active = true;
+  });
   return fresh;
 }
 
-let db: RektrsDatabase = loadDb();
+const tenantCache = new Map<string, RektrsDatabase>();
+const tenantSendqonCache = new Map<string, SendqonMessage[]>();
+let sqlBootstrapped = false;
+let tenantsDirectory: TenantSummary[] = [];
+let activeTenantId = DEFAULT_TENANT_ID;
+let db: RektrsDatabase = createInitialDatabase();
 
-function saveDb() {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
-  } catch (err) {
-    console.error('Failed to persist DB:', err);
-  }
-}
-
-let currentUser: { id: string; name: string; role: UserRole } | null = {
+let currentUser: { id: string; name: string; role: UserRole; authMode?: 'PIN' | 'OIDC' | 'FIREBASE'; email?: string } | null = {
   id: 'staff-owner',
   name: 'Asad Ahmad',
   role: 'OWNER',
+  authMode: 'OIDC',
 };
+
+async function ensureTenantLoaded(targetTenantId: string): Promise<void> {
+  if (!sqlBootstrapped) {
+    await ensureTenantsSeeded(createSeedForTenant);
+    tenantsDirectory = await listTenantsFromSql();
+    sqlBootstrapped = true;
+  }
+  const resolvedId = tenantsDirectory.some((t) => t.id === targetTenantId) ? targetTenantId : DEFAULT_TENANT_ID;
+  activeTenantId = resolvedId;
+
+  let cached = tenantCache.get(resolvedId);
+  if (!cached) {
+    const fromSql = await loadTenantSnapshotFromSql(resolvedId);
+    if (fromSql) {
+      cached = fromSql;
+    } else {
+      const meta = tenantsDirectory.find((t) => t.id === resolvedId);
+      cached = createSeedForTenant({
+        tenantId: resolvedId,
+        tenantName: meta?.name || 'Rektrs Flagship BBQ & Burgers',
+        branchName: meta?.branchName || 'Gulberg III Flagship',
+        currency: meta?.currency || 'PKR',
+        packageTier: meta?.packageTier || 'SCALE',
+      });
+      await saveTenantSnapshotToSql(resolvedId, cached);
+    }
+    tenantCache.set(resolvedId, cached);
+  }
+  if (!tenantSendqonCache.has(resolvedId)) {
+    const outbox = await listSendqonOutboxFromSql(resolvedId);
+    tenantSendqonCache.set(resolvedId, outbox);
+  }
+  db = cached;
+}
+
+let activeRequestClientId: string | undefined;
+let activeRequestAction = 'STATE_SYNC';
+
+function saveDb(eventReason?: string) {
+  const tid = activeTenantId;
+  const snapshot = db;
+  tenantCache.set(tid, snapshot);
+  const reason = eventReason || activeRequestAction || 'STATE_SYNC';
+  const excludeClientId = activeRequestClientId;
+  broadcastTenantEvent(
+    tid,
+    'sync:update',
+    {
+      reason,
+      actor: currentUser?.name || 'Terminal',
+      branchName: snapshot.branchName,
+      activeTicketsCount: snapshot.kdsTickets.filter((k) => k.status !== 'BUMPED').length,
+      ordersCount: snapshot.orders.length,
+    },
+    excludeClientId
+  );
+  void saveTenantSnapshotToSql(tid, snapshot)
+    .then(async () => {
+      tenantsDirectory = await listTenantsFromSql();
+    })
+    .catch((err) => {
+      console.error('Failed to persist tenant snapshot to Cloud SQL:', err);
+    });
+}
+
+function pushSendqonMessage(msg: Omit<SendqonMessage, 'id' | 'createdAt'>) {
+  const tid = activeTenantId;
+  const optimistic: SendqonMessage = {
+    id: `sq-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    ...msg,
+    createdAt: new Date().toISOString(),
+  };
+  const list = tenantSendqonCache.get(tid) || [];
+  list.unshift(optimistic);
+  if (list.length > 80) list.length = 80;
+  tenantSendqonCache.set(tid, list);
+  void logSendqonMessageToSql(tid, msg).then((saved) => {
+    const idx = list.findIndex((x) => x.id === optimistic.id);
+    if (idx >= 0) list[idx] = saved;
+  });
+}
 
 function isModuleActive(moduleId: ModuleId): boolean {
   const mod = db.modules.find((m) => m.id === moduleId);
@@ -260,7 +338,11 @@ function computeShiftCashSummary() {
 }
 
 function getPublicContext() {
+  const activeMeta = tenantsDirectory.find((t) => t.id === activeTenantId);
   return {
+    tenantId: activeTenantId,
+    tenantName: activeMeta?.name || 'Rektrs Flagship BBQ & Burgers',
+    tenants: tenantsDirectory,
     branchName: db.branchName,
     currency: db.currency,
     user: currentUser,
@@ -286,6 +368,7 @@ function getPublicContext() {
     feedbacks: isModuleActive('M-14') ? db.feedbacks : [],
     enterprise: db.enterprise,
     happyHourActive: db.happyHourActive,
+    sendqonOutbox: tenantSendqonCache.get(activeTenantId) || [],
   };
 }
 
@@ -309,12 +392,100 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '2mb' }));
 
+  // Lazy Cloud SQL Tenant Loader + Session Auth Middleware (No startup DB probes)
+  app.use('/api/v1', attachSessionUser, async (req: AuthedRequest, res: Response, next: NextFunction) => {
+    try {
+      const requestedTenant = req.activeTenantId || activeTenantId || DEFAULT_TENANT_ID;
+      await ensureTenantLoaded(requestedTenant);
+      if (req.sessionUser) {
+        currentUser = {
+          id: req.sessionUser.id,
+          name: req.sessionUser.name,
+          role: req.sessionUser.role,
+          authMode: req.sessionUser.authMode,
+          email: req.sessionUser.email,
+        };
+      } else if (currentUser) {
+        // Maintain existing unlocked terminal session seamlessly while attaching role for RBAC checks
+        req.sessionUser = {
+          id: currentUser.id,
+          name: currentUser.name,
+          role: currentUser.role,
+          authMode: currentUser.authMode || 'OIDC',
+          tenantId: activeTenantId,
+          email: currentUser.email,
+        };
+      }
+      // Track originating terminal client ID & human-readable mutation route for SSE fan-out
+      activeRequestClientId =
+        typeof req.headers['x-rektrs-client-id'] === 'string'
+          ? req.headers['x-rektrs-client-id'].trim()
+          : undefined;
+      activeRequestAction = `${req.method} ${req.path}`;
+      next();
+    } catch (err) {
+      console.error('Tenant context middleware failed:', err);
+      res.status(503).json({
+        error: 'DATABASE_UNAVAILABLE',
+        message: 'Could not load restaurant workspace from PostgreSQL. Please retry.',
+      });
+    }
+  });
+
+  // Strict Server-Side RBAC Guard on Privileged Admin / Operqon / Accounting / Workforce / Platform Endpoints
+  const adminOnly = requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN');
+  app.use('/api/v1/operqon', adminOnly);
+  app.use('/api/v1/staff', adminOnly);
+  app.use('/api/v1/workforce', adminOnly);
+  app.use('/api/v1/platform', requireRoles('OWNER', 'PLATFORM_ADMIN'));
+  app.use('/api/v1/system/currency', adminOnly);
+  app.use('/api/v1/catalog/save-item', adminOnly);
+  app.use('/api/v1/catalog/happy-hour', adminOnly);
+  app.use('/api/v1/enterprise', adminOnly);
+  app.use('/api/v1/analytics', adminOnly);
+
+  // 0. Real-Time Multi-Device SSE Stream & Terminal Presence
+  app.get('/api/v1/events/stream', (req: AuthedRequest, res: Response) => {
+    const rawClientId = typeof req.query.clientId === 'string' ? req.query.clientId.trim() : '';
+    const clientId = rawClientId && /^[a-zA-Z0-9_-]{4,64}$/.test(rawClientId)
+      ? rawClientId
+      : `term-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const rawSurface = typeof req.query.surface === 'string' ? req.query.surface.trim().toUpperCase() : 'POS';
+    const surface = ['POS', 'WAITER', 'KDS', 'ADMIN', 'GUEST'].includes(rawSurface) ? rawSurface : 'POS';
+
+    const cleanup = registerSseClient({
+      tenantId: activeTenantId,
+      clientId,
+      surface,
+      role: req.sessionUser?.role || currentUser?.role || 'CASHIER',
+      userName: req.sessionUser?.name || currentUser?.name || 'Terminal',
+      res,
+    });
+
+    req.on('close', cleanup);
+    req.on('end', cleanup);
+  });
+
+  app.post('/api/v1/events/surface', (req: AuthedRequest, res: Response) => {
+    const { clientId, surface } = req.body as { clientId?: string; surface?: string };
+    if (!clientId || !surface) {
+      res.status(400).json({ error: 'INVALID_SURFACE_UPDATE' });
+      return;
+    }
+    const presence = updateSseClientSurface(activeTenantId, clientId, surface.toUpperCase());
+    res.json({ presence });
+  });
+
+  app.get('/api/v1/events/presence', (_req, res) => {
+    res.json(getTenantPresence(activeTenantId));
+  });
+
   // 1. Session Context
   app.get('/api/v1/session/context', (_req, res) => {
     res.json(getPublicContext());
   });
 
-  // 2. Dual-Mode Auth (R-16)
+  // 2. Dual-Mode Auth (R-16 + Firebase Google Sign-In)
   app.post('/api/v1/auth/pin-login', (req, res) => {
     const { pin } = req.body as { pin?: string };
     if (!pin || pin.length !== 4) {
@@ -324,20 +495,20 @@ async function startServer() {
 
     // Check if PIN belongs to a Manager/Owner (strictly refused on PIN pad per R-16)
     const managerMatch = db.staff.find(
-      (s) => s.pin === pin && (s.role === 'MANAGER' || s.role === 'OWNER')
+      (s) => s.pin === pin && (s.role === 'MANAGER' || s.role === 'OWNER' || s.role === 'PLATFORM_ADMIN')
     );
     if (managerMatch) {
       addAudit(
         managerMatch.name,
         managerMatch.role,
         'MANAGER_PIN_REJECTED_ON_TILL',
-        'R-16 security policy: Manager/Owner must sign in via Rektrs ID (OIDC).',
+        'R-16 security policy: Manager/Owner must sign in via Rektrs ID or Google Sign-In.',
         'WARNING'
       );
       saveDb();
       res.status(403).json({
         error: 'MANAGER_PIN_FORBIDDEN',
-        message: 'Manager/Owner PINs are disabled on the Till PIN pad (R-16). Use "Sign in with Rektrs ID".',
+        message: 'Manager/Owner PINs are disabled on the Till PIN pad (R-16). Use "Sign in with Rektrs ID" or Google.',
       });
       return;
     }
@@ -389,28 +560,97 @@ async function startServer() {
     }
     staffMember.pinAttempts = 0;
     staffMember.lockedUntil = null;
-    currentUser = { id: staffMember.id, name: staffMember.name, role: staffMember.role };
+    currentUser = { id: staffMember.id, name: staffMember.name, role: staffMember.role, authMode: 'PIN' };
+    const sessionToken = signSessionToken({
+      id: staffMember.id,
+      name: staffMember.name,
+      role: staffMember.role,
+      authMode: 'PIN',
+      tenantId: activeTenantId,
+    });
     addAudit(staffMember.name, staffMember.role, 'PIN_LOGIN', `Logged in to ${db.branchName} via Staff PIN.`);
     saveDb();
-    res.json({ user: currentUser, context: getPublicContext() });
+    setSessionCookies(req, res, sessionToken, activeTenantId);
+    res.json({ user: currentUser, sessionToken, context: getPublicContext() });
   });
 
   app.post('/api/v1/auth/oidc-login', (req, res) => {
-    const { role } = req.body as { role?: 'OWNER' | 'MANAGER' };
-    const targetRole = role === 'MANAGER' ? 'MANAGER' : 'OWNER';
-    const user = db.staff.find((s) => s.role === targetRole) ?? db.staff[0];
-    currentUser = { id: user.id, name: user.name, role: user.role };
-    addAudit(user.name, user.role, 'REKTRS_ID_OIDC_LOGIN', `Authenticated via Rektrs ID (${user.role}).`);
+    const { role } = req.body as { role?: 'OWNER' | 'MANAGER' | 'PLATFORM_ADMIN' };
+    const targetRole: UserRole =
+      role === 'MANAGER' ? 'MANAGER' : role === 'PLATFORM_ADMIN' ? 'PLATFORM_ADMIN' : 'OWNER';
+    const staffMatch = db.staff.find((s) => s.role === targetRole);
+    const resolvedUser =
+      targetRole === 'PLATFORM_ADMIN'
+        ? { id: 'operqon-superadmin', name: 'Operqon Platform Admin', role: 'PLATFORM_ADMIN' as UserRole, authMode: 'OIDC' as const }
+        : {
+            id: staffMatch?.id || 'staff-owner',
+            name: staffMatch?.name || 'Asad Ahmad',
+            role: targetRole,
+            authMode: 'OIDC' as const,
+          };
+    currentUser = resolvedUser;
+    const sessionToken = signSessionToken({
+      ...resolvedUser,
+      tenantId: activeTenantId,
+    });
+    addAudit(resolvedUser.name, resolvedUser.role, 'REKTRS_ID_OIDC_LOGIN', `Authenticated via Rektrs ID (${resolvedUser.role}).`);
     saveDb();
-    res.json({ user: currentUser, context: getPublicContext() });
+    setSessionCookies(req, res, sessionToken, activeTenantId);
+    res.json({ user: currentUser, sessionToken, context: getPublicContext() });
   });
 
-  app.post('/api/v1/auth/lock', (_req, res) => {
+  app.post('/api/v1/auth/firebase-login', async (req, res) => {
+    const { idToken, rolePreference } = req.body as { idToken?: string; rolePreference?: 'OWNER' | 'PLATFORM_ADMIN' };
+    if (!idToken) {
+      res.status(400).json({ error: 'MISSING_ID_TOKEN', message: 'Firebase ID token is required.' });
+      return;
+    }
+    try {
+      const decoded = await adminAuth.verifyIdToken(idToken);
+      const role: UserRole = rolePreference === 'PLATFORM_ADMIN' ? 'PLATFORM_ADMIN' : 'OWNER';
+      const displayName = decoded.name || decoded.email?.split('@')[0] || 'Tenant Owner';
+      await upsertFirebaseUserInSql({
+        uid: decoded.uid,
+        email: decoded.email || `${decoded.uid}@rektrs.app`,
+        name: displayName,
+        tenantId: activeTenantId,
+        role,
+      });
+      currentUser = {
+        id: decoded.uid,
+        name: displayName,
+        role,
+        authMode: 'FIREBASE',
+        email: decoded.email,
+      };
+      const sessionToken = signSessionToken({
+        id: decoded.uid,
+        name: displayName,
+        role,
+        authMode: 'FIREBASE',
+        tenantId: activeTenantId,
+        email: decoded.email,
+      });
+      addAudit(displayName, role, 'FIREBASE_GOOGLE_LOGIN', `Signed in via Google Firebase Auth (${decoded.email || decoded.uid}).`);
+      saveDb();
+      setSessionCookies(req, res, sessionToken, activeTenantId);
+      res.json({ user: currentUser, sessionToken, context: getPublicContext() });
+    } catch (error) {
+      console.error('Firebase login verification failed:', error);
+      res.status(401).json({
+        error: 'FIREBASE_AUTH_FAILED',
+        message: 'Could not verify Google sign-in token. Please try signing in again.',
+      });
+    }
+  });
+
+  app.post('/api/v1/auth/lock', (req, res) => {
     if (currentUser) {
       addAudit(currentUser.name, currentUser.role, 'TERMINAL_LOCKED', 'Quick-lock triggered.');
     }
     currentUser = null;
     saveDb();
+    clearSessionCookies(req, res);
     res.json({ locked: true });
   });
 
@@ -1101,22 +1341,57 @@ async function startServer() {
       }
     }
 
-    // Route to KDS if M-01 active and not HELD
+    // Route to KDS if M-01 active and not HELD (with Course 1 / 2 / 3 Hold & Fire separation)
     if (isModuleActive('M-01') && mode !== 'HOLD') {
-      db.kdsTickets.push({
-        id: `kds-${seq}`,
-        orderId: order.id,
-        orderNumber,
-        channel,
-        tableName: tbl?.name,
-        waiterOrCashier: currentUser?.name ?? 'Ali Raza',
-        stationFilter: 'All',
-        status: channel === 'DELIVERY' ? 'HOLD_FOR_RIDER' : 'ACTIVE',
-        createdAt: order.createdAt,
-        elapsedSecondsOffset: 0,
-        items: sanitizedItems,
-        virtualBrand: order.virtualBrand,
-      });
+      const courseGroups = new Map<number, OrderItem[]>();
+      for (const it of sanitizedItems) {
+        const cNo = it.courseNo || 1;
+        const arr = courseGroups.get(cNo) || [];
+        arr.push(it);
+        courseGroups.set(cNo, arr);
+      }
+      const sortedCourses = Array.from(courseGroups.entries()).sort((a, b) => a[0] - b[0]);
+      if (sortedCourses.length <= 1) {
+        const [courseNo, groupItems] = sortedCourses[0] || [1, sanitizedItems];
+        db.kdsTickets.push({
+          id: `kds-${seq}`,
+          orderId: order.id,
+          orderNumber,
+          channel,
+          tableName: tbl?.name,
+          waiterOrCashier: currentUser?.name ?? 'Ali Raza',
+          stationFilter: 'All',
+          status: channel === 'DELIVERY' ? 'HOLD_FOR_RIDER' : courseNo > 1 && mode === 'FIRE' ? 'HELD_COURSE' : 'ACTIVE',
+          courseNo: (courseNo as 1 | 2 | 3),
+          createdAt: order.createdAt,
+          elapsedSecondsOffset: 0,
+          items: groupItems,
+          virtualBrand: order.virtualBrand,
+        });
+      } else {
+        for (const [courseNo, groupItems] of sortedCourses) {
+          db.kdsTickets.push({
+            id: `kds-${seq}-c${courseNo}`,
+            orderId: order.id,
+            orderNumber: `${orderNumber} · C${courseNo}`,
+            channel,
+            tableName: tbl?.name,
+            waiterOrCashier: currentUser?.name ?? 'Ali Raza',
+            stationFilter: 'All',
+            status:
+              channel === 'DELIVERY'
+                ? 'HOLD_FOR_RIDER'
+                : courseNo === 1
+                  ? 'ACTIVE'
+                  : 'HELD_COURSE',
+            courseNo: (courseNo as 1 | 2 | 3),
+            createdAt: order.createdAt,
+            elapsedSecondsOffset: 0,
+            items: groupItems,
+            virtualBrand: order.virtualBrand,
+          });
+        }
+      }
     }
 
     // Deplete recipes (incl. combo sub-items & cheese modifiers) + M-06 Auto-Packaging if M-04 active & PAID/FIRED
@@ -1576,11 +1851,69 @@ async function startServer() {
 
   app.post('/api/v1/kds/tickets/:id/fire', requireModule('M-01'), (req, res) => {
     const ticket = db.kdsTickets.find((k) => k.id === req.params.id);
-    if (ticket && ticket.status === 'HOLD_FOR_RIDER') {
+    if (ticket && (ticket.status === 'HOLD_FOR_RIDER' || ticket.status === 'HELD_COURSE')) {
+      const prevStatus = ticket.status;
       ticket.status = 'ACTIVE';
-      addAudit(currentUser?.name ?? 'Kitchen Expo', currentUser?.role ?? 'KITCHEN', 'KDS_RIDER_HOLD_FIRED', `Rider arrived — fired held delivery ticket ${ticket.orderNumber} to active stations.`);
+      addAudit(
+        currentUser?.name ?? 'Kitchen Expo',
+        currentUser?.role ?? 'KITCHEN',
+        prevStatus === 'HELD_COURSE' ? 'KDS_COURSE_FIRED' : 'KDS_RIDER_HOLD_FIRED',
+        prevStatus === 'HELD_COURSE'
+          ? `Course ${ticket.courseNo || 2} ticket ${ticket.orderNumber} fired to active kitchen stations.`
+          : `Rider arrived — fired held delivery ticket ${ticket.orderNumber} to active stations.`
+      );
       saveDb();
     }
+    res.json(getPublicContext());
+  });
+
+  // Dedicated Waiter Handheld Endpoints (M-02 + M-01 Course Hold & Fire + Expo Served)
+  app.post('/api/v1/waiter/fire-course', requireModule('M-02'), (req, res) => {
+    const { tableId, courseNo } = req.body as { tableId: string; courseNo: 2 | 3 };
+    const tbl = db.tables.find((t) => t.id === tableId);
+    if (!tbl) {
+      res.status(404).json({ error: 'TABLE_NOT_FOUND' });
+      return;
+    }
+    let firedCount = 0;
+    for (const kds of db.kdsTickets) {
+      if (kds.tableName === tbl.name && kds.status === 'HELD_COURSE' && (!courseNo || kds.courseNo === courseNo)) {
+        kds.status = 'ACTIVE';
+        firedCount++;
+      }
+    }
+    tbl.courseFired = Math.max(tbl.courseFired || 1, courseNo || 2);
+    addAudit(
+      currentUser?.name ?? 'Waiter',
+      currentUser?.role ?? 'WAITER',
+      'WAITER_COURSE_FIRED',
+      `Waiter fired Course ${tbl.courseFired} for ${tbl.name} (${firedCount} held KDS ticket(s) released).`
+    );
+    saveDb();
+    res.json({ firedCount, context: getPublicContext() });
+  });
+
+  app.post('/api/v1/waiter/mark-served', requireModule('M-02'), (req, res) => {
+    const { ticketId, tableId } = req.body as { ticketId?: string; tableId?: string };
+    const kds = ticketId ? db.kdsTickets.find((k) => k.id === ticketId) : undefined;
+    if (kds) {
+      kds.servedByWaiter = true;
+    }
+    const tbl = tableId
+      ? db.tables.find((t) => t.id === tableId)
+      : kds?.tableName
+        ? db.tables.find((t) => t.name === kds.tableName)
+        : undefined;
+    if (tbl && tbl.status === 'FOOD_READY') {
+      tbl.status = 'OCCUPIED';
+    }
+    addAudit(
+      currentUser?.name ?? 'Waiter',
+      currentUser?.role ?? 'WAITER',
+      'WAITER_FOOD_SERVED',
+      `Served ready food to ${tbl?.name || kds?.orderNumber || 'table'}.`
+    );
+    saveDb();
     res.json(getPublicContext());
   });
 
@@ -1601,7 +1934,13 @@ async function startServer() {
       tbl.status = 'OCCUPIED';
       addAudit(currentUser?.name ?? 'Waiter', 'WAITER', 'QR_TABLE_APPROVED', `1-tap approved guest QR session for ${tbl.name}`);
     } else if (action === 'FIRE_NEXT_COURSE') {
-      tbl.courseFired = (tbl.courseFired || 1) + 1;
+      const nextCourse = (tbl.courseFired || 1) + 1;
+      tbl.courseFired = nextCourse;
+      db.kdsTickets.forEach((k) => {
+        if (k.tableName === tbl.name && k.status === 'HELD_COURSE' && (k.courseNo || 2) <= nextCourse) {
+          k.status = 'ACTIVE';
+        }
+      });
       addAudit(currentUser?.name ?? 'Waiter', 'WAITER', 'COURSE_FIRED', `Fired Course ${tbl.courseFired} for ${tbl.name} to KDS`);
     } else if (action === 'MARK_BILLED') {
       tbl.status = 'BILLED';
@@ -1721,7 +2060,16 @@ async function startServer() {
       });
     } else if (action === 'NOTIFY_WA' && entryId) {
       const entry = db.waitlist.find((w) => w.id === entryId);
-      if (entry) entry.notifiedViaWhatsApp = true;
+      if (entry) {
+        entry.notifiedViaWhatsApp = true;
+        pushSendqonMessage({
+          recipientPhone: entry.phone,
+          recipientName: entry.guestName,
+          category: 'WAITLIST',
+          messageBody: `Assalam-o-Alaikum ${entry.guestName}! Your table for ${entry.partySize} at ${db.branchName} is ready. Please check in at the host stand within 10 mins.`,
+          status: 'SENT',
+        });
+      }
     } else if (action === 'SEAT' && entryId) {
       const entry = db.waitlist.find((w) => w.id === entryId);
       if (entry) {
@@ -2024,6 +2372,13 @@ async function startServer() {
       kds.status = 'ACTIVE';
     }
     addAudit(currentUser?.name ?? 'Cashier', 'CASHIER', 'RIDER_DISPATCHED', `Assigned ${order.orderNumber} to Rider ${rider.name} (WhatsApp Map Pin sent).`);
+    pushSendqonMessage({
+      recipientPhone: rider.phone,
+      recipientName: rider.name,
+      category: 'RIDER_PIN',
+      messageBody: `Dispatch ${order.orderNumber}: Deliver to ${order.customerName || 'Guest'} (${order.deliveryZone || 'Gulberg'}). Collect ${order.tenders.some((t) => t.method === 'CASH') ? `COD Rs ${Math.round(order.totalPaisa / 100)}` : 'PREPAID'}.`,
+      status: 'SENT',
+    });
     saveDb();
     res.json(getPublicContext());
   });
@@ -2337,8 +2692,9 @@ async function startServer() {
   });
 
   app.post('/api/v1/comms/sendqon', requireModule('P-07'), (req, res) => {
-    const { recipient, template, summary } = req.body as {
+    const { recipient, phone, template, summary } = req.body as {
       recipient: string;
+      phone?: string;
       template: 'RECEIPT' | 'PAYSLIP' | 'PREP_SHEET' | 'BILL' | 'CORPORATE_INVOICE';
       summary: string;
     };
@@ -2346,6 +2702,20 @@ async function startServer() {
       res.status(400).json({ error: 'INVALID_SENDQON', message: 'Recipient and message summary required.' });
       return;
     }
+    const categoryMap: Record<typeof template, SendqonMessage['category']> = {
+      RECEIPT: 'RECEIPT',
+      PAYSLIP: 'PAYSLIP',
+      PREP_SHEET: 'SUPPLIER_PO',
+      BILL: 'RECEIPT',
+      CORPORATE_INVOICE: 'UDHAAR',
+    };
+    pushSendqonMessage({
+      recipientPhone: phone?.trim() || '0300-4412980',
+      recipientName: recipient.trim(),
+      category: categoryMap[template] || 'RECEIPT',
+      messageBody: summary.trim(),
+      status: 'SENT',
+    });
     addAudit(
       currentUser?.name ?? 'System',
       currentUser?.role ?? 'SYSTEM',
@@ -2354,6 +2724,32 @@ async function startServer() {
     );
     saveDb();
     res.json({ sent: true, context: getPublicContext() });
+  });
+
+  app.get('/api/v1/sendqon/outbox', async (_req, res) => {
+    const outbox = await listSendqonOutboxFromSql(activeTenantId);
+    tenantSendqonCache.set(activeTenantId, outbox);
+    res.json({ outbox });
+  });
+
+  app.post('/api/v1/sendqon/resend', requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN', 'CASHIER'), (req, res) => {
+    const { messageId } = req.body as { messageId: string };
+    const list = tenantSendqonCache.get(activeTenantId) || [];
+    const orig = list.find((m) => m.id === messageId);
+    if (!orig) {
+      res.status(404).json({ error: 'MESSAGE_NOT_FOUND', message: 'Outbox message not found.' });
+      return;
+    }
+    pushSendqonMessage({
+      recipientPhone: orig.recipientPhone,
+      recipientName: orig.recipientName,
+      category: orig.category,
+      messageBody: `[Resent] ${orig.messageBody}`,
+      status: 'SENT',
+    });
+    addAudit(currentUser?.name ?? 'Manager', currentUser?.role ?? 'MANAGER', 'SENDQON_RESENT', `Resent ${orig.category} message to ${orig.recipientName}.`);
+    saveDb();
+    res.json(getPublicContext());
   });
 
   app.post('/api/v1/guest/unlock-table', requireModule('M-09'), (req, res) => {
@@ -2847,6 +3243,13 @@ async function startServer() {
         `1-2 Star Alert from ${customerName || 'Guest'} (${orderNumber}): "${comment || 'Service issue'}" — Auto-issued ${voucherIssued}.`,
         'CRITICAL'
       );
+      pushSendqonMessage({
+        recipientPhone: '0321-4490122',
+        recipientName: customerName || 'Walk-In Guest',
+        category: 'REVIEW',
+        messageBody: `We sincerely apologize for your experience on ${orderNumber}. Please accept complimentary dessert voucher ${voucherIssued} on your next visit.`,
+        status: 'SENT',
+      });
     }
     saveDb();
     res.json({ routedTo, voucherIssued, context: getPublicContext() });
@@ -3096,18 +3499,281 @@ async function startServer() {
     res.json(getPublicContext());
   });
 
-  // Reset demo data endpoint
-  app.post('/api/v1/system/reset-demo', (_req, res) => {
-    db = createInitialDatabase();
-    currentUser = { id: 'staff-owner', name: 'Asad Ahmad', role: 'OWNER' };
-    saveDb();
+  // 17. Live Gemini AI Routes (E-01 WhatsApp Urdu/Roman-Urdu Bot + E-06 Prep Forecast)
+  app.post('/api/v1/enterprise/ai-whatsapp-parse', requireModule('E-01'), async (req, res) => {
+    const { transcript, phone } = req.body as { transcript?: string; phone?: string };
+    if (!transcript?.trim()) {
+      res.status(400).json({ error: 'EMPTY_TRANSCRIPT', message: 'Enter an Urdu, Roman Urdu, or English customer message.' });
+      return;
+    }
+    try {
+      const parsed = await parseWhatsAppOrderWithGemini(
+        transcript.trim(),
+        db.catalog,
+        db.branchName,
+        db.currency
+      );
+      let subtotalPaisa = 0;
+      const summaryParts: string[] = [];
+      for (const line of parsed.items) {
+        const cat = db.catalog.find((c) => c.id === line.itemId) || db.catalog[0];
+        const qty = Math.max(1, Math.round(line.qty || 1));
+        subtotalPaisa += cat.pricePaisa * qty;
+        summaryParts.push(`${qty}x ${cat.name}${line.modifierNote ? ` (${line.modifierNote})` : ''}`);
+      }
+      const taxPaisa = Math.round(subtotalPaisa * 0.08);
+      const totalPaisa = subtotalPaisa + taxPaisa;
+      const custPhone = phone?.trim() || '0300-8819204';
+
+      db.enterprise.whatsappAiOrders.unshift({
+        id: `wai-${Date.now()}`,
+        customerPhone: custPhone,
+        urduTranscript: `"${transcript.trim()}"`,
+        parsedSummary: `${summaryParts.join(' + ')} · Gemini AI (${parsed.confidenceLabel}${parsed.deliveryArea ? ` · ${parsed.deliveryArea}` : ''})`,
+        totalPaisa,
+        paymentStatus: 'AWAITING_LINK',
+        kdsFired: false,
+        createdAt: new Date().toISOString(),
+      });
+
+      pushSendqonMessage({
+        recipientPhone: custPhone,
+        recipientName: 'WhatsApp AI Customer',
+        category: 'AI_BOT',
+        messageBody: `${parsed.replyUrduEnglish} | Total: ${db.currency} ${Math.round(totalPaisa / 100)} (Raast Pay Link Sent)`,
+        status: 'SENT',
+      });
+
+      addAudit(
+        'Gemini AI Bot',
+        'SYSTEM',
+        'E01_GEMINI_ORDER_PARSED',
+        `Gemini parsed order (${summaryParts.join(', ')}) for ${custPhone} [${parsed.confidenceLabel}].`
+      );
+      saveDb();
+      res.json({ parsed, context: getPublicContext() });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Gemini AI parsing failed.';
+      res.status(502).json({ error: 'GEMINI_AI_ERROR', message: msg });
+    }
+  });
+
+  app.post('/api/v1/enterprise/ai-forecast', requireModule('E-06'), async (_req, res) => {
+    try {
+      const result = await generatePrepForecastWithGemini(
+        db.orders,
+        db.catalog,
+        db.ingredients,
+        db.branchName
+      );
+
+      db.enterprise.prepForecasts = result.prepItems.map((f, idx) => ({
+        itemId: `pf-ai-${Date.now()}-${idx}`,
+        itemName: `${f.dishName} (${f.unit})`,
+        predictedTonightUnits: Math.max(1, Math.round(f.recommendedQty * 1.15)),
+        recommendedPrepQty: Math.max(1, Math.round(f.recommendedQty)),
+        confidencePct: f.riskLevel === 'HIGH' ? 94 : f.riskLevel === 'MEDIUM' ? 88 : 82,
+        reason: f.rationale,
+      }));
+
+      addAudit(
+        currentUser?.name ?? 'Owner',
+        currentUser?.role ?? 'OWNER',
+        'E06_GEMINI_FORECAST_GENERATED',
+        `Gemini AI generated ${result.prepItems.length} live kitchen prep recommendations for ${db.branchName}.`
+      );
+      saveDb();
+      res.json({
+        executiveSummary: result.summary,
+        peakWindowWarning: `${result.peakWindow}${result.throttleReason ? ` — ${result.throttleReason}` : ''}`,
+        context: getPublicContext(),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Gemini AI forecasting failed.';
+      res.status(502).json({ error: 'GEMINI_AI_ERROR', message: msg });
+    }
+  });
+
+  // 17B. Menu Engineering BCG Profitability Advisor (Live Gemini AI + 1-Click Price Apply)
+  app.post('/api/v1/analytics/menu-engineering/advise', async (_req, res) => {
+    try {
+      const report = computeMenuEngineeringReport(db.catalog, db.ingredients, db.orders, db.branchName);
+      const advice = await generateMenuEngineeringAdviceWithGemini(
+        report,
+        db.ingredients,
+        db.branchName,
+        db.currency
+      );
+      addAudit(
+        currentUser?.name ?? 'Owner',
+        currentUser?.role ?? 'OWNER',
+        'MENU_ENGINEERING_AI_ADVISED',
+        `Gemini AI generated ${advice.pricingActions.length} pricing & ${advice.comboOpportunities.length} combo recommendations for ${db.branchName}.`
+      );
+      saveDb('MENU_ENGINEERING_AI_ADVISED');
+      res.json({ report, advice, context: getPublicContext() });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Menu Engineering Gemini AI analysis failed.';
+      res.status(502).json({ error: 'GEMINI_AI_ERROR', message: msg });
+    }
+  });
+
+  app.post('/api/v1/analytics/menu-engineering/apply-price', (req, res) => {
+    const { itemId, newPricePaisa, reason } = req.body as {
+      itemId?: string;
+      newPricePaisa?: number;
+      reason?: string;
+    };
+    const item = db.catalog.find((c) => c.id === itemId);
+    if (!item || !newPricePaisa || newPricePaisa <= 0) {
+      res.status(400).json({ error: 'INVALID_PRICE_UPDATE', message: 'Valid menu item and positive price required.' });
+      return;
+    }
+    const prevPaisa = item.branchPrices?.[db.branchName] ?? item.pricePaisa;
+    const rounded = Math.round(newPricePaisa);
+    item.pricePaisa = rounded;
+    item.branchPrices = { ...(item.branchPrices || {}), [db.branchName]: rounded };
+    addAudit(
+      currentUser?.name ?? 'Owner',
+      currentUser?.role ?? 'OWNER',
+      'MENU_ENGINEERING_PRICE_APPLIED',
+      `Updated ${item.name} from ${Math.round(prevPaisa / 100)} to ${Math.round(rounded / 100)} ${db.currency} (${reason || 'Menu Engineering Advisor'}).`
+    );
+    saveDb('MENU_PRICE_UPDATED');
+    res.json({ item, context: getPublicContext() });
+  });
+
+  // 17C. Hardware Peripheral Hub — Cash Drawer Kick & Device Audit Endpoint
+  app.post('/api/v1/hardware/drawer-kick', (req, res) => {
+    const { reason, mode = 'SIMULATOR', orderNumber } = req.body as {
+      reason?: string;
+      mode?: 'USB' | 'SERIAL' | 'SIMULATOR';
+      orderNumber?: string;
+    };
+    const detail = orderNumber
+      ? `ESC/POS drawer pulse (\\x1B\\x70\\x00\\x19\\xFA) triggered via ${mode} for ${orderNumber}${reason ? ` · ${reason}` : ''}.`
+      : `Manual cash drawer kick pulse via ${mode}${reason ? ` · ${reason}` : ''}.`;
+    addAudit(
+      currentUser?.name ?? 'Cashier',
+      currentUser?.role ?? 'CASHIER',
+      orderNumber ? 'HARDWARE_DRAWER_KICK_SALE' : 'HARDWARE_DRAWER_KICK_MANUAL',
+      detail,
+      orderNumber ? 'INFO' : 'WARNING',
+      `CAM-01-${new Date().toTimeString().slice(0, 8)}`
+    );
+    saveDb('HARDWARE_DRAWER_KICK');
+    res.json({ ok: true, mode, context: getPublicContext() });
+  });
+
+  // 18. Operqon Multi-Tenant Platform Admin Console (Cloud SQL PostgreSQL)
+  app.get('/api/v1/platform/tenants', async (_req, res) => {
+    tenantsDirectory = await listTenantsFromSql();
+    res.json({ activeTenantId, tenants: tenantsDirectory });
+  });
+
+  app.post('/api/v1/platform/tenants', async (req, res) => {
+    const { name, branchName, currency = 'PKR', packageTier = 'GROWTH' } = req.body as {
+      name: string;
+      branchName: string;
+      currency?: CurrencyCode;
+      packageTier?: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
+    };
+    if (!name?.trim() || !branchName?.trim()) {
+      res.status(400).json({ error: 'INVALID_TENANT', message: 'Restaurant tenant name and flagship branch name are required.' });
+      return;
+    }
+    try {
+      const seedState = createSeedForTenant({
+        tenantId: 'pending',
+        tenantName: name.trim(),
+        branchName: branchName.trim(),
+        currency,
+        packageTier,
+      });
+      const created = await createTenantInSql({
+        name: name.trim(),
+        branchName: branchName.trim(),
+        currency,
+        packageTier,
+        seedState,
+      });
+      tenantCache.set(created.id, seedState);
+      tenantsDirectory = await listTenantsFromSql();
+      addAudit(currentUser?.name ?? 'Platform Admin', currentUser?.role ?? 'PLATFORM_ADMIN', 'TENANT_PROVISIONED', `Provisioned isolated PostgreSQL tenant "${created.name}" (${created.currency}, ${created.packageTier}).`);
+      saveDb();
+      res.json({ tenant: created, context: getPublicContext() });
+    } catch (err) {
+      res.status(500).json({ error: 'PROVISION_FAILED', message: err instanceof Error ? err.message : 'Could not provision tenant.' });
+    }
+  });
+
+  app.post('/api/v1/platform/switch-tenant', async (req, res) => {
+    const { tenantId } = req.body as { tenantId: string };
+    tenantsDirectory = await listTenantsFromSql();
+    const target = tenantsDirectory.find((t) => t.id === tenantId);
+    if (!target) {
+      res.status(404).json({ error: 'TENANT_NOT_FOUND', message: 'Requested tenant workspace not found.' });
+      return;
+    }
+    await ensureTenantLoaded(target.id);
+    const sessionToken = currentUser
+      ? signSessionToken({
+          id: currentUser.id,
+          name: currentUser.name,
+          role: currentUser.role,
+          authMode: currentUser.authMode || 'OIDC',
+          tenantId: target.id,
+          email: currentUser.email,
+        })
+      : undefined;
+    if (sessionToken) {
+      setSessionCookies(req, res, sessionToken, target.id);
+    }
+    res.json({ tenantId: target.id, sessionToken, context: getPublicContext() });
+  });
+
+  app.post('/api/v1/platform/tenants/:id/status', async (req, res) => {
+    const { status } = req.body as { status: 'ACTIVE' | 'SUSPENDED' };
+    if (status !== 'ACTIVE' && status !== 'SUSPENDED') {
+      res.status(400).json({ error: 'INVALID_STATUS' });
+      return;
+    }
+    if (req.params.id === DEFAULT_TENANT_ID && status === 'SUSPENDED') {
+      res.status(409).json({ error: 'CANNOT_SUSPEND_PRIMARY', message: 'Cannot suspend the primary flagship tenant.' });
+      return;
+    }
+    await setTenantStatusInSql(req.params.id, status);
+    tenantsDirectory = await listTenantsFromSql();
+    res.json({ tenants: tenantsDirectory, context: getPublicContext() });
+  });
+
+  // Reset demo data endpoint (resets current tenant cleanly in Cloud SQL)
+  app.post('/api/v1/system/reset-demo', async (_req, res) => {
+    const meta = tenantsDirectory.find((t) => t.id === activeTenantId);
+    db = createSeedForTenant({
+      tenantId: activeTenantId,
+      tenantName: meta?.name || 'Rektrs Flagship BBQ & Burgers',
+      branchName: meta?.branchName || 'Gulberg III Flagship',
+      currency: meta?.currency || 'PKR',
+      packageTier: meta?.packageTier || 'SCALE',
+    });
+    currentUser = { id: 'staff-owner', name: 'Asad Ahmad', role: 'OWNER', authMode: 'OIDC' };
+    tenantCache.set(activeTenantId, db);
+    await saveTenantSnapshotToSql(activeTenantId, db);
     res.json(getPublicContext());
   });
+
+  const httpServer = http.createServer(app);
 
   // Vite / Static Middleware
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ws: { server: httpServer },
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -3119,7 +3785,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`Rektrs Restaurant System v3.1 server running at http://localhost:${PORT}`);
   });
 }

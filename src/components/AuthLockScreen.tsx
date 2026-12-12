@@ -1,21 +1,24 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Delete, ShieldCheck, KeyRound, Lock } from 'lucide-react';
+import { Delete, ShieldCheck, KeyRound, Lock, Globe, Building2 } from 'lucide-react';
 import { playBeep } from '../utils/sound.ts';
 
 interface AuthLockScreenProps {
   branchName: string;
   onPinLogin: (pin: string) => Promise<{ ok: boolean; message?: string }>;
-  onOidcLogin: (role: 'OWNER' | 'MANAGER') => Promise<void>;
+  onOidcLogin: (role: 'OWNER' | 'MANAGER' | 'PLATFORM_ADMIN') => Promise<void>;
+  onFirebaseLogin: () => Promise<{ ok: boolean; message?: string }>;
 }
 
 export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
   branchName,
   onPinLogin,
   onOidcLogin,
+  onFirebaseLogin,
 }) => {
   const [pin, setPin] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [googleBusy, setGoogleBusy] = useState(false);
 
   const submitPin = useCallback(
     async (code: string) => {
@@ -184,25 +187,51 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
             <div className="space-y-3">
               <button
                 type="button"
+                disabled={googleBusy}
+                onClick={async () => {
+                  setGoogleBusy(true);
+                  setError(null);
+                  const res = await onFirebaseLogin();
+                  setGoogleBusy(false);
+                  if (!res.ok) setError(res.message || 'Google Sign-In failed.');
+                }}
+                className="w-full min-h-[52px] px-5 py-3 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-lg flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <Globe className="w-4 h-4 text-emerald-400" />
+                <span>{googleBusy ? 'Verifying Google Account...' : 'Sign in with Google (Firebase Auth)'}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => void onOidcLogin('OWNER')}
-                className="w-full min-h-[52px] px-5 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
+                className="w-full min-h-[50px] px-5 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
               >
                 <KeyRound className="w-4 h-4" />
                 <span>Sign in with Rektrs ID (Owner · Asad Ahmad)</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => void onOidcLogin('MANAGER')}
-                className="w-full min-h-[48px] px-5 py-2.5 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 font-medium rounded-lg transition-colors cursor-pointer text-sm"
-              >
-                Sign in as Shift Manager (Bilal Khan)
-              </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => void onOidcLogin('MANAGER')}
+                  className="min-h-[46px] px-4 py-2.5 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 font-medium rounded-lg transition-colors cursor-pointer text-xs"
+                >
+                  Shift Manager (Bilal Khan)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void onOidcLogin('PLATFORM_ADMIN')}
+                  className="min-h-[46px] px-4 py-2.5 bg-white hover:bg-emerald-50 text-emerald-900 border border-emerald-300 font-semibold rounded-lg flex items-center justify-center gap-1.5 transition-colors cursor-pointer text-xs"
+                >
+                  <Building2 className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Operqon Platform Admin</span>
+                </button>
+              </div>
             </div>
           </div>
 
           <div className="mt-8 pt-4 border-t border-slate-200 text-xs text-slate-500">
-            PostgreSQL RLS Tenant Isolation Active · Dual-Environment UI · Local Edge Outbox Ready
+            Multi-Tenant PostgreSQL Isolation · Dual-Mode RBAC · Offline Edge Outbox
           </div>
         </div>
       </div>

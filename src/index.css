@@ -155,3 +155,49 @@
   color: #64748B;
 }
 
+/* Crisp A4 PDF Printing for Accounting, Tax Filings, Corporate Statements & Staff Payslips */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
+
+  body,
+  html,
+  #root {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  .no-print,
+  header,
+  aside,
+  nav {
+    display: none !important;
+  }
+
+  .print-modal-root {
+    position: static !important;
+    inset: auto !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+    display: block !important;
+  }
+
+  .print-sheet-shell {
+    max-height: none !important;
+    max-width: none !important;
+    box-shadow: none !important;
+    border-radius: 0 !important;
+    overflow: visible !important;
+  }
+
+  .print-a4-content {
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+}
+
+

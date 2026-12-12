@@ -24,6 +24,7 @@ import {
   Eye,
   FileText,
   Delete,
+  ScanBarcode,
 } from 'lucide-react';
 import type {
   CartLineModifier,
@@ -38,6 +39,9 @@ import type {
 } from '../types/rektrs.ts';
 import { computeDualTax, formatPKR, generateZatcaTlvBase64, isDigitalTender, splitNWayPaisa } from '../utils/money.ts';
 import { playBeep } from '../utils/sound.ts';
+import { hardwareHub } from '../lib/hardware-hub.ts';
+import { DailyZReportModal } from './DailyZReportModal.tsx';
+import { BarcodeScannerModal } from './BarcodeScannerModal.tsx';
 
 interface TillWorkspaceProps {
   ctx: SystemContextPayload;
@@ -192,9 +196,11 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const [refundPin, setRefundPin] = useState('');
   const [refundReason, setRefundReason] = useState('Customer Quality Recovery');
 
-  // Thermal Receipt & Customer Pole Display Modals
+  // Thermal Receipt, Daily Z-Report Quick Preview & Customer Pole Display Modals
   const [receiptOrder, setReceiptOrder] = useState<Order | null>(null);
   const [receiptWidth, setReceiptWidth] = useState<'80mm' | '58mm'>('80mm');
+  const [zPreviewOpen, setZPreviewOpen] = useState(false);
+  const [barcodeScannerOpen, setBarcodeScannerOpen] = useState(false);
   const [customerDisplayOpen, setCustomerDisplayOpen] = useState(false);
   const [hygieneChefPin, setHygieneChefPin] = useState('');
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -522,6 +528,13 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       playBeep(1120, 120);
       if (mode === 'PAY') {
         setReceiptOrder(data.order);
+        const usedCash = (overrideTenders || tenderLines).some((t) => t.method === 'CASH' && t.amountPaisa > 0);
+        if (usedCash && hardwareHub.getState().drawerAutoKickOnCash) {
+          void hardwareHub.kickCashDrawer({
+            reason: 'Cash Checkout Settlement',
+            orderNumber: data.order.orderNumber,
+          });
+        }
       }
       showToast(
         'ok',
@@ -627,6 +640,14 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 <span>Variance:</span>
                 <span>{formatPKR(zResult.variance)}</span>
               </div>
+              <button
+                type="button"
+                onClick={() => setZPreviewOpen(true)}
+                className="mt-2 w-full py-2 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg text-xs font-semibold text-slate-800 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5 text-emerald-700" />
+                <span>Preview &amp; Print Sealed Z-Report</span>
+              </button>
             </div>
           )}
 
@@ -667,6 +688,17 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             Open Shift & Start Billing
           </button>
         </div>
+
+        {zPreviewOpen && (
+          <DailyZReportModal
+            ctx={ctx}
+            initialReportId={ctx.zReports[0]?.id || null}
+            onClose={() => setZPreviewOpen(false)}
+            onRefresh={onRefresh}
+            onOpenBlindCount={() => setActiveSubPanel('CLOSE_Z')}
+            onNotify={showToast}
+          />
+        )}
       </div>
     );
   }
@@ -932,10 +964,11 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={async () => {
+                    const { transport } = await hardwareHub.kickCashDrawer({ reason: 'No-Sale Manual Kick' });
                     const res = await fetch('/api/v1/shifts/no-sale', { method: 'POST' });
                     const data = await res.json();
                     onRefresh(data);
-                    showToast('err', 'No-Sale Drawer Kick logged to Owner Pulse & CCTV Bookmark');
+                    showToast('err', `Cash Drawer Kicked (${transport}) — Audited with CCTV Bookmark`);
                   }}
                   className="px-5 min-h-[44px] bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-sm font-semibold rounded-lg cursor-pointer"
                 >
@@ -1212,22 +1245,29 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   onChange={(e) => setSearchQuery(e.target.value)}
                   onKeyDown={handleBarcodeOrSearchKey}
                   placeholder="Search menu or scan barcode (8961001001 + Enter)..."
-                  className="w-full h-11 pl-10 pr-12 bg-white border border-slate-200 rounded-xl text-sm shadow-xs focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500"
+                  className="w-full h-11 pl-10 pr-24 bg-white border border-slate-200 rounded-xl text-sm shadow-xs focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500"
                 />
-                {searchQuery ? (
+                <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      title="Clear search"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => setSearchQuery('')}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
-                    title="Clear search"
+                    onClick={() => setBarcodeScannerOpen(true)}
+                    title="Open Camera / Simulator Barcode & Gift Card Scanner"
+                    className="h-7 px-2 rounded-md bg-slate-100 hover:bg-emerald-50 hover:text-emerald-700 border border-slate-200 text-slate-600 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
                   >
-                    <X className="w-4 h-4" />
+                    <ScanBarcode className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Scan</span>
                   </button>
-                ) : (
-                  <kbd className="hidden sm:inline-flex items-center justify-center absolute right-3 top-1/2 -translate-y-1/2 px-1.5 py-0.5 text-[10px] font-mono-tabular font-semibold text-slate-400 bg-slate-100 border border-slate-200 rounded">
-                    /
-                  </kbd>
-                )}
+                </div>
               </div>
 
               {combosActive && (
@@ -1275,6 +1315,15 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   <span>Last Receipt</span>
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={() => setZPreviewOpen(true)}
+                className="h-11 px-3.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+              >
+                <FileText className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Daily Z-Report</span>
+              </button>
 
               {darkKitchenActive && (
                 <span className="h-11 px-3.5 rounded-lg border border-blue-200 bg-blue-50 text-blue-800 text-xs font-semibold flex items-center whitespace-nowrap">
@@ -3112,13 +3161,26 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
               )}
               <button
                 type="button"
-                onClick={() => {
-                  window.print();
+                onClick={async () => {
+                  const job = await hardwareHub.printOrderReceipt(receiptOrder, ctx.branchName, {
+                    width: receiptWidth,
+                    openSimulatorPreview: false,
+                  });
+                  showToast('ok', `ESC/POS ${receiptWidth} sent (${job.byteLength} bytes via ${job.transport})`);
                 }}
                 className="flex-1 min-h-[44px] bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 cursor-pointer"
               >
-                <Printer className="w-4 h-4" />
-                <span>Print ESC/POS</span>
+                <Printer className="w-4 h-4 text-emerald-400" />
+                <span>ESC/POS Print ({receiptWidth})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  window.print();
+                }}
+                className="px-3.5 min-h-[44px] bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-lg flex items-center justify-center cursor-pointer"
+              >
+                PDF
               </button>
             </div>
           </div>
@@ -3261,6 +3323,46 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {zPreviewOpen && (
+        <DailyZReportModal
+          ctx={ctx}
+          onClose={() => setZPreviewOpen(false)}
+          onRefresh={onRefresh}
+          onOpenBlindCount={() => setActiveSubPanel('CLOSE_Z')}
+          onNotify={showToast}
+        />
+      )}
+      {barcodeScannerOpen && (
+        <BarcodeScannerModal
+          mode="TILL"
+          ctx={ctx}
+          onClose={() => setBarcodeScannerOpen(false)}
+          onScan={(code) => {
+            const skuMatch = ctx.catalog.find(
+              (c) => !c.soldOut86 && (c.barcode === code || c.id === code)
+            );
+            if (skuMatch) {
+              addDirectOrOpenDrawer(skuMatch);
+              showToast('ok', `Scanned ${skuMatch.name} (${skuMatch.barcode})`);
+              setBarcodeScannerOpen(false);
+              return;
+            }
+            const gcMatch = ctx.giftCards.find(
+              (g) => g.code.toUpperCase() === code.toUpperCase()
+            );
+            if (gcMatch) {
+              setSelectedMethod('GIFT_CARD');
+              setTenderRef(gcMatch.code);
+              showToast('ok', `Gift Card ${gcMatch.code} ready · Balance ${formatPKR(gcMatch.balancePaisa)}`);
+              setBarcodeScannerOpen(false);
+              return;
+            }
+            setSearchQuery(code);
+            showToast('err', `Barcode "${code}" not found in active catalog or gift cards.`);
+            setBarcodeScannerOpen(false);
+          }}
+        />
       )}
     </div>
   );

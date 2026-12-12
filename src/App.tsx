@@ -7,20 +7,24 @@ import {
   Building2,
   Calculator,
   ChefHat,
+  Cpu,
   CreditCard,
   Crown,
   Globe,
   Layers,
   LayoutGrid,
   Lock,
+  MessageSquare,
   MessageSquareHeart,
   Moon,
   PauseCircle,
   QrCode,
   Receipt,
   ShoppingBasket,
+  Smartphone,
   Store,
   Sun,
+  TrendingUp,
   Tv,
   Users,
   Utensils,
@@ -37,12 +41,24 @@ import { FloorAndWaitlistView } from './components/FloorAndWaitlistView.tsx';
 import { DeliveryAndMandiView } from './components/DeliveryAndMandiView.tsx';
 import { GuestAndDisplayViews } from './components/GuestAndDisplayViews.tsx';
 import { AdminOperqonAndEnterprise } from './components/AdminOperqonAndEnterprise.tsx';
+import { WaiterHandheldWorkspace } from './components/WaiterHandheldWorkspace.tsx';
+import { MenuEngineeringView } from './components/MenuEngineeringView.tsx';
+import { HardwareHubView } from './components/HardwareHubView.tsx';
+import { PWAInstallButton } from './components/PWAInstallButton.tsx';
+import { useRealtimeSync } from './lib/useRealtimeSync.ts';
+import {
+  logOutFirebase,
+  setActiveTenantHeader,
+  setMemorySessionToken,
+  signInWithGoogle,
+} from './lib/firebase.ts';
 
-type TopSurface = 'POS' | 'KDS' | 'ADMIN' | 'GUEST';
+type TopSurface = 'POS' | 'WAITER' | 'KDS' | 'ADMIN' | 'GUEST';
 type AdminRoute =
   | 'PULSE'
   | 'ACCOUNTING'
   | 'MENU_STUDIO'
+  | 'MENU_ENGINEERING'
   | 'INVENTORY'
   | 'DELIVERY'
   | 'CUSTOMERS'
@@ -50,7 +66,10 @@ type AdminRoute =
   | 'WORKFORCE'
   | 'TEAM_PINS'
   | 'ENTERPRISE'
-  | 'OPERQON';
+  | 'HARDWARE_HUB'
+  | 'OPERQON'
+  | 'SENDQON_OUTBOX'
+  | 'PLATFORM_ADMIN';
 type GuestRoute = 'QR_GUEST' | 'WEBSTORE' | 'MENU_TV' | 'FEEDBACK';
 
 const OFFLINE_OUTBOX_KEY = 'rektrs_edge_outbox_v31';
@@ -105,6 +124,16 @@ export default function App() {
     void fetchContext();
   }, [fetchContext]);
 
+  const { sseStatus, presence } = useRealtimeSync({
+    enabled: Boolean(ctx?.user),
+    tenantId: ctx?.tenantId,
+    surface,
+    offlineMode,
+    onRemoteSync: () => {
+      void fetchContext();
+    },
+  });
+
   useEffect(() => {
     if (ctx?.currency) {
       setActiveCurrency(ctx.currency);
@@ -127,6 +156,20 @@ export default function App() {
     }
     document.documentElement.classList.toggle('dark', nightShift);
   }, [nightShift]);
+
+  // Real browser connectivity sync with Offline Edge Bridge
+  useEffect(() => {
+    const onOffline = () => setOfflineMode(true);
+    const onOnline = () => {
+      setOfflineMode(false);
+    };
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, []);
 
   // Toggle LAN Offline Edge Bridge & deterministically replay outbox on reconnect
   const toggleOfflineBridge = async () => {
@@ -173,7 +216,7 @@ export default function App() {
     );
   }
 
-  // Screen 01: Dual-Mode Auth Lock Screen
+  // Screen 01: Dual-Mode Auth Lock Screen (PIN + Rektrs ID + Firebase Google Sign-In)
   if (!ctx.user) {
     return (
       <AuthLockScreen
@@ -186,11 +229,12 @@ export default function App() {
           });
           const data = await res.json();
           if (!res.ok) return { ok: false, message: data.message };
+          if (data.sessionToken) setMemorySessionToken(data.sessionToken);
+          if (data.context?.tenantId) setActiveTenantHeader(data.context.tenantId);
           setCtx(data.context);
           if (data.user.role === 'KITCHEN') setSurface('KDS');
           else if (data.user.role === 'WAITER') {
-            setSurface('POS');
-            setPosRoute('TABLES');
+            setSurface('WAITER');
           } else {
             setSurface('POS');
             setPosRoute('TILL');
@@ -205,9 +249,33 @@ export default function App() {
           });
           if (res.ok) {
             const data = await res.json();
+            if (data.sessionToken) setMemorySessionToken(data.sessionToken);
+            if (data.context?.tenantId) setActiveTenantHeader(data.context.tenantId);
+            setCtx(data.context);
+            setSurface('ADMIN');
+            setAdminRoute(role === 'PLATFORM_ADMIN' ? 'PLATFORM_ADMIN' : 'PULSE');
+          }
+        }}
+        onFirebaseLogin={async () => {
+          try {
+            const cred = await signInWithGoogle();
+            const idToken = await cred.user.getIdToken();
+            const res = await fetch('/api/v1/auth/firebase-login', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ idToken, rolePreference: 'OWNER' }),
+            });
+            const data = await res.json();
+            if (!res.ok) return { ok: false, message: data.message || 'Firebase authentication failed.' };
+            if (data.sessionToken) setMemorySessionToken(data.sessionToken);
+            if (data.context?.tenantId) setActiveTenantHeader(data.context.tenantId);
             setCtx(data.context);
             setSurface('ADMIN');
             setAdminRoute('PULSE');
+            return { ok: true };
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Google Sign-In was cancelled or blocked.';
+            return { ok: false, message: msg };
           }
         }}
       />
@@ -245,7 +313,36 @@ export default function App() {
   const activeTicketsCount = ctx.kdsTickets.filter((k) => k.status !== 'BUMPED').length;
   const activeRidersCount = ctx.riders.filter((r) => r.status === 'ON_DELIVERY').length;
 
-  const isDarkSurface = surface === 'KDS' || (surface === 'GUEST' && guestRoute === 'MENU_TV');
+  const role = ctx.user.role;
+  const canUsePos = role === 'OWNER' || role === 'MANAGER' || role === 'CASHIER' || role === 'PLATFORM_ADMIN';
+  const canUseWaiter = tablesActive && (role === 'OWNER' || role === 'MANAGER' || role === 'WAITER' || role === 'PLATFORM_ADMIN');
+  const canUseKds = kdsActive && (role === 'OWNER' || role === 'MANAGER' || role === 'KITCHEN' || role === 'PLATFORM_ADMIN');
+  const canUseAdmin = role === 'OWNER' || role === 'MANAGER' || role === 'PLATFORM_ADMIN';
+  const canUsePlatform = role === 'OWNER' || role === 'PLATFORM_ADMIN';
+  const canUseGuest = (qrGuestActive || webstoreActive || menuTvActive || feedbackActive) && role !== 'KITCHEN';
+
+  const activeSurface: TopSurface =
+    surface === 'ADMIN' && !canUseAdmin
+      ? role === 'KITCHEN'
+        ? 'KDS'
+        : role === 'WAITER'
+          ? 'WAITER'
+          : 'POS'
+      : surface === 'POS' && !canUsePos
+        ? role === 'KITCHEN'
+          ? 'KDS'
+          : 'WAITER'
+        : surface === 'KDS' && !canUseKds
+          ? canUsePos
+            ? 'POS'
+            : 'WAITER'
+          : surface === 'WAITER' && !canUseWaiter
+            ? canUsePos
+              ? 'POS'
+              : 'KDS'
+            : surface;
+
+  const isDarkSurface = activeSurface === 'KDS' || (activeSurface === 'GUEST' && guestRoute === 'MENU_TV');
   const effectiveDark = isDarkSurface || nightShift;
 
   return (
@@ -264,32 +361,50 @@ export default function App() {
           effectiveDark ? 'bg-[#111827] border-slate-800' : 'bg-white border-slate-200'
         }`}
       >
-        {/* Brand + Surface Switcher */}
-        <div className="flex items-center gap-5 min-w-0">
+        {/* Brand + Role-Scoped Surface Switcher */}
+        <div className="flex items-center gap-4 min-w-0">
           <span className={`text-lg font-extrabold tracking-tight whitespace-nowrap shrink-0 ${isDarkSurface ? 'text-white' : 'text-slate-900'}`}>
             Rektrs
           </span>
 
           <nav className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 overflow-x-auto">
-            <button
-              type="button"
-              onClick={() => setSurface('POS')}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap cursor-pointer transition-colors ${
-                surface === 'POS'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : isDarkSurface
-                  ? 'text-slate-300 hover:text-white'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              POS Till
-            </button>
-            {kdsActive && (
+            {canUsePos && (
+              <button
+                type="button"
+                onClick={() => setSurface('POS')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap cursor-pointer transition-colors ${
+                  activeSurface === 'POS'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : isDarkSurface
+                    ? 'text-slate-300 hover:text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                POS Till
+              </button>
+            )}
+            {canUseWaiter && (
+              <button
+                type="button"
+                onClick={() => setSurface('WAITER')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap cursor-pointer transition-colors flex items-center gap-1 ${
+                  activeSurface === 'WAITER'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : isDarkSurface
+                    ? 'text-slate-300 hover:text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Smartphone className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Waiter</span>
+              </button>
+            )}
+            {canUseKds && (
               <button
                 type="button"
                 onClick={() => setSurface('KDS')}
                 className={`px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap cursor-pointer transition-colors ${
-                  surface === 'KDS'
+                  activeSurface === 'KDS'
                     ? 'bg-emerald-500 text-slate-950'
                     : isDarkSurface
                     ? 'text-slate-300 hover:text-white'
@@ -299,25 +414,27 @@ export default function App() {
                 KDS ({activeTicketsCount})
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => setSurface('ADMIN')}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap cursor-pointer transition-colors ${
-                surface === 'ADMIN'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : isDarkSurface
-                  ? 'text-slate-300 hover:text-white'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Admin & Operqon
-            </button>
-            {(qrGuestActive || webstoreActive || menuTvActive || feedbackActive) && (
+            {canUseAdmin && (
+              <button
+                type="button"
+                onClick={() => setSurface('ADMIN')}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap cursor-pointer transition-colors ${
+                  activeSurface === 'ADMIN'
+                    ? 'bg-white text-slate-900 shadow-sm'
+                    : isDarkSurface
+                    ? 'text-slate-300 hover:text-white'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Admin & Operqon
+              </button>
+            )}
+            {canUseGuest && (
               <button
                 type="button"
                 onClick={() => setSurface('GUEST')}
                 className={`px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap cursor-pointer transition-colors ${
-                  surface === 'GUEST'
+                  activeSurface === 'GUEST'
                     ? isDarkSurface
                       ? 'bg-emerald-500 text-slate-950'
                       : 'bg-white text-slate-900 shadow-sm'
@@ -367,7 +484,13 @@ export default function App() {
           <button
             type="button"
             onClick={() => void toggleOfflineBridge()}
-            title="Click to simulate internet outage / Edge Bridge LAN reconnect"
+            title={
+              offlineMode
+                ? 'Click to reconnect Edge Bridge and replay offline orders'
+                : `Real-time SSE ${sseStatus} · ${presence.count} terminal(s) online (${Object.entries(presence.bySurface)
+                    .map(([s, c]) => `${c} ${s}`)
+                    .join(', ') || '1 POS'}) — Click to test offline mode`
+            }
             className={`h-8 px-2.5 rounded-md border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
               offlineMode
                 ? 'bg-amber-100 border-amber-300 text-amber-900'
@@ -376,11 +499,26 @@ export default function App() {
                 : 'bg-emerald-50 border-emerald-200 text-emerald-800'
             }`}
           >
-            {offlineMode ? <WifiOff className="w-3.5 h-3.5" /> : <Wifi className="w-3.5 h-3.5" />}
-            <span className="hidden sm:inline">
+            {offlineMode ? (
+              <WifiOff className="w-3.5 h-3.5" />
+            ) : (
+              <span className="relative flex h-2 w-2">
+                {sseStatus === 'CONNECTED' && (
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                )}
+                <span
+                  className={`relative inline-flex rounded-full h-2 w-2 ${
+                    sseStatus === 'CONNECTED' ? 'bg-emerald-500' : 'bg-amber-400'
+                  }`}
+                />
+              </span>
+            )}
+            <span className="hidden sm:inline font-mono-tabular">
               {offlineMode
                 ? `LAN Offline (${offlineOutbox.length})`
-                : 'Edge Synced'}
+                : sseStatus === 'CONNECTED'
+                ? `Live · ${presence.count} ${presence.count === 1 ? 'Term' : 'Terms'}`
+                : 'Syncing...'}
             </span>
           </button>
 
@@ -395,6 +533,8 @@ export default function App() {
               {ctx.shift ? `Shift #${ctx.shift.shiftNumber}` : 'No Shift'} · {ctx.user.name}
             </span>
           </div>
+
+          <PWAInstallButton dark={effectiveDark} />
 
           <button
             type="button"
@@ -413,6 +553,12 @@ export default function App() {
             type="button"
             onClick={async () => {
               await fetch('/api/v1/auth/lock', { method: 'POST' });
+              setMemorySessionToken(null);
+              try {
+                await logOutFirebase();
+              } catch {
+                // ignore
+              }
               setCtx((prev) => (prev ? { ...prev, user: null } : prev));
             }}
             className={`h-8 px-3 rounded-md border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
@@ -434,7 +580,7 @@ export default function App() {
       )}
 
       {/* Surface 1: POS Till + Left Vertical Icon Rail (72px) */}
-      {surface === 'POS' && (
+      {activeSurface === 'POS' && canUsePos && (
         <div className="flex-1 flex overflow-hidden">
           <aside className="w-[74px] bg-white border-r border-slate-200 flex flex-col items-center py-3 gap-2 shrink-0 overflow-y-auto">
             {[
@@ -520,15 +666,32 @@ export default function App() {
         </div>
       )}
 
+      {/* Surface 1B: Dedicated Waiter Handheld App (Mobile Thumb-Zone + Course Hold & Fire) */}
+      {activeSurface === 'WAITER' && canUseWaiter && (
+        <main className="flex-1 overflow-hidden">
+          <WaiterHandheldWorkspace
+            ctx={ctx}
+            onContextUpdate={setCtx}
+            canOpenTill={canUsePos}
+            onHandoffToTill={(tableId, openSplit) => {
+              setPreselectedTableId(tableId);
+              setPreselectSplit(Boolean(openSplit));
+              setPosRoute('TILL');
+              setSurface('POS');
+            }}
+          />
+        </main>
+      )}
+
       {/* Surface 2: KDS Kitchen (M-01 High-Contrast Dark Mode) */}
-      {surface === 'KDS' && kdsActive && (
+      {activeSurface === 'KDS' && canUseKds && (
         <main className="flex-1 overflow-hidden">
           <KdsWorkspace ctx={ctx} onRefresh={setCtx} />
         </main>
       )}
 
       {/* Surface 3: Admin Portal & Operqon App Store */}
-      {surface === 'ADMIN' && (
+      {activeSurface === 'ADMIN' && canUseAdmin && (
         <div className="flex-1 flex overflow-hidden">
           <aside className="w-60 bg-white border-r border-slate-200 p-4 overflow-y-auto shrink-0 hidden md:block">
             <div className="space-y-5">
@@ -553,6 +716,7 @@ export default function App() {
                 </p>
                 <div className="space-y-0.5">
                   <SidebarBtn active={adminRoute === 'MENU_STUDIO'} onClick={() => setAdminRoute('MENU_STUDIO')} icon={Utensils} label="Menu & Pricing" />
+                  <SidebarBtn active={adminRoute === 'MENU_ENGINEERING'} onClick={() => setAdminRoute('MENU_ENGINEERING')} icon={TrendingUp} label="Menu Engineering AI" />
                   {mandiActive && (
                     <SidebarBtn active={adminRoute === 'INVENTORY'} onClick={() => setAdminRoute('INVENTORY')} icon={ShoppingBasket} label="Stock, Mandi & Waste" />
                   )}
@@ -583,9 +747,16 @@ export default function App() {
 
               <div>
                 <p className="px-2.5 text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">
-                  Operqon Store
+                  Operqon &amp; Platform
                 </p>
-                <SidebarBtn active={adminRoute === 'OPERQON'} onClick={() => setAdminRoute('OPERQON')} icon={Layers} label="Modules & Plugins" />
+                <div className="space-y-0.5">
+                  <SidebarBtn active={adminRoute === 'HARDWARE_HUB'} onClick={() => setAdminRoute('HARDWARE_HUB')} icon={Cpu} label="Hardware & Peripherals" />
+                  <SidebarBtn active={adminRoute === 'OPERQON'} onClick={() => setAdminRoute('OPERQON')} icon={Layers} label="Modules & Plugins" />
+                  <SidebarBtn active={adminRoute === 'SENDQON_OUTBOX'} onClick={() => setAdminRoute('SENDQON_OUTBOX')} icon={MessageSquare} label="Sendqon WA Outbox" />
+                  {canUsePlatform && (
+                    <SidebarBtn active={adminRoute === 'PLATFORM_ADMIN'} onClick={() => setAdminRoute('PLATFORM_ADMIN')} icon={Building2} label="Platform Tenants" />
+                  )}
+                </div>
               </div>
             </div>
           </aside>
@@ -596,15 +767,19 @@ export default function App() {
               {[
                 { id: 'PULSE' as const, label: pulseActive ? 'Dashboard & Pulse' : 'Dashboard', show: true },
                 { id: 'OPERQON' as const, label: 'Operqon Store', show: true },
-                { id: 'ACCOUNTING' as const, label: 'Journals', show: true },
+                { id: 'HARDWARE_HUB' as const, label: 'Hardware Hub', show: true },
+                { id: 'ACCOUNTING' as const, label: 'COA & Tax PDF', show: true },
                 { id: 'MENU_STUDIO' as const, label: 'Menu Studio', show: true },
+                { id: 'MENU_ENGINEERING' as const, label: 'Menu Engineering', show: true },
                 { id: 'INVENTORY' as const, label: 'Mandi Stock', show: mandiActive },
                 { id: 'DELIVERY' as const, label: 'Riders', show: deliveryActive },
                 { id: 'CUSTOMERS' as const, label: 'Khata', show: true },
                 { id: 'AGGREGATORS' as const, label: 'Aggregators', show: aggActive },
                 { id: 'TEAM_PINS' as const, label: 'Staff & PINs', show: true },
                 { id: 'WORKFORCE' as const, label: 'Payroll', show: workforceActive },
-                { id: 'ENTERPRISE' as const, label: 'Enterprise', show: enterpriseActive },
+                { id: 'ENTERPRISE' as const, label: 'Enterprise AI', show: enterpriseActive },
+                { id: 'SENDQON_OUTBOX' as const, label: 'Sendqon WA', show: true },
+                { id: 'PLATFORM_ADMIN' as const, label: 'Platform Tenants', show: canUsePlatform },
               ]
                 .filter((x) => x.show)
                 .map((x) => (
@@ -622,7 +797,11 @@ export default function App() {
             </div>
 
             <main className="flex-1 overflow-hidden">
-              {adminRoute === 'INVENTORY' && mandiActive ? (
+              {adminRoute === 'MENU_ENGINEERING' ? (
+                <MenuEngineeringView ctx={ctx} onRefresh={setCtx} />
+              ) : adminRoute === 'HARDWARE_HUB' ? (
+                <HardwareHubView ctx={ctx} onRefresh={setCtx} />
+              ) : adminRoute === 'INVENTORY' && mandiActive ? (
                 <DeliveryAndMandiView mode="INVENTORY" ctx={ctx} onRefresh={setCtx} />
               ) : adminRoute === 'DELIVERY' && deliveryActive ? (
                 <DeliveryAndMandiView mode="DELIVERY" ctx={ctx} onRefresh={setCtx} />
@@ -638,7 +817,9 @@ export default function App() {
                     adminRoute === 'AGGREGATORS' ||
                     adminRoute === 'WORKFORCE' ||
                     adminRoute === 'TEAM_PINS' ||
-                    adminRoute === 'ENTERPRISE'
+                    adminRoute === 'ENTERPRISE' ||
+                    adminRoute === 'SENDQON_OUTBOX' ||
+                    (adminRoute === 'PLATFORM_ADMIN' && canUsePlatform)
                       ? adminRoute
                       : 'OPERQON'
                   }
@@ -652,7 +833,7 @@ export default function App() {
       )}
 
       {/* Surface 4: Guest & Digital Display Surfaces */}
-      {surface === 'GUEST' && (
+      {activeSurface === 'GUEST' && canUseGuest && (
         <div className="flex-1 flex flex-col overflow-hidden">
           <div className={`px-5 py-2.5 border-b flex items-center gap-2 overflow-x-auto ${isDarkSurface ? 'bg-[#111827] border-slate-800' : 'bg-white border-slate-200'}`}>
             {qrGuestActive && (

@@ -32,13 +32,27 @@ import {
   ShoppingBag,
   SlidersHorizontal,
   Trash2,
+  Printer,
 } from 'lucide-react';
-import type { MenuItem, ModifierGroup, ModuleId, ModuleManifest, SystemContextPayload, UserRole } from '../types/rektrs.ts';
+import type { MenuItem, ModifierGroup, ModuleId, ModuleManifest, StaffMember, SystemContextPayload, UserRole } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
 import { OrionAnalyticsCharts } from './OrionAnalyticsCharts.tsx';
+import { ChannelRevenueTrendChart } from './ChannelRevenueTrendChart.tsx';
+import { AccountingAndReportsPanel, PrintableA4ReportModal } from './AccountingAndReportsPanel.tsx';
+import { PlatformAdminConsole, SendqonOutboxPanel } from './PlatformAdminConsole.tsx';
 
 interface AdminOperqonAndEnterpriseProps {
-  mode: 'PULSE' | 'ACCOUNTING' | 'MENU_STUDIO' | 'OPERQON' | 'AGGREGATORS' | 'WORKFORCE' | 'TEAM_PINS' | 'ENTERPRISE';
+  mode:
+    | 'PULSE'
+    | 'ACCOUNTING'
+    | 'MENU_STUDIO'
+    | 'OPERQON'
+    | 'AGGREGATORS'
+    | 'WORKFORCE'
+    | 'TEAM_PINS'
+    | 'ENTERPRISE'
+    | 'PLATFORM_ADMIN'
+    | 'SENDQON_OUTBOX';
   ctx: SystemContextPayload;
   onRefresh: (next: SystemContextPayload) => void;
 }
@@ -49,6 +63,12 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
   onRefresh,
 }) => {
   const [toast, setToast] = useState<string | null>(null);
+  const [printPayslipStaff, setPrintPayslipStaff] = useState<StaffMember | null>(null);
+  const [aiWaBusy, setAiWaBusy] = useState(false);
+  const [aiWaError, setAiWaError] = useState<string | null>(null);
+  const [aiForecastBusy, setAiForecastBusy] = useState(false);
+  const [aiForecastError, setAiForecastError] = useState<string | null>(null);
+  const [aiForecastMeta, setAiForecastMeta] = useState<{ summary: string; warning: string } | null>(null);
 
   // Operqon Marketplace state
   const [storeFilter, setStoreFilter] = useState<'ALL' | 'OPERATIONAL' | 'PLUGIN' | 'ENTERPRISE'>('ALL');
@@ -191,6 +211,9 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
               <p className="text-xs text-slate-500 mt-1">Waitlist: {ctx.waitlist.filter((w) => w.status === 'WAITING').length} parties</p>
             </div>
           </div>
+
+          {/* Recharts Dine-In vs Delivery vs Aggregator Revenue Trend Breakdown */}
+          <ChannelRevenueTrendChart ctx={ctx} />
 
           {/* Orion POS Visual Analytics Suite (Hourly Velocity, Omnichannel Mix, Top Dishes) */}
           <OrionAnalyticsCharts ctx={ctx} />
@@ -393,8 +416,38 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
     );
   }
 
-  // Accounting & Double-Entry Journals + Z-Reports + Tax Reports (Core + P-01/P-02/P-03/P-09)
+  if (mode === 'PLATFORM_ADMIN') {
+    return (
+      <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
+        <div className="max-w-7xl mx-auto">
+          <PlatformAdminConsole ctx={ctx} onContextUpdate={onRefresh} />
+        </div>
+      </div>
+    );
+  }
+
+  if (mode === 'SENDQON_OUTBOX') {
+    return (
+      <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
+        <div className="max-w-7xl mx-auto">
+          <SendqonOutboxPanel ctx={ctx} onContextUpdate={onRefresh} />
+        </div>
+      </div>
+    );
+  }
+
+  // Accounting & Double-Entry Journals + COA Trial Balance + PRA/FBR/WHT Tax Reports + Printable A4 PDF
   if (mode === 'ACCOUNTING') {
+    return (
+      <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
+        <div className="max-w-7xl mx-auto">
+          <AccountingAndReportsPanel ctx={ctx} />
+        </div>
+      </div>
+    );
+  }
+
+  if (false && mode === 'ACCOUNTING') {
     const paidOrders = ctx.orders.filter((o) => o.status === 'PAID');
     const zatcaOn = ctx.modules.some((m) => m.id === 'P-09' && m.active);
     const fbrOn = ctx.modules.some((m) => m.id === 'P-02' && m.active);
@@ -2246,31 +2299,41 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                             </td>
                             <td className="px-4 py-3 text-right font-bold text-slate-900">{formatPKR(net)}</td>
                             <td className="px-4 py-3 text-right font-sans">
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  const res = await fetch('/api/v1/comms/sendqon', {
-                                    method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({
-                                      recipient: s.name,
-                                      template: 'PAYSLIP',
-                                      summary: `Payslip ${formatPKR(net)} net (Peshgi -${formatPKR(s.peshgiPaisa)})`,
-                                    }),
-                                  });
-                                  const data = await res.json();
-                                  if (!res.ok) {
-                                    notify(data.message || 'Enable P-07 Sendqon plugin to send WhatsApp payslips.');
-                                    return;
-                                  }
-                                  if (data.context) onRefresh(data.context);
-                                  notify(`Sent WhatsApp Payslip (${formatPKR(net)} net) to ${s.name} via Sendqon`);
-                                }}
-                                className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
-                              >
-                                <MessageSquare className="w-3 h-3" />
-                                <span>WA Slip</span>
-                              </button>
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setPrintPayslipStaff(s)}
+                                  className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 rounded text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Printer className="w-3 h-3" />
+                                  <span>A4</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const res = await fetch('/api/v1/comms/sendqon', {
+                                      method: 'POST',
+                                      headers: { 'Content-Type': 'application/json' },
+                                      body: JSON.stringify({
+                                        recipient: s.name,
+                                        template: 'PAYSLIP',
+                                        summary: `Payslip ${formatPKR(net)} net (Peshgi -${formatPKR(s.peshgiPaisa)})`,
+                                      }),
+                                    });
+                                    const data = await res.json();
+                                    if (!res.ok) {
+                                      notify(data.message || 'Enable P-07 Sendqon plugin to send WhatsApp payslips.');
+                                      return;
+                                    }
+                                    if (data.context) onRefresh(data.context);
+                                    notify(`Sent WhatsApp Payslip (${formatPKR(net)} net) to ${s.name} via Sendqon`);
+                                  }}
+                                  className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <MessageSquare className="w-3 h-3" />
+                                  <span>WA Slip</span>
+                                </button>
+                              </div>
                             </td>
                           </tr>
                         );
@@ -2343,6 +2406,26 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             </div>
           </div>
         </div>
+
+        {printPayslipStaff && (
+          <PrintableA4ReportModal
+            ctx={ctx}
+            report={{ kind: 'STAFF_PAYSLIP', staff: printPayslipStaff }}
+            trialBalance={[]}
+            taxMetrics={{
+              cashTaxablePaisa: 0,
+              cashTaxPaisa: 0,
+              digitalTaxablePaisa: 0,
+              digitalTaxPaisa: 0,
+              zatcaTaxablePaisa: 0,
+              zatcaTaxPaisa: 0,
+              whtRecoverablePaisa: 0,
+              fiscalizedCount: 0,
+              totalOutputTaxPaisa: 0,
+            }}
+            onClose={() => setPrintPayslipStaff(null)}
+          />
+        )}
 
         {/* M-12 Geo-Selfie GPS Radius Verification Modal */}
         {geoModalStaff && (
@@ -2491,15 +2574,41 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                   className="sm:col-span-2 h-9 px-2.5 bg-white border border-slate-300 rounded-lg text-xs"
                 />
               </div>
+              {aiWaError && (
+                <div className="px-3 py-2 bg-red-50 border border-red-200 text-red-700 text-xs font-medium rounded-lg">
+                  {aiWaError}
+                </div>
+              )}
               <button
                 type="button"
-                onClick={() => {
+                disabled={aiWaBusy}
+                onClick={async () => {
                   if (!waVoiceText.trim()) return;
-                  void eAction('SIMULATE_WA_AI_VOICE', { urduText: waVoiceText, phone: waVoicePhone });
+                  setAiWaBusy(true);
+                  setAiWaError(null);
+                  try {
+                    const res = await fetch('/api/v1/enterprise/ai-whatsapp-parse', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ transcript: waVoiceText, phone: waVoicePhone }),
+                    });
+                    const data = await res.json();
+                    if (!res.ok) {
+                      setAiWaError(data.message || 'Gemini AI order parsing failed.');
+                      return;
+                    }
+                    onRefresh(data.context);
+                    notify(`Gemini AI parsed ${data.parsed?.detectedLanguage || 'Urdu'} order & logged Sendqon reply!`);
+                  } catch {
+                    setAiWaError('Network error reaching Gemini AI service.');
+                  } finally {
+                    setAiWaBusy(false);
+                  }
                 }}
-                className="w-full py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 cursor-pointer"
               >
-                Parse Urdu Voice Note &amp; Send Raast Link
+                <Sparkles className={`w-3.5 h-3.5 text-emerald-400 ${aiWaBusy ? 'animate-spin' : ''}`} />
+                <span>{aiWaBusy ? 'Gemini AI Parsing Urdu/English Order...' : 'Parse with Live Gemini AI & Send Raast Link'}</span>
               </button>
             </div>
             <div className="space-y-3">
@@ -2704,33 +2813,80 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             </div>
           </div>
 
-          {/* E-06: AI 8-Week Demand Prep Forecast & Dynamic Queue Throttling */}
+          {/* E-06: Live Gemini AI Demand Prep Forecast & Dynamic Queue Throttling */}
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-emerald-700" />
-                <span>AI Demand Prep Forecast &amp; KDS Throttling (E-06)</span>
+                <span>Gemini AI Prep Forecast &amp; KDS Throttling (E-06)</span>
               </h3>
-              <button
-                type="button"
-                onClick={() => void eAction('TOGGLE_KDS_THROTTLE', {})}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
-                  ctx.enterprise.kdsQueueThrottled
-                    ? 'bg-amber-100 border border-amber-300 text-amber-900'
-                    : 'bg-slate-900 text-white'
-                }`}
-              >
-                {ctx.enterprise.kdsQueueThrottled ? 'Throttled (+12m Quote) — Reset' : 'Throttle KDS Queue (+12m)'}
-              </button>
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  disabled={aiForecastBusy}
+                  onClick={async () => {
+                    setAiForecastBusy(true);
+                    setAiForecastError(null);
+                    try {
+                      const res = await fetch('/api/v1/enterprise/ai-forecast', { method: 'POST' });
+                      const data = await res.json();
+                      if (!res.ok) {
+                        setAiForecastError(data.message || 'Could not generate Gemini AI forecast.');
+                        return;
+                      }
+                      onRefresh(data.context);
+                      setAiForecastMeta({
+                        summary: data.executiveSummary || '',
+                        warning: data.peakWindowWarning || '',
+                      });
+                      notify('Gemini AI updated live kitchen prep forecast!');
+                    } catch {
+                      setAiForecastError('Network error reaching Gemini AI forecast endpoint.');
+                    } finally {
+                      setAiForecastBusy(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Sparkles className={`w-3.5 h-3.5 ${aiForecastBusy ? 'animate-spin' : ''}`} />
+                  <span>{aiForecastBusy ? 'Forecasting...' : 'Generate Live AI Forecast'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void eAction('TOGGLE_KDS_THROTTLE', {})}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                    ctx.enterprise.kdsQueueThrottled
+                      ? 'bg-amber-100 border border-amber-300 text-amber-900'
+                      : 'bg-slate-900 text-white'
+                  }`}
+                >
+                  {ctx.enterprise.kdsQueueThrottled ? 'Throttled (+12m Quote) — Reset' : 'Throttle KDS Queue (+12m)'}
+                </button>
+              </div>
             </div>
+            {aiForecastError && (
+              <div className="px-3 py-2 bg-red-50 border border-red-200 text-red-700 text-xs font-medium rounded-lg">
+                {aiForecastError}
+              </div>
+            )}
+            {aiForecastMeta && (
+              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs space-y-1">
+                <p className="font-bold text-emerald-950">{aiForecastMeta.summary}</p>
+                {aiForecastMeta.warning && (
+                  <p className="text-amber-800 font-semibold">Peak Alert: {aiForecastMeta.warning}</p>
+                )}
+              </div>
+            )}
             <div className="divide-y divide-slate-100 text-xs">
               {ctx.enterprise.prepForecasts.map((pf) => (
-                <div key={pf.itemId} className="py-2.5 flex items-center justify-between">
+                <div key={pf.itemId} className="py-2.5 flex items-center justify-between gap-3">
                   <div>
                     <p className="font-semibold text-slate-900 text-sm">{pf.itemName}</p>
-                    <p className="text-slate-500">8-Week ML Confidence: {pf.confidencePct}%</p>
+                    <p className="text-slate-500">
+                      AI Confidence: {pf.confidencePct}%{pf.reason ? ` · ${pf.reason}` : ''}
+                    </p>
                   </div>
-                  <div className="text-right font-mono-tabular">
+                  <div className="text-right font-mono-tabular shrink-0">
                     <p className="font-bold text-emerald-700">Prep {pf.recommendedPrepQty} units</p>
                     <p className="text-slate-500">Est. Dinner Demand: {pf.predictedTonightUnits}</p>
                   </div>

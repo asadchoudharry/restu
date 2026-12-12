@@ -45,6 +45,8 @@ export function formatPKR(paisa: number): string {
   return `${sign}${prefix} ${formattedMajor}.${String(minor).padStart(isThreeDecimal ? 3 : 2, '0')}`;
 }
 
+export const formatMoney = formatPKR;
+
 /**
  * Generates an authentic ZATCA Phase-2 Base64 TLV QR payload (Tags 1..5).
  */

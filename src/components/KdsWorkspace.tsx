@@ -1,6 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import {
   Bell,
+  Bluetooth,
   CheckCircle2,
   ChefHat,
   Layers,
@@ -8,6 +10,7 @@ import {
   Scale,
   ShieldCheck,
   Volume2,
+  VolumeX,
   X,
   BookOpen,
   AlertTriangle,
@@ -15,7 +18,16 @@ import {
   Mic,
 } from 'lucide-react';
 import type { KdsTicket, MenuItem, SystemContextPayload } from '../types/rektrs.ts';
-import { playKdsChime } from '../utils/sound.ts';
+import { playKdsBumpBeep, playKdsChime, playKdsRecallBeep } from '../utils/sound.ts';
+import {
+  formatKeyCodeLabel,
+  KdsBluetoothPedalModal,
+  loadPedalConfig,
+  savePedalConfig,
+  type KdsPedalConfig,
+  type WebHidDeviceLike,
+  type WebHidInputReportEvent,
+} from './KdsBluetoothPedalModal.tsx';
 
 interface KdsWorkspaceProps {
   ctx: SystemContextPayload;
@@ -44,6 +56,36 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   const [platingItem, setPlatingItem] = useState<MenuItem | null>(null);
   const [bagStickerTicket, setBagStickerTicket] = useState<KdsTicket | null>(null);
   const [kotModalTicket, setKotModalTicket] = useState<KdsTicket | null>(null);
+  const [voiceActive, setVoiceActive] = useState(false);
+  const [voiceHeard, setVoiceHeard] = useState<string | null>(null);
+  const [bumpingIds, setBumpingIds] = useState<Record<string, boolean>>({});
+  const [recalledId, setRecalledId] = useState<string | null>(null);
+  const [boardBumpFlash, setBoardBumpFlash] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('rektrs_kds_sound_v1');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [pedalModalOpen, setPedalModalOpen] = useState(false);
+  const [pedalConfig, setPedalConfig] = useState<KdsPedalConfig>(() => loadPedalConfig());
+  const [liveHidDevice, setLiveHidDevice] = useState<WebHidDeviceLike | null>(null);
+  const lastPedalTriggerRef = useRef<number>(0);
+  const prefersReducedMotion = useReducedMotion();
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('rektrs_kds_sound_v1', String(soundEnabled));
+    } catch {
+      // ignore storage errors
+    }
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    savePedalConfig(pedalConfig);
+  }, [pedalConfig]);
 
   const scaleActive = ctx.modules.some((m) => m.id === 'E-06' && m.active);
   const darkKitchenActive = ctx.modules.some((m) => m.id === 'E-04' && m.active);
@@ -81,12 +123,14 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   };
 
   const triggerPing = (label: string, chime: 'new' | 'rush') => {
-    playKdsChime(chime);
+    if (soundEnabled) playKdsChime(chime);
     setPingNotice(label);
     setTimeout(() => setPingNotice(null), 4000);
   };
 
   const bumpTicket = async (ticket: KdsTicket, bagVerified = false) => {
+    if (bumpingIds[ticket.id]) return;
+
     // Screen 09: Expo Bagging Checklist for Delivery / Takeaway / Foodpanda
     if (!bagVerified && (ticket.channel === 'DELIVERY' || ticket.channel === 'TAKEAWAY' || ticket.channel === 'FOODPANDA')) {
       setBagChecks({ drinks: false, dips: false, cutlery: false });
@@ -101,56 +145,263 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
     });
     const data = await res.json();
     if (!res.ok) {
-      playKdsChime('void');
+      if (soundEnabled) playKdsChime('void');
       setErrorMsg(data.message || 'Cannot bump ticket');
       setTimeout(() => setErrorMsg(null), 3500);
       return;
     }
-    playKdsChime('new');
-    onRefresh(data);
-    setBagModalTicket(null);
-    if (bagVerified) {
-      setBagStickerTicket(ticket);
+
+    if (soundEnabled) {
+      playKdsBumpBeep();
     }
-    setUndoTicket({ id: ticket.id, orderNumber: ticket.orderNumber });
+    setBagModalTicket(null);
+
+    // Beat 1: Immediate emerald confirmation flash on the bumped ticket & KDS board rail
+    setBumpingIds((prev) => ({ ...prev, [ticket.id]: true }));
+    setBoardBumpFlash(true);
+    setTimeout(() => setBoardBumpFlash(false), 320);
+
+    // Beat 2: Trigger smooth slide-out exit via AnimatePresence after peak flash
+    const flashDelayMs = prefersReducedMotion ? 40 : 170;
     setTimeout(() => {
-      setUndoTicket((curr) => (curr?.id === ticket.id ? null : curr));
-    }, 5500);
+      onRefresh(data);
+      setBumpingIds((prev) => {
+        const next = { ...prev };
+        delete next[ticket.id];
+        return next;
+      });
+      if (bagVerified) {
+        setBagStickerTicket(ticket);
+      }
+      setUndoTicket({ id: ticket.id, orderNumber: ticket.orderNumber });
+      setTimeout(() => {
+        setUndoTicket((curr) => (curr?.id === ticket.id ? null : curr));
+      }, 5500);
+    }, flashDelayMs);
   };
 
   const recallLast = async () => {
     if (!undoTicket) return;
-    const res = await fetch(`/api/v1/kds/tickets/${undoTicket.id}/recall`, { method: 'POST' });
+    const targetId = undoTicket.id;
+    const res = await fetch(`/api/v1/kds/tickets/${targetId}/recall`, { method: 'POST' });
     if (res.ok) {
+      if (soundEnabled) playKdsRecallBeep();
       onRefresh(await res.json());
       setUndoTicket(null);
+      setRecalledId(targetId);
+      setTimeout(() => {
+        setRecalledId((cur) => (cur === targetId ? null : cur));
+      }, 900);
     }
   };
 
   const ackDiff = async (ticketId: string) => {
-    playKdsChime('diff');
+    if (soundEnabled) playKdsChime('diff');
     const res = await fetch(`/api/v1/kds/tickets/${ticketId}/ack-diff`, { method: 'POST' });
     if (res.ok) onRefresh(await res.json());
   };
 
-  // Foot-pedal bump shortcut (Spacebar)
+  const fireHeldTicket = async (ticket: KdsTicket) => {
+    const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/fire`, { method: 'POST' });
+    if (res.ok) {
+      onRefresh(await res.json());
+      triggerPing(
+        ticket.status === 'HELD_COURSE'
+          ? `Course ${ticket.courseNo || 2} Fired: ${ticket.orderNumber} active on stations!`
+          : `Rider Arrived: Fired ${ticket.orderNumber} to active stations!`,
+        'rush'
+      );
+    }
+  };
+
+  // Configurable Bluetooth HID / USB Foot-Pedal listener with anti-double-bump debounce
   useEffect(() => {
+    if (!pedalConfig.enabled) return;
+
+    const withinDebounce = () => {
+      const now = Date.now();
+      if (now - lastPedalTriggerRef.current < pedalConfig.debounceMs) return true;
+      lastPedalTriggerRef.current = now;
+      return false;
+    };
+
+    const runAction = (action: 'bumpOldest' | 'recallLast' | 'fireHeld' | 'cycleStation') => {
+      if (withinDebounce()) return;
+      if (action === 'bumpOldest') {
+        const nextActive = activeTickets.find((t) => t.status === 'ACTIVE');
+        if (nextActive) {
+          void bumpTicket(nextActive, pedalConfig.rushBypassBagModal);
+        }
+      } else if (action === 'recallLast' && undoTicket) {
+        void recallLast();
+      } else if (action === 'fireHeld') {
+        const nextHeld = activeTickets.find(
+          (t) => t.status === 'HOLD_FOR_RIDER' || t.status === 'HELD_COURSE'
+        );
+        if (nextHeld) {
+          void fireHeldTicket(nextHeld);
+        }
+      } else if (action === 'cycleStation') {
+        setStation((curr) => {
+          const idx = STATIONS.indexOf(curr);
+          return STATIONS[(idx + 1) % STATIONS.length];
+        });
+      }
+    };
+
     const onKey = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && !bagModalTicket && !hygieneModalOpen && activeTickets[0]) {
-        const tag = (e.target as HTMLElement)?.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (bagModalTicket || hygieneModalOpen || pedalModalOpen) return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
+      const code = e.code || e.key;
+      const { bindings } = pedalConfig;
+
+      if (code === bindings.bumpOldest || (bindings.bumpOldest === 'F8' && code === 'Space')) {
+        const nextActive = activeTickets.find((t) => t.status === 'ACTIVE');
+        if (nextActive) {
+          e.preventDefault();
+          runAction('bumpOldest');
+        }
+      } else if (code === bindings.recallLast && undoTicket) {
         e.preventDefault();
-        if (activeTickets[0].status === 'ACTIVE') {
-          void bumpTicket(activeTickets[0]);
+        runAction('recallLast');
+      } else if (code === bindings.fireHeld) {
+        const nextHeld = activeTickets.find(
+          (t) => t.status === 'HOLD_FOR_RIDER' || t.status === 'HELD_COURSE'
+        );
+        if (nextHeld) {
+          e.preventDefault();
+          runAction('fireHeld');
+        }
+      } else if (code === bindings.cycleStation) {
+        e.preventDefault();
+        runAction('cycleStation');
+      }
+    };
+
+    const onHidReport = (ev: WebHidInputReportEvent) => {
+      if (pedalModalOpen || bagModalTicket || hygieneModalOpen) return;
+      if (!ev.data || ev.data.byteLength === 0) return;
+      const byte0 = ev.data.getUint8(0);
+      const byte1 = ev.data.byteLength > 1 ? ev.data.getUint8(1) : 0;
+      const mask = byte0 || byte1;
+      if (mask === 0) return; // pedal release report
+      if (mask & 0x01) runAction('bumpOldest');
+      else if (mask & 0x02) runAction('recallLast');
+      else if (mask & 0x04) runAction('fireHeld');
+      else runAction('bumpOldest');
+    };
+
+    window.addEventListener('keydown', onKey);
+    if (liveHidDevice) {
+      liveHidDevice.addEventListener('inputreport', onHidReport);
+    }
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (liveHidDevice) {
+        liveHidDevice.removeEventListener('inputreport', onHidReport);
+      }
+    };
+  }, [
+    activeTickets,
+    bagModalTicket,
+    hygieneModalOpen,
+    pedalModalOpen,
+    undoTicket,
+    pedalConfig,
+    liveHidDevice,
+  ]);
+
+  // Hands-Free Web Speech API Voice Bump ("Bump 104", "Bump next", "Recall")
+  useEffect(() => {
+    if (!voiceActive) return;
+    type SpeechRecCtor = new () => {
+      continuous: boolean;
+      interimResults: boolean;
+      lang: string;
+      onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+      onerror: ((ev: { error: string }) => void) | null;
+      onend: (() => void) | null;
+      start: () => void;
+      stop: () => void;
+    };
+    const w = window as unknown as { SpeechRecognition?: SpeechRecCtor; webkitSpeechRecognition?: SpeechRecCtor };
+    const SpeechRec = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setErrorMsg('Browser SpeechRecognition is unavailable on this device. Use Space / F8 foot-pedal instead.');
+      setVoiceActive(false);
+      return;
+    }
+
+    const rec = new SpeechRec();
+    rec.continuous = true;
+    rec.interimResults = false;
+    rec.lang = 'en-US';
+
+    rec.onresult = (event) => {
+      const lastIdx = event.results.length - 1;
+      const transcript = (event.results[lastIdx]?.[0]?.transcript || '').trim().toLowerCase();
+      if (!transcript) return;
+      setVoiceHeard(transcript);
+      setTimeout(() => setVoiceHeard((cur) => (cur === transcript ? null : cur)), 3000);
+
+      if (transcript.includes('recall') || transcript.includes('undo')) {
+        void recallLast();
+        return;
+      }
+      if (transcript.includes('bump')) {
+        const numMatch = transcript.match(/\d+/);
+        if (numMatch) {
+          const target = activeTickets.find(
+            (t) => t.status === 'ACTIVE' && t.orderNumber.includes(numMatch[0])
+          );
+          if (target) {
+            void bumpTicket(target);
+            return;
+          }
+        }
+        const oldest = activeTickets.find((t) => t.status === 'ACTIVE');
+        if (oldest) {
+          void bumpTicket(oldest);
         }
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [activeTickets, bagModalTicket, hygieneModalOpen]);
+
+    rec.onerror = () => {
+      setVoiceActive(false);
+    };
+
+    try {
+      rec.start();
+    } catch {
+      setVoiceActive(false);
+    }
+    return () => {
+      try {
+        rec.stop();
+      } catch {
+        // ignore stop errors
+      }
+    };
+  }, [voiceActive, activeTickets, undoTicket]);
 
   return (
-    <div className="dark h-full bg-[#0B1120] text-[#F9FAFB] flex flex-col overflow-hidden">
+    <div className="dark h-full bg-[#0B1120] text-[#F9FAFB] flex flex-col overflow-hidden relative">
+      {/* Subtle Peripheral Kitchen Bump Flash Pulse */}
+      <AnimatePresence>
+        {boardBumpFlash && !prefersReducedMotion && (
+          <motion.div
+            key="kds-board-flash"
+            initial={{ opacity: 0.45 }}
+            animate={{ opacity: 0 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
+            className="pointer-events-none absolute inset-x-0 top-0 h-1.5 bg-emerald-400 shadow-[0_0_24px_rgba(52,211,153,0.85)] z-40"
+          />
+        )}
+      </AnimatePresence>
+
       {/* Top KDS Control Header */}
       <div className="px-5 py-3.5 border-b border-slate-800 bg-[#111827] flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2 overflow-x-auto">
@@ -207,28 +458,53 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
             <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
             <span>{ctx.shift?.hygieneChecklistDone ? 'Hygiene Signed ✓' : 'Close SOP'}</span>
           </button>
-          {scaleActive && (
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={!activeTickets[0] || activeTickets[0].status !== 'ACTIVE'}
-                onClick={() => activeTickets[0] && void bumpTicket(activeTickets[0])}
-                className="min-h-[42px] px-3 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-40 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-              >
-                <Mic className="w-3.5 h-3.5" />
-                <span>Voice: &quot;Bump Next&quot;</span>
-              </button>
-              <button
-                type="button"
-                disabled={!undoTicket}
-                onClick={() => void recallLast()}
-                className="min-h-[42px] px-3 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700 disabled:opacity-40 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-              >
-                <Mic className="w-3.5 h-3.5 text-amber-400" />
-                <span>Voice: &quot;Recall&quot;</span>
-              </button>
-            </div>
-          )}
+          <button
+            type="button"
+            onClick={() => setVoiceActive((v) => !v)}
+            title="Hands-Free Voice Bump: Say 'Bump 104', 'Bump next', or 'Recall'"
+            className={`min-h-[42px] px-3 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+              voiceActive
+                ? 'bg-emerald-500 text-slate-950 border-emerald-400 animate-pulse'
+                : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+            }`}
+          >
+            <Mic className="w-3.5 h-3.5" />
+            <span>{voiceActive ? (voiceHeard ? `Heard: "${voiceHeard}"` : 'Listening ("Bump #")') : 'Voice Bump'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setPedalModalOpen(true)}
+            title="Pair Bluetooth HID / USB foot pedals and customize hands-free bump bindings"
+            className={`min-h-[42px] px-3 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
+              pedalConfig.pairedDevice
+                ? 'bg-blue-500/20 border-blue-400/60 text-blue-200 hover:bg-blue-500/30'
+                : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+            }`}
+          >
+            <Bluetooth className="w-3.5 h-3.5 text-blue-400" />
+            <span>
+              {pedalConfig.pairedDevice
+                ? `Pedal Paired · ${formatKeyCodeLabel(pedalConfig.bindings.bumpOldest)}`
+                : `BT Pedal (${formatKeyCodeLabel(pedalConfig.bindings.bumpOldest)})`}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !soundEnabled;
+              setSoundEnabled(next);
+              if (next) playKdsBumpBeep();
+            }}
+            title={soundEnabled ? 'Mute KDS Web Audio bump beeps' : 'Enable KDS Web Audio bump beeps'}
+            className={`min-h-[42px] px-3 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
+              soundEnabled
+                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
+                : 'bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700'
+            }`}
+          >
+            {soundEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+            <span>{soundEnabled ? 'Bump Beep: ON' : 'Muted'}</span>
+          </button>
           <button
             type="button"
             onClick={() => setKotModalTicket(activeTickets[0] || ctx.kdsTickets[0] || null)}
@@ -308,46 +584,110 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
         </div>
       )}
 
-      {undoTicket && (
-        <div className="px-5 py-2.5 bg-emerald-600 text-white text-sm font-semibold flex items-center justify-between">
-          <span>Bumped Ticket {undoTicket.orderNumber} (Foot-Pedal / Tap)</span>
-          <button
-            type="button"
-            onClick={() => void recallLast()}
-            className="px-3 py-1 bg-slate-950/30 hover:bg-slate-950/50 rounded-md flex items-center gap-1.5 cursor-pointer"
+      <AnimatePresence>
+        {undoTicket && (
+          <motion.div
+            key={`undo-${undoTicket.id}`}
+            initial={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={prefersReducedMotion ? { opacity: 0 } : { opacity: 0, y: -10 }}
+            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            className="px-5 py-2.5 bg-emerald-600 text-white text-sm font-semibold flex items-center justify-between"
           >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span>Undo Recall (5s)</span>
-          </button>
-        </div>
-      )}
+            <span>Bumped Ticket {undoTicket.orderNumber} (Foot-Pedal / Tap)</span>
+            <button
+              type="button"
+              onClick={() => void recallLast()}
+              className="px-3 py-1 bg-slate-950/30 hover:bg-slate-950/50 rounded-md flex items-center gap-1.5 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Undo Recall (5s)</span>
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Station Kanban Ticket Grid */}
       <div className="flex-1 overflow-x-auto overflow-y-hidden p-5">
-        {activeTickets.length === 0 ? (
-          <div className="h-full flex flex-col items-center justify-center text-slate-400">
-            <ChefHat className="w-12 h-12 mb-3 text-slate-600" />
-            <p className="text-lg font-semibold text-slate-300">Kitchen Queue Clear</p>
-            <p className="text-sm text-slate-500 mt-1">New orders from POS Till, QR Tables & Foodpanda appear here automatically.</p>
-          </div>
-        ) : (
-          <div className="h-full flex gap-4 items-stretch">
-            {activeTickets.map((ticket) => {
+        <div className="h-full flex gap-4 items-stretch">
+          <AnimatePresence mode="popLayout" initial={false}>
+            {activeTickets.length === 0 ? (
+              <motion.div
+                key="kds-empty-queue"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.2 }}
+                className="w-full h-full flex flex-col items-center justify-center text-slate-400"
+              >
+                <ChefHat className="w-12 h-12 mb-3 text-slate-600" />
+                <p className="text-lg font-semibold text-slate-300">Kitchen Queue Clear</p>
+                <p className="text-sm text-slate-500 mt-1">New orders from POS Till, QR Tables &amp; Foodpanda appear here automatically.</p>
+              </motion.div>
+            ) : (
+            activeTickets.map((ticket) => {
               const { label, mins } = formatTimer(ticket.createdAt, ticket.elapsedSecondsOffset);
-              const ageColor =
-                mins >= 15
-                  ? 'border-red-500 bg-red-950/30 text-red-400'
-                  : mins >= 8
-                  ? 'border-amber-500 bg-amber-950/30 text-amber-400'
-                  : 'border-emerald-500 bg-emerald-950/30 text-emerald-400';
+              const isBumping = Boolean(bumpingIds[ticket.id]);
+              const isRecalled = recalledId === ticket.id;
+              const ageColor = isBumping
+                ? 'border-emerald-400 bg-emerald-500/30 text-emerald-200'
+                : mins >= 15
+                ? 'border-red-500 bg-red-950/30 text-red-400'
+                : mins >= 8
+                ? 'border-amber-500 bg-amber-950/30 text-amber-400'
+                : 'border-emerald-500 bg-emerald-950/30 text-emerald-400';
 
               const maxPrep = Math.max(...ticket.items.map((i) => i.prepMinutes), 5);
 
               return (
-                <div
+                <motion.div
                   key={ticket.id}
-                  className="w-[330px] shrink-0 bg-[#111827] border border-slate-700 rounded-xl flex flex-col overflow-hidden"
+                  layout="position"
+                  initial={
+                    prefersReducedMotion
+                      ? { opacity: 0 }
+                      : { opacity: 0, y: -22, scale: 0.96 }
+                  }
+                  animate={
+                    isBumping
+                      ? prefersReducedMotion
+                        ? { opacity: 0.85 }
+                        : { opacity: 1, y: -6, scale: 1.015 }
+                      : { opacity: 1, y: 0, scale: 1 }
+                  }
+                  exit={
+                    prefersReducedMotion
+                      ? { opacity: 0, transition: { duration: 0.14 } }
+                      : {
+                          opacity: 0,
+                          y: -44,
+                          scale: 0.92,
+                          transition: { duration: 0.28, ease: [0.16, 1, 0.3, 1] },
+                        }
+                  }
+                  transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+                  className={`relative w-[330px] shrink-0 bg-[#111827] border rounded-xl flex flex-col overflow-hidden transition-colors duration-150 ${
+                    isBumping
+                      ? 'border-emerald-400 ring-2 ring-emerald-400/70 shadow-[0_0_28px_rgba(16,185,129,0.35)]'
+                      : isRecalled
+                      ? 'border-amber-400 ring-2 ring-amber-400/60'
+                      : 'border-slate-700'
+                  }`}
                 >
+                  {/* Emerald Bump Confirmation Flash Wash */}
+                  <AnimatePresence>
+                    {isBumping && (
+                      <motion.div
+                        key={`flash-${ticket.id}`}
+                        initial={{ opacity: 0.7 }}
+                        animate={{ opacity: 0.18 }}
+                        exit={{ opacity: 0 }}
+                        transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+                        className="pointer-events-none absolute inset-0 z-20 bg-emerald-400/35"
+                      />
+                    )}
+                  </AnimatePresence>
+
                   {/* Ticket Card Header */}
                   <div className={`px-4 py-3 border-b flex items-center justify-between ${ageColor}`}>
                     <div>
@@ -379,7 +719,15 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
                     <div className="text-right">
                       <span className="text-base font-bold font-mono-tabular">{label}</span>
                       <p className="text-[11px] uppercase tracking-wide font-semibold">
-                        {ticket.status === 'HOLD_FOR_RIDER' ? 'HOLD FOR RIDER' : mins >= 15 ? 'OVERDUE' : mins >= 8 ? 'AGING' : 'ON TIME'}
+                        {ticket.status === 'HOLD_FOR_RIDER'
+                          ? 'HOLD FOR RIDER'
+                          : ticket.status === 'HELD_COURSE'
+                            ? `COURSE ${ticket.courseNo || 2} HELD`
+                            : mins >= 15
+                              ? 'OVERDUE'
+                              : mins >= 8
+                                ? 'AGING'
+                                : 'ON TIME'}
                       </p>
                     </div>
                   </div>
@@ -493,36 +841,57 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
 
                   {/* Ticket Footer */}
                   <div className="p-3 border-t border-slate-800 bg-slate-900">
-                    {ticket.status === 'HOLD_FOR_RIDER' ? (
+                    {ticket.status === 'HOLD_FOR_RIDER' || ticket.status === 'HELD_COURSE' ? (
                       <button
                         type="button"
                         onClick={async () => {
                           const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/fire`, { method: 'POST' });
                           if (res.ok) {
-                            playKdsChime('rush');
                             onRefresh(await res.json());
-                            triggerPing(`Rider Arrived: Fired ${ticket.orderNumber} to active stations!`, 'rush');
+                            triggerPing(
+                              ticket.status === 'HELD_COURSE'
+                                ? `Course ${ticket.courseNo || 2} Fired: ${ticket.orderNumber} active on stations!`
+                                : `Rider Arrived: Fired ${ticket.orderNumber} to active stations!`,
+                              'rush'
+                            );
                           }
                         }}
                         className="w-full min-h-[58px] bg-amber-500/20 hover:bg-emerald-500 text-amber-300 hover:text-slate-950 border border-amber-400/60 hover:border-emerald-400 font-bold text-sm rounded-lg flex items-center justify-center gap-2 transition-colors cursor-pointer"
                       >
-                        <span>RIDER ARRIVED · FIRE NOW</span>
+                        <span>
+                          {ticket.status === 'HELD_COURSE'
+                            ? `FIRE COURSE ${ticket.courseNo || 2} NOW`
+                            : 'RIDER ARRIVED · FIRE NOW'}
+                        </span>
                       </button>
                     ) : (
                       <button
                         type="button"
+                        disabled={isBumping}
                         onClick={() => void bumpTicket(ticket)}
-                        className="w-full min-h-[58px] bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-base rounded-lg transition-colors cursor-pointer"
+                        className={`w-full min-h-[58px] font-bold text-base rounded-lg transition-colors flex items-center justify-center gap-2 ${
+                          isBumping
+                            ? 'bg-emerald-300 text-slate-950 cursor-default'
+                            : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 cursor-pointer'
+                        }`}
                       >
-                        BUMP ORDER
+                        {isBumping ? (
+                          <>
+                            <CheckCircle2 className="w-5 h-5" />
+                            <span>BUMPED ✓</span>
+                          </>
+                        ) : (
+                          <span>BUMP ORDER</span>
+                        )}
                       </button>
                     )}
                   </div>
-                </div>
+                </motion.div>
               );
-            })}
-          </div>
-        )}
+            })
+            )}
+          </AnimatePresence>
+        </div>
       </div>
 
       {/* Screen 09: Expo Bagging Verification Checklist Modal */}
@@ -778,6 +1147,16 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
             </div>
           </div>
         </div>
+      )}
+      {pedalModalOpen && (
+        <KdsBluetoothPedalModal
+          config={pedalConfig}
+          onChange={setPedalConfig}
+          liveHidDevice={liveHidDevice}
+          onConnectHidDevice={setLiveHidDevice}
+          soundEnabled={soundEnabled}
+          onClose={() => setPedalModalOpen(false)}
+        />
       )}
     </div>
   );

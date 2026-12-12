@@ -1,0 +1,855 @@
+import React, { useMemo, useState } from 'react';
+import {
+  BookOpen,
+  CheckCircle2,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  Printer,
+  Scale,
+  X,
+} from 'lucide-react';
+import type {
+  CorporateAccount,
+  StaffMember,
+  SystemContextPayload,
+  ZReportSnapshot,
+} from '../types/rektrs.ts';
+import { formatMoney } from '../utils/money.ts';
+
+export type A4ReportSpec =
+  | { kind: 'TAX_FILING' }
+  | { kind: 'TRIAL_BALANCE' }
+  | { kind: 'Z_REPORT'; zReport: ZReportSnapshot }
+  | { kind: 'CORPORATE_STATEMENT'; corporate: CorporateAccount }
+  | { kind: 'STAFF_PAYSLIP'; staff: StaffMember };
+
+interface TrialBalanceRow {
+  accountCode: string;
+  accountName: string;
+  category: 'Asset' | 'Liability' | 'Revenue' | 'Expense';
+  debitPaisa: number;
+  creditPaisa: number;
+}
+
+function classifyAccount(code: string): TrialBalanceRow['category'] {
+  if (code.startsWith('1')) return 'Asset';
+  if (code.startsWith('2')) return 'Liability';
+  if (code.startsWith('4')) return 'Revenue';
+  return 'Expense';
+}
+
+export function downloadCsvWithBom(filename: string, headers: string[], rows: (string | number)[][]) {
+  const escapeCell = (v: string | number) => {
+    const s = String(v ?? '');
+    if (s.includes(',') || s.includes('"') || s.includes('\n')) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  };
+  const csvBody = [headers.map(escapeCell).join(','), ...rows.map((r) => r.map(escapeCell).join(','))].join('\r\n');
+  const blob = new Blob(['\uFEFF' + csvBody], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+export const PrintableA4ReportModal: React.FC<{
+  ctx: SystemContextPayload;
+  report: A4ReportSpec;
+  trialBalance: TrialBalanceRow[];
+  taxMetrics: {
+    cashTaxablePaisa: number;
+    cashTaxPaisa: number;
+    digitalTaxablePaisa: number;
+    digitalTaxPaisa: number;
+    zatcaTaxablePaisa: number;
+    zatcaTaxPaisa: number;
+    whtRecoverablePaisa: number;
+    fiscalizedCount: number;
+    totalOutputTaxPaisa: number;
+  };
+  onClose: () => void;
+}> = ({ ctx, report, trialBalance, taxMetrics, onClose }) => {
+  const generatedAt = new Date().toLocaleString('en-PK', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+
+  const titleMap: Record<A4ReportSpec['kind'], string> = {
+    TAX_FILING: 'PRA / FBR / WHT Sales Tax Filing Summary',
+    TRIAL_BALANCE: 'Chart of Accounts — Live Trial Balance',
+    Z_REPORT: 'Blind Close-Z Shift Reconciliation Report',
+    CORPORATE_STATEMENT: 'Monthly Corporate Khata Billing Statement',
+    STAFF_PAYSLIP: 'Monthly Staff Salary & Peshgi Payslip',
+  };
+
+  return (
+    <div className="print-modal-root fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-3 backdrop-blur-xs">
+      <div className="print-sheet-shell flex max-h-[92vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+        {/* Non-printable action bar */}
+        <div className="no-print flex items-center justify-between border-b border-slate-200 bg-slate-50 px-5 py-3">
+          <div className="flex items-center gap-2 text-xs font-bold text-slate-700">
+            <FileText className="h-4 w-4 text-emerald-600" />
+            <span>A4 Print Preview · {titleMap[report.kind]}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => window.print()}
+              className="flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800"
+            >
+              <Printer className="h-4 w-4" />
+              <span>Print / Save A4 PDF</span>
+            </button>
+            <button
+              onClick={onClose}
+              className="rounded-xl border border-slate-200 bg-white p-2 text-slate-600 hover:bg-slate-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Printable A4 Sheet */}
+        <div className="print-a4-content flex-1 overflow-y-auto bg-white p-6 text-slate-900 sm:p-10">
+          {/* Letterhead */}
+          <div className="flex items-start justify-between border-b-2 border-slate-900 pb-4">
+            <div>
+              <div className="font-display text-xl font-extrabold tracking-tight text-slate-900">
+                {ctx.tenantName || 'Rektrs Restaurant System'}
+              </div>
+              <div className="mt-0.5 text-xs font-semibold text-slate-600">
+                Branch: {ctx.branchName} · Currency: {ctx.currency} · NTN: 7194820-6
+              </div>
+            </div>
+            <div className="text-right">
+              <div className="text-sm font-extrabold uppercase tracking-wider text-emerald-700">
+                {titleMap[report.kind]}
+              </div>
+              <div className="mt-0.5 font-mono text-[11px] text-slate-500">Generated: {generatedAt}</div>
+            </div>
+          </div>
+
+          {/* TAX FILING REPORT */}
+          {report.kind === 'TAX_FILING' && (
+            <div className="mt-6 space-y-6">
+              <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                <div className="rounded-xl border border-slate-200 p-3">
+                  <div className="text-[11px] font-bold text-slate-500">PRA 16% Cash Tax</div>
+                  <div className="mt-1 font-mono text-base font-extrabold tabular-nums">
+                    {formatMoney(taxMetrics.cashTaxPaisa)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 p-3">
+                  <div className="text-[11px] font-bold text-slate-500">PRA 8% Digital Tax</div>
+                  <div className="mt-1 font-mono text-base font-extrabold tabular-nums">
+                    {formatMoney(taxMetrics.digitalTaxPaisa)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 p-3">
+                  <div className="text-[11px] font-bold text-slate-500">Total Output Tax</div>
+                  <div className="mt-1 font-mono text-base font-extrabold tabular-nums text-emerald-700">
+                    {formatMoney(taxMetrics.totalOutputTaxPaisa)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 p-3">
+                  <div className="text-[11px] font-bold text-slate-500">WHT Recoverable</div>
+                  <div className="mt-1 font-mono text-base font-extrabold tabular-nums text-sky-700">
+                    {formatMoney(taxMetrics.whtRecoverablePaisa)}
+                  </div>
+                </div>
+              </div>
+
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b-2 border-slate-300 text-[11px] uppercase text-slate-500">
+                    <th className="py-2">Order #</th>
+                    <th className="py-2">Fiscal Invoice #</th>
+                    <th className="py-2">Tax Regime</th>
+                    <th className="py-2 text-right">Taxable Net</th>
+                    <th className="py-2 text-right">Output Tax</th>
+                    <th className="py-2 text-right">Invoice Total</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {ctx.orders
+                    .filter((o) => o.status === 'PAID')
+                    .slice(0, 30)
+                    .map((o) => (
+                      <tr key={o.id}>
+                        <td className="py-2 font-mono font-bold">{o.orderNumber}</td>
+                        <td className="py-2 font-mono">{o.fiscalInvoiceNo || 'UNFISCALIZED'}</td>
+                        <td className="py-2">{o.taxRateLabel}</td>
+                        <td className="py-2 text-right font-mono tabular-nums">
+                          {formatMoney(Math.max(0, o.subtotalPaisa - o.discountPaisa))}
+                        </td>
+                        <td className="py-2 text-right font-mono tabular-nums">{formatMoney(o.taxPaisa)}</td>
+                        <td className="py-2 text-right font-mono font-bold tabular-nums">
+                          {formatMoney(o.totalPaisa)}
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* TRIAL BALANCE */}
+          {report.kind === 'TRIAL_BALANCE' && (
+            <div className="mt-6">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b-2 border-slate-300 text-[11px] uppercase text-slate-500">
+                    <th className="py-2">Code</th>
+                    <th className="py-2">Account Title</th>
+                    <th className="py-2">Class</th>
+                    <th className="py-2 text-right">Debit</th>
+                    <th className="py-2 text-right">Credit</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {trialBalance.map((row) => (
+                    <tr key={row.accountCode}>
+                      <td className="py-2 font-mono font-bold">{row.accountCode}</td>
+                      <td className="py-2 font-semibold">{row.accountName}</td>
+                      <td className="py-2 text-slate-500">{row.category}</td>
+                      <td className="py-2 text-right font-mono tabular-nums">{formatMoney(row.debitPaisa)}</td>
+                      <td className="py-2 text-right font-mono tabular-nums">{formatMoney(row.creditPaisa)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="border-t-2 border-slate-900 font-extrabold">
+                    <td colSpan={3} className="py-3 text-right uppercase">
+                      Total Trial Balance
+                    </td>
+                    <td className="py-3 text-right font-mono tabular-nums">
+                      {formatMoney(trialBalance.reduce((s, r) => s + r.debitPaisa, 0))}
+                    </td>
+                    <td className="py-3 text-right font-mono tabular-nums">
+                      {formatMoney(trialBalance.reduce((s, r) => s + r.creditPaisa, 0))}
+                    </td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+          )}
+
+          {/* Z-REPORT */}
+          {report.kind === 'Z_REPORT' && (
+            <div className="mt-6 space-y-4 text-xs">
+              <div className="grid grid-cols-2 gap-3 rounded-xl border border-slate-200 p-4">
+                <div>
+                  <span className="text-slate-500">Shift #:</span>{' '}
+                  <strong className="font-mono">#{report.zReport.shiftNumber}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-500">Cashier:</span> <strong>{report.zReport.cashierName}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-500">Till:</span> <strong>{report.zReport.tillName}</strong>
+                </div>
+                <div>
+                  <span className="text-slate-500">Closed At:</span>{' '}
+                  <strong>{new Date(report.zReport.closedAt).toLocaleString()}</strong>
+                </div>
+              </div>
+              <table className="w-full border-collapse">
+                <tbody className="divide-y divide-slate-200">
+                  {[
+                    ['Gross Sales', report.zReport.grossSalesPaisa],
+                    ['Discounts', -report.zReport.discountsPaisa],
+                    ['Output Sales Tax', report.zReport.taxPaisa],
+                    ['Net Sales', report.zReport.netSalesPaisa],
+                    ['Cash Sales', report.zReport.cashSalesPaisa],
+                    ['Digital / Card / Raast Sales', report.zReport.digitalSalesPaisa],
+                    ['Udhaar / Corporate Receivable', report.zReport.udhaarSalesPaisa],
+                    ['Expected Drawer Cash', report.zReport.expectedCashPaisa],
+                    ['Blind Counted Cash', report.zReport.countedCashPaisa],
+                    ['Variance (Short / Over)', report.zReport.variancePaisa],
+                  ].map(([label, amt]) => (
+                    <tr key={String(label)}>
+                      <td className="py-2 font-semibold">{label}</td>
+                      <td className="py-2 text-right font-mono font-bold tabular-nums">
+                        {formatMoney(Number(amt))}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* CORPORATE MONTHLY STATEMENT */}
+          {report.kind === 'CORPORATE_STATEMENT' && (
+            <div className="mt-6 space-y-5 text-xs">
+              <div className="grid grid-cols-2 gap-4 rounded-xl border border-slate-200 p-4">
+                <div>
+                  <div className="text-[11px] font-bold uppercase text-slate-500">Billed To</div>
+                  <div className="mt-1 text-base font-extrabold">{report.corporate.companyName}</div>
+                  <div className="text-slate-600">NTN: {report.corporate.ntn}</div>
+                  <div className="text-slate-600">
+                    Billing Cycle: {report.corporate.lastInvoiceMonth || 'Current Month'}
+                  </div>
+                </div>
+                <div className="text-right">
+                  <div className="text-[11px] font-bold uppercase text-slate-500">Statement Summary</div>
+                  <div className="mt-1 font-mono text-lg font-extrabold tabular-nums">
+                    {formatMoney(report.corporate.unbilledBalancePaisa)}
+                  </div>
+                  <div className="text-slate-600">
+                    WHT Deductible ({report.corporate.whtPercent}%):{' '}
+                    {formatMoney(Math.round((report.corporate.unbilledBalancePaisa * report.corporate.whtPercent) / 100))}
+                  </div>
+                  <div className="font-bold text-emerald-700">
+                    Net Payable:{' '}
+                    {formatMoney(
+                      report.corporate.unbilledBalancePaisa -
+                        Math.round((report.corporate.unbilledBalancePaisa * report.corporate.whtPercent) / 100)
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <table className="w-full border-collapse">
+                <thead>
+                  <tr className="border-b-2 border-slate-300 text-[11px] uppercase text-slate-500">
+                    <th className="py-2 text-left">Authorized Employee</th>
+                    <th className="py-2 text-left">Department</th>
+                    <th className="py-2 text-right">Daily Meal Cap</th>
+                    <th className="py-2 text-right">Spent Today</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {report.corporate.employees.map((e) => (
+                    <tr key={e.id}>
+                      <td className="py-2 font-bold">{e.name}</td>
+                      <td className="py-2">{e.department}</td>
+                      <td className="py-2 text-right font-mono tabular-nums">{formatMoney(e.dailyCapPaisa)}</td>
+                      <td className="py-2 text-right font-mono font-bold tabular-nums">
+                        {formatMoney(e.dailySpentPaisa || 0)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* STAFF PAYSLIP */}
+          {report.kind === 'STAFF_PAYSLIP' && (
+            <div className="mt-6 space-y-5 text-xs">
+              <div className="grid grid-cols-2 gap-4 rounded-xl border border-slate-200 p-4">
+                <div>
+                  <div className="text-[11px] font-bold uppercase text-slate-500">Employee</div>
+                  <div className="mt-1 text-base font-extrabold">{report.staff.name}</div>
+                  <div className="text-slate-600">
+                    Role: {report.staff.role} · Branch: {report.staff.branch}
+                  </div>
+                </div>
+                <div className="text-right">
+                  <div className="text-[11px] font-bold uppercase text-slate-500">Pay Period</div>
+                  <div className="mt-1 font-bold">December 2026</div>
+                  <div className="text-slate-600">Shift: {report.staff.shiftBlock}</div>
+                </div>
+              </div>
+
+              <table className="w-full border-collapse">
+                <tbody className="divide-y divide-slate-200">
+                  <tr>
+                    <td className="py-2 font-semibold">Base Monthly Salary</td>
+                    <td className="py-2 text-right font-mono tabular-nums">
+                      {formatMoney(report.staff.baseSalaryPaisa)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="py-2 font-semibold">Approved Overtime (+)</td>
+                    <td className="py-2 text-right font-mono text-emerald-700 tabular-nums">
+                      +{formatMoney(report.staff.overtimePaisa)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="py-2 font-semibold">Tip Pool Share (+)</td>
+                    <td className="py-2 text-right font-mono text-emerald-700 tabular-nums">
+                      +{formatMoney(report.staff.tipPoolPaisa)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="py-2 font-semibold">Peshgi Advance Deducted (-)</td>
+                    <td className="py-2 text-right font-mono text-rose-700 tabular-nums">
+                      -{formatMoney(report.staff.peshgiPaisa)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className="py-2 font-semibold">Late Attendance Fines (-)</td>
+                    <td className="py-2 text-right font-mono text-rose-700 tabular-nums">
+                      -{formatMoney(report.staff.lateFinesPaisa)}
+                    </td>
+                  </tr>
+                  <tr className="border-t-2 border-slate-900 text-sm font-extrabold">
+                    <td className="py-3">Net Payable Take-Home</td>
+                    <td className="py-3 text-right font-mono tabular-nums">
+                      {formatMoney(
+                        Math.max(
+                          0,
+                          report.staff.baseSalaryPaisa +
+                            report.staff.overtimePaisa +
+                            report.staff.tipPoolPaisa -
+                            report.staff.peshgiPaisa -
+                            report.staff.lateFinesPaisa
+                        )
+                      )}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Audit Footer */}
+          <div className="mt-10 flex items-center justify-between border-t border-slate-200 pt-4 text-[10px] text-slate-500">
+            <span>Rektrs Double-Entry Financial Engine · Verified Balanced Ledger</span>
+            <span>Authorized Signatory: _______________________</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const AccountingAndReportsPanel: React.FC<{
+  ctx: SystemContextPayload;
+}> = ({ ctx }) => {
+  const [subTab, setSubTab] = useState<'COA' | 'TAX' | 'JOURNALS' | 'Z_REPORTS'>('COA');
+  const [printReport, setPrintReport] = useState<A4ReportSpec | null>(null);
+
+  const trialBalance = useMemo<TrialBalanceRow[]>(() => {
+    const map = new Map<string, TrialBalanceRow>();
+    for (const j of ctx.journals) {
+      for (const l of j.lines) {
+        const cur = map.get(l.accountCode) || {
+          accountCode: l.accountCode,
+          accountName: l.accountName,
+          category: classifyAccount(l.accountCode),
+          debitPaisa: 0,
+          creditPaisa: 0,
+        };
+        cur.debitPaisa += l.debitPaisa;
+        cur.creditPaisa += l.creditPaisa;
+        map.set(l.accountCode, cur);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.accountCode.localeCompare(b.accountCode));
+  }, [ctx.journals]);
+
+  const totalDebitPaisa = useMemo(() => trialBalance.reduce((s, r) => s + r.debitPaisa, 0), [trialBalance]);
+  const totalCreditPaisa = useMemo(() => trialBalance.reduce((s, r) => s + r.creditPaisa, 0), [trialBalance]);
+  const isBalanced = totalDebitPaisa === totalCreditPaisa;
+
+  const taxMetrics = useMemo(() => {
+    let cashTaxablePaisa = 0;
+    let cashTaxPaisa = 0;
+    let digitalTaxablePaisa = 0;
+    let digitalTaxPaisa = 0;
+    let zatcaTaxablePaisa = 0;
+    let zatcaTaxPaisa = 0;
+    let fiscalizedCount = 0;
+
+    for (const o of ctx.orders) {
+      if (o.status !== 'PAID') continue;
+      if (o.fiscalInvoiceNo) fiscalizedCount++;
+      const taxable = Math.max(0, o.subtotalPaisa - o.discountPaisa);
+      const label = (o.taxRateLabel || '').toUpperCase();
+      if (label.includes('15%')) {
+        zatcaTaxablePaisa += taxable;
+        zatcaTaxPaisa += o.taxPaisa;
+      } else if (label.includes('8%')) {
+        digitalTaxablePaisa += taxable;
+        digitalTaxPaisa += o.taxPaisa;
+      } else {
+        cashTaxablePaisa += taxable;
+        cashTaxPaisa += o.taxPaisa;
+      }
+    }
+
+    const whtRow = trialBalance.find((r) => r.accountCode === '1108');
+    const whtRecoverablePaisa = whtRow ? Math.max(0, whtRow.debitPaisa - whtRow.creditPaisa) : 0;
+
+    return {
+      cashTaxablePaisa,
+      cashTaxPaisa,
+      digitalTaxablePaisa,
+      digitalTaxPaisa,
+      zatcaTaxablePaisa,
+      zatcaTaxPaisa,
+      whtRecoverablePaisa,
+      fiscalizedCount,
+      totalOutputTaxPaisa: cashTaxPaisa + digitalTaxPaisa + zatcaTaxPaisa,
+    };
+  }, [ctx.orders, trialBalance]);
+
+  const exportCoaCsv = () => {
+    downloadCsvWithBom(
+      `rektrs-coa-trial-balance-${new Date().toISOString().slice(0, 10)}.csv`,
+      ['Account Code', 'Account Name', 'Category', 'Debit', 'Credit', 'Net Balance'],
+      trialBalance.map((r) => [
+        r.accountCode,
+        r.accountName,
+        r.category,
+        (r.debitPaisa / 100).toFixed(2),
+        (r.creditPaisa / 100).toFixed(2),
+        ((r.debitPaisa - r.creditPaisa) / 100).toFixed(2),
+      ])
+    );
+  };
+
+  const exportTaxCsv = () => {
+    downloadCsvWithBom(
+      `rektrs-pra-fbr-tax-report-${new Date().toISOString().slice(0, 10)}.csv`,
+      ['Order #', 'Date', 'Channel', 'Fiscal Invoice #', 'Tax Regime', 'Net Taxable', 'Output Tax', 'Total'],
+      ctx.orders
+        .filter((o) => o.status === 'PAID')
+        .map((o) => [
+          o.orderNumber,
+          o.createdAt,
+          o.channel,
+          o.fiscalInvoiceNo || 'UNFISCALIZED',
+          o.taxRateLabel,
+          (Math.max(0, o.subtotalPaisa - o.discountPaisa) / 100).toFixed(2),
+          (o.taxPaisa / 100).toFixed(2),
+          (o.totalPaisa / 100).toFixed(2),
+        ])
+    );
+  };
+
+  const exportJournalsCsv = () => {
+    const rows: (string | number)[][] = [];
+    for (const j of ctx.journals) {
+      for (const l of j.lines) {
+        rows.push([
+          j.ref,
+          j.createdAt,
+          j.sourceModule,
+          j.description,
+          l.accountCode,
+          l.accountName,
+          (l.debitPaisa / 100).toFixed(2),
+          (l.creditPaisa / 100).toFixed(2),
+        ]);
+      }
+    }
+    downloadCsvWithBom(
+      `rektrs-double-entry-journals-${new Date().toISOString().slice(0, 10)}.csv`,
+      ['Ref', 'Timestamp', 'Source Module', 'Description', 'Account Code', 'Account Name', 'Debit', 'Credit'],
+      rows
+    );
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Header & Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="font-display text-xl font-extrabold text-slate-900">
+            Accounting COA, Tax Filings & Audit Reports
+          </h2>
+          <p className="text-xs text-slate-500">
+            Live double-entry Trial Balance, PRA 16% / 8% & ZATCA tax compliance, UTF-8 CSV & printable A4 PDFs.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            onClick={() => setPrintReport({ kind: subTab === 'TAX' ? 'TAX_FILING' : 'TRIAL_BALANCE' })}
+            className="flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-slate-800"
+          >
+            <Printer className="h-3.5 w-3.5" />
+            <span>Print A4 PDF</span>
+          </button>
+          <button
+            onClick={() =>
+              subTab === 'TAX' ? exportTaxCsv() : subTab === 'JOURNALS' ? exportJournalsCsv() : exportCoaCsv()
+            }
+            className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+          >
+            <Download className="h-3.5 w-3.5 text-emerald-600" />
+            <span>Export CSV</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Sub-navigation tabs */}
+      <div className="flex flex-wrap gap-1.5 border-b border-slate-200 pb-2">
+        {(
+          [
+            { id: 'COA', label: 'Trial Balance (COA)', icon: Scale },
+            { id: 'TAX', label: 'PRA / FBR / WHT Tax Report', icon: FileSpreadsheet },
+            { id: 'JOURNALS', label: `Double-Entry Journals (${ctx.journals.length})`, icon: BookOpen },
+            { id: 'Z_REPORTS', label: `Close-Z Archive (${ctx.zReports.length})`, icon: FileText },
+          ] as const
+        ).map((t) => {
+          const Icon = t.icon;
+          return (
+            <button
+              key={t.id}
+              onClick={() => setSubTab(t.id)}
+              className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold transition ${
+                subTab === t.id
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'bg-white text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              <span>{t.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* SUBTAB 1: TRIAL BALANCE (COA) */}
+      {subTab === 'COA' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-[11px] font-bold uppercase text-slate-500">Total Posted Debits</div>
+              <div className="mt-1 font-mono text-2xl font-extrabold tabular-nums text-slate-900">
+                {formatMoney(totalDebitPaisa)}
+              </div>
+            </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-[11px] font-bold uppercase text-slate-500">Total Posted Credits</div>
+              <div className="mt-1 font-mono text-2xl font-extrabold tabular-nums text-slate-900">
+                {formatMoney(totalCreditPaisa)}
+              </div>
+            </div>
+            <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4">
+              <div className="text-[11px] font-bold uppercase text-emerald-700">Double-Entry Integrity</div>
+              <div className="mt-1 flex items-center gap-2 text-lg font-extrabold text-emerald-900">
+                <CheckCircle2 className="h-5 w-5 text-emerald-600" />
+                <span>{isBalanced ? 'Balanced (Dr = Cr)' : 'Out of Balance'}</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 bg-slate-50 text-[11px] uppercase text-slate-500">
+                <tr>
+                  <th className="px-4 py-3">Account Code</th>
+                  <th className="px-4 py-3">Account Title</th>
+                  <th className="px-4 py-3">Class</th>
+                  <th className="px-4 py-3 text-right">Total Debit</th>
+                  <th className="px-4 py-3 text-right">Total Credit</th>
+                  <th className="px-4 py-3 text-right">Net Position</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {trialBalance.map((row) => (
+                  <tr key={row.accountCode} className="hover:bg-slate-50/70">
+                    <td className="px-4 py-2.5 font-mono font-bold text-slate-900">{row.accountCode}</td>
+                    <td className="px-4 py-2.5 font-semibold text-slate-800">{row.accountName}</td>
+                    <td className="px-4 py-2.5 text-slate-500">{row.category}</td>
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-800">
+                      {formatMoney(row.debitPaisa)}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-800">
+                      {formatMoney(row.creditPaisa)}
+                    </td>
+                    <td className="px-4 py-2.5 text-right font-mono font-bold tabular-nums text-slate-900">
+                      {formatMoney(Math.abs(row.debitPaisa - row.creditPaisa))}{' '}
+                      <span className="text-[10px] text-slate-400">
+                        {row.debitPaisa >= row.creditPaisa ? 'Dr' : 'Cr'}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* SUBTAB 2: PRA / FBR / WHT TAX REPORT */}
+      {subTab === 'TAX' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-[11px] font-bold text-slate-500">PRA 16% Cash Sales Tax</div>
+              <div className="mt-1 font-mono text-xl font-extrabold tabular-nums text-slate-900">
+                {formatMoney(taxMetrics.cashTaxPaisa)}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500">
+                Taxable: {formatMoney(taxMetrics.cashTaxablePaisa)}
+              </div>
+            </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-[11px] font-bold text-slate-500">PRA 8% Digital / Card Tax</div>
+              <div className="mt-1 font-mono text-xl font-extrabold tabular-nums text-emerald-700">
+                {formatMoney(taxMetrics.digitalTaxPaisa)}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500">
+                Taxable: {formatMoney(taxMetrics.digitalTaxablePaisa)}
+              </div>
+            </div>
+            <div className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="text-[11px] font-bold text-slate-500">Total Output Tax Payable</div>
+              <div className="mt-1 font-mono text-xl font-extrabold tabular-nums text-slate-900">
+                {formatMoney(taxMetrics.totalOutputTaxPaisa)}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500">
+                {taxMetrics.fiscalizedCount} fiscalized invoice(s)
+              </div>
+            </div>
+            <div className="rounded-2xl border border-sky-200 bg-sky-50/70 p-4">
+              <div className="text-[11px] font-bold text-sky-700">WHT Recoverable (M-07)</div>
+              <div className="mt-1 font-mono text-xl font-extrabold tabular-nums text-sky-900">
+                {formatMoney(taxMetrics.whtRecoverablePaisa)}
+              </div>
+              <div className="mt-0.5 text-[11px] text-sky-700">Account 1108 · Corporate Tax Credit</div>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 bg-slate-50 text-[11px] uppercase text-slate-500">
+                <tr>
+                  <th className="px-4 py-3">Order #</th>
+                  <th className="px-4 py-3">Fiscal Stamp</th>
+                  <th className="px-4 py-3">Tax Regime</th>
+                  <th className="px-4 py-3 text-right">Net Taxable</th>
+                  <th className="px-4 py-3 text-right">Output Tax</th>
+                  <th className="px-4 py-3 text-right">Invoice Total</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {ctx.orders
+                  .filter((o) => o.status === 'PAID')
+                  .map((o) => (
+                    <tr key={o.id} className="hover:bg-slate-50/70">
+                      <td className="px-4 py-2.5 font-mono font-bold text-slate-900">{o.orderNumber}</td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-emerald-700">
+                        {o.fiscalInvoiceNo || 'Pending Sync'}
+                      </td>
+                      <td className="px-4 py-2.5 text-slate-600">{o.taxRateLabel}</td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                        {formatMoney(Math.max(0, o.subtotalPaisa - o.discountPaisa))}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono font-semibold tabular-nums">
+                        {formatMoney(o.taxPaisa)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono font-extrabold tabular-nums">
+                        {formatMoney(o.totalPaisa)}
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* SUBTAB 3: JOURNALS */}
+      {subTab === 'JOURNALS' && (
+        <div className="space-y-3">
+          {ctx.journals.map((j) => (
+            <div key={j.id} className="rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+                <div>
+                  <span className="font-mono text-xs font-extrabold text-slate-900">{j.ref}</span>
+                  <span className="ml-2 text-xs font-semibold text-slate-600">{j.description}</span>
+                </div>
+                <span className="text-[11px] font-bold text-emerald-700">
+                  {j.sourceModule} · {new Date(j.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                </span>
+              </div>
+              <table className="mt-2 w-full text-xs">
+                <tbody>
+                  {j.lines.map((l, idx) => (
+                    <tr key={`${j.id}-${idx}`} className="border-b border-slate-50 last:border-0">
+                      <td className="py-1 font-mono text-slate-500">{l.accountCode}</td>
+                      <td className="py-1 font-semibold text-slate-800">{l.accountName}</td>
+                      <td className="py-1 text-right font-mono tabular-nums text-slate-900">
+                        {l.debitPaisa > 0 ? formatMoney(l.debitPaisa) : '—'}
+                      </td>
+                      <td className="py-1 text-right font-mono tabular-nums text-slate-900">
+                        {l.creditPaisa > 0 ? formatMoney(l.creditPaisa) : '—'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* SUBTAB 4: Z-REPORT ARCHIVE */}
+      {subTab === 'Z_REPORTS' && (
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          {ctx.zReports.length === 0 ? (
+            <div className="col-span-full rounded-2xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
+              No sealed Close-Z shift reports yet. Close an active shift from the Till to archive its Z-Report.
+            </div>
+          ) : (
+            ctx.zReports.map((z) => (
+              <div key={z.id} className="rounded-2xl border border-slate-200 bg-white p-4">
+                <div className="flex items-start justify-between">
+                  <div>
+                    <div className="font-display text-sm font-extrabold text-slate-900">
+                      Shift #{z.shiftNumber} · {z.tillName}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {z.cashierName} · Closed {new Date(z.closedAt).toLocaleString()}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => setPrintReport({ kind: 'Z_REPORT', zReport: z })}
+                    className="flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] font-bold text-slate-800 hover:bg-slate-100"
+                  >
+                    <Printer className="h-3.5 w-3.5" />
+                    <span>A4 PDF</span>
+                  </button>
+                </div>
+                <div className="mt-3 grid grid-cols-3 gap-2 rounded-xl bg-slate-50 p-2.5 text-xs">
+                  <div>
+                    <div className="text-[10px] text-slate-500">Net Sales</div>
+                    <div className="font-mono font-bold tabular-nums">{formatMoney(z.netSalesPaisa)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500">Counted Cash</div>
+                    <div className="font-mono font-bold tabular-nums">{formatMoney(z.countedCashPaisa)}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500">Variance</div>
+                    <div
+                      className={`font-mono font-bold tabular-nums ${
+                        z.variancePaisa === 0 ? 'text-emerald-700' : 'text-rose-600'
+                      }`}
+                    >
+                      {formatMoney(z.variancePaisa)}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {/* Printable A4 Modal */}
+      {printReport && (
+        <PrintableA4ReportModal
+          ctx={ctx}
+          report={printReport}
+          trialBalance={trialBalance}
+          taxMetrics={taxMetrics}
+          onClose={() => setPrintReport(null)}
+        />
+      )}
+    </div>
+  );
+};
