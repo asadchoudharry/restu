@@ -1,0 +1,157 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', system-ui, sans-serif;
+    --font-sans: 'DM Sans', system-ui, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+    --font-urdu: 'Noto Nastaliq Urdu', serif;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #F8FAFC;
+    color: #0F172A;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.font-urdu {
+  font-family: var(--font-urdu);
+  line-height: 1.85;
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle scrollbars for POS grids & KDS columns */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 3px;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: rgba(71, 85, 105, 0.6);
+}
+
+/* Dual-Environment Night Shift Dark Mode for POS Till, Floor Plan & Admin Portal */
+.night-shift {
+  color-scheme: dark;
+}
+
+.night-shift .bg-\[\#F8FAFC\] {
+  background-color: #0B1120 !important;
+}
+
+.night-shift .bg-white {
+  background-color: #111827 !important;
+}
+
+.night-shift .bg-slate-50,
+.night-shift .bg-slate-50\/80,
+.night-shift .bg-slate-50\/70,
+.night-shift .bg-slate-50\/50 {
+  background-color: #162033 !important;
+}
+
+.night-shift .bg-slate-100,
+.night-shift .bg-slate-200\/60 {
+  background-color: #1E293B !important;
+}
+
+.night-shift .hover\:bg-slate-50:hover,
+.night-shift .hover\:bg-slate-50\/70:hover,
+.night-shift .hover\:bg-slate-100:hover {
+  background-color: #243249 !important;
+}
+
+.night-shift .border-slate-100,
+.night-shift .border-slate-200,
+.night-shift .border-slate-200\/90,
+.night-shift .border-slate-300,
+.night-shift .divide-slate-100 > :not([hidden]) ~ :not([hidden]),
+.night-shift .divide-slate-200 > :not([hidden]) ~ :not([hidden]) {
+  border-color: #273549 !important;
+}
+
+.night-shift .text-slate-900,
+.night-shift .text-slate-800 {
+  color: #F8FAFC !important;
+}
+
+.night-shift .text-slate-700 {
+  color: #E2E8F0 !important;
+}
+
+.night-shift .text-slate-600,
+.night-shift .text-slate-500 {
+  color: #94A3B8 !important;
+}
+
+.night-shift .text-emerald-700,
+.night-shift .text-emerald-800,
+.night-shift .text-emerald-900,
+.night-shift .text-emerald-950 {
+  color: #34D399 !important;
+}
+
+.night-shift .text-blue-700,
+.night-shift .text-blue-800 {
+  color: #60A5FA !important;
+}
+
+.night-shift .text-red-700 {
+  color: #F87171 !important;
+}
+
+.night-shift .bg-emerald-50,
+.night-shift .bg-emerald-50\/70,
+.night-shift .bg-emerald-50\/50 {
+  background-color: rgba(16, 185, 129, 0.14) !important;
+}
+
+.night-shift .border-emerald-200,
+.night-shift .border-emerald-300 {
+  border-color: rgba(16, 185, 129, 0.35) !important;
+}
+
+.night-shift .text-amber-800,
+.night-shift .text-amber-700 {
+  color: #FBBF24 !important;
+}
+
+.night-shift .bg-amber-50,
+.night-shift .bg-blue-50,
+.night-shift .bg-red-50 {
+  background-color: #172338 !important;
+}
+
+.night-shift input,
+.night-shift select,
+.night-shift textarea {
+  color: #F8FAFC;
+}
+
+.night-shift input::placeholder {
+  color: #64748B;
+}
+

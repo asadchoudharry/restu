@@ -1,0 +1,515 @@
+export type ModuleLayer = 'OPERATIONAL' | 'PLUGIN' | 'ENTERPRISE';
+
+export type ModuleId =
+  | 'M-01' | 'M-02' | 'M-03' | 'M-04' | 'M-05' | 'M-06' | 'M-07'
+  | 'M-08' | 'M-09' | 'M-10' | 'M-11' | 'M-12' | 'M-13' | 'M-14'
+  | 'P-01' | 'P-02' | 'P-03' | 'P-04' | 'P-05' | 'P-06' | 'P-07' | 'P-08' | 'P-09'
+  | 'E-01' | 'E-02' | 'E-03' | 'E-04' | 'E-05' | 'E-06' | 'E-07' | 'E-08';
+
+export type UserRole = 'OWNER' | 'MANAGER' | 'CASHIER' | 'WAITER' | 'KITCHEN';
+
+export type TenderMethod =
+  | 'CASH'
+  | 'CARD'
+  | 'JAZZCASH'
+  | 'EASYPAISA'
+  | 'RAAST'
+  | 'UDHAAR'
+  | 'CORPORATE_KHATA'
+  | 'GIFT_CARD';
+
+export type OrderChannel = 'TAKEAWAY' | 'DINE_IN' | 'DELIVERY' | 'FOODPANDA' | 'QR_GUEST' | 'WEBSTORE';
+
+export interface StaffMember {
+  id: string;
+  name: string;
+  role: UserRole;
+  pin?: string;
+  pinAttempts: number;
+  lockedUntil?: string | null;
+  branch: string;
+  baseSalaryPaisa: number;
+  overtimePaisa: number;
+  tipPoolPaisa: number;
+  lateFinesPaisa: number;
+  peshgiPaisa: number;
+  shiftBlock: string;
+  clockedInAt?: string | null;
+  geoVerified?: boolean;
+  weeklyRoster?: Record<'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | 'Sat' | 'Sun', 'Morning 10-6' | 'Evening 6-2' | 'OFF'>;
+}
+
+export interface ModuleManifest {
+  id: ModuleId;
+  name: string;
+  shortName: string;
+  layer: ModuleLayer;
+  billingModel: string;
+  pricePkr: number;
+  description: string;
+  dependencies: ModuleId[];
+  recommendedWith?: ModuleId[];
+  active: boolean;
+  trialActive?: boolean;
+  trialDaysRemaining?: number;
+  trialExpiresAt?: string;
+  statusTag: 'LIVE' | 'BUILT' | 'QUEUED' | 'NEW' | 'FUTURE';
+  wizardConfigured?: boolean;
+  wizardMeta?: {
+    merchantId?: string;
+    endpointMode?: 'CLOUD' | 'LOCAL_POS';
+    lastTestedAt?: string;
+  };
+}
+
+export interface ModifierOption {
+  id: string;
+  label: string;
+  urduLabel?: string;
+  badgeColor?: 'red' | 'amber' | 'purple' | 'emerald' | 'slate';
+  pricePaisa: number;
+}
+
+export interface ModifierGroup {
+  id: string;
+  name: string;
+  minSelect: number;
+  maxSelect: number;
+  options: ModifierOption[];
+}
+
+export interface ComboSlot {
+  id: string;
+  title: string;
+  options: { itemId: string; name: string; upchargePaisa: number }[];
+}
+
+export interface RecipeComponent {
+  ingredientId: string;
+  qtyPerUnit: number;
+}
+
+export interface MenuItem {
+  id: string;
+  name: string;
+  urduName?: string;
+  category: 'Burgers' | 'BBQ' | 'Karahi' | 'Deals' | 'Sides' | 'Drinks';
+  pricePaisa: number;
+  happyHourPricePaisa?: number;
+  prepMinutes: number;
+  station: 'Grill' | 'Tandoor' | 'Fryer' | 'Drinks' | 'Karahi';
+  barcode: string;
+  imageUrl?: string;
+  soldOut86: boolean;
+  isQuickKey?: boolean;
+  isCombo?: boolean;
+  comboSlots?: ComboSlot[];
+  modifierGroups: ModifierGroup[];
+  recipe: RecipeComponent[];
+  channelPrices?: {
+    FOODPANDA?: number;
+    KRAVE_MART?: number;
+    YANGO?: number;
+    WEBSTORE?: number;
+  };
+  branchPrices?: Record<string, number>;
+  virtualBrand?: 'REKTRS_MAIN' | 'NASHTA_EXPRESS' | 'BIRYANI_HUB';
+  platingSpec?: {
+    targetGrams: number;
+    toleranceGrams: number;
+    garnishNotes: string;
+    platingSteps: string[];
+  };
+}
+
+export interface CartLineModifier {
+  groupId: string;
+  optionId: string;
+  label: string;
+  urduLabel?: string;
+  badgeColor?: 'red' | 'amber' | 'purple' | 'emerald' | 'slate';
+  pricePaisa: number;
+}
+
+export interface OrderItem {
+  lineId: string;
+  itemId: string;
+  name: string;
+  urduName?: string;
+  station: MenuItem['station'];
+  prepMinutes: number;
+  qty: number;
+  unitPricePaisa: number;
+  discountPaisa: number;
+  seatNo?: number;
+  note?: string;
+  modifiers: CartLineModifier[];
+  comboChoices?: string[];
+  comboItemIds?: string[];
+  modifiedDiff?: {
+    previousLabel: string;
+    newLabel: string;
+    acknowledged: boolean;
+  };
+}
+
+export interface TenderLine {
+  id: string;
+  method: TenderMethod;
+  amountPaisa: number;
+  reference?: string;
+}
+
+export interface Order {
+  id: string;
+  orderNumber: string;
+  idempotencyKey: string;
+  shiftId: string;
+  channel: OrderChannel;
+  tableId?: string;
+  tableName?: string;
+  customerId?: string;
+  customerName?: string;
+  corporateId?: string;
+  corporateEmployeeId?: string;
+  deliveryZone?: string;
+  deliveryFeePaisa: number;
+  riderId?: string;
+  status: 'HELD' | 'FIRED' | 'PAID' | 'VOIDED' | 'REFUNDED';
+  items: OrderItem[];
+  subtotalPaisa: number;
+  discountPaisa: number;
+  taxPaisa: number;
+  taxRateLabel: string;
+  tipPaisa: number;
+  totalPaisa: number;
+  tenders: TenderLine[];
+  changeDuePaisa: number;
+  fiscalInvoiceNo?: string;
+  fiscalProvider?: string;
+  createdAt: string;
+  paidAt?: string;
+  voidReason?: string;
+  refundReason?: string;
+  refundedAt?: string;
+  virtualBrand?: string;
+  loyaltyRedeemedPaisa?: number;
+}
+
+export interface KdsTicket {
+  id: string;
+  orderId: string;
+  orderNumber: string;
+  channel: OrderChannel;
+  tableName?: string;
+  waiterOrCashier: string;
+  stationFilter: string;
+  status: 'ACTIVE' | 'HOLD_FOR_RIDER' | 'BUMPED';
+  createdAt: string;
+  elapsedSecondsOffset: number;
+  items: OrderItem[];
+  bagChecklistVerified?: boolean;
+  virtualBrand?: string;
+}
+
+export interface FloorTable {
+  id: string;
+  name: string;
+  zone: 'Ground Floor' | 'Rooftop' | 'Family Hall';
+  seats: number;
+  shape: 'square' | 'round' | 'rect';
+  status: 'FREE' | 'OCCUPIED' | 'FOOD_READY' | 'BILLED';
+  activeOrderId?: string;
+  guestsCount?: number;
+  seatedMinutes?: number;
+  billPaisa?: number;
+  qrApprovalPending?: boolean;
+  tablePin: string;
+  courseFired?: number;
+  qrPinAttempts?: number;
+  qrLockedUntil?: string | null;
+  posX?: number;
+  posY?: number;
+}
+
+export interface WaitlistEntry {
+  id: string;
+  guestName: string;
+  phone: string;
+  partySize: number;
+  waitingMinutes: number;
+  notifiedViaWhatsApp: boolean;
+  status: 'WAITING' | 'SEATED';
+}
+
+export interface TableReservation {
+  id: string;
+  tableId: string;
+  tableName: string;
+  guestName: string;
+  phone: string;
+  partySize: number;
+  date: string;
+  startTime: string;
+  endTime: string;
+  status: 'CONFIRMED' | 'SEATED' | 'CANCELLED';
+}
+
+export interface Ingredient {
+  id: string;
+  name: string;
+  unit: 'kg' | 'ltr' | 'pcs';
+  stockQty: number;
+  reorderLevel: number;
+  avgCostPaisa: number;
+}
+
+export interface StockLog {
+  id: string;
+  type: 'MANDI_PURCHASE' | 'WASTAGE' | 'STAFF_MEAL' | 'RECIPE_DEPLETION' | 'STOCK_COUNT_VARIANCE';
+  ingredientName: string;
+  qtyDelta: number;
+  unit: string;
+  costPaisa: number;
+  reason?: string;
+  authorizedBy?: string;
+  createdAt: string;
+}
+
+export interface Rider {
+  id: string;
+  name: string;
+  phone: string;
+  status: 'AVAILABLE' | 'ON_DELIVERY' | 'SETTLED';
+  openingFloatPaisa: number;
+  codCollectedPaisa: number;
+  assignedOrderIds: string[];
+  settledAt?: string;
+}
+
+export interface Customer {
+  id: string;
+  name: string;
+  phone: string;
+  address: string;
+  creditLimitPaisa: number;
+  currentDuePaisa: number;
+  loyaltyCashbackPaisa: number;
+}
+
+export interface GiftCard {
+  code: string;
+  balancePaisa: number;
+  issuedTo: string;
+}
+
+export interface CorporateAccount {
+  id: string;
+  companyName: string;
+  ntn: string;
+  creditLimitPaisa: number;
+  unbilledBalancePaisa: number;
+  whtPercent: number;
+  employees: { id: string; name: string; department: string; dailyCapPaisa: number; dailySpentPaisa?: number }[];
+  lastInvoiceMonth?: string;
+}
+
+export interface CashEvent {
+  id: string;
+  type: 'PAY_IN' | 'PAY_OUT' | 'MANDI_BUY';
+  amountPaisa: number;
+  reason: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface ShiftState {
+  id: string;
+  shiftNumber: number;
+  tillName: string;
+  cashierName: string;
+  openedAt: string;
+  openingFloatPaisa: number;
+  status: 'OPEN' | 'CLOSED';
+  cashEvents: CashEvent[];
+  hygieneChecklistDone: boolean;
+  hygieneSignedBy?: string;
+}
+
+export interface ZReportSnapshot {
+  id: string;
+  shiftNumber: number;
+  tillName: string;
+  cashierName: string;
+  openedAt: string;
+  closedAt: string;
+  grossSalesPaisa: number;
+  discountsPaisa: number;
+  taxPaisa: number;
+  netSalesPaisa: number;
+  cashSalesPaisa: number;
+  digitalSalesPaisa: number;
+  udhaarSalesPaisa: number;
+  cogsPaisa: number;
+  openingFloatPaisa: number;
+  payInPaisa: number;
+  payOutPaisa: number;
+  expectedCashPaisa: number;
+  countedCashPaisa: number;
+  variancePaisa: number;
+  varianceReason?: string;
+  journalId: string;
+}
+
+export interface JournalLine {
+  accountCode: string;
+  accountName: string;
+  debitPaisa: number;
+  creditPaisa: number;
+}
+
+export interface JournalEntry {
+  id: string;
+  ref: string;
+  sourceModule: string;
+  description: string;
+  createdAt: string;
+  lines: JournalLine[];
+  balanced: boolean;
+}
+
+export interface AuditLogEntry {
+  id: string;
+  timestamp: string;
+  actor: string;
+  role: string;
+  action: string;
+  detail: string;
+  severity: 'INFO' | 'WARNING' | 'CRITICAL';
+  cctvBookmarkId?: string;
+}
+
+export interface FeedbackEntry {
+  id: string;
+  customerName: string;
+  orderNumber: string;
+  rating: 'HAPPY' | 'NEUTRAL' | 'SAD';
+  comment?: string;
+  routedTo: 'GOOGLE_MAPS' | 'PRIVATE_INTERCEPT';
+  voucherIssued?: string;
+  createdAt: string;
+}
+
+export interface AggregatorChannel {
+  id: 'FOODPANDA' | 'KRAVE_MART' | 'YANGO_FOOD';
+  name: string;
+  commissionPct: number;
+  paused: boolean;
+  ordersToday: number;
+  salesPaisa: number;
+}
+
+export interface EnterpriseState {
+  whatsappAiOrders: {
+    id: string;
+    customerPhone: string;
+    urduTranscript: string;
+    parsedSummary: string;
+    totalPaisa: number;
+    paymentStatus: 'PAID_RAAST' | 'AWAITING_LINK';
+    kdsFired: boolean;
+    createdAt: string;
+  }[];
+  commissaryTransfers: {
+    id: string;
+    challanNo: string;
+    toBranch: string;
+    itemsSummary: string;
+    transferValuePaisa: number;
+    status: 'DISPATCHED' | 'GRN_CONFIRMED';
+  }[];
+  franchises: {
+    id: string;
+    branchName: string;
+    ownerName: string;
+    grossSalesPaisa: number;
+    royaltyPct: number;
+    marketingPct: number;
+    invoiceStatus: 'PAID' | 'PENDING' | 'INVOICED';
+  }[];
+  cateringEvents: {
+    id: string;
+    clientName: string;
+    eventDate: string;
+    headCount: number;
+    perHeadPaisa: number;
+    advancePaidPaisa: number;
+    menuSummary: string;
+    settled?: boolean;
+  }[];
+  scaleTargetGrams: number;
+  scaleLiveGrams: number;
+  activeDarkBrand: 'REKTRS_MAIN' | 'NASHTA_EXPRESS' | 'BIRYANI_HUB';
+  kdsQueueThrottled: boolean;
+  prepForecasts: {
+    itemId: string;
+    itemName: string;
+    predictedTonightUnits: number;
+    recommendedPrepQty: number;
+    confidencePct: number;
+  }[];
+  lanMeshNodes: {
+    id: string;
+    name: string;
+    ip: string;
+    role: 'PRIMARY' | 'STANDBY' | 'OFFLINE';
+    lastHeartbeatSec: number;
+  }[];
+  supplierPOs: {
+    id: string;
+    poNumber: string;
+    supplierName: string;
+    supplierPhone: string;
+    ingredientId: string;
+    ingredientName: string;
+    qty: number;
+    unit: string;
+    unitRatePaisa: number;
+    totalPaisa: number;
+    channel: 'WHATSAPP' | 'EMAIL';
+    status: 'SENT_WA' | 'RATE_CONFIRMED' | 'RECEIVED_GRN';
+    createdAt: string;
+  }[];
+}
+
+export interface SystemContextPayload {
+  branchName: string;
+  currency: string;
+  user: {
+    id: string;
+    name: string;
+    role: UserRole;
+  } | null;
+  shift: ShiftState | null;
+  modules: ModuleManifest[];
+  catalog: MenuItem[];
+  orders: Order[];
+  kdsTickets: KdsTicket[];
+  tables: FloorTable[];
+  waitlist: WaitlistEntry[];
+  reservations: TableReservation[];
+  ingredients: Ingredient[];
+  stockLogs: StockLog[];
+  riders: Rider[];
+  customers: Customer[];
+  giftCards: GiftCard[];
+  corporates: CorporateAccount[];
+  journals: JournalEntry[];
+  zReports: ZReportSnapshot[];
+  auditLogs: AuditLogEntry[];
+  staff: StaffMember[];
+  aggregators: AggregatorChannel[];
+  feedbacks: FeedbackEntry[];
+  enterprise: EnterpriseState;
+  happyHourActive: boolean;
+}

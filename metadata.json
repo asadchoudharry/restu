@@ -1,0 +1,8 @@
+{
+  "name": "Remix Rektrs Restaurant System",
+  "description": "Modular multi-tenant restaurant POS \u0026 vertical ERP SaaS with Thin Core, À La Carte Operqon Modules (M-01 to M-14), BYOC Fiscal \u0026 Payment Plugins (P-01 to P-09), KDS, Dine-In Floor, Delivery Dispatch, Mandi Stock, and Enterprise Suite.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

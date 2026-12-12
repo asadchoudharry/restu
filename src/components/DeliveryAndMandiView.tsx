@@ -1,0 +1,1622 @@
+import React, { useState } from 'react';
+import {
+  AlertTriangle,
+  Bike,
+  Building2,
+  Calculator,
+  Check,
+  MapPin,
+  Package,
+  Pencil,
+  PhoneCall,
+  Plus,
+  ShoppingBasket,
+  Trash2,
+  TrendingUp,
+  UserCheck,
+  X,
+  Gift,
+  FileText,
+  MessageSquare,
+} from 'lucide-react';
+import type { CorporateAccount, MenuItem, RecipeComponent, SystemContextPayload } from '../types/rektrs.ts';
+import { formatPKR } from '../utils/money.ts';
+
+interface DeliveryAndMandiViewProps {
+  mode: 'DELIVERY' | 'INVENTORY' | 'CUSTOMERS';
+  ctx: SystemContextPayload;
+  onRefresh: (next: SystemContextPayload) => void;
+}
+
+export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
+  mode,
+  ctx,
+  onRefresh,
+}) => {
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Delivery Dispatch state (M-06)
+  const [selectedRiderByOrder, setSelectedRiderByOrder] = useState<Record<string, string>>({});
+  const [callerCustId, setCallerCustId] = useState(ctx.customers[0]?.id || '');
+  const [callerZoneIdx, setCallerZoneIdx] = useState(1);
+  const [callerLines, setCallerLines] = useState<{ itemId: string; qty: number }[]>([
+    { itemId: ctx.catalog[0]?.id || 'item-zinger', qty: 2 },
+  ]);
+  const [callerAddItemId, setCallerAddItemId] = useState(ctx.catalog[1]?.id || ctx.catalog[0]?.id || '');
+
+  // Quick Mandi state (M-04)
+  const [mandiIngId, setMandiIngId] = useState(ctx.ingredients[2]?.id || ctx.ingredients[0]?.id || '');
+  const [mandiQty, setMandiQty] = useState('10');
+  const [mandiCashPkr, setMandiCashPkr] = useState('1800');
+
+  // Wastage / Staff Meal state (M-04)
+  const [wasteType, setWasteType] = useState<'WASTAGE' | 'STAFF_MEAL'>('WASTAGE');
+  const [wasteIngId, setWasteIngId] = useState(ctx.ingredients[0]?.id || '');
+  const [wasteQty, setWasteQty] = useState('1');
+  const [wasteReason, setWasteReason] = useState('Burnt on Grill');
+  const [wastePin, setWastePin] = useState('');
+
+  // Udhaar Collection, New Customer & Gift Cards state
+  const [newCustName, setNewCustName] = useState('');
+  const [newCustPhone, setNewCustPhone] = useState('');
+  const [newCustAddress, setNewCustAddress] = useState('');
+  const [newCustLimitPkr, setNewCustLimitPkr] = useState('15000');
+  const [collectCustId, setCollectCustId] = useState('');
+  const [collectPkr, setCollectPkr] = useState('');
+  const [collectMethod, setCollectMethod] = useState<'CASH' | 'JAZZCASH' | 'RAAST'>('CASH');
+  const [gcRecipient, setGcRecipient] = useState('');
+  const [gcAmountPkr, setGcAmountPkr] = useState('2000');
+  const [gcMethod, setGcMethod] = useState<'CASH' | 'CARD' | 'RAAST'>('CASH');
+  const [statementCorp, setStatementCorp] = useState<CorporateAccount | null>(null);
+  const [corpEmpDraft, setCorpEmpDraft] = useState<Record<string, { name: string; department: string; capPkr: string }>>({});
+
+  // Mandi & Inventory Tab + Recipe Costing & Margin Analytics + Physical Stock Count state (M-04)
+  const [invTab, setInvTab] = useState<'STOCK' | 'MARGIN' | 'AUDIT' | 'LOGS'>('MARGIN');
+  const [marginCategory, setMarginCategory] = useState<'All' | MenuItem['category']>('All');
+  const [editingItem, setEditingItem] = useState<MenuItem | null>(null);
+  const [draftRecipe, setDraftRecipe] = useState<RecipeComponent[]>([]);
+  const [newIngId, setNewIngId] = useState(ctx.ingredients[0]?.id || '');
+  const [newIngQty, setNewIngQty] = useState('0.2');
+  const [auditCounts, setAuditCounts] = useState<Record<string, string>>({});
+  const [auditPin, setAuditPin] = useState('');
+
+  const notify = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 3500);
+  };
+
+  if (mode === 'DELIVERY') {
+    const deliveryOrders = ctx.orders.filter((o) => o.channel === 'DELIVERY' && o.status !== 'VOIDED');
+    const unassigned = deliveryOrders.filter((o) => !o.riderId);
+
+    return (
+      <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
+        {toast && (
+          <div className="fixed bottom-5 right-5 z-50 px-4 py-3 bg-emerald-900 text-white text-sm font-medium rounded-lg shadow-lg">
+            {toast}
+          </div>
+        )}
+        <div className="max-w-7xl mx-auto space-y-6">
+          <div>
+            <h2 className="text-xl font-bold text-slate-900">In-House Delivery Dispatch & Rider COD Settlement</h2>
+            <p className="text-sm text-slate-500">
+              Assign orders with WhatsApp Google Maps pins and reconcile rider cash floats before Blind Close-Z
+            </p>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <PhoneCall className="w-5 h-5 text-emerald-700 shrink-0" />
+                <div>
+                  <p className="text-sm font-bold text-slate-900">Call-Center Caller-ID Intake &amp; Radius Zone Fee Calculator</p>
+                  <p className="text-xs text-slate-500">Pick caller phone, calculate delivery radius fee, build items or repeat last order (auto-depletes packaging)</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const lastOrd = ctx.orders.find((o) => o.customerId === callerCustId && o.items.length > 0);
+                  if (lastOrd) {
+                    setCallerLines(lastOrd.items.map((it) => ({ itemId: it.itemId, qty: it.qty })));
+                    notify(`Loaded repeat order ${lastOrd.orderNumber} (${lastOrd.items.length} items)`);
+                  } else {
+                    notify('No previous order found for this caller — edit lines below');
+                  }
+                }}
+                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                Repeat Caller Last Order
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <select
+                value={callerCustId}
+                onChange={(e) => setCallerCustId(e.target.value)}
+                className="h-10 px-3 border border-slate-300 rounded-lg text-xs font-medium"
+              >
+                {ctx.customers.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.phone} · {c.name} ({c.address})
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={callerZoneIdx}
+                onChange={(e) => setCallerZoneIdx(Number(e.target.value))}
+                className="h-10 px-3 border border-slate-300 rounded-lg text-xs font-semibold"
+              >
+                {[
+                  { label: 'Gulberg III · 2.1 km', feePaisa: 10000 },
+                  { label: 'DHA Phase 5 · 4.2 km', feePaisa: 15000 },
+                  { label: 'Model Town · 5.4 km', feePaisa: 20000 },
+                  { label: 'Johar Town · 7.5 km', feePaisa: 25000 },
+                ].map((z, idx) => (
+                  <option key={z.label} value={idx}>
+                    {z.label} — Fee {formatPKR(z.feePaisa)}
+                  </option>
+                ))}
+              </select>
+
+              <div className="flex items-center gap-2">
+                <select
+                  value={callerAddItemId}
+                  onChange={(e) => setCallerAddItemId(e.target.value)}
+                  className="flex-1 h-10 px-2.5 border border-slate-300 rounded-lg text-xs"
+                >
+                  {ctx.catalog.filter((c) => !c.soldOut86).map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({formatPKR(c.pricePaisa)})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!callerAddItemId) return;
+                    setCallerLines((prev) => {
+                      const ex = prev.find((p) => p.itemId === callerAddItemId);
+                      if (ex) return prev.map((p) => (p.itemId === callerAddItemId ? { ...p, qty: p.qty + 1 } : p));
+                      return [...prev, { itemId: callerAddItemId, qty: 1 }];
+                    });
+                  }}
+                  className="h-10 px-3 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  + Add
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+              <div className="flex flex-wrap items-center gap-2">
+                {callerLines.map((ln) => {
+                  const cat = ctx.catalog.find((c) => c.id === ln.itemId);
+                  return (
+                    <span
+                      key={ln.itemId}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-slate-100 text-slate-800 rounded-md text-xs font-medium"
+                    >
+                      <span>{ln.qty}× {cat?.name || ln.itemId}</span>
+                      <button
+                        type="button"
+                        onClick={() => setCallerLines((prev) => prev.filter((p) => p.itemId !== ln.itemId))}
+                        className="text-slate-400 hover:text-red-600 cursor-pointer"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  const zones = [
+                    { label: 'Gulberg III · 2.1 km', feePaisa: 10000 },
+                    { label: 'DHA Phase 5 · 4.2 km', feePaisa: 15000 },
+                    { label: 'Model Town · 5.4 km', feePaisa: 20000 },
+                    { label: 'Johar Town · 7.5 km', feePaisa: 25000 },
+                  ];
+                  const z = zones[callerZoneIdx] || zones[1];
+                  const res = await fetch('/api/v1/delivery/call-intake', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      customerId: callerCustId,
+                      zoneLabel: z.label,
+                      feePaisa: z.feePaisa,
+                      items: callerLines,
+                    }),
+                  });
+                  const data = await res.json();
+                  if (!res.ok) return notify(data.message);
+                  onRefresh(data);
+                  notify('Call-Center COD Delivery order fired to Kitchen (HOLD_FOR_RIDER)');
+                }}
+                className="h-10 px-4 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                Create COD Delivery Order
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Left: Unassigned Delivery Orders */}
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <h3 className="text-sm font-bold text-slate-900">Unassigned & Active Delivery Orders</h3>
+              {deliveryOrders.length === 0 ? (
+                <p className="text-sm text-slate-500">No delivery orders in Shift #{ctx.shift?.shiftNumber}.</p>
+              ) : (
+                <div className="space-y-3">
+                  {deliveryOrders.map((ord) => {
+                    const assignedRider = ctx.riders.find((r) => r.id === ord.riderId);
+                    const pickedRider = selectedRiderByOrder[ord.id] || ctx.riders[0]?.id || '';
+                    return (
+                      <div key={ord.id} className="p-4 border border-slate-200 rounded-lg space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="font-mono-tabular font-bold text-slate-900">
+                            {ord.orderNumber} · {ord.customerName || 'Delivery Guest'}
+                          </span>
+                          <span className="text-sm font-bold font-mono-tabular text-emerald-700">
+                            COD {formatPKR(ord.totalPaisa)}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 flex items-center gap-1.5">
+                          <MapPin className="w-3.5 h-3.5" />
+                          <span>{ord.deliveryZone || 'DHA Phase 5 · 4.2 km'} · Fee {formatPKR(ord.deliveryFeePaisa)}</span>
+                        </p>
+
+                        {assignedRider ? (
+                          <div className="px-3 py-2 bg-blue-50 text-blue-800 text-xs font-semibold rounded-md">
+                            Dispatched to {assignedRider.name} · WhatsApp Map Pin Sent ✓
+                          </div>
+                        ) : (
+                          <div className="flex gap-2 pt-1">
+                            <select
+                              value={pickedRider}
+                              onChange={(e) => setSelectedRiderByOrder((p) => ({ ...p, [ord.id]: e.target.value }))}
+                              className="flex-1 h-10 px-2.5 border border-slate-200 rounded-lg text-xs"
+                            >
+                              {ctx.riders.map((r) => (
+                                <option key={r.id} value={r.id}>
+                                  {r.name} ({r.status})
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await fetch('/api/v1/delivery/assign', {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ orderId: ord.id, riderId: pickedRider }),
+                                });
+                                if (res.ok) {
+                                  onRefresh(await res.json());
+                                  notify(`Dispatched ${ord.orderNumber} + sent Google Maps pin via Sendqon`);
+                                }
+                              }}
+                              className="px-4 h-10 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                            >
+                              Assign & Dispatch
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+              <p className="text-xs text-slate-400">
+                Pending dispatch: {unassigned.length} · Assigning releases KDS HOLD_FOR_RIDER tickets automatically.
+              </p>
+            </div>
+
+            {/* Right: Active Riders Board & Cash Float Settlement */}
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <h3 className="text-sm font-bold text-slate-900">Active Riders & Shift COD Settlement</h3>
+              <div className="space-y-3">
+                {ctx.riders.map((rider) => {
+                  const expectedTotal = rider.openingFloatPaisa + rider.codCollectedPaisa;
+                  return (
+                    <div key={rider.id} className="p-4 border border-slate-200 rounded-lg space-y-2">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <Bike className="w-4 h-4 text-slate-600" />
+                          <span className="font-semibold text-slate-900">{rider.name}</span>
+                          <span className="text-xs text-slate-500">{rider.phone}</span>
+                        </div>
+                        <span
+                          className={`text-xs font-semibold ${
+                            rider.status === 'ON_DELIVERY' ? 'text-blue-700' : 'text-emerald-700'
+                          }`}
+                        >
+                          {rider.status}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-2 text-xs bg-slate-50 p-2.5 rounded-md font-mono-tabular">
+                        <div>
+                          <span className="text-slate-500 block">Float</span>
+                          <span className="font-semibold text-slate-900">{formatPKR(rider.openingFloatPaisa)}</span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 block">COD Held</span>
+                          <span className="font-semibold text-amber-700">{formatPKR(rider.codCollectedPaisa)}</span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500 block">Expected Cash</span>
+                          <span className="font-bold text-slate-900">{formatPKR(expectedTotal)}</span>
+                        </div>
+                      </div>
+
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          disabled={rider.codCollectedPaisa === 0 && rider.assignedOrderIds.length === 0}
+                          onClick={async () => {
+                            const res = await fetch('/api/v1/delivery/settle-rider', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ riderId: rider.id }),
+                            });
+                            if (res.ok) {
+                              onRefresh(await res.json());
+                              notify(`Settled Rider ${rider.name} COD cash to Till & Ledger`);
+                            }
+                          }}
+                          className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                        >
+                          Settle Rider Cash
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (mode === 'INVENTORY') {
+    const computeItemCosting = (item: MenuItem, recipeOverride?: RecipeComponent[]) => {
+      const lines = (recipeOverride ?? item.recipe).map((rc) => {
+        const ing = ctx.ingredients.find((i) => i.id === rc.ingredientId);
+        const lineCostPaisa = ing ? Math.round(rc.qtyPerUnit * ing.avgCostPaisa) : 0;
+        return {
+          ingredientId: rc.ingredientId,
+          name: ing?.name ?? rc.ingredientId,
+          unit: ing?.unit ?? 'unit',
+          avgCostPaisa: ing?.avgCostPaisa ?? 0,
+          qtyPerUnit: rc.qtyPerUnit,
+          lineCostPaisa,
+        };
+      });
+      const recipeCostPaisa = lines.reduce((s, l) => s + l.lineCostPaisa, 0);
+      const grossProfitPaisa = item.pricePaisa - recipeCostPaisa;
+      const foodCostPct = item.pricePaisa > 0 ? Number(((recipeCostPaisa / item.pricePaisa) * 100).toFixed(1)) : 0;
+      const grossMarginPct = item.pricePaisa > 0 ? Number(((grossProfitPaisa / item.pricePaisa) * 100).toFixed(1)) : 0;
+
+      // Foodpanda commission comparison (24% commission on Foodpanda menu price)
+      const fpPrice = item.channelPrices?.FOODPANDA ?? item.pricePaisa;
+      const fpNetAfterCommPaisa = Math.round(fpPrice * (1 - 0.24));
+      const fpMarginPct = fpPrice > 0 ? Number((((fpNetAfterCommPaisa - recipeCostPaisa) / fpPrice) * 100).toFixed(1)) : 0;
+
+      return {
+        lines,
+        recipeCostPaisa,
+        grossProfitPaisa,
+        foodCostPct,
+        grossMarginPct,
+        fpMarginPct,
+      };
+    };
+
+    const marginRows = ctx.catalog
+      .filter((item) => marginCategory === 'All' || item.category === marginCategory)
+      .map((item) => ({ item, ...computeItemCosting(item) }));
+
+    const allMarginRows = ctx.catalog.map((item) => ({ item, ...computeItemCosting(item) }));
+    const avgFoodCostPct =
+      allMarginRows.length > 0
+        ? Number((allMarginRows.reduce((s, r) => s + r.foodCostPct, 0) / allMarginRows.length).toFixed(1))
+        : 0;
+    const bestMarginRow = [...allMarginRows].sort((a, b) => b.grossMarginPct - a.grossMarginPct)[0];
+    const highCostCount = allMarginRows.filter((r) => r.foodCostPct > 38).length;
+
+    return (
+      <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
+        {toast && (
+          <div className="fixed bottom-5 right-5 z-50 px-4 py-3 bg-emerald-900 text-white text-sm font-medium rounded-lg shadow-lg">
+            {toast}
+          </div>
+        )}
+        <div className="max-w-7xl mx-auto space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-xl font-bold text-slate-900">Mandi Purchasing, Recipe Costing & Margin Analytics</h2>
+              <p className="text-sm text-slate-500">
+                Live moving-average Mandi ingredient costs dynamically compute per-dish COGS, Food Cost %, and channel margins
+              </p>
+            </div>
+            <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+              {[
+                { id: 'MARGIN' as const, label: 'Recipe Costing & Margins' },
+                { id: 'STOCK' as const, label: 'Mandi Buy, Wastage & Stock' },
+                { id: 'AUDIT' as const, label: 'Stock Count & Variance' },
+                { id: 'LOGS' as const, label: 'Movement Audit Log' },
+              ].map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setInvTab(t.id)}
+                  className={`px-3.5 py-2 text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap ${
+                    invTab === t.id ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {invTab === 'MARGIN' && (
+            <div className="space-y-6">
+              {/* Margin Analytics Summary Strip */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <p className="text-xs font-medium text-slate-500">Average Menu Food Cost %</p>
+                  <p className="text-2xl font-bold text-slate-900 font-mono-tabular mt-1">{avgFoodCostPct}%</p>
+                  <p className="text-xs text-slate-500 mt-1">Target QSR/Dine-In benchmark: 28%–35%</p>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <p className="text-xs font-medium text-slate-500">Highest Gross Margin Item</p>
+                  <p className="text-2xl font-bold text-emerald-700 font-mono-tabular mt-1">
+                    {bestMarginRow ? `${bestMarginRow.grossMarginPct}%` : '—'}
+                  </p>
+                  <p className="text-xs text-slate-600 font-medium mt-1">
+                    {bestMarginRow ? `${bestMarginRow.item.name} (+${formatPKR(bestMarginRow.grossProfitPaisa)}/unit)` : ''}
+                  </p>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-xl p-5">
+                  <p className="text-xs font-medium text-slate-500">High Food-Cost Alert (&gt;38% COGS)</p>
+                  <p className={`text-2xl font-bold font-mono-tabular mt-1 ${highCostCount > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
+                    {highCostCount} {highCostCount === 1 ? 'Menu Item' : 'Menu Items'}
+                  </p>
+                  <p className="text-xs text-slate-500 mt-1">Recalculated live from Mandi moving-avg cost</p>
+                </div>
+              </div>
+
+              {/* Category Filter */}
+              <div className="flex items-center justify-between flex-wrap gap-3">
+                <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg overflow-x-auto">
+                  {(['All', 'Burgers', 'BBQ', 'Karahi', 'Deals', 'Sides', 'Drinks'] as const).map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setMarginCategory(cat)}
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap ${
+                        marginCategory === cat ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-xs text-slate-500 flex items-center gap-1.5">
+                  <TrendingUp className="w-3.5 h-3.5 text-emerald-700" />
+                  <span>Click Edit Recipe on any dish to adjust ingredient quantities</span>
+                </span>
+              </div>
+
+              {/* Per-Menu-Item Recipe Costing & Margin Table */}
+              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead className="bg-slate-50 text-xs text-slate-500 border-b border-slate-200">
+                      <tr>
+                        <th className="text-left px-5 py-3 font-semibold">Menu Item</th>
+                        <th className="text-left px-4 py-3 font-semibold">Recipe Ingredients</th>
+                        <th className="text-right px-4 py-3 font-semibold">Selling Price</th>
+                        <th className="text-right px-4 py-3 font-semibold">Recipe Cost (COGS)</th>
+                        <th className="text-right px-4 py-3 font-semibold">Gross Profit</th>
+                        <th className="text-right px-4 py-3 font-semibold">Food Cost %</th>
+                        <th className="text-right px-4 py-3 font-semibold">Direct Margin %</th>
+                        <th className="text-right px-4 py-3 font-semibold">Foodpanda Net %</th>
+                        <th className="text-right px-5 py-3 font-semibold">Recipe</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {marginRows.map(({ item, lines, recipeCostPaisa, grossProfitPaisa, foodCostPct, grossMarginPct, fpMarginPct }) => {
+                        const highCost = foodCostPct > 38;
+                        return (
+                          <tr key={item.id} className="hover:bg-slate-50/70">
+                            <td className="px-5 py-3.5">
+                              <p className="font-semibold text-slate-900">{item.name}</p>
+                              <p className="text-xs text-slate-500">{item.category} · {item.station}</p>
+                            </td>
+                            <td className="px-4 py-3.5 text-xs text-slate-600 max-w-[260px]">
+                              {lines.length === 0 ? (
+                                <span className="text-amber-700 font-medium">No recipe mapped</span>
+                              ) : (
+                                lines.map((l) => `${l.qtyPerUnit}${l.unit} ${l.name.split(' ')[0]}`).join(' · ')
+                              )}
+                            </td>
+                            <td className="px-4 py-3.5 text-right font-mono-tabular font-semibold text-slate-900">
+                              {formatPKR(item.pricePaisa)}
+                            </td>
+                            <td className="px-4 py-3.5 text-right font-mono-tabular text-slate-700">
+                              {formatPKR(recipeCostPaisa)}
+                            </td>
+                            <td className="px-4 py-3.5 text-right font-mono-tabular font-bold text-emerald-700">
+                              {formatPKR(grossProfitPaisa)}
+                            </td>
+                            <td className="px-4 py-3.5 text-right font-mono-tabular">
+                              <span className={`font-bold ${highCost ? 'text-amber-700' : 'text-slate-700'}`}>
+                                {foodCostPct}%
+                              </span>
+                            </td>
+                            <td className="px-4 py-3.5 text-right font-mono-tabular font-bold text-emerald-700">
+                              {grossMarginPct}%
+                            </td>
+                            <td className="px-4 py-3.5 text-right font-mono-tabular text-slate-600">
+                              {fpMarginPct}%
+                            </td>
+                            <td className="px-5 py-3.5 text-right">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingItem(item);
+                                  setDraftRecipe(item.recipe.map((r) => ({ ...r })));
+                                }}
+                                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                                <span>Edit Recipe</span>
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {invTab === 'LOGS' && (
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200">
+                <h3 className="text-sm font-bold text-slate-900">Recent Inventory, Mandi & Wastage Movements</h3>
+              </div>
+              <div className="divide-y divide-slate-100">
+                {ctx.stockLogs.map((log) => (
+                  <div key={log.id} className="px-5 py-3.5 flex items-center justify-between gap-4 text-sm">
+                    <div>
+                      <p className="font-semibold text-slate-900">
+                        {log.ingredientName} · <span className="text-xs text-slate-500">{log.type}</span>
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        {log.reason} · Authorized by {log.authorizedBy}
+                      </p>
+                    </div>
+                    <div className="text-right font-mono-tabular">
+                      <p className={`font-bold ${log.qtyDelta >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>
+                        {log.qtyDelta >= 0 ? '+' : ''}{log.qtyDelta} {log.unit}
+                      </p>
+                      <p className="text-xs text-slate-500">{formatPKR(log.costPaisa)}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {invTab === 'AUDIT' && (
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Physical Stock Count &amp; Variance Reconciliation</h3>
+                  <p className="text-xs text-slate-500">
+                    Enter actual shelf counts; system computes shrinkage/surplus and posts balanced double-entry variance journals
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="password"
+                    placeholder="Manager PIN (9999)"
+                    value={auditPin}
+                    onChange={(e) => setAuditPin(e.target.value)}
+                    className="w-40 h-10 px-3 border border-slate-300 rounded-lg text-xs font-mono-tabular"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const counts = ctx.ingredients.map((ing) => ({
+                        ingredientId: ing.id,
+                        countedQty: auditCounts[ing.id] !== undefined && auditCounts[ing.id] !== '' ? Number(auditCounts[ing.id]) : ing.stockQty,
+                      }));
+                      const res = await fetch('/api/v1/inventory/stock-count', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ counts, managerPin: auditPin }),
+                      });
+                      const data = await res.json();
+                      if (!res.ok) return notify(data.message || 'Failed to post stock count');
+                      onRefresh(data.context);
+                      setAuditPin('');
+                      setAuditCounts({});
+                      notify(`Reconciled ${data.adjustedCount} variance(s); balanced journal posted`);
+                    }}
+                    className="px-4 h-10 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  >
+                    Post Physical Count
+                  </button>
+                </div>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-50 text-xs text-slate-500 border-b border-slate-200">
+                    <tr>
+                      <th className="text-left px-5 py-3 font-semibold">Ingredient</th>
+                      <th className="text-right px-5 py-3 font-semibold">System Stock</th>
+                      <th className="text-right px-5 py-3 font-semibold">Physical Count</th>
+                      <th className="text-right px-5 py-3 font-semibold">Variance Qty</th>
+                      <th className="text-right px-5 py-3 font-semibold">Variance Impact</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-mono-tabular">
+                    {ctx.ingredients.map((ing) => {
+                      const raw = auditCounts[ing.id];
+                      const counted = raw !== undefined && raw !== '' ? Number(raw) : ing.stockQty;
+                      const diff = Number((counted - ing.stockQty).toFixed(2));
+                      const diffVal = Math.round(diff * ing.avgCostPaisa);
+                      return (
+                        <tr key={ing.id}>
+                          <td className="px-5 py-3 font-sans font-semibold text-slate-900">{ing.name}</td>
+                          <td className="px-5 py-3 text-right text-slate-600">{ing.stockQty} {ing.unit}</td>
+                          <td className="px-5 py-3 text-right">
+                            <input
+                              type="number"
+                              step="0.1"
+                              value={raw !== undefined ? raw : ing.stockQty}
+                              onChange={(e) => setAuditCounts((p) => ({ ...p, [ing.id]: e.target.value }))}
+                              className="w-24 h-9 px-2.5 border border-slate-300 rounded-md text-right text-sm"
+                            />
+                          </td>
+                          <td className={`px-5 py-3 text-right font-bold ${diff === 0 ? 'text-slate-400' : diff < 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                            {diff > 0 ? `+${diff}` : diff} {ing.unit}
+                          </td>
+                          <td className={`px-5 py-3 text-right font-bold ${diffVal === 0 ? 'text-slate-400' : diffVal < 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                            {diffVal === 0 ? '—' : formatPKR(diffVal)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {invTab === 'STOCK' && (
+            <>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                {/* Screen 14A: Quick Mandi Petty-Cash Purchase */}
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div className="flex items-center gap-2">
+                <ShoppingBasket className="w-5 h-5 text-emerald-700" />
+                <h3 className="text-base font-bold text-slate-900">Quick Mandi Petty-Cash Purchase</h3>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-3">
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Raw Ingredient</label>
+                  <select
+                    value={mandiIngId}
+                    onChange={(e) => setMandiIngId(e.target.value)}
+                    className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm"
+                  >
+                    {ctx.ingredients.map((ing) => (
+                      <option key={ing.id} value={ing.id}>
+                        {ing.name} (Stock: {ing.stockQty} {ing.unit})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Qty Purchased</label>
+                  <input
+                    type="number"
+                    value={mandiQty}
+                    onChange={(e) => setMandiQty(e.target.value)}
+                    className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Total Cash Paid (PKR)</label>
+                  <input
+                    type="number"
+                    value={mandiCashPkr}
+                    onChange={(e) => setMandiCashPkr(e.target.value)}
+                    className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
+                  />
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await fetch('/api/v1/inventory/mandi-buy', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      ingredientId: mandiIngId,
+                      qty: Number(mandiQty),
+                      totalCostPaisa: Math.round(Number(mandiCashPkr) * 100),
+                    }),
+                  });
+                  const data = await res.json();
+                  if (!res.ok) return notify(data.message);
+                  onRefresh(data);
+                  notify('Mandi Purchase saved: Stock updated + Till Pay-Out + Ledger posted');
+                }}
+                className="w-full min-h-[48px] bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg cursor-pointer"
+              >
+                Save & Deduct Till Cash
+              </button>
+            </div>
+
+            {/* Screen 14B: Wastage & Staff Meal Log */}
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div className="flex items-center gap-2">
+                <Trash2 className="w-5 h-5 text-amber-600" />
+                <h3 className="text-base font-bold text-slate-900">Wastage & Staff Meal Log (Manager PIN)</h3>
+              </div>
+              <div className="flex gap-2">
+                {(['WASTAGE', 'STAFF_MEAL'] as const).map((tp) => (
+                  <button
+                    key={tp}
+                    type="button"
+                    onClick={() => setWasteType(tp)}
+                    className={`flex-1 py-2 rounded-lg text-xs font-semibold border cursor-pointer ${
+                      wasteType === tp ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    {tp === 'WASTAGE' ? 'Wastage / Spoilage' : 'Staff Meal'}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <select
+                  value={wasteIngId}
+                  onChange={(e) => setWasteIngId(e.target.value)}
+                  className="col-span-2 h-11 px-3 border border-slate-300 rounded-lg text-sm"
+                >
+                  {ctx.ingredients.map((ing) => (
+                    <option key={ing.id} value={ing.id}>{ing.name}</option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  placeholder="Qty"
+                  value={wasteQty}
+                  onChange={(e) => setWasteQty(e.target.value)}
+                  className="h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
+                />
+                <input
+                  type="password"
+                  placeholder="Manager PIN (9999)"
+                  value={wastePin}
+                  onChange={(e) => setWastePin(e.target.value)}
+                  className="h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
+                />
+                <input
+                  type="text"
+                  placeholder="Reason (Burnt / Expired / Staff Lunch)"
+                  value={wasteReason}
+                  onChange={(e) => setWasteReason(e.target.value)}
+                  className="col-span-2 h-11 px-3 border border-slate-300 rounded-lg text-sm"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await fetch('/api/v1/inventory/wastage', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      type: wasteType,
+                      ingredientId: wasteIngId,
+                      qty: Number(wasteQty),
+                      reason: wasteReason,
+                      managerPin: wastePin,
+                    }),
+                  });
+                  const data = await res.json();
+                  if (!res.ok) return notify(data.message);
+                  onRefresh(data);
+                  setWastePin('');
+                  notify('Approved & posted to separate expense account (COGS preserved)');
+                }}
+                className="w-full min-h-[48px] bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold rounded-lg cursor-pointer"
+              >
+                Authorize & Post Adjustment
+              </button>
+            </div>
+          </div>
+
+          {/* Live Stock Table */}
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                <Package className="w-4 h-4 text-slate-500" />
+                <span>Live Kitchen Inventory & Moving Average Cost</span>
+              </h3>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="bg-slate-50 text-xs text-slate-500 border-b border-slate-200">
+                  <tr>
+                    <th className="text-left px-5 py-3 font-semibold">Ingredient</th>
+                    <th className="text-right px-5 py-3 font-semibold">On Hand</th>
+                    <th className="text-right px-5 py-3 font-semibold">Reorder Level</th>
+                    <th className="text-right px-5 py-3 font-semibold">Moving Avg Cost</th>
+                    <th className="text-left px-5 py-3 font-semibold">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {ctx.ingredients.map((ing) => {
+                    const low = ing.stockQty <= ing.reorderLevel;
+                    return (
+                      <tr key={ing.id} className="hover:bg-slate-50/70">
+                        <td className="px-5 py-3 font-medium text-slate-900">{ing.name}</td>
+                        <td className="px-5 py-3 text-right font-mono-tabular font-semibold">
+                          {ing.stockQty} {ing.unit}
+                        </td>
+                        <td className="px-5 py-3 text-right font-mono-tabular text-slate-500">
+                          {ing.reorderLevel} {ing.unit}
+                        </td>
+                        <td className="px-5 py-3 text-right font-mono-tabular text-slate-700">
+                          {formatPKR(ing.avgCostPaisa)} / {ing.unit}
+                        </td>
+                        <td className="px-5 py-3">
+                          {low ? (
+                            <div className="flex items-center gap-2.5 flex-wrap">
+                              <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-700">
+                                <AlertTriangle className="w-3.5 h-3.5" />
+                                <span>STOCK_LOW</span>
+                              </span>
+                              {ctx.modules.some((m) => m.id === 'E-07' && m.active) && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const res = await fetch('/api/v1/inventory/auto-po', {
+                                      method: 'POST',
+                                      headers: { 'Content-Type': 'application/json' },
+                                      body: JSON.stringify({ ingredientId: ing.id }),
+                                    });
+                                    if (res.ok) {
+                                      onRefresh(await res.json());
+                                      notify(`E-07 WhatsApp PO dispatched for ${ing.name} — track rate & GRN in Enterprise Suite`);
+                                    }
+                                  }}
+                                  className="px-2.5 py-1 bg-slate-900 text-white text-[11px] font-semibold rounded cursor-pointer"
+                                >
+                                  Send WhatsApp Auto-PO
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-xs font-semibold text-emerald-700">Nominal</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+            </>
+          )}
+        </div>
+
+        {/* Recipe Ingredient Costing Editor Modal */}
+        {editingItem && (
+          <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+            <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col max-h-[90vh]">
+              <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+                <div>
+                  <p className="text-xs font-semibold text-emerald-700 flex items-center gap-1.5">
+                    <Calculator className="w-3.5 h-3.5" />
+                    <span>Recipe Costing & Margin Simulator</span>
+                  </p>
+                  <h3 className="text-lg font-bold text-slate-900">
+                    {editingItem.name} · Selling {formatPKR(editingItem.pricePaisa)}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingItem(null)}
+                  className="p-2 hover:bg-slate-100 rounded-lg cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-6 space-y-5">
+                {/* Live Cost & Margin Preview */}
+                {(() => {
+                  const preview = computeItemCosting(editingItem, draftRecipe);
+                  return (
+                    <>
+                      <div className="grid grid-cols-3 gap-3 bg-slate-50 border border-slate-200 rounded-xl p-4 font-mono-tabular">
+                        <div>
+                          <span className="text-xs font-sans text-slate-500 block">Recipe COGS</span>
+                          <span className="text-lg font-bold text-slate-900">{formatPKR(preview.recipeCostPaisa)}</span>
+                        </div>
+                        <div>
+                          <span className="text-xs font-sans text-slate-500 block">Gross Profit / Unit</span>
+                          <span className="text-lg font-bold text-emerald-700">{formatPKR(preview.grossProfitPaisa)}</span>
+                        </div>
+                        <div>
+                          <span className="text-xs font-sans text-slate-500 block">Gross Margin / Food Cost</span>
+                          <span className="text-lg font-bold text-slate-900">
+                            {preview.grossMarginPct}% <span className="text-xs text-slate-500">({preview.foodCostPct}%)</span>
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2.5">
+                        <p className="text-xs font-semibold text-slate-600">Ingredient Components</p>
+                        {draftRecipe.length === 0 ? (
+                          <p className="text-sm text-slate-400 py-3">No ingredients in recipe yet. Add below.</p>
+                        ) : (
+                          draftRecipe.map((rc) => {
+                            const ing = ctx.ingredients.find((i) => i.id === rc.ingredientId);
+                            const lineCost = ing ? Math.round(rc.qtyPerUnit * ing.avgCostPaisa) : 0;
+                            return (
+                              <div
+                                key={rc.ingredientId}
+                                className="p-3 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-3"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-sm font-semibold text-slate-900">{ing?.name ?? rc.ingredientId}</p>
+                                  <p className="text-xs text-slate-500 font-mono-tabular">
+                                    Rate: {formatPKR(ing?.avgCostPaisa ?? 0)} / {ing?.unit}
+                                  </p>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    min="0.01"
+                                    value={rc.qtyPerUnit}
+                                    onChange={(e) => {
+                                      const val = Math.max(0, Number(e.target.value));
+                                      setDraftRecipe((prev) =>
+                                        prev.map((x) =>
+                                          x.ingredientId === rc.ingredientId ? { ...x, qtyPerUnit: val } : x
+                                        )
+                                      );
+                                    }}
+                                    className="w-24 h-9 px-2.5 border border-slate-300 rounded-md text-sm font-mono-tabular text-right"
+                                  />
+                                  <span className="text-xs text-slate-500 w-8">{ing?.unit}</span>
+                                  <span className="w-20 text-right text-sm font-bold text-slate-900 font-mono-tabular">
+                                    {formatPKR(lineCost)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDraftRecipe((prev) =>
+                                        prev.filter((x) => x.ingredientId !== rc.ingredientId)
+                                      )
+                                    }
+                                    className="p-1.5 text-slate-400 hover:text-red-600 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })
+                        )}
+                      </div>
+                    </>
+                  );
+                })()}
+
+                {/* Add Ingredient Line */}
+                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center gap-2">
+                  <select
+                    value={newIngId}
+                    onChange={(e) => setNewIngId(e.target.value)}
+                    className="flex-1 min-w-[200px] h-10 px-3 bg-white border border-slate-300 rounded-lg text-xs font-medium"
+                  >
+                    {ctx.ingredients.map((ing) => (
+                      <option key={ing.id} value={ing.id}>
+                        {ing.name} ({formatPKR(ing.avgCostPaisa)}/{ing.unit})
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="number"
+                    step="0.05"
+                    min="0.01"
+                    value={newIngQty}
+                    onChange={(e) => setNewIngQty(e.target.value)}
+                    className="w-24 h-10 px-3 bg-white border border-slate-300 rounded-lg text-xs font-mono-tabular"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const q = Number(newIngQty);
+                      if (!newIngId || q <= 0) return;
+                      setDraftRecipe((prev) => {
+                        const existing = prev.find((p) => p.ingredientId === newIngId);
+                        if (existing) {
+                          return prev.map((p) =>
+                            p.ingredientId === newIngId ? { ...p, qtyPerUnit: Number((p.qtyPerUnit + q).toFixed(3)) } : p
+                          );
+                        }
+                        return [...prev, { ingredientId: newIngId, qtyPerUnit: q }];
+                      });
+                    }}
+                    className="px-3.5 h-10 bg-slate-900 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Line</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setEditingItem(null)}
+                  className="px-4 py-2 border border-slate-200 bg-white rounded-lg text-sm font-medium text-slate-700 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await fetch('/api/v1/inventory/recipe', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ itemId: editingItem.id, recipe: draftRecipe }),
+                    });
+                    const data = await res.json();
+                    if (!res.ok) return notify(data.message || 'Failed to save recipe');
+                    onRefresh(data);
+                    setEditingItem(null);
+                    notify(`Updated recipe costing & margins for ${editingItem.name}`);
+                  }}
+                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg cursor-pointer"
+                >
+                  Save Recipe Costing
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  // CUSTOMERS & CORPORATE KHATA (Core + M-07)
+  const corpActive = ctx.modules.some((m) => m.id === 'M-07' && m.active);
+  return (
+    <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
+      {toast && (
+        <div className="fixed bottom-5 right-5 z-50 px-4 py-3 bg-emerald-900 text-white text-sm font-medium rounded-lg shadow-lg">
+          {toast}
+        </div>
+      )}
+      <div className="max-w-7xl mx-auto space-y-6">
+        <div>
+          <h2 className="text-xl font-bold text-slate-900">Customers, Udhaar Khata & Corporate Monthly Invoicing</h2>
+          <p className="text-sm text-slate-500">
+            Individual credit limits enforced at checkout + consolidated Corporate B2B statements
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          {/* Individual Udhaar Khata */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <UserCheck className="w-4 h-4 text-emerald-700" />
+              <span>Individual Customer Khata & Due Collection</span>
+            </h3>
+
+            <div className="space-y-3">
+              {ctx.customers.map((c) => {
+                const pct = Math.min(100, Math.round((c.currentDuePaisa / c.creditLimitPaisa) * 100));
+                return (
+                  <div key={c.id} className="p-3.5 border border-slate-200 rounded-lg space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="text-sm font-semibold text-slate-900">{c.name}</p>
+                        <p className="text-xs text-slate-500">{c.phone} · Cashback Wallet: {formatPKR(c.loyaltyCashbackPaisa)}</p>
+                      </div>
+                      <div className="text-right font-mono-tabular">
+                        <p className="text-sm font-bold text-amber-700">{formatPKR(c.currentDuePaisa)}</p>
+                        <p className="text-[11px] text-slate-500">of {formatPKR(c.creditLimitPaisa)} limit</p>
+                      </div>
+                    </div>
+                    <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                      <div className={`h-full ${pct > 80 ? 'bg-red-500' : 'bg-emerald-500'}`} style={{ width: `${pct}%` }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+              <p className="text-xs font-semibold text-slate-700">Standalone Due Collection</p>
+              <div className="grid grid-cols-3 gap-2">
+                <select
+                  value={collectCustId}
+                  onChange={(e) => setCollectCustId(e.target.value)}
+                  className="col-span-3 h-10 px-2.5 bg-white border border-slate-200 rounded-lg text-sm"
+                >
+                  <option value="">Choose customer...</option>
+                  {ctx.customers.filter((c) => c.currentDuePaisa > 0).map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} (Due: {formatPKR(c.currentDuePaisa)})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  placeholder="PKR Amount"
+                  value={collectPkr}
+                  onChange={(e) => setCollectPkr(e.target.value)}
+                  className="col-span-2 h-10 px-3 bg-white border border-slate-200 rounded-lg text-sm font-mono-tabular"
+                />
+                <select
+                  value={collectMethod}
+                  onChange={(e) => setCollectMethod(e.target.value as typeof collectMethod)}
+                  className="h-10 px-2 bg-white border border-slate-200 rounded-lg text-xs font-semibold"
+                >
+                  <option value="CASH">Cash</option>
+                  <option value="JAZZCASH">JazzCash</option>
+                  <option value="RAAST">Raast</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await fetch('/api/v1/customers/collect-due', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      customerId: collectCustId,
+                      amountPaisa: Math.round(Number(collectPkr) * 100),
+                      method: collectMethod,
+                    }),
+                  });
+                  if (res.ok) {
+                    onRefresh(await res.json());
+                    setCollectPkr('');
+                    notify('Due collected & balanced ledger journal posted');
+                  }
+                }}
+                className="w-full py-2.5 bg-emerald-600 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                Collect Due &amp; Post Receipt
+              </button>
+            </div>
+
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
+              <p className="text-xs font-semibold text-slate-700">Register New Khata / Loyalty Customer</p>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  placeholder="Customer Name"
+                  value={newCustName}
+                  onChange={(e) => setNewCustName(e.target.value)}
+                  className="h-9 px-2.5 bg-white border border-slate-200 rounded-lg text-xs"
+                />
+                <input
+                  type="text"
+                  placeholder="Phone (03xx-xxxxxxx)"
+                  value={newCustPhone}
+                  onChange={(e) => setNewCustPhone(e.target.value)}
+                  className="h-9 px-2.5 bg-white border border-slate-200 rounded-lg text-xs"
+                />
+                <input
+                  type="text"
+                  placeholder="Delivery Address"
+                  value={newCustAddress}
+                  onChange={(e) => setNewCustAddress(e.target.value)}
+                  className="h-9 px-2.5 bg-white border border-slate-200 rounded-lg text-xs"
+                />
+                <input
+                  type="number"
+                  placeholder="Credit Limit"
+                  value={newCustLimitPkr}
+                  onChange={(e) => setNewCustLimitPkr(e.target.value)}
+                  className="h-9 px-2.5 bg-white border border-slate-200 rounded-lg text-xs font-mono-tabular"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await fetch('/api/v1/customers/create', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      name: newCustName,
+                      phone: newCustPhone,
+                      address: newCustAddress,
+                      creditLimitPaisa: Math.round(Number(newCustLimitPkr || 15000) * 100),
+                    }),
+                  });
+                  const data = await res.json();
+                  if (!res.ok) return notify(data.message || 'Customer details invalid');
+                  onRefresh(data);
+                  setNewCustName('');
+                  setNewCustPhone('');
+                  setNewCustAddress('');
+                  notify('Registered new Khata & Loyalty customer');
+                }}
+                className="w-full py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                + Add Khata Customer
+              </button>
+            </div>
+          </div>
+
+          {/* Screen 15: Corporate Khata & Monthly Statements (M-07) */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <Building2 className="w-4 h-4 text-blue-600" />
+              <span>Corporate Monthly Khata Accounts (M-07)</span>
+            </h3>
+            {!corpActive ? (
+              <p className="text-sm text-slate-500">Module M-07 is disabled. Enable it in Operqon App Store.</p>
+            ) : (
+              <div className="space-y-4">
+                {ctx.corporates.map((corp) => (
+                  <div key={corp.id} className="p-4 border border-slate-200 rounded-xl space-y-3">
+                    <div className="flex items-start justify-between">
+                      <div>
+                        <p className="text-base font-bold text-slate-900">{corp.companyName}</p>
+                        <p className="text-xs text-slate-500">
+                          NTN: {corp.ntn} · WHT {corp.whtPercent}% · Last Billed: {corp.lastInvoiceMonth}
+                        </p>
+                      </div>
+                      <div className="text-right font-mono-tabular">
+                        <p className="text-base font-bold text-slate-900">{formatPKR(corp.unbilledBalancePaisa)}</p>
+                        <p className="text-[11px] text-slate-500">Limit {formatPKR(corp.creditLimitPaisa)}</p>
+                      </div>
+                    </div>
+
+                    <div className="border-t border-slate-100 pt-2.5 space-y-1">
+                      <p className="text-xs font-semibold text-slate-500">Authorized Employees & Daily Meal Caps</p>
+                      {corp.employees.map((emp) => (
+                        <div key={emp.id} className="flex justify-between text-xs text-slate-700">
+                          <span>{emp.name} ({emp.department})</span>
+                          <span className="font-mono-tabular">
+                            {formatPKR(emp.dailySpentPaisa || 0)} / {formatPKR(emp.dailyCapPaisa)} today
+                          </span>
+                        </div>
+                      ))}
+                      <div className="pt-2 flex flex-wrap gap-1.5">
+                        <input
+                          type="text"
+                          placeholder="Employee Name"
+                          value={corpEmpDraft[corp.id]?.name || ''}
+                          onChange={(e) =>
+                            setCorpEmpDraft((p) => ({
+                              ...p,
+                              [corp.id]: {
+                                name: e.target.value,
+                                department: p[corp.id]?.department || 'Engineering',
+                                capPkr: p[corp.id]?.capPkr || '1500',
+                              },
+                            }))
+                          }
+                          className="flex-1 min-w-[120px] h-8 px-2 border border-slate-200 rounded text-xs"
+                        />
+                        <input
+                          type="text"
+                          placeholder="Dept"
+                          value={corpEmpDraft[corp.id]?.department ?? 'Engineering'}
+                          onChange={(e) =>
+                            setCorpEmpDraft((p) => ({
+                              ...p,
+                              [corp.id]: {
+                                name: p[corp.id]?.name || '',
+                                department: e.target.value,
+                                capPkr: p[corp.id]?.capPkr || '1500',
+                              },
+                            }))
+                          }
+                          className="w-24 h-8 px-2 border border-slate-200 rounded text-xs"
+                        />
+                        <input
+                          type="number"
+                          placeholder="Cap"
+                          value={corpEmpDraft[corp.id]?.capPkr ?? '1500'}
+                          onChange={(e) =>
+                            setCorpEmpDraft((p) => ({
+                              ...p,
+                              [corp.id]: {
+                                name: p[corp.id]?.name || '',
+                                department: p[corp.id]?.department || 'Engineering',
+                                capPkr: e.target.value,
+                              },
+                            }))
+                          }
+                          className="w-20 h-8 px-2 border border-slate-200 rounded text-xs font-mono-tabular"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const draft = corpEmpDraft[corp.id];
+                            if (!draft?.name?.trim()) return;
+                            const res = await fetch('/api/v1/customers/corporate-employee', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                corporateId: corp.id,
+                                name: draft.name,
+                                department: draft.department,
+                                dailyCapPaisa: Math.round(Number(draft.capPkr || 1500) * 100),
+                              }),
+                            });
+                            const data = await res.json();
+                            if (!res.ok) return notify(data.message || 'Could not add employee');
+                            onRefresh(data);
+                            setCorpEmpDraft((p) => ({ ...p, [corp.id]: { name: '', department: 'Engineering', capPkr: '1500' } }));
+                            notify(`Added ${draft.name} to ${corp.companyName}`);
+                          }}
+                          className="px-2.5 h-8 bg-slate-900 text-white text-[11px] font-semibold rounded cursor-pointer"
+                        >
+                          + Employee
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setStatementCorp(corp)}
+                        className="py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-900 text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>WHT Statement</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await fetch('/api/v1/customers/corporate-invoice', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ corporateId: corp.id }),
+                          });
+                          const data = await res.json();
+                          if (res.ok) {
+                            onRefresh(data.context);
+                            notify(`Consolidated Monthly PDF Invoice dispatched for ${corp.companyName}`);
+                          }
+                        }}
+                        className="py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Send Invoice</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={corp.unbilledBalancePaisa <= 0}
+                        onClick={async () => {
+                          const res = await fetch('/api/v1/customers/corporate-settle', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ corporateId: corp.id }),
+                          });
+                          const data = await res.json();
+                          if (!res.ok) return notify(data.message);
+                          onRefresh(data);
+                          notify(`Settled ${corp.companyName} invoice & posted WHT Tax Recoverable journal`);
+                        }}
+                        className="py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                      >
+                        Settle w/ WHT
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Gift Card Issuance & Active Balances Registry */}
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
+              <Gift className="w-4 h-4 text-emerald-700" />
+              <span>Branded Gift Cards Issuance &amp; Liability Registry</span>
+            </h3>
+            <span className="text-xs text-slate-500 font-mono-tabular">
+              Total Unredeemed Liability: {formatPKR(ctx.giftCards.reduce((s, g) => s + g.balancePaisa, 0))}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+            <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+              <p className="text-xs font-bold text-slate-700">Issue New Gift Card (Min Rs 500)</p>
+              <input
+                type="text"
+                placeholder="Recipient Name (e.g. Tariq Mahmood)"
+                value={gcRecipient}
+                onChange={(e) => setGcRecipient(e.target.value)}
+                className="w-full h-10 px-3 bg-white border border-slate-300 rounded-lg text-sm"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="number"
+                  min={500}
+                  placeholder="PKR Amount"
+                  value={gcAmountPkr}
+                  onChange={(e) => setGcAmountPkr(e.target.value)}
+                  className="h-10 px-3 bg-white border border-slate-300 rounded-lg text-sm font-mono-tabular"
+                />
+                <select
+                  value={gcMethod}
+                  onChange={(e) => setGcMethod(e.target.value as typeof gcMethod)}
+                  className="h-10 px-2.5 bg-white border border-slate-300 rounded-lg text-xs font-semibold"
+                >
+                  <option value="CASH">Cash Paid</option>
+                  <option value="CARD">Card Paid</option>
+                  <option value="RAAST">Raast Paid</option>
+                </select>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await fetch('/api/v1/gift-cards/issue', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      issuedTo: gcRecipient,
+                      amountPaisa: Math.round(Number(gcAmountPkr) * 100),
+                      paymentMethod: gcMethod,
+                    }),
+                  });
+                  const data = await res.json();
+                  if (!res.ok) return notify(data.message || 'Could not issue gift card');
+                  onRefresh(data.context);
+                  setGcRecipient('');
+                  notify(`Issued Gift Card ${data.card.code} (${formatPKR(data.card.balancePaisa)}) & posted liability journal`);
+                }}
+                className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                Issue Gift Card &amp; Post Liability
+              </button>
+            </div>
+
+            <div className="lg:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3 h-fit">
+              {ctx.giftCards.map((gc) => (
+                <div key={gc.code} className="p-3.5 border border-slate-200 rounded-xl flex items-center justify-between">
+                  <div>
+                    <p className="font-mono-tabular text-sm font-bold text-slate-900">{gc.code}</p>
+                    <p className="text-xs text-slate-500">Issued to {gc.issuedTo}</p>
+                  </div>
+                  <div className="text-right font-mono-tabular">
+                    <p className="text-sm font-bold text-emerald-700">{formatPKR(gc.balancePaisa)}</p>
+                    <p className="text-[10px] text-slate-400">Available</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Corporate Monthly Statement Modal */}
+      {statementCorp && (() => {
+        const whtPaisa = Math.round((statementCorp.unbilledBalancePaisa * statementCorp.whtPercent) / 100);
+        const netPayablePaisa = Math.max(0, statementCorp.unbilledBalancePaisa - whtPaisa);
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+            <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+                <div>
+                  <p className="text-xs font-semibold text-blue-700">M-07 Consolidated Corporate Statement</p>
+                  <h3 className="text-lg font-bold text-slate-900">{statementCorp.companyName}</h3>
+                </div>
+                <button type="button" onClick={() => setStatementCorp(null)} className="p-1.5 hover:bg-slate-100 rounded-lg cursor-pointer">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 text-xs bg-slate-50 border border-slate-200 rounded-lg p-3.5">
+                <div>
+                  <span className="text-slate-500 block">NTN Registration</span>
+                  <span className="font-mono-tabular font-bold text-slate-900">{statementCorp.ntn}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">Billing Cycle</span>
+                  <span className="font-semibold text-slate-900">{statementCorp.lastInvoiceMonth}</span>
+                </div>
+              </div>
+
+              <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 text-sm">
+                <div className="px-4 py-2.5 flex justify-between">
+                  <span className="text-slate-600">Gross Corporate Meal Charges</span>
+                  <span className="font-mono-tabular font-semibold">{formatPKR(statementCorp.unbilledBalancePaisa)}</span>
+                </div>
+                <div className="px-4 py-2.5 flex justify-between text-amber-800">
+                  <span>Withholding Tax Deducted ({statementCorp.whtPercent}% WHT)</span>
+                  <span className="font-mono-tabular font-semibold">-{formatPKR(whtPaisa)}</span>
+                </div>
+                <div className="px-4 py-2.5 flex justify-between font-bold text-slate-900 bg-slate-50">
+                  <span>Net Payable After WHT Certificate</span>
+                  <span className="font-mono-tabular text-emerald-700">{formatPKR(netPayablePaisa)}</span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <p className="text-xs font-semibold text-slate-600">Employee Daily Cap Utilization</p>
+                {statementCorp.employees.map((emp) => (
+                  <div key={emp.id} className="px-3 py-2 bg-slate-50 rounded-lg flex justify-between text-xs">
+                    <span className="font-medium text-slate-800">{emp.name} ({emp.department})</span>
+                    <span className="font-mono-tabular text-slate-700">
+                      {formatPKR(emp.dailySpentPaisa || 0)} / {formatPKR(emp.dailyCapPaisa)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setStatementCorp(null)}
+                  className="px-4 py-2 border border-slate-200 rounded-lg text-xs font-semibold cursor-pointer"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await fetch('/api/v1/comms/sendqon', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        recipient: statementCorp.companyName,
+                        template: 'CORPORATE_INVOICE',
+                        summary: `Statement Gross ${formatPKR(statementCorp.unbilledBalancePaisa)} / Net ${formatPKR(netPayablePaisa)} after ${statementCorp.whtPercent}% WHT`,
+                      }),
+                    });
+                    const data = await res.json();
+                    if (!res.ok) {
+                      notify(data.message || 'Enable P-07 Sendqon plugin to dispatch WhatsApp statement.');
+                      return;
+                    }
+                    if (data.context) onRefresh(data.context);
+                    setStatementCorp(null);
+                    notify(`Dispatched ${statementCorp.companyName} WHT Statement via Sendqon WhatsApp ✓`);
+                  }}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  <span>Dispatch via Sendqon (WA)</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+    </div>
+  );
+};
