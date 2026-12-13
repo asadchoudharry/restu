@@ -123,6 +123,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
           discountPaisa: 0,
           modifiers: [],
           courseNo: activeCourse,
+          allergens: item.allergens,
         },
       ];
     });
@@ -529,6 +530,11 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
                         <div className="line-clamp-2 text-xs font-extrabold text-slate-900">{item.name}</div>
                         {item.urduName && (
                           <div className="font-urdu mt-0.5 text-[11px] text-slate-500">{item.urduName}</div>
+                        )}
+                        {item.allergens && item.allergens.length > 0 && (
+                          <div className="mt-0.5 truncate text-[10px] font-semibold text-amber-700">
+                            {item.allergens.join(' · ')}
+                          </div>
                         )}
                       </div>
                       <div className="mt-2 flex items-center justify-between">

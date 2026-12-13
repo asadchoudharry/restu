@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Building2,
   CheckCircle2,
@@ -291,8 +291,29 @@ export const SendqonOutboxPanel: React.FC<{
 }> = ({ ctx, onContextUpdate }) => {
   const [filter, setFilter] = useState<string>('ALL');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [syncedOutbox, setSyncedOutbox] = useState<SendqonMessage[] | null>(null);
+  const [syncing, setSyncing] = useState(false);
 
-  const outbox: SendqonMessage[] = ctx.sendqonOutbox || [];
+  const syncOutbox = useCallback(async () => {
+    setSyncing(true);
+    try {
+      const res = await fetch('/api/v1/sendqon/outbox');
+      if (res.ok) {
+        const data = (await res.json()) as { outbox?: SendqonMessage[] };
+        if (Array.isArray(data.outbox)) {
+          setSyncedOutbox(data.outbox);
+        }
+      }
+    } finally {
+      setSyncing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void syncOutbox();
+  }, [syncOutbox, ctx.sendqonOutbox?.length]);
+
+  const outbox: SendqonMessage[] = syncedOutbox ?? ctx.sendqonOutbox ?? [];
   const filtered = useMemo(
     () => (filter === 'ALL' ? outbox : outbox.filter((m) => m.category === filter)),
     [outbox, filter]
@@ -307,7 +328,9 @@ export const SendqonOutboxPanel: React.FC<{
         body: JSON.stringify({ messageId }),
       });
       if (res.ok) {
-        onContextUpdate(await res.json());
+        const nextCtx = (await res.json()) as SystemContextPayload;
+        setSyncedOutbox(nextCtx.sendqonOutbox || null);
+        onContextUpdate(nextCtx);
       }
     } finally {
       setBusyId(null);
@@ -325,7 +348,16 @@ export const SendqonOutboxPanel: React.FC<{
             Every automated receipt, waitlist ping, rider map pin, recovery voucher, and Gemini WhatsApp reply.
           </p>
         </div>
-        <div className="flex flex-wrap gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void syncOutbox()}
+            disabled={syncing}
+            className="flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-[11px] font-bold text-slate-700 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+            <span>Sync Outbox</span>
+          </button>
           {['ALL', 'RECEIPT', 'WAITLIST', 'RIDER_PIN', 'AI_BOT', 'REVIEW', 'PAYSLIP', 'UDHAAR'].map(
             (cat) => (
               <button
@@ -368,6 +400,76 @@ export const SendqonOutboxPanel: React.FC<{
                   </span>
                 </div>
                 <p className="text-xs text-slate-700">{msg.messageBody}</p>
+                {msg.visualChart && (() => {
+                  const vc = msg.visualChart;
+                  const totalPaisa = Math.max(1, vc.cashPaisa + vc.digitalPaisa);
+                  const cashPct = Math.round((vc.cashPaisa / totalPaisa) * 100);
+                  const digitalPct = 100 - cashPct;
+                  const maxItemPaisa = Math.max(1, ...vc.topItems.map((i) => i.salesPaisa));
+                  return (
+                    <div className="mt-2.5 max-w-lg rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-3">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <div>
+                          <div className="text-xs font-bold text-slate-900">{vc.title}</div>
+                          <div className="text-[11px] text-slate-500">{vc.subtitle}</div>
+                        </div>
+                        <div className="text-xs font-extrabold text-emerald-700 font-mono-tabular">
+                          {vc.ordersCount} orders
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] font-semibold font-mono-tabular">
+                          <span className="text-emerald-700">
+                            Cash {cashPct}% ({Math.round(vc.cashPaisa / 100).toLocaleString()} {ctx.currency})
+                          </span>
+                          <span className="text-sky-700">
+                            Digital {digitalPct}% ({Math.round(vc.digitalPaisa / 100).toLocaleString()} {ctx.currency})
+                          </span>
+                        </div>
+                        <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-slate-200">
+                          <div
+                            className="bg-emerald-500 transition-all"
+                            style={{ width: `${cashPct}%` }}
+                          />
+                          <div
+                            className="bg-sky-500 transition-all"
+                            style={{ width: `${digitalPct}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      {vc.topItems.length > 0 && (
+                        <div className="space-y-1.5 border-t border-slate-200 pt-2">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                            Top Selling Items
+                          </div>
+                          {vc.topItems.map((item) => {
+                            const widthPct = Math.max(8, Math.round((item.salesPaisa / maxItemPaisa) * 100));
+                            return (
+                              <div key={item.name} className="space-y-0.5">
+                                <div className="flex items-center justify-between text-[11px]">
+                                  <span className="truncate font-medium text-slate-700">
+                                    {item.name} ×{item.qty}
+                                  </span>
+                                  <span className="font-mono-tabular font-semibold text-slate-900">
+                                    {Math.round(item.salesPaisa / 100).toLocaleString()} {ctx.currency}
+                                  </span>
+                                </div>
+                                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                                  <div
+                                    className="h-full rounded-full bg-slate-800"
+                                    style={{ width: `${widthPct}%` }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               <div className="flex shrink-0 items-center gap-2">

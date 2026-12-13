@@ -1,28 +1,50 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Delete, ShieldCheck, KeyRound, Lock, Globe, Building2 } from 'lucide-react';
+import {
+  Building2,
+  Delete,
+  FlaskConical,
+  Globe,
+  KeyRound,
+  Lock,
+  PlusCircle,
+  ShieldCheck,
+} from 'lucide-react';
 import { playBeep } from '../utils/sound.ts';
 
 interface AuthLockScreenProps {
   branchName: string;
+  isSandbox?: boolean;
   onPinLogin: (pin: string) => Promise<{ ok: boolean; message?: string }>;
-  onOidcLogin: (role: 'OWNER' | 'MANAGER' | 'PLATFORM_ADMIN') => Promise<void>;
+  onOidcLogin: (
+    role: 'OWNER' | 'MANAGER' | 'PLATFORM_ADMIN',
+    credentialPin?: string
+  ) => Promise<{ ok: boolean; message?: string }>;
   onFirebaseLogin: () => Promise<{ ok: boolean; message?: string }>;
+  onOpenOnboarding?: () => void;
+  onSwitchSandbox?: (enterSandbox: boolean) => Promise<void>;
 }
 
 export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
   branchName,
+  isSandbox = false,
   onPinLogin,
   onOidcLogin,
   onFirebaseLogin,
+  onOpenOnboarding,
+  onSwitchSandbox,
 }) => {
   const [pin, setPin] = useState('');
+  const [adminPasscode, setAdminPasscode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
+  const [switchingSandbox, setSwitchingSandbox] = useState(false);
 
   const submitPin = useCallback(
     async (code: string) => {
+      if (code.length < 4) return;
       setLoading(true);
+      setError(null);
       const res = await onPinLogin(code);
       setLoading(false);
       if (!res.ok) {
@@ -40,17 +62,18 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
     (d: string) => {
       if (loading) return;
       setPin((prev) => {
-        if (prev.length >= 4) return prev;
+        if (prev.length >= 6) return prev;
         playBeep(760, 60);
         setError(null);
         const next = prev + d;
-        if (next.length === 4) {
+        // Auto-submit on 4 digits in Sandbox mode for quick touch flow
+        if (isSandbox && next.length === 4) {
           void submitPin(next);
         }
         return next;
       });
     },
-    [loading, submitPin]
+    [loading, isSandbox, submitPin]
   );
 
   const handleBackspace = useCallback(() => {
@@ -65,43 +88,98 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
       if (e.key >= '0' && e.key <= '9') {
         handleDigit(e.key);
       } else if (e.key === 'Backspace') {
         handleBackspace();
       } else if (e.key === 'Escape') {
         handleClear();
+      } else if (e.key === 'Enter' && pin.length >= 4) {
+        void submitPin(pin);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleDigit, handleBackspace, handleClear]);
+  }, [handleDigit, handleBackspace, handleClear, pin, submitPin]);
+
+  const handleAdminPasscodeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (adminPasscode.trim().length < 4) {
+      setError('Enter your 4 to 6 digit Owner or Manager passcode.');
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    const res = await onOidcLogin('OWNER', adminPasscode.trim());
+    setLoading(false);
+    if (!res.ok) {
+      playBeep(260, 180);
+      setError(res.message || 'Invalid Owner or Manager passcode.');
+      setAdminPasscode('');
+    } else {
+      playBeep(1040, 110);
+    }
+  };
 
   return (
-    <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
+    <div className="min-h-screen bg-[#F8FAFC] flex flex-col items-center justify-center p-4 sm:p-6">
+      {isSandbox && (
+        <div className="w-full max-w-4xl mb-4 px-4 py-2.5 bg-amber-50 border border-amber-300 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+          <div className="flex items-center gap-2 font-semibold">
+            <FlaskConical className="w-4 h-4 text-amber-700 shrink-0" />
+            <span>Training Sandbox Active — Isolated practice branch with sample menu &amp; training PINs.</span>
+          </div>
+          {onSwitchSandbox && (
+            <button
+              type="button"
+              disabled={switchingSandbox}
+              onClick={async () => {
+                setSwitchingSandbox(true);
+                try {
+                  await onSwitchSandbox(false);
+                } finally {
+                  setSwitchingSandbox(false);
+                }
+              }}
+              className="px-2.5 py-1 rounded-md bg-white border border-amber-400 text-amber-950 font-semibold hover:bg-amber-100 cursor-pointer"
+            >
+              {switchingSandbox ? 'Switching...' : 'Exit to Production'}
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="w-full max-w-4xl bg-white border border-slate-200 rounded-xl overflow-hidden grid grid-cols-1 md:grid-cols-2">
         {/* Left Panel: Staff PIN Pad */}
         <div className="p-8 border-b md:border-b-0 md:border-r border-slate-200 flex flex-col justify-between">
           <div>
             <div className="flex items-center justify-between mb-6">
               <div>
-                <p className="text-xs font-medium text-slate-500">Branch Terminal</p>
+                <p className="text-xs font-medium text-slate-500">
+                  {isSandbox ? 'Training Sandbox Terminal' : 'Production Branch Terminal'}
+                </p>
                 <h2 className="text-xl font-bold text-slate-900">{branchName}</h2>
               </div>
               <Lock className="w-5 h-5 text-slate-400" />
             </div>
 
             <p className="text-sm text-slate-600 mb-4">
-              Cashier, Waiter & Kitchen Staff: Enter 4-digit terminal PIN
+              Cashier, Waiter &amp; Kitchen Staff: Enter 4–6 digit terminal PIN
             </p>
 
-            {/* PIN Dots */}
-            <div className="flex items-center justify-center gap-4 py-4 mb-3 bg-slate-50 border border-slate-200 rounded-lg">
-              {[0, 1, 2, 3].map((idx) => (
+            {/* PIN Indicator */}
+            <div className="flex items-center justify-center gap-3 py-4 mb-3 bg-slate-50 border border-slate-200 rounded-lg">
+              {[0, 1, 2, 3, 4, 5].map((idx) => (
                 <div
                   key={idx}
-                  className={`w-4 h-4 rounded-full transition-colors ${
-                    idx < pin.length ? 'bg-emerald-600' : 'bg-slate-200'
+                  className={`w-3.5 h-3.5 rounded-sm transition-colors ${
+                    idx < pin.length
+                      ? 'bg-emerald-600'
+                      : idx < 4
+                        ? 'bg-slate-200'
+                        : 'bg-slate-100 border border-slate-200'
                   }`}
                 />
               ))}
@@ -148,40 +226,67 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
                 <Delete className="w-5 h-5" />
               </button>
             </div>
+
+            {!isSandbox && (
+              <button
+                type="button"
+                disabled={loading || pin.length < 4}
+                onClick={() => void submitPin(pin)}
+                className="mt-3 w-full h-11 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-sm font-semibold transition-colors cursor-pointer"
+              >
+                {loading ? 'Verifying PIN...' : 'Unlock Staff Terminal'}
+              </button>
+            )}
           </div>
 
-          <div className="mt-6 pt-4 border-t border-slate-100 text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-1">
-            <span>Demo PINs:</span>
-            <button type="button" onClick={() => submitPin('1111')} className="text-emerald-700 font-medium hover:underline cursor-pointer">
-              1111 (Cashier Ali)
-            </button>
-            <span aria-hidden="true">·</span>
-            <button type="button" onClick={() => submitPin('2222')} className="text-emerald-700 font-medium hover:underline cursor-pointer">
-              2222 (Waiter Hamza)
-            </button>
-            <span aria-hidden="true">·</span>
-            <button type="button" onClick={() => submitPin('3333')} className="text-emerald-700 font-medium hover:underline cursor-pointer">
-              3333 (Chef Tariq)
-            </button>
-            <span aria-hidden="true">·</span>
-            <button type="button" onClick={() => submitPin('9999')} className="text-amber-700 font-medium hover:underline cursor-pointer">
-              Test 9999 (R-16 Reject)
-            </button>
-          </div>
+          {isSandbox ? (
+            <div className="mt-6 pt-4 border-t border-slate-100 text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-1">
+              <span className="font-semibold text-amber-800">Sandbox Training PINs:</span>
+              <button
+                type="button"
+                onClick={() => void submitPin('1111')}
+                className="text-emerald-700 font-medium hover:underline cursor-pointer"
+              >
+                Cashier
+              </button>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => void submitPin('2222')}
+                className="text-emerald-700 font-medium hover:underline cursor-pointer"
+              >
+                Waiter
+              </button>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => void submitPin('3333')}
+                className="text-emerald-700 font-medium hover:underline cursor-pointer"
+              >
+                Head Chef
+              </button>
+            </div>
+          ) : (
+            <div className="mt-6 pt-4 border-t border-slate-100 text-xs text-slate-500">
+              PINs are hashed with scrypt and locked for 15 minutes after 5 failed attempts.
+            </div>
+          )}
         </div>
 
-        {/* Right Panel: Owner / Manager Rektrs ID */}
+        {/* Right Panel: Owner / Manager Auth & Branch Setup */}
         <div className="p-8 bg-slate-50/70 flex flex-col justify-between">
           <div>
             <div className="flex items-center gap-2 text-emerald-700 font-semibold text-sm mb-3">
               <ShieldCheck className="w-4 h-4" />
-              <span>Rektrs ID Federated Sign-In</span>
+              <span>Rektrs ID Management Sign-In</span>
             </div>
             <h1 className="text-2xl font-bold text-slate-900 mb-2">
-              Owner & Manager Workspace
+              Owner &amp; Manager Workspace
             </h1>
-            <p className="text-sm text-slate-600 leading-relaxed mb-8">
-              By security policy (R-16), Owners and Shift Managers authenticate with Rektrs ID rather than terminal PINs. Access Operqon App Store, Double-Entry Ledger, Audit Logs, and Owner Pulse.
+            <p className="text-sm text-slate-600 leading-relaxed mb-6">
+              {isSandbox
+                ? 'Explore the full Owner Pulse, Accounting Ledger, Recipe Costing, and Integrations in isolated Sandbox Mode.'
+                : 'Authenticate with Google (Firebase Auth) or your branch Owner/Manager passcode to manage shifts, inventory, integrations, and accounting.'}
             </p>
 
             <div className="space-y-3">
@@ -195,43 +300,102 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
                   setGoogleBusy(false);
                   if (!res.ok) setError(res.message || 'Google Sign-In failed.');
                 }}
-                className="w-full min-h-[52px] px-5 py-3 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-lg flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-50"
+                className="w-full min-h-[48px] px-5 py-3 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-lg flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-50 text-sm"
               >
                 <Globe className="w-4 h-4 text-emerald-400" />
-                <span>{googleBusy ? 'Verifying Google Account...' : 'Sign in with Google (Firebase Auth)'}</span>
+                <span>{googleBusy ? 'Verifying Google Account...' : 'Sign in with Google'}</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => void onOidcLogin('OWNER')}
-                className="w-full min-h-[50px] px-5 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
-              >
-                <KeyRound className="w-4 h-4" />
-                <span>Sign in with Rektrs ID (Owner · Asad Ahmad)</span>
-              </button>
+              {isSandbox ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void onOidcLogin('OWNER')}
+                    className="w-full min-h-[46px] px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg flex items-center justify-center gap-2 transition-colors cursor-pointer text-sm"
+                  >
+                    <KeyRound className="w-4 h-4" />
+                    <span>Enter Sandbox as Owner</span>
+                  </button>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => void onOidcLogin('MANAGER')}
+                      className="min-h-[42px] px-4 py-2 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 font-medium rounded-lg transition-colors cursor-pointer text-xs"
+                    >
+                      Sandbox Manager
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void onOidcLogin('PLATFORM_ADMIN')}
+                      className="min-h-[42px] px-4 py-2 bg-white hover:bg-emerald-50 text-emerald-900 border border-emerald-300 font-semibold rounded-lg flex items-center justify-center gap-1.5 transition-colors cursor-pointer text-xs"
+                    >
+                      <Building2 className="w-3.5 h-3.5 text-emerald-600" />
+                      <span>Platform Admin</span>
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <form onSubmit={handleAdminPasscodeSubmit} className="pt-2 space-y-2.5 border-t border-slate-200">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Owner / Manager Passcode
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={adminPasscode}
+                      onChange={(e) => setAdminPasscode(e.target.value.replace(/\D/g, ''))}
+                      placeholder="4–6 digit passcode"
+                      className="flex-1 h-10 px-3 bg-white border border-slate-300 rounded-lg text-sm font-mono tabular-nums focus:outline-none focus:border-slate-900"
+                    />
+                    <button
+                      type="submit"
+                      disabled={loading || adminPasscode.length < 4}
+                      className="px-4 h-10 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-semibold rounded-lg cursor-pointer shrink-0"
+                    >
+                      Sign In
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {/* Branch Setup & Sandbox Switcher */}
+            <div className="mt-6 pt-5 border-t border-slate-200 flex flex-wrap gap-2">
+              {onOpenOnboarding && (
                 <button
                   type="button"
-                  onClick={() => void onOidcLogin('MANAGER')}
-                  className="min-h-[46px] px-4 py-2.5 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 font-medium rounded-lg transition-colors cursor-pointer text-xs"
+                  onClick={onOpenOnboarding}
+                  className="flex-1 min-w-[160px] px-3 py-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-900 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                 >
-                  Shift Manager (Bilal Khan)
+                  <PlusCircle className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Setup New Production Branch</span>
                 </button>
+              )}
+              {!isSandbox && onSwitchSandbox && (
                 <button
                   type="button"
-                  onClick={() => void onOidcLogin('PLATFORM_ADMIN')}
-                  className="min-h-[46px] px-4 py-2.5 bg-white hover:bg-emerald-50 text-emerald-900 border border-emerald-300 font-semibold rounded-lg flex items-center justify-center gap-1.5 transition-colors cursor-pointer text-xs"
+                  disabled={switchingSandbox}
+                  onClick={async () => {
+                    setSwitchingSandbox(true);
+                    try {
+                      await onSwitchSandbox(true);
+                    } finally {
+                      setSwitchingSandbox(false);
+                    }
+                  }}
+                  className="px-3 py-2.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                 >
-                  <Building2 className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Operqon Platform Admin</span>
+                  <FlaskConical className="w-3.5 h-3.5 text-amber-700" />
+                  <span>{switchingSandbox ? 'Opening...' : 'Try Training Sandbox'}</span>
                 </button>
-              </div>
+              )}
             </div>
           </div>
 
-          <div className="mt-8 pt-4 border-t border-slate-200 text-xs text-slate-500">
-            Multi-Tenant PostgreSQL Isolation · Dual-Mode RBAC · Offline Edge Outbox
+          <div className="mt-6 pt-4 border-t border-slate-200 text-xs text-slate-500">
+            Tenant-Isolated Cloud SQL · Dual-Mode RBAC · Offline Edge Outbox
           </div>
         </div>
       </div>

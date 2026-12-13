@@ -2,11 +2,18 @@ import type { TenderLine, TenderMethod } from '../types/rektrs.ts';
 
 export const DIGITAL_TENDERS: TenderMethod[] = ['CARD', 'JAZZCASH', 'EASYPAISA', 'RAAST'];
 
-export type SupportedCurrency = 'PKR' | 'SAR' | 'AED' | 'KWD';
+export type SupportedCurrency = 'PKR' | 'SAR' | 'AED' | 'KWD' | 'BHD' | 'GBP';
 let activeCurrency: SupportedCurrency = 'PKR';
 
 export function setActiveCurrency(curr: string): void {
-  if (curr === 'SAR' || curr === 'AED' || curr === 'PKR' || curr === 'KWD') {
+  if (
+    curr === 'SAR' ||
+    curr === 'AED' ||
+    curr === 'PKR' ||
+    curr === 'KWD' ||
+    curr === 'BHD' ||
+    curr === 'GBP'
+  ) {
     activeCurrency = curr;
   }
 }
@@ -19,6 +26,8 @@ export function getCurrencyPrefix(curr: SupportedCurrency = activeCurrency): str
   if (curr === 'SAR') return 'SAR';
   if (curr === 'AED') return 'AED';
   if (curr === 'KWD') return 'KD';
+  if (curr === 'BHD') return 'BD';
+  if (curr === 'GBP') return '£';
   return 'Rs';
 }
 
@@ -28,12 +37,12 @@ export function isDigitalTender(method: TenderMethod): boolean {
 
 /**
  * Formats integer minor units (paisa/halalas/fils) into active tenant currency string.
- * Supports 2-decimal currencies (PKR/SAR/AED) and 3-decimal GCC currencies (KWD = 1,000 fils).
+ * Supports 2-decimal currencies (PKR/SAR/AED/GBP) and 3-decimal GCC currencies (KWD/BHD = 1,000 fils).
  */
 export function formatPKR(paisa: number): string {
   const sign = paisa < 0 ? '-' : '';
   const abs = Math.abs(Math.round(paisa));
-  const isThreeDecimal = activeCurrency === 'KWD';
+  const isThreeDecimal = activeCurrency === 'KWD' || activeCurrency === 'BHD';
   const factor = isThreeDecimal ? 1000 : 100;
   const major = Math.floor(abs / factor);
   const minor = abs % factor;
@@ -85,8 +94,13 @@ export function computeDualTax(
   netSubtotalPaisa: number,
   tenders: Pick<TenderLine, 'method' | 'amountPaisa'>[],
   dualTaxEnabled: boolean = true,
-  zatcaEnabled: boolean = false
+  zatcaEnabled: boolean = false,
+  taxExempt: boolean = false
 ): { taxPaisa: number; taxRateLabel: string; digitalSharePct: number } {
+  if (taxExempt) {
+    return { taxPaisa: 0, taxRateLabel: 'Tax Exempt (0%)', digitalSharePct: 0 };
+  }
+
   if (netSubtotalPaisa <= 0) {
     return { taxPaisa: 0, taxRateLabel: '0% Exempt', digitalSharePct: 0 };
   }

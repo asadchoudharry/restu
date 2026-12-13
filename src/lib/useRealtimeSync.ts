@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { playOrderBell } from '../utils/sound.ts';
+import { playKdsChime, playOrderBell } from '../utils/sound.ts';
 
 export interface LiveTerminalEntry {
   clientId: string;
@@ -177,6 +177,53 @@ export function useRealtimeSync({
         debounceTimerRef.current = window.setTimeout(() => {
           onRemoteSyncRef.current(pulse);
         }, 140);
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('intercom:ping', (ev: MessageEvent) => {
+      try {
+        const data = JSON.parse(ev.data) as {
+          seq?: number;
+          actor?: string;
+          timestamp?: string;
+        };
+        if (surfaceRef.current === 'KDS' || surfaceRef.current === 'WAITER' || surfaceRef.current === 'POS') {
+          playKdsChime('rush');
+        }
+        onRemoteSyncRef.current({
+          seq: typeof data.seq === 'number' ? data.seq : lastSeqRef.current + 1,
+          reason: 'INTERCOM_PING',
+          actor: data.actor || 'Kitchen',
+          timestamp: data.timestamp || new Date().toISOString(),
+        });
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('aggregator:rider_alert', (ev: MessageEvent) => {
+      try {
+        const data = JSON.parse(ev.data) as {
+          platform?: string;
+          aggregatorOrderId?: string;
+          shortPickupCode?: string;
+          orderNumber?: string;
+          event?: string;
+          urgent?: boolean;
+          timestamp?: string;
+        };
+        if (surfaceRef.current === 'KDS' || surfaceRef.current === 'POS') {
+          playKdsChime('rush');
+        }
+        window.dispatchEvent(new CustomEvent('rektrs:aggregator-rider-alert', { detail: data }));
+        onRemoteSyncRef.current({
+          seq: lastSeqRef.current + 1,
+          reason: `AGGREGATOR_RIDER_${data.event || 'ARRIVED'}`,
+          actor: data.platform || 'Aggregator',
+          timestamp: data.timestamp || new Date().toISOString(),
+        });
       } catch {
         // ignore
       }

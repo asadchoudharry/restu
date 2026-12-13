@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Check,
+  Clock,
   ExternalLink,
   MapPin,
   Plus,
@@ -14,11 +15,19 @@ import {
 } from 'lucide-react';
 import type { MenuItem, OrderItem, SystemContextPayload } from '../types/rektrs.ts';
 import { computeDualTax, formatPKR } from '../utils/money.ts';
+import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 
 interface GuestAndDisplayViewsProps {
   mode: 'QR_GUEST' | 'WEBSTORE' | 'MENU_TV' | 'FEEDBACK';
   ctx: SystemContextPayload;
   onRefresh: (next: SystemContextPayload) => void;
+}
+
+function resolveDaypartForClock(date = new Date()): 'BREAKFAST' | 'LUNCH_DEALS' | 'DINNER_BBQ' {
+  const hr = date.getHours();
+  if (hr >= 6 && hr < 12) return 'BREAKFAST';
+  if (hr >= 12 && hr < 17) return 'LUNCH_DEALS';
+  return 'DINNER_BBQ';
 }
 
 export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
@@ -38,12 +47,35 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
   const [tipPct, setTipPct] = useState(5);
   const [payMethod, setPayMethod] = useState<'RAAST' | 'JAZZCASH' | 'EASYPAISA'>('RAAST');
   const [guestZone, setGuestZone] = useState({ label: 'Gulberg III · Free Delivery', feePaisa: 0 });
+  const [webAddrQuery, setWebAddrQuery] = useState('');
+  const [webAddrBusy, setWebAddrBusy] = useState(false);
+  const [webAddrResults, setWebAddrResults] = useState<
+    Array<{
+      label: string;
+      roadDistanceKm: number;
+      etaMinutes: number;
+      deliveryFeePaisa: number;
+      feeTier: string;
+    }>
+  >([]);
   const [webCustomerId, setWebCustomerId] = useState<string>(ctx.customers[0]?.id || '');
   const [applyCashback, setApplyCashback] = useState(false);
   const [orderPlacedMsg, setOrderPlacedMsg] = useState<string | null>(null);
 
-  // Menu TV Daypart
-  const [daypart, setDaypart] = useState<'BREAKFAST' | 'LUNCH_DEALS' | 'DINNER_BBQ'>('DINNER_BBQ');
+  // Menu TV Daypart (with optional Auto Clock schedule)
+  const [autoDaypart, setAutoDaypart] = useState<boolean>(true);
+  const [daypart, setDaypart] = useState<'BREAKFAST' | 'LUNCH_DEALS' | 'DINNER_BBQ'>(() =>
+    resolveDaypartForClock()
+  );
+
+  useEffect(() => {
+    if (!autoDaypart) return;
+    setDaypart(resolveDaypartForClock());
+    const id = setInterval(() => {
+      setDaypart(resolveDaypartForClock());
+    }, 60000);
+    return () => clearInterval(id);
+  }, [autoDaypart]);
 
   // Feedback Interceptor (M-14)
   const [fbName, setFbName] = useState('Amina Bilal');
@@ -76,6 +108,7 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
           discountPaisa: 0,
           seatNo: seatNumber,
           modifiers: [],
+          allergens: item.allergens,
         },
       ];
     });
@@ -110,6 +143,7 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
         items: guestCart,
         tipPaisa: channel === 'QR_GUEST' ? guestTip : 0,
         tenders: [{ id: `gt-${Date.now()}`, method: payMethod, amountPaisa: total, reference: `${payMethod}-SELF` }],
+        virtualBrand: ctx.enterprise.activeDarkBrand,
         mode: 'PAY',
       }),
     });
@@ -180,8 +214,17 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
 
           {!isUnlocked ? (
             <div className="p-6 space-y-4 text-center">
-              <QrCode className="w-10 h-10 mx-auto text-emerald-600" />
-              <h4 className="text-base font-bold text-slate-900">Unlock Table {activeTable?.name}</h4>
+              <div className="flex justify-center">
+                <QrCodeCanvas
+                  value={`https://rektrs.app/table/${encodeURIComponent(activeTable?.id || selectedTableId)}?pin=${encodeURIComponent(activeTable?.tablePin || '')}`}
+                  size={104}
+                  label={`Table ${activeTable?.name || ''} QR`}
+                />
+              </div>
+              <h4 className="text-base font-bold text-slate-900 flex items-center justify-center gap-1.5">
+                <QrCode className="w-4 h-4 text-emerald-600" />
+                <span>Unlock Table {activeTable?.name}</span>
+              </h4>
               <p className="text-xs text-slate-500">
                 Enter 4-digit Table Tent PIN ({activeTable?.tablePin}) or tap Approve Table on the Floor screen.
               </p>
@@ -270,6 +313,11 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
                           <p className="text-xs text-emerald-700 font-mono-tabular font-semibold">
                             {formatPKR(item.pricePaisa)}
                           </p>
+                          {item.allergens && item.allergens.length > 0 && (
+                            <p className="text-[10px] font-semibold text-amber-800 truncate">
+                              Allergens: {item.allergens.join(' · ')}
+                            </p>
+                          )}
                         </div>
                       </div>
                       <button
@@ -387,6 +435,21 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
                       </button>
                     ))}
                   </div>
+                  {payMethod === 'RAAST' && (
+                    <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl flex items-center gap-3">
+                      <QrCodeCanvas
+                        value={`RAAST://PK36REKT0000001123456702?amount=${(qrGrandTotal / 100).toFixed(2)}&table=${encodeURIComponent(activeTable?.name || '')}`}
+                        size={68}
+                        label="Raast Table Pay QR"
+                      />
+                      <div className="min-w-0 text-left">
+                        <p className="text-xs font-bold text-slate-900">Instant Raast QR Pay (8% Tax)</p>
+                        <p className="text-[11px] text-slate-500">
+                          Scan with any Pakistani banking app to settle {formatPKR(qrGrandTotal)}.
+                        </p>
+                      </div>
+                    </div>
+                  )}
                   <button
                     type="button"
                     onClick={() => void submitGuestCheckout('QR_GUEST')}
@@ -405,14 +468,29 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
 
   // Screen 17: Branded Direct Ordering Storefront (M-11)
   if (mode === 'WEBSTORE') {
+    const activeBrand = ctx.enterprise.activeDarkBrand;
+    const brandDisplayName =
+      activeBrand === 'NASHTA_EXPRESS'
+        ? 'Nashta Express'
+        : activeBrand === 'BIRYANI_HUB'
+        ? 'Biryani Hub'
+        : ctx.branchName;
+    const brandDomain =
+      activeBrand === 'NASHTA_EXPRESS'
+        ? 'order.nashta-express.pk'
+        : activeBrand === 'BIRYANI_HUB'
+        ? 'order.biryani-hub.pk'
+        : 'order.rektrs-bistro.pk';
     const deals = ctx.catalog.filter((c) => !c.soldOut86);
     return (
       <div className="h-full overflow-y-auto bg-[#F8FAFC]">
         <div className="bg-slate-900 text-white px-6 py-8">
           <div className="max-w-6xl mx-auto flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div>
-              <p className="text-xs font-semibold text-emerald-400">order.rektrs-bistro.pk · Zero Aggregator Commission</p>
-              <h1 className="text-2xl font-bold mt-1">{ctx.branchName} — Direct Delivery Storefront</h1>
+              <p className="text-xs font-semibold text-emerald-400">
+                {brandDomain} · Zero Aggregator Commission
+              </p>
+              <h1 className="text-2xl font-bold mt-1">{brandDisplayName} — Direct Delivery Storefront</h1>
               <p className="text-sm text-slate-300 mt-1">
                 Synced live with kitchen 86 stock · Instant 8% Digital Tax checkout &amp; 5% Loyalty Cashback
               </p>
@@ -471,16 +549,21 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
                   </div>
                 )}
                 <div className="p-4 flex items-center justify-between gap-3">
-                  <div>
+                  <div className="min-w-0">
                     <h3 className="text-base font-bold text-slate-900">{item.name}</h3>
                     <p className="text-sm font-bold text-emerald-700 font-mono-tabular mt-0.5">
                       {formatPKR(item.pricePaisa)}
                     </p>
+                    {item.allergens && item.allergens.length > 0 && (
+                      <p className="text-[11px] font-semibold text-amber-800 mt-0.5 truncate">
+                        Allergens: {item.allergens.join(' · ')}
+                      </p>
+                    )}
                   </div>
                   <button
                     type="button"
                     onClick={() => addGuestItem(item)}
-                    className="px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                    className="px-4 py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer shrink-0"
                   >
                     Add
                   </button>
@@ -494,20 +577,59 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
               <ShoppingBag className="w-4 h-4 text-emerald-700" />
               <span>Your Direct Order</span>
             </h3>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1 flex items-center gap-1">
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-slate-600 flex items-center gap-1">
                 <MapPin className="w-3.5 h-3.5" />
-                <span>Delivery Address Pin Zone</span>
+                <span>Delivery Area &amp; Road Distance Fee</span>
               </label>
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={webAddrQuery}
+                  onChange={(e) => setWebAddrQuery(e.target.value)}
+                  placeholder="Search area (e.g. Johar Town, Bahria)..."
+                  className="flex-1 h-9 px-2.5 border border-slate-300 rounded-lg text-xs"
+                />
+                <button
+                  type="button"
+                  disabled={webAddrBusy || webAddrQuery.trim().length < 2}
+                  onClick={async () => {
+                    setWebAddrBusy(true);
+                    try {
+                      const res = await fetch(`/api/v1/open-apis/address-search?q=${encodeURIComponent(webAddrQuery.trim())}`);
+                      if (res.ok) {
+                        const payload = (await res.json()) as { data?: typeof webAddrResults };
+                        const list = payload.data || [];
+                        setWebAddrResults(list);
+                        if (list[0]) {
+                          setGuestZone({
+                            label: `${list[0].label} · ${list[0].roadDistanceKm} km (${list[0].etaMinutes}m)`,
+                            feePaisa: list[0].deliveryFeePaisa,
+                          });
+                        }
+                      }
+                    } finally {
+                      setWebAddrBusy(false);
+                    }
+                  }}
+                  className="h-9 px-3 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  {webAddrBusy ? '...' : 'Find'}
+                </button>
+              </div>
               <select
                 value={guestZone.label}
                 onChange={(e) => {
-                  const list = [
+                  const presets = [
                     { label: 'Gulberg III · Free Delivery', feePaisa: 0 },
                     { label: 'DHA Phase 5 · Rs 120', feePaisa: 12000 },
                     { label: 'Model Town · Rs 150', feePaisa: 15000 },
                   ];
-                  const f = list.find((x) => x.label === e.target.value);
+                  const dynamic = webAddrResults.map((r) => ({
+                    label: `${r.label} · ${r.roadDistanceKm} km (${r.etaMinutes}m)`,
+                    feePaisa: r.deliveryFeePaisa,
+                  }));
+                  const f = [...presets, ...dynamic].find((x) => x.label === e.target.value);
                   if (f) setGuestZone(f);
                 }}
                 className="w-full h-10 px-3 border border-slate-300 rounded-lg text-xs font-semibold"
@@ -515,6 +637,14 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
                 <option value="Gulberg III · Free Delivery">Gulberg III (Free)</option>
                 <option value="DHA Phase 5 · Rs 120">DHA Phase 5 (Rs 120)</option>
                 <option value="Model Town · Rs 150">Model Town (Rs 150)</option>
+                {webAddrResults.map((r) => {
+                  const lbl = `${r.label} · ${r.roadDistanceKm} km (${r.etaMinutes}m)`;
+                  return (
+                    <option key={lbl} value={lbl}>
+                      {r.label} · {r.roadDistanceKm} km ({r.deliveryFeePaisa === 0 ? 'Free' : formatPKR(r.deliveryFeePaisa)})
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
@@ -578,6 +708,13 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
 
   // Screen 18: Digital Menu Board TV (M-13)
   if (mode === 'MENU_TV') {
+    const activeBrand = ctx.enterprise.activeDarkBrand;
+    const tvBrandLabel =
+      activeBrand === 'NASHTA_EXPRESS'
+        ? 'Nashta Express'
+        : activeBrand === 'BIRYANI_HUB'
+        ? 'Biryani Hub'
+        : ctx.branchName;
     const available = ctx.catalog.filter((c) => !c.soldOut86);
     const featured = available[0];
     return (
@@ -587,22 +724,37 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
             <div className="flex items-center gap-3">
               <Tv className="w-6 h-6 text-emerald-400" />
               <div>
-                <h2 className="text-xl font-bold">Digital Menu TV Board (4K Signage Sync)</h2>
+                <h2 className="text-xl font-bold">
+                  {tvBrandLabel} · Digital Menu TV Board (4K Signage Sync)
+                </h2>
                 <p className="text-xs text-slate-400">
-                  86 / Sold-Out items auto-hide in real time · Auto-switches layout by Daypart
+                  86 / Sold-Out items auto-hide in real time · {autoDaypart ? 'Auto-Clock Schedule Active' : 'Manual Daypart Lock'}
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-1 p-1 bg-slate-900 border border-slate-800 rounded-lg">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-900 border border-slate-800 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setAutoDaypart((v) => !v)}
+                className={`px-3 py-2 rounded-md text-xs font-semibold cursor-pointer flex items-center gap-1.5 ${
+                  autoDaypart ? 'bg-blue-500/20 text-blue-300 border border-blue-500/40' : 'text-slate-400'
+                }`}
+              >
+                <Clock className="w-3.5 h-3.5" />
+                <span>Auto Clock</span>
+              </button>
               {[
-                { id: 'BREAKFAST', label: 'Breakfast 7–11 AM' },
-                { id: 'LUNCH_DEALS', label: 'Lunch Deals' },
+                { id: 'BREAKFAST', label: 'Breakfast 6–12 AM' },
+                { id: 'LUNCH_DEALS', label: 'Lunch 12–5 PM' },
                 { id: 'DINNER_BBQ', label: 'Dinner BBQ & Karahi' },
               ].map((dp) => (
                 <button
                   key={dp.id}
                   type="button"
-                  onClick={() => setDaypart(dp.id as typeof daypart)}
+                  onClick={() => {
+                    setAutoDaypart(false);
+                    setDaypart(dp.id as typeof daypart);
+                  }}
                   className={`px-3.5 py-2 rounded-md text-xs font-semibold cursor-pointer flex items-center gap-1.5 ${
                     daypart === dp.id ? 'bg-emerald-500 text-slate-950' : 'text-slate-300'
                   }`}
@@ -635,6 +787,11 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
                     {featured.urduName && (
                       <p className="font-urdu text-2xl text-slate-300 mt-1">{featured.urduName}</p>
                     )}
+                    {featured.allergens && featured.allergens.length > 0 && (
+                      <p className="text-xs font-semibold text-amber-300 mt-2">
+                        Allergens: {featured.allergens.join(' · ')}
+                      </p>
+                    )}
                   </div>
                   <p className="text-3xl font-extrabold text-emerald-400 font-mono-tabular mt-4">
                     {formatPKR(featured.pricePaisa)}
@@ -647,10 +804,15 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
             <div className="lg:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-4">
               {available.slice(1).map((item) => (
                 <div key={item.id} className="bg-[#111827] border border-slate-800 rounded-xl p-5 flex items-center justify-between gap-4">
-                  <div>
+                  <div className="min-w-0">
                     <p className="text-xs text-slate-400">{item.category}</p>
-                    <h4 className="text-lg font-bold text-white">{item.name}</h4>
+                    <h4 className="text-lg font-bold text-white truncate">{item.name}</h4>
                     {item.urduName && <p className="font-urdu text-base text-emerald-300">{item.urduName}</p>}
+                    {item.allergens && item.allergens.length > 0 && (
+                      <p className="text-[11px] font-semibold text-amber-300 mt-0.5 truncate">
+                        Allergens: {item.allergens.join(' · ')}
+                      </p>
+                    )}
                   </div>
                   <span className="text-xl font-bold text-emerald-400 font-mono-tabular shrink-0">
                     {formatPKR(item.pricePaisa)}

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  BarChart3,
   Bike,
   BookOpen,
   Briefcase,
@@ -10,16 +11,20 @@ import {
   Cpu,
   CreditCard,
   Crown,
+  FlaskConical,
   Globe,
   Layers,
   LayoutGrid,
   Lock,
+  Monitor,
   MessageSquare,
   MessageSquareHeart,
   Moon,
   PauseCircle,
+  PlusCircle,
   QrCode,
   Receipt,
+  RefreshCw,
   ShoppingBasket,
   Smartphone,
   Store,
@@ -29,6 +34,7 @@ import {
   Users,
   Utensils,
   Wallet,
+  Webhook,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -44,7 +50,13 @@ import { AdminOperqonAndEnterprise } from './components/AdminOperqonAndEnterpris
 import { WaiterHandheldWorkspace } from './components/WaiterHandheldWorkspace.tsx';
 import { MenuEngineeringView } from './components/MenuEngineeringView.tsx';
 import { HardwareHubView } from './components/HardwareHubView.tsx';
+import { CustomerPoleDisplayView } from './components/CustomerPoleDisplayView.tsx';
+import { SelfServiceKioskView } from './components/SelfServiceKioskView.tsx';
+import { ConsolidatedPnlView } from './components/ConsolidatedPnlView.tsx';
+import { OpenApisHubView } from './components/OpenApisHubView.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
+import { BranchOnboardingWizard } from './components/BranchOnboardingWizard.tsx';
+import { IntegrationsHubView } from './components/IntegrationsHubView.tsx';
 import { useRealtimeSync } from './lib/useRealtimeSync.ts';
 import {
   logOutFirebase,
@@ -56,6 +68,7 @@ import {
 type TopSurface = 'POS' | 'WAITER' | 'KDS' | 'ADMIN' | 'GUEST';
 type AdminRoute =
   | 'PULSE'
+  | 'CONSOLIDATED_PNL'
   | 'ACCOUNTING'
   | 'MENU_STUDIO'
   | 'MENU_ENGINEERING'
@@ -66,15 +79,20 @@ type AdminRoute =
   | 'WORKFORCE'
   | 'TEAM_PINS'
   | 'ENTERPRISE'
+  | 'INTEGRATIONS'
   | 'HARDWARE_HUB'
+  | 'OPEN_APIS'
   | 'OPERQON'
   | 'SENDQON_OUTBOX'
   | 'PLATFORM_ADMIN';
-type GuestRoute = 'QR_GUEST' | 'WEBSTORE' | 'MENU_TV' | 'FEEDBACK';
+type GuestRoute = 'QR_GUEST' | 'WEBSTORE' | 'MENU_TV' | 'KIOSK' | 'FEEDBACK';
 
 const OFFLINE_OUTBOX_KEY = 'rektrs_edge_outbox_v31';
 
 export default function App() {
+  const isStandalonePoleDisplay =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('view') === 'pole-display';
   const [ctx, setCtx] = useState<SystemContextPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [surface, setSurface] = useState<TopSurface>('POS');
@@ -99,6 +117,9 @@ export default function App() {
     }
   });
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [sandboxBusy, setSandboxBusy] = useState(false);
+  const [replayingOutbox, setReplayingOutbox] = useState(false);
   const [nightShift, setNightShift] = useState<boolean>(() => {
     try {
       return localStorage.getItem('rektrs_night_shift') === '1';
@@ -178,35 +199,102 @@ export default function App() {
       return;
     }
 
-    // Reconnect: Replay outbox in causal order
+    // Reconnect: Replay outbox in causal order, retaining only failed entries
     setOfflineMode(false);
-    if (offlineOutbox.length > 0) {
+    await replayOfflineOutbox();
+  };
+
+  const replayOfflineOutbox = async () => {
+    if (offlineOutbox.length === 0 || replayingOutbox) return;
+    setReplayingOutbox(true);
+    try {
       let syncedCount = 0;
+      const remaining: Record<string, unknown>[] = [];
       const allConflicts: string[] = [];
       for (const payload of offlineOutbox) {
-        const res = await fetch('/api/v1/orders', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...payload, offlineSyncReplay: true }),
-        });
-        if (res.ok) {
-          syncedCount++;
-          const d = await res.json();
-          if (Array.isArray(d.syncConflicts) && d.syncConflicts.length > 0) {
-            allConflicts.push(...d.syncConflicts);
+        try {
+          const res = await fetch('/api/v1/orders', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...payload, offlineSyncReplay: true }),
+          });
+          if (res.ok) {
+            syncedCount++;
+            const d = await res.json();
+            if (Array.isArray(d.syncConflicts) && d.syncConflicts.length > 0) {
+              allConflicts.push(...d.syncConflicts);
+            }
+            if (d.context) setCtx(d.context);
+          } else {
+            const errData = await res.json().catch(() => ({}));
+            allConflicts.push(errData.message || `Order rejected (HTTP ${res.status})`);
+            remaining.push(payload);
           }
-          setCtx(d.context);
+        } catch {
+          remaining.push(payload);
         }
       }
-      setOfflineOutbox([]);
+      setOfflineOutbox(remaining);
       setSyncNotice(
-        allConflicts.length > 0
-          ? `Edge Sync: ${syncedCount} order(s) replayed with ${allConflicts.length} manager alert(s): ${allConflicts[0]}`
-          : `Edge Bridge Reconnected: Replayed ${syncedCount} offline outbox order(s) idempotently.`
+        remaining.length > 0
+          ? `Edge Sync: Replayed ${syncedCount} order(s); ${remaining.length} still pending (${allConflicts[0] || 'retry when ready'}).`
+          : allConflicts.length > 0
+            ? `Edge Sync: ${syncedCount} order(s) replayed with ${allConflicts.length} alert(s): ${allConflicts[0]}`
+            : `Edge Bridge Reconnected: Replayed ${syncedCount} offline outbox order(s) idempotently.`
       );
-      setTimeout(() => setSyncNotice(null), 6000);
+      setTimeout(() => setSyncNotice(null), 6500);
+    } finally {
+      setReplayingOutbox(false);
     }
   };
+
+  const handleSwitchSandbox = async (enterSandbox: boolean) => {
+    setSandboxBusy(true);
+    try {
+      const targetTenantId = enterSandbox ? 'rektrs-sandbox' : 'rektrs-flagship';
+      const res = await fetch('/api/v1/onboarding/switch-sandbox', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enterSandbox, targetTenantId }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.sessionToken) setMemorySessionToken(data.sessionToken);
+        if (data.tenantId) setActiveTenantHeader(data.tenantId);
+        if (data.context) {
+          setActiveCurrency(data.context.currency);
+          setCtx(data.context);
+        }
+        setSyncNotice(
+          enterSandbox
+            ? 'Training Sandbox activated — practice freely without affecting production ledgers.'
+            : 'Returned to Production Branch workspace.'
+        );
+        setTimeout(() => setSyncNotice(null), 4500);
+      }
+    } finally {
+      setSandboxBusy(false);
+    }
+  };
+
+  const handleResetSandbox = async () => {
+    setSandboxBusy(true);
+    try {
+      const res = await fetch('/api/v1/onboarding/reset-sandbox', { method: 'POST' });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.context) setCtx(data.context);
+        setSyncNotice('Training Sandbox reset to clean sample kitchen data.');
+        setTimeout(() => setSyncNotice(null), 4000);
+      }
+    } finally {
+      setSandboxBusy(false);
+    }
+  };
+
+  if (isStandalonePoleDisplay) {
+    return <CustomerPoleDisplayView />;
+  }
 
   if (loading || !ctx) {
     return (
@@ -219,66 +307,89 @@ export default function App() {
   // Screen 01: Dual-Mode Auth Lock Screen (PIN + Rektrs ID + Firebase Google Sign-In)
   if (!ctx.user) {
     return (
-      <AuthLockScreen
-        branchName={ctx.branchName}
-        onPinLogin={async (pin) => {
-          const res = await fetch('/api/v1/auth/pin-login', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ pin }),
-          });
-          const data = await res.json();
-          if (!res.ok) return { ok: false, message: data.message };
-          if (data.sessionToken) setMemorySessionToken(data.sessionToken);
-          if (data.context?.tenantId) setActiveTenantHeader(data.context.tenantId);
-          setCtx(data.context);
-          if (data.user.role === 'KITCHEN') setSurface('KDS');
-          else if (data.user.role === 'WAITER') {
-            setSurface('WAITER');
-          } else {
-            setSurface('POS');
-            setPosRoute('TILL');
-          }
-          return { ok: true };
-        }}
-        onOidcLogin={async (role) => {
-          const res = await fetch('/api/v1/auth/oidc-login', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ role }),
-          });
-          if (res.ok) {
+      <>
+        <AuthLockScreen
+          branchName={ctx.branchName}
+          isSandbox={Boolean(ctx.isSandbox)}
+          onOpenOnboarding={() => setOnboardingOpen(true)}
+          onSwitchSandbox={handleSwitchSandbox}
+          onPinLogin={async (pin) => {
+            const res = await fetch('/api/v1/auth/pin-login', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ pin }),
+            });
             const data = await res.json();
+            if (!res.ok) return { ok: false, message: data.message };
+            if (data.sessionToken) setMemorySessionToken(data.sessionToken);
+            if (data.context?.tenantId) setActiveTenantHeader(data.context.tenantId);
+            setCtx(data.context);
+            if (data.user.role === 'KITCHEN') setSurface('KDS');
+            else if (data.user.role === 'WAITER') {
+              setSurface('WAITER');
+            } else {
+              setSurface('POS');
+              setPosRoute('TILL');
+            }
+            return { ok: true };
+          }}
+          onOidcLogin={async (role, credentialPin) => {
+            const res = await fetch('/api/v1/auth/oidc-login', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ role, credentialPin }),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+              return { ok: false, message: data.message || 'Authentication failed.' };
+            }
             if (data.sessionToken) setMemorySessionToken(data.sessionToken);
             if (data.context?.tenantId) setActiveTenantHeader(data.context.tenantId);
             setCtx(data.context);
             setSurface('ADMIN');
             setAdminRoute(role === 'PLATFORM_ADMIN' ? 'PLATFORM_ADMIN' : 'PULSE');
-          }
-        }}
-        onFirebaseLogin={async () => {
-          try {
-            const cred = await signInWithGoogle();
-            const idToken = await cred.user.getIdToken();
-            const res = await fetch('/api/v1/auth/firebase-login', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ idToken, rolePreference: 'OWNER' }),
-            });
-            const data = await res.json();
-            if (!res.ok) return { ok: false, message: data.message || 'Firebase authentication failed.' };
-            if (data.sessionToken) setMemorySessionToken(data.sessionToken);
-            if (data.context?.tenantId) setActiveTenantHeader(data.context.tenantId);
-            setCtx(data.context);
-            setSurface('ADMIN');
-            setAdminRoute('PULSE');
             return { ok: true };
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : 'Google Sign-In was cancelled or blocked.';
-            return { ok: false, message: msg };
-          }
-        }}
-      />
+          }}
+          onFirebaseLogin={async () => {
+            try {
+              const cred = await signInWithGoogle();
+              const idToken = await cred.user.getIdToken();
+              const res = await fetch('/api/v1/auth/firebase-login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ idToken, rolePreference: 'OWNER' }),
+              });
+              const data = await res.json();
+              if (!res.ok) return { ok: false, message: data.message || 'Firebase authentication failed.' };
+              if (data.sessionToken) setMemorySessionToken(data.sessionToken);
+              if (data.context?.tenantId) setActiveTenantHeader(data.context.tenantId);
+              setCtx(data.context);
+              setSurface('ADMIN');
+              setAdminRoute('PULSE');
+              return { ok: true };
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : 'Google Sign-In was cancelled or blocked.';
+              return { ok: false, message: msg };
+            }
+          }}
+        />
+        <BranchOnboardingWizard
+          open={onboardingOpen}
+          onClose={() => setOnboardingOpen(false)}
+          apiFetch={(url, init) => fetch(url, init)}
+          onProvisioned={({ tenantId, sessionToken, context }) => {
+            if (sessionToken) setMemorySessionToken(sessionToken);
+            setActiveTenantHeader(tenantId);
+            const nextCtx = context as SystemContextPayload;
+            setActiveCurrency(nextCtx.currency);
+            setCtx(nextCtx);
+            setSurface('ADMIN');
+            setAdminRoute('INTEGRATIONS');
+            setSyncNotice(`Production branch "${nextCtx.branchName}" provisioned cleanly in Cloud SQL.`);
+            setTimeout(() => setSyncNotice(null), 5000);
+          }}
+        />
+      </>
     );
   }
 
@@ -319,7 +430,7 @@ export default function App() {
   const canUseKds = kdsActive && (role === 'OWNER' || role === 'MANAGER' || role === 'KITCHEN' || role === 'PLATFORM_ADMIN');
   const canUseAdmin = role === 'OWNER' || role === 'MANAGER' || role === 'PLATFORM_ADMIN';
   const canUsePlatform = role === 'OWNER' || role === 'PLATFORM_ADMIN';
-  const canUseGuest = (qrGuestActive || webstoreActive || menuTvActive || feedbackActive) && role !== 'KITCHEN';
+  const canUseGuest = role !== 'KITCHEN';
 
   const activeSurface: TopSurface =
     surface === 'ADMIN' && !canUseAdmin
@@ -502,16 +613,11 @@ export default function App() {
             {offlineMode ? (
               <WifiOff className="w-3.5 h-3.5" />
             ) : (
-              <span className="relative flex h-2 w-2">
-                {sseStatus === 'CONNECTED' && (
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-                )}
-                <span
-                  className={`relative inline-flex rounded-full h-2 w-2 ${
-                    sseStatus === 'CONNECTED' ? 'bg-emerald-500' : 'bg-amber-400'
-                  }`}
-                />
-              </span>
+              <Wifi
+                className={`w-3.5 h-3.5 ${
+                  sseStatus === 'CONNECTED' ? 'text-emerald-600' : 'text-amber-500'
+                }`}
+              />
             )}
             <span className="hidden sm:inline font-mono-tabular">
               {offlineMode
@@ -573,8 +679,64 @@ export default function App() {
         </div>
       </header>
 
+      {ctx.isSandbox && (
+        <div className="px-4 py-1.5 bg-amber-400 text-slate-950 text-xs font-semibold flex flex-wrap items-center justify-between gap-2 shrink-0 border-b border-amber-500">
+          <div className="flex items-center gap-2">
+            <FlaskConical className="w-3.5 h-3.5 shrink-0" />
+            <span>SANDBOX / TRAINING MODE — Isolated sample branch. Orders and payments do not affect production ledgers.</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={sandboxBusy}
+              onClick={() => void handleResetSandbox()}
+              className="px-2.5 py-0.5 rounded bg-slate-950 text-amber-300 hover:bg-slate-800 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+            >
+              Reset Sandbox
+            </button>
+            <button
+              type="button"
+              disabled={sandboxBusy}
+              onClick={() => void handleSwitchSandbox(false)}
+              className="px-2.5 py-0.5 rounded bg-white text-slate-950 border border-amber-600 hover:bg-amber-50 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+            >
+              Exit to Production
+            </button>
+          </div>
+        </div>
+      )}
+
+      {offlineOutbox.length > 0 && (
+        <div className="px-4 py-1.5 bg-slate-900 text-amber-200 text-xs font-medium flex flex-wrap items-center justify-between gap-2 shrink-0 border-b border-slate-800">
+          <div className="flex items-center gap-2 tabular-nums">
+            <WifiOff className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span>
+              Offline Edge Outbox: {offlineOutbox.length} queued order(s) awaiting confirmed Cloud SQL sync.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={replayingOutbox || offlineMode}
+              onClick={() => void replayOfflineOutbox()}
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold disabled:opacity-40 cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${replayingOutbox ? 'animate-spin' : ''}`} />
+              <span>{replayingOutbox ? 'Syncing...' : 'Replay Now'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setOfflineOutbox([])}
+              className="px-2 py-0.5 rounded border border-slate-700 text-slate-300 hover:bg-slate-800 text-[11px] font-semibold cursor-pointer"
+            >
+              Clear Queue
+            </button>
+          </div>
+        </div>
+      )}
+
       {syncNotice && (
-        <div className="px-4 py-2 bg-emerald-600 text-white text-xs font-semibold text-center">
+        <div className="px-4 py-2 bg-emerald-600 text-white text-xs font-semibold text-center shrink-0">
           {syncNotice}
         </div>
       )}
@@ -706,6 +868,12 @@ export default function App() {
                     icon={Activity}
                     label={pulseActive ? 'Dashboard & Pulse' : 'Sales Dashboard'}
                   />
+                  <SidebarBtn
+                    active={adminRoute === 'CONSOLIDATED_PNL'}
+                    onClick={() => setAdminRoute('CONSOLIDATED_PNL')}
+                    icon={BarChart3}
+                    label="Consolidated P&L"
+                  />
                   <SidebarBtn active={adminRoute === 'ACCOUNTING'} onClick={() => setAdminRoute('ACCOUNTING')} icon={BookOpen} label="Journals & Z-Reports" />
                 </div>
               </div>
@@ -750,12 +918,20 @@ export default function App() {
                   Operqon &amp; Platform
                 </p>
                 <div className="space-y-0.5">
+                  <SidebarBtn active={adminRoute === 'INTEGRATIONS'} onClick={() => setAdminRoute('INTEGRATIONS')} icon={Webhook} label="Live Integrations & Webhooks" />
                   <SidebarBtn active={adminRoute === 'HARDWARE_HUB'} onClick={() => setAdminRoute('HARDWARE_HUB')} icon={Cpu} label="Hardware & Peripherals" />
+                  <SidebarBtn active={adminRoute === 'OPEN_APIS'} onClick={() => setAdminRoute('OPEN_APIS')} icon={Globe} label="Open APIs & FX Hub" />
                   <SidebarBtn active={adminRoute === 'OPERQON'} onClick={() => setAdminRoute('OPERQON')} icon={Layers} label="Modules & Plugins" />
                   <SidebarBtn active={adminRoute === 'SENDQON_OUTBOX'} onClick={() => setAdminRoute('SENDQON_OUTBOX')} icon={MessageSquare} label="Sendqon WA Outbox" />
                   {canUsePlatform && (
                     <SidebarBtn active={adminRoute === 'PLATFORM_ADMIN'} onClick={() => setAdminRoute('PLATFORM_ADMIN')} icon={Building2} label="Platform Tenants" />
                   )}
+                  <SidebarBtn
+                    active={false}
+                    onClick={() => setOnboardingOpen(true)}
+                    icon={PlusCircle}
+                    label="New Branch Setup"
+                  />
                 </div>
               </div>
             </div>
@@ -766,7 +942,10 @@ export default function App() {
             <div className="md:hidden px-3 py-2 bg-white border-b border-slate-200 flex gap-2 overflow-x-auto">
               {[
                 { id: 'PULSE' as const, label: pulseActive ? 'Dashboard & Pulse' : 'Dashboard', show: true },
+                { id: 'CONSOLIDATED_PNL' as const, label: 'Consolidated P&L', show: true },
+                { id: 'INTEGRATIONS' as const, label: 'Integrations', show: true },
                 { id: 'OPERQON' as const, label: 'Operqon Store', show: true },
+                { id: 'OPEN_APIS' as const, label: 'Open APIs & FX', show: true },
                 { id: 'HARDWARE_HUB' as const, label: 'Hardware Hub', show: true },
                 { id: 'ACCOUNTING' as const, label: 'COA & Tax PDF', show: true },
                 { id: 'MENU_STUDIO' as const, label: 'Menu Studio', show: true },
@@ -797,10 +976,26 @@ export default function App() {
             </div>
 
             <main className="flex-1 overflow-hidden">
-              {adminRoute === 'MENU_ENGINEERING' ? (
+              {adminRoute === 'INTEGRATIONS' ? (
+                <div className="h-full overflow-y-auto p-6">
+                  <IntegrationsHubView
+                    ctx={ctx}
+                    apiFetch={(url, init) => fetch(url, init)}
+                    onContextUpdated={setCtx}
+                    onNotify={(msg) => {
+                      setSyncNotice(msg);
+                      setTimeout(() => setSyncNotice(null), 4500);
+                    }}
+                  />
+                </div>
+              ) : adminRoute === 'CONSOLIDATED_PNL' ? (
+                <ConsolidatedPnlView />
+              ) : adminRoute === 'MENU_ENGINEERING' ? (
                 <MenuEngineeringView ctx={ctx} onRefresh={setCtx} />
               ) : adminRoute === 'HARDWARE_HUB' ? (
                 <HardwareHubView ctx={ctx} onRefresh={setCtx} />
+              ) : adminRoute === 'OPEN_APIS' ? (
+                <OpenApisHubView ctx={ctx} onRefresh={setCtx} />
               ) : adminRoute === 'INVENTORY' && mandiActive ? (
                 <DeliveryAndMandiView mode="INVENTORY" ctx={ctx} onRefresh={setCtx} />
               ) : adminRoute === 'DELIVERY' && deliveryActive ? (
@@ -872,6 +1067,27 @@ export default function App() {
                 <span>Digital Menu TV (M-13)</span>
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setGuestRoute('KIOSK')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                guestRoute === 'KIOSK' ? 'bg-emerald-600 text-white' : isDarkSurface ? 'text-slate-300 bg-slate-800' : 'text-slate-700 bg-slate-100'
+              }`}
+            >
+              <Monitor className="w-3.5 h-3.5" />
+              <span>Self-Service Kiosk</span>
+            </button>
+            <a
+              href={`?view=pole-display&tenantId=${encodeURIComponent(ctx.tenantId || 'rektrs-flagship')}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap ${
+                isDarkSurface ? 'text-emerald-300 bg-slate-800 hover:bg-slate-700' : 'text-emerald-800 bg-emerald-50 hover:bg-emerald-100'
+              }`}
+            >
+              <Monitor className="w-3.5 h-3.5" />
+              <span>2nd-Screen Pole Display ↗</span>
+            </a>
             {feedbackActive && (
               <button
                 type="button"
@@ -887,10 +1103,30 @@ export default function App() {
           </div>
 
           <main className="flex-1 overflow-hidden">
-            <GuestAndDisplayViews mode={guestRoute} ctx={ctx} onRefresh={setCtx} />
+            {guestRoute === 'KIOSK' ? (
+              <SelfServiceKioskView ctx={ctx} onRefresh={setCtx} />
+            ) : (
+              <GuestAndDisplayViews mode={guestRoute} ctx={ctx} onRefresh={setCtx} />
+            )}
           </main>
         </div>
       )}
+      <BranchOnboardingWizard
+        open={onboardingOpen}
+        onClose={() => setOnboardingOpen(false)}
+        apiFetch={(url, init) => fetch(url, init)}
+        onProvisioned={({ tenantId, sessionToken, context }) => {
+          if (sessionToken) setMemorySessionToken(sessionToken);
+          setActiveTenantHeader(tenantId);
+          const nextCtx = context as SystemContextPayload;
+          setActiveCurrency(nextCtx.currency);
+          setCtx(nextCtx);
+          setSurface('ADMIN');
+          setAdminRoute('INTEGRATIONS');
+          setSyncNotice(`Production branch "${nextCtx.branchName}" provisioned cleanly in Cloud SQL.`);
+          setTimeout(() => setSyncNotice(null), 5000);
+        }}
+      />
     </div>
   );
 }

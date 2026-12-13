@@ -3,16 +3,13 @@ import {
   AlertTriangle,
   Bike,
   Building2,
-  Calculator,
   Check,
   MapPin,
   Package,
-  Pencil,
   PhoneCall,
   Plus,
   ShoppingBasket,
   Trash2,
-  TrendingUp,
   UserCheck,
   X,
   Gift,
@@ -20,9 +17,12 @@ import {
   MessageSquare,
   ScanBarcode,
 } from 'lucide-react';
-import type { CorporateAccount, MenuItem, RecipeComponent, SystemContextPayload } from '../types/rektrs.ts';
+import type { CorporateAccount, SystemContextPayload } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
 import { BarcodeScannerModal } from './BarcodeScannerModal.tsx';
+import { DeliveryDispatchMap } from './DeliveryDispatchMap.tsx';
+import { RiderHandheldView } from './RiderHandheldView.tsx';
+import { RecipeCostingCalculator } from './RecipeCostingCalculator.tsx';
 
 interface DeliveryAndMandiViewProps {
   mode: 'DELIVERY' | 'INVENTORY' | 'CUSTOMERS';
@@ -38,9 +38,22 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
   const [toast, setToast] = useState<string | null>(null);
 
   // Delivery Dispatch state (M-06)
+  const [deliverySubTab, setDeliverySubTab] = useState<'DISPATCH' | 'RIDER_MOBILE'>('DISPATCH');
   const [selectedRiderByOrder, setSelectedRiderByOrder] = useState<Record<string, string>>({});
   const [callerCustId, setCallerCustId] = useState(ctx.customers[0]?.id || '');
   const [callerZoneIdx, setCallerZoneIdx] = useState(1);
+  const [addrQuery, setAddrQuery] = useState('');
+  const [addrBusy, setAddrBusy] = useState(false);
+  const [addrResults, setAddrResults] = useState<
+    Array<{
+      label: string;
+      roadDistanceKm: number;
+      etaMinutes: number;
+      deliveryFeePaisa: number;
+      feeTier: string;
+    }>
+  >([]);
+  const [pickedCustomZone, setPickedCustomZone] = useState<{ label: string; feePaisa: number } | null>(null);
   const [callerLines, setCallerLines] = useState<{ itemId: string; qty: number }[]>([
     { itemId: ctx.catalog[0]?.id || 'item-zinger', qty: 2 },
   ]);
@@ -73,13 +86,15 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
   const [statementCorp, setStatementCorp] = useState<CorporateAccount | null>(null);
   const [corpEmpDraft, setCorpEmpDraft] = useState<Record<string, { name: string; department: string; capPkr: string }>>({});
 
-  // Mandi & Inventory Tab + Recipe Costing & Margin Analytics + Physical Stock Count state (M-04)
+  // Mandi & Inventory Tab + Physical Stock Count + Mandi Impact state (M-04)
   const [invTab, setInvTab] = useState<'STOCK' | 'MARGIN' | 'AUDIT' | 'LOGS'>('MARGIN');
-  const [marginCategory, setMarginCategory] = useState<'All' | MenuItem['category']>('All');
-  const [editingItem, setEditingItem] = useState<MenuItem | null>(null);
-  const [draftRecipe, setDraftRecipe] = useState<RecipeComponent[]>([]);
-  const [newIngId, setNewIngId] = useState(ctx.ingredients[0]?.id || '');
-  const [newIngQty, setNewIngQty] = useState('0.2');
+  const [lastMandiImpact, setLastMandiImpact] = useState<{
+    ingredientName: string;
+    oldAvgCostPaisa: number;
+    newAvgCostPaisa: number;
+    affectedCount: number;
+    topDishSummary: string;
+  } | null>(null);
   const [auditCounts, setAuditCounts] = useState<Record<string, string>>({});
   const [auditPin, setAuditPin] = useState('');
 
@@ -100,12 +115,44 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
           </div>
         )}
         <div className="max-w-7xl mx-auto space-y-6">
-          <div>
-            <h2 className="text-xl font-bold text-slate-900">In-House Delivery Dispatch & Rider COD Settlement</h2>
-            <p className="text-sm text-slate-500">
-              Assign orders with WhatsApp Google Maps pins and reconcile rider cash floats before Blind Close-Z
-            </p>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-xl font-bold text-slate-900">In-House Delivery Dispatch &amp; Rider COD Settlement</h2>
+              <p className="text-sm text-slate-500">
+                Live Leaflet dispatch map, free OSRM road routing, Rider handheld progression, and shift COD reconciliation
+              </p>
+            </div>
+            <div className="flex p-1 bg-slate-200/80 rounded-lg text-xs font-semibold">
+              <button
+                type="button"
+                onClick={() => setDeliverySubTab('DISPATCH')}
+                className={`px-3.5 py-1.5 rounded-md cursor-pointer transition-colors ${
+                  deliverySubTab === 'DISPATCH'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Dispatch &amp; Live Map
+              </button>
+              <button
+                type="button"
+                onClick={() => setDeliverySubTab('RIDER_MOBILE')}
+                className={`px-3.5 py-1.5 rounded-md cursor-pointer transition-colors ${
+                  deliverySubTab === 'RIDER_MOBILE'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Rider Mobile View
+              </button>
+            </div>
           </div>
+
+          {deliverySubTab === 'RIDER_MOBILE' ? (
+            <RiderHandheldView ctx={ctx} onRefresh={onRefresh} onNotify={notify} />
+          ) : (
+            <>
+              <DeliveryDispatchMap ctx={ctx} onRefresh={onRefresh} onNotify={notify} />
 
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -148,17 +195,20 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
 
               <select
                 value={callerZoneIdx}
-                onChange={(e) => setCallerZoneIdx(Number(e.target.value))}
+                onChange={(e) => {
+                  setCallerZoneIdx(Number(e.target.value));
+                  setPickedCustomZone(null);
+                }}
                 className="h-10 px-3 border border-slate-300 rounded-lg text-xs font-semibold"
               >
                 {[
-                  { label: 'Gulberg III · 2.1 km', feePaisa: 10000 },
+                  { label: 'Gulberg III · 2.1 km', feePaisa: 0 },
                   { label: 'DHA Phase 5 · 4.2 km', feePaisa: 15000 },
-                  { label: 'Model Town · 5.4 km', feePaisa: 20000 },
+                  { label: 'Model Town · 5.4 km', feePaisa: 15000 },
                   { label: 'Johar Town · 7.5 km', feePaisa: 25000 },
                 ].map((z, idx) => (
                   <option key={z.label} value={idx}>
-                    {z.label} — Fee {formatPKR(z.feePaisa)}
+                    {z.label} — Fee {z.feePaisa === 0 ? 'FREE' : formatPKR(z.feePaisa)}
                   </option>
                 ))}
               </select>
@@ -192,6 +242,70 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
               </div>
             </div>
 
+            {/* Zero-Quota Road Distance & Auto Delivery Fee Estimator */}
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <MapPin className="w-4 h-4 text-emerald-700 shrink-0" />
+                <input
+                  type="text"
+                  value={addrQuery}
+                  onChange={(e) => setAddrQuery(e.target.value)}
+                  placeholder="Lookup customer area (e.g. Liberty, DHA Phase 3, Bahria Town) for instant km & fee..."
+                  className="flex-1 min-w-[200px] h-9 px-3 bg-white border border-slate-200 rounded-md text-xs"
+                />
+                <button
+                  type="button"
+                  disabled={addrBusy}
+                  onClick={async () => {
+                    setAddrBusy(true);
+                    try {
+                      const res = await fetch(`/api/v1/open-apis/address-search?q=${encodeURIComponent(addrQuery.trim())}`);
+                      if (res.ok) {
+                        const env = await res.json();
+                        setAddrResults(Array.isArray(env.data) ? env.data : []);
+                      }
+                    } finally {
+                      setAddrBusy(false);
+                    }
+                  }}
+                  className="h-9 px-3 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-md cursor-pointer disabled:opacity-50"
+                >
+                  {addrBusy ? 'Calculating...' : 'Estimate Distance & Fee'}
+                </button>
+              </div>
+              {pickedCustomZone && (
+                <p className="text-xs font-semibold text-emerald-800 font-mono-tabular">
+                  Selected Zone: {pickedCustomZone.label} · Auto Fee: {pickedCustomZone.feePaisa === 0 ? 'FREE (0–3 km)' : formatPKR(pickedCustomZone.feePaisa)}
+                </p>
+              )}
+              {addrResults.length > 0 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pt-1">
+                  {addrResults.slice(0, 3).map((r) => (
+                    <button
+                      key={r.label}
+                      type="button"
+                      onClick={() => {
+                        setPickedCustomZone({
+                          label: `${r.label} · ${r.roadDistanceKm} km`,
+                          feePaisa: r.deliveryFeePaisa,
+                        });
+                        notify(`Applied ${r.label} (${r.roadDistanceKm} km, ETA ${r.etaMinutes}m)`);
+                      }}
+                      className="text-left rounded-md border border-slate-200 bg-white hover:border-emerald-500 px-3 py-2 text-xs cursor-pointer"
+                    >
+                      <div className="font-bold text-slate-900 truncate">{r.label}</div>
+                      <div className="text-[11px] text-slate-600 font-mono-tabular mt-0.5">
+                        {r.roadDistanceKm} km · ETA {r.etaMinutes}m ·{' '}
+                        <span className="font-bold text-emerald-700">
+                          {r.deliveryFeePaisa === 0 ? 'FREE' : formatPKR(r.deliveryFeePaisa)}
+                        </span>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
               <div className="flex flex-wrap items-center gap-2">
                 {callerLines.map((ln) => {
@@ -217,12 +331,12 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                 type="button"
                 onClick={async () => {
                   const zones = [
-                    { label: 'Gulberg III · 2.1 km', feePaisa: 10000 },
+                    { label: 'Gulberg III · 2.1 km', feePaisa: 0 },
                     { label: 'DHA Phase 5 · 4.2 km', feePaisa: 15000 },
-                    { label: 'Model Town · 5.4 km', feePaisa: 20000 },
+                    { label: 'Model Town · 5.4 km', feePaisa: 15000 },
                     { label: 'Johar Town · 7.5 km', feePaisa: 25000 },
                   ];
-                  const z = zones[callerZoneIdx] || zones[1];
+                  const z = pickedCustomZone || zones[callerZoneIdx] || zones[1];
                   const res = await fetch('/api/v1/delivery/call-intake', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
@@ -381,56 +495,26 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
               </div>
             </div>
           </div>
+            </>
+          )}
         </div>
       </div>
     );
   }
 
   if (mode === 'INVENTORY') {
-    const computeItemCosting = (item: MenuItem, recipeOverride?: RecipeComponent[]) => {
-      const lines = (recipeOverride ?? item.recipe).map((rc) => {
-        const ing = ctx.ingredients.find((i) => i.id === rc.ingredientId);
-        const lineCostPaisa = ing ? Math.round(rc.qtyPerUnit * ing.avgCostPaisa) : 0;
-        return {
-          ingredientId: rc.ingredientId,
-          name: ing?.name ?? rc.ingredientId,
-          unit: ing?.unit ?? 'unit',
-          avgCostPaisa: ing?.avgCostPaisa ?? 0,
-          qtyPerUnit: rc.qtyPerUnit,
-          lineCostPaisa,
-        };
-      });
-      const recipeCostPaisa = lines.reduce((s, l) => s + l.lineCostPaisa, 0);
-      const grossProfitPaisa = item.pricePaisa - recipeCostPaisa;
-      const foodCostPct = item.pricePaisa > 0 ? Number(((recipeCostPaisa / item.pricePaisa) * 100).toFixed(1)) : 0;
-      const grossMarginPct = item.pricePaisa > 0 ? Number(((grossProfitPaisa / item.pricePaisa) * 100).toFixed(1)) : 0;
-
-      // Foodpanda commission comparison (24% commission on Foodpanda menu price)
-      const fpPrice = item.channelPrices?.FOODPANDA ?? item.pricePaisa;
-      const fpNetAfterCommPaisa = Math.round(fpPrice * (1 - 0.24));
-      const fpMarginPct = fpPrice > 0 ? Number((((fpNetAfterCommPaisa - recipeCostPaisa) / fpPrice) * 100).toFixed(1)) : 0;
-
-      return {
-        lines,
-        recipeCostPaisa,
-        grossProfitPaisa,
-        foodCostPct,
-        grossMarginPct,
-        fpMarginPct,
-      };
-    };
-
-    const marginRows = ctx.catalog
-      .filter((item) => marginCategory === 'All' || item.category === marginCategory)
-      .map((item) => ({ item, ...computeItemCosting(item) }));
-
-    const allMarginRows = ctx.catalog.map((item) => ({ item, ...computeItemCosting(item) }));
-    const avgFoodCostPct =
-      allMarginRows.length > 0
-        ? Number((allMarginRows.reduce((s, r) => s + r.foodCostPct, 0) / allMarginRows.length).toFixed(1))
-        : 0;
-    const bestMarginRow = [...allMarginRows].sort((a, b) => b.grossMarginPct - a.grossMarginPct)[0];
-    const highCostCount = allMarginRows.filter((r) => r.foodCostPct > 38).length;
+    const selectedMandiIng = ctx.ingredients.find((i) => i.id === mandiIngId) ?? ctx.ingredients[0];
+    const parsedMandiQty = Number(mandiQty) || 0;
+    const parsedMandiCashPaisa = Math.round((Number(mandiCashPkr) || 0) * 100);
+    const previewSpotRatePaisa =
+      parsedMandiQty > 0 && parsedMandiCashPaisa > 0 ? Math.round(parsedMandiCashPaisa / parsedMandiQty) : 0;
+    const previewNextAvgPaisa =
+      selectedMandiIng && parsedMandiQty > 0 && parsedMandiCashPaisa > 0
+        ? Math.round(
+            (selectedMandiIng.stockQty * selectedMandiIng.avgCostPaisa + parsedMandiCashPaisa) /
+              (selectedMandiIng.stockQty + parsedMandiQty)
+          )
+        : selectedMandiIng?.avgCostPaisa ?? 0;
 
     return (
       <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
@@ -442,14 +526,14 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
         <div className="max-w-7xl mx-auto space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h2 className="text-xl font-bold text-slate-900">Mandi Purchasing, Recipe Costing & Margin Analytics</h2>
+              <h2 className="text-xl font-bold text-slate-900">Mandi Purchasing, Recipe Costing &amp; Margin Analytics</h2>
               <p className="text-sm text-slate-500">
-                Live moving-average Mandi ingredient costs dynamically compute per-dish COGS, Food Cost %, and channel margins
+                Ingredient-level recipe costing that recalculates automatically whenever Mandi stock prices fluctuate
               </p>
             </div>
             <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
               {[
-                { id: 'MARGIN' as const, label: 'Recipe Costing & Margins' },
+                { id: 'MARGIN' as const, label: 'Recipe Costing Calculator' },
                 { id: 'STOCK' as const, label: 'Mandi Buy, Wastage & Stock' },
                 { id: 'AUDIT' as const, label: 'Stock Count & Variance' },
                 { id: 'LOGS' as const, label: 'Movement Audit Log' },
@@ -458,7 +542,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                   key={t.id}
                   type="button"
                   onClick={() => setInvTab(t.id)}
-                  className={`px-3.5 py-2 text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap ${
+                  className={`px-3.5 py-2 text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap shrink-0 ${
                     invTab === t.id ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
@@ -469,128 +553,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
           </div>
 
           {invTab === 'MARGIN' && (
-            <div className="space-y-6">
-              {/* Margin Analytics Summary Strip */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                <div className="bg-white border border-slate-200 rounded-xl p-5">
-                  <p className="text-xs font-medium text-slate-500">Average Menu Food Cost %</p>
-                  <p className="text-2xl font-bold text-slate-900 font-mono-tabular mt-1">{avgFoodCostPct}%</p>
-                  <p className="text-xs text-slate-500 mt-1">Target QSR/Dine-In benchmark: 28%–35%</p>
-                </div>
-                <div className="bg-white border border-slate-200 rounded-xl p-5">
-                  <p className="text-xs font-medium text-slate-500">Highest Gross Margin Item</p>
-                  <p className="text-2xl font-bold text-emerald-700 font-mono-tabular mt-1">
-                    {bestMarginRow ? `${bestMarginRow.grossMarginPct}%` : '—'}
-                  </p>
-                  <p className="text-xs text-slate-600 font-medium mt-1">
-                    {bestMarginRow ? `${bestMarginRow.item.name} (+${formatPKR(bestMarginRow.grossProfitPaisa)}/unit)` : ''}
-                  </p>
-                </div>
-                <div className="bg-white border border-slate-200 rounded-xl p-5">
-                  <p className="text-xs font-medium text-slate-500">High Food-Cost Alert (&gt;38% COGS)</p>
-                  <p className={`text-2xl font-bold font-mono-tabular mt-1 ${highCostCount > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
-                    {highCostCount} {highCostCount === 1 ? 'Menu Item' : 'Menu Items'}
-                  </p>
-                  <p className="text-xs text-slate-500 mt-1">Recalculated live from Mandi moving-avg cost</p>
-                </div>
-              </div>
-
-              {/* Category Filter */}
-              <div className="flex items-center justify-between flex-wrap gap-3">
-                <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg overflow-x-auto">
-                  {(['All', 'Burgers', 'BBQ', 'Karahi', 'Deals', 'Sides', 'Drinks'] as const).map((cat) => (
-                    <button
-                      key={cat}
-                      type="button"
-                      onClick={() => setMarginCategory(cat)}
-                      className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap ${
-                        marginCategory === cat ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
-                      }`}
-                    >
-                      {cat}
-                    </button>
-                  ))}
-                </div>
-                <span className="text-xs text-slate-500 flex items-center gap-1.5">
-                  <TrendingUp className="w-3.5 h-3.5 text-emerald-700" />
-                  <span>Click Edit Recipe on any dish to adjust ingredient quantities</span>
-                </span>
-              </div>
-
-              {/* Per-Menu-Item Recipe Costing & Margin Table */}
-              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead className="bg-slate-50 text-xs text-slate-500 border-b border-slate-200">
-                      <tr>
-                        <th className="text-left px-5 py-3 font-semibold">Menu Item</th>
-                        <th className="text-left px-4 py-3 font-semibold">Recipe Ingredients</th>
-                        <th className="text-right px-4 py-3 font-semibold">Selling Price</th>
-                        <th className="text-right px-4 py-3 font-semibold">Recipe Cost (COGS)</th>
-                        <th className="text-right px-4 py-3 font-semibold">Gross Profit</th>
-                        <th className="text-right px-4 py-3 font-semibold">Food Cost %</th>
-                        <th className="text-right px-4 py-3 font-semibold">Direct Margin %</th>
-                        <th className="text-right px-4 py-3 font-semibold">Foodpanda Net %</th>
-                        <th className="text-right px-5 py-3 font-semibold">Recipe</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {marginRows.map(({ item, lines, recipeCostPaisa, grossProfitPaisa, foodCostPct, grossMarginPct, fpMarginPct }) => {
-                        const highCost = foodCostPct > 38;
-                        return (
-                          <tr key={item.id} className="hover:bg-slate-50/70">
-                            <td className="px-5 py-3.5">
-                              <p className="font-semibold text-slate-900">{item.name}</p>
-                              <p className="text-xs text-slate-500">{item.category} · {item.station}</p>
-                            </td>
-                            <td className="px-4 py-3.5 text-xs text-slate-600 max-w-[260px]">
-                              {lines.length === 0 ? (
-                                <span className="text-amber-700 font-medium">No recipe mapped</span>
-                              ) : (
-                                lines.map((l) => `${l.qtyPerUnit}${l.unit} ${l.name.split(' ')[0]}`).join(' · ')
-                              )}
-                            </td>
-                            <td className="px-4 py-3.5 text-right font-mono-tabular font-semibold text-slate-900">
-                              {formatPKR(item.pricePaisa)}
-                            </td>
-                            <td className="px-4 py-3.5 text-right font-mono-tabular text-slate-700">
-                              {formatPKR(recipeCostPaisa)}
-                            </td>
-                            <td className="px-4 py-3.5 text-right font-mono-tabular font-bold text-emerald-700">
-                              {formatPKR(grossProfitPaisa)}
-                            </td>
-                            <td className="px-4 py-3.5 text-right font-mono-tabular">
-                              <span className={`font-bold ${highCost ? 'text-amber-700' : 'text-slate-700'}`}>
-                                {foodCostPct}%
-                              </span>
-                            </td>
-                            <td className="px-4 py-3.5 text-right font-mono-tabular font-bold text-emerald-700">
-                              {grossMarginPct}%
-                            </td>
-                            <td className="px-4 py-3.5 text-right font-mono-tabular text-slate-600">
-                              {fpMarginPct}%
-                            </td>
-                            <td className="px-5 py-3.5 text-right">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingItem(item);
-                                  setDraftRecipe(item.recipe.map((r) => ({ ...r })));
-                                }}
-                                className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                                <span>Edit Recipe</span>
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
+            <RecipeCostingCalculator ctx={ctx} onRefresh={onRefresh} notify={notify} />
           )}
 
           {invTab === 'LOGS' && (
@@ -633,7 +596,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                 <div className="flex items-center gap-2">
                   <input
                     type="password"
-                    placeholder="Manager PIN (9999)"
+                    placeholder="Manager PIN"
                     value={auditPin}
                     onChange={(e) => setAuditPin(e.target.value)}
                     className="w-40 h-10 px-3 border border-slate-300 rounded-lg text-xs font-mono-tabular"
@@ -761,6 +724,27 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                   />
                 </div>
               </div>
+              {selectedMandiIng && previewSpotRatePaisa > 0 && (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between gap-2 text-xs font-mono-tabular">
+                  <span className="font-sans text-slate-600">
+                    Spot buy rate: <strong className="font-mono-tabular text-slate-900">{formatPKR(previewSpotRatePaisa)}/{selectedMandiIng.unit}</strong>
+                  </span>
+                  <span className="font-sans text-slate-600">
+                    New moving avg:{' '}
+                    <strong
+                      className={`font-mono-tabular ${
+                        previewNextAvgPaisa > selectedMandiIng.avgCostPaisa
+                          ? 'text-amber-700'
+                          : previewNextAvgPaisa < selectedMandiIng.avgCostPaisa
+                          ? 'text-emerald-700'
+                          : 'text-slate-900'
+                      }`}
+                    >
+                      {formatPKR(previewNextAvgPaisa)}/{selectedMandiIng.unit}
+                    </strong>
+                  </span>
+                </div>
+              )}
               <button
                 type="button"
                 onClick={async () => {
@@ -776,12 +760,53 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                   const data = await res.json();
                   if (!res.ok) return notify(data.message);
                   onRefresh(data);
-                  notify('Mandi Purchase saved: Stock updated + Till Pay-Out + Ledger posted');
+                  const imp = data.mandiImpact;
+                  if (imp) {
+                    const topSummary = (imp.affectedDishes || [])
+                      .slice(0, 2)
+                      .map((d: { itemName: string; costDeltaPaisa: number }) =>
+                        `${d.itemName} (${d.costDeltaPaisa >= 0 ? '+' : '-'}${formatPKR(Math.abs(d.costDeltaPaisa))})`
+                      )
+                      .join(' · ');
+                    setLastMandiImpact({
+                      ingredientName: imp.ingredientName,
+                      oldAvgCostPaisa: imp.oldAvgCostPaisa,
+                      newAvgCostPaisa: imp.newAvgCostPaisa,
+                      affectedCount: (imp.affectedDishes || []).length,
+                      topDishSummary: topSummary,
+                    });
+                    notify(
+                      `Mandi Buy saved: Moving avg updated & ${(imp.affectedDishes || []).length} dish recipe(s) recalculated`
+                    );
+                  } else {
+                    notify('Mandi Purchase saved: Stock updated + Till Pay-Out + Ledger posted');
+                  }
                 }}
                 className="w-full min-h-[48px] bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg cursor-pointer"
               >
-                Save & Deduct Till Cash
+                Save &amp; Deduct Till Cash
               </button>
+              {lastMandiImpact && (
+                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="text-emerald-950">
+                    <p className="font-semibold">
+                      {lastMandiImpact.ingredientName}: {formatPKR(lastMandiImpact.oldAvgCostPaisa)} →{' '}
+                      {formatPKR(lastMandiImpact.newAvgCostPaisa)}
+                    </p>
+                    <p className="text-emerald-800">
+                      Auto-updated {lastMandiImpact.affectedCount} dish recipe(s)
+                      {lastMandiImpact.topDishSummary ? ` · ${lastMandiImpact.topDishSummary}` : ''}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setInvTab('MARGIN')}
+                    className="px-2.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Inspect Costing
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Screen 14B: Wastage & Staff Meal Log */}
@@ -846,7 +871,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                 )}
                 <input
                   type="password"
-                  placeholder="Manager PIN (9999)"
+                  placeholder="Manager PIN"
                   value={wastePin}
                   onChange={(e) => setWastePin(e.target.value)}
                   className="h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
@@ -961,187 +986,6 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
             </>
           )}
         </div>
-
-        {/* Recipe Ingredient Costing Editor Modal */}
-        {editingItem && (
-          <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-            <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col max-h-[90vh]">
-              <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-                <div>
-                  <p className="text-xs font-semibold text-emerald-700 flex items-center gap-1.5">
-                    <Calculator className="w-3.5 h-3.5" />
-                    <span>Recipe Costing & Margin Simulator</span>
-                  </p>
-                  <h3 className="text-lg font-bold text-slate-900">
-                    {editingItem.name} · Selling {formatPKR(editingItem.pricePaisa)}
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setEditingItem(null)}
-                  className="p-2 hover:bg-slate-100 rounded-lg cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-
-              <div className="flex-1 overflow-y-auto p-6 space-y-5">
-                {/* Live Cost & Margin Preview */}
-                {(() => {
-                  const preview = computeItemCosting(editingItem, draftRecipe);
-                  return (
-                    <>
-                      <div className="grid grid-cols-3 gap-3 bg-slate-50 border border-slate-200 rounded-xl p-4 font-mono-tabular">
-                        <div>
-                          <span className="text-xs font-sans text-slate-500 block">Recipe COGS</span>
-                          <span className="text-lg font-bold text-slate-900">{formatPKR(preview.recipeCostPaisa)}</span>
-                        </div>
-                        <div>
-                          <span className="text-xs font-sans text-slate-500 block">Gross Profit / Unit</span>
-                          <span className="text-lg font-bold text-emerald-700">{formatPKR(preview.grossProfitPaisa)}</span>
-                        </div>
-                        <div>
-                          <span className="text-xs font-sans text-slate-500 block">Gross Margin / Food Cost</span>
-                          <span className="text-lg font-bold text-slate-900">
-                            {preview.grossMarginPct}% <span className="text-xs text-slate-500">({preview.foodCostPct}%)</span>
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="space-y-2.5">
-                        <p className="text-xs font-semibold text-slate-600">Ingredient Components</p>
-                        {draftRecipe.length === 0 ? (
-                          <p className="text-sm text-slate-400 py-3">No ingredients in recipe yet. Add below.</p>
-                        ) : (
-                          draftRecipe.map((rc) => {
-                            const ing = ctx.ingredients.find((i) => i.id === rc.ingredientId);
-                            const lineCost = ing ? Math.round(rc.qtyPerUnit * ing.avgCostPaisa) : 0;
-                            return (
-                              <div
-                                key={rc.ingredientId}
-                                className="p-3 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-3"
-                              >
-                                <div className="min-w-0 flex-1">
-                                  <p className="text-sm font-semibold text-slate-900">{ing?.name ?? rc.ingredientId}</p>
-                                  <p className="text-xs text-slate-500 font-mono-tabular">
-                                    Rate: {formatPKR(ing?.avgCostPaisa ?? 0)} / {ing?.unit}
-                                  </p>
-                                </div>
-                                <div className="flex items-center gap-2">
-                                  <input
-                                    type="number"
-                                    step="0.01"
-                                    min="0.01"
-                                    value={rc.qtyPerUnit}
-                                    onChange={(e) => {
-                                      const val = Math.max(0, Number(e.target.value));
-                                      setDraftRecipe((prev) =>
-                                        prev.map((x) =>
-                                          x.ingredientId === rc.ingredientId ? { ...x, qtyPerUnit: val } : x
-                                        )
-                                      );
-                                    }}
-                                    className="w-24 h-9 px-2.5 border border-slate-300 rounded-md text-sm font-mono-tabular text-right"
-                                  />
-                                  <span className="text-xs text-slate-500 w-8">{ing?.unit}</span>
-                                  <span className="w-20 text-right text-sm font-bold text-slate-900 font-mono-tabular">
-                                    {formatPKR(lineCost)}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setDraftRecipe((prev) =>
-                                        prev.filter((x) => x.ingredientId !== rc.ingredientId)
-                                      )
-                                    }
-                                    className="p-1.5 text-slate-400 hover:text-red-600 cursor-pointer"
-                                  >
-                                    <Trash2 className="w-4 h-4" />
-                                  </button>
-                                </div>
-                              </div>
-                            );
-                          })
-                        )}
-                      </div>
-                    </>
-                  );
-                })()}
-
-                {/* Add Ingredient Line */}
-                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-wrap items-center gap-2">
-                  <select
-                    value={newIngId}
-                    onChange={(e) => setNewIngId(e.target.value)}
-                    className="flex-1 min-w-[200px] h-10 px-3 bg-white border border-slate-300 rounded-lg text-xs font-medium"
-                  >
-                    {ctx.ingredients.map((ing) => (
-                      <option key={ing.id} value={ing.id}>
-                        {ing.name} ({formatPKR(ing.avgCostPaisa)}/{ing.unit})
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="number"
-                    step="0.05"
-                    min="0.01"
-                    value={newIngQty}
-                    onChange={(e) => setNewIngQty(e.target.value)}
-                    className="w-24 h-10 px-3 bg-white border border-slate-300 rounded-lg text-xs font-mono-tabular"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const q = Number(newIngQty);
-                      if (!newIngId || q <= 0) return;
-                      setDraftRecipe((prev) => {
-                        const existing = prev.find((p) => p.ingredientId === newIngId);
-                        if (existing) {
-                          return prev.map((p) =>
-                            p.ingredientId === newIngId ? { ...p, qtyPerUnit: Number((p.qtyPerUnit + q).toFixed(3)) } : p
-                          );
-                        }
-                        return [...prev, { ingredientId: newIngId, qtyPerUnit: q }];
-                      });
-                    }}
-                    className="px-3.5 h-10 bg-slate-900 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Add Line</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex justify-end gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setEditingItem(null)}
-                  className="px-4 py-2 border border-slate-200 bg-white rounded-lg text-sm font-medium text-slate-700 cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const res = await fetch('/api/v1/inventory/recipe', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ itemId: editingItem.id, recipe: draftRecipe }),
-                    });
-                    const data = await res.json();
-                    if (!res.ok) return notify(data.message || 'Failed to save recipe');
-                    onRefresh(data);
-                    setEditingItem(null);
-                    notify(`Updated recipe costing & margins for ${editingItem.name}`);
-                  }}
-                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg cursor-pointer"
-                >
-                  Save Recipe Costing
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
       </div>
     );
   }

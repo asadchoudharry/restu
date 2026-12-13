@@ -1,12 +1,15 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Barcode,
   Bot,
   Calendar,
   Check,
   CheckCircle2,
+  CloudRain,
   Crown,
+  Send,
   FileSpreadsheet,
   Layers,
   Plug,
@@ -33,6 +36,8 @@ import {
   SlidersHorizontal,
   Trash2,
   Printer,
+  Upload,
+  Square,
 } from 'lucide-react';
 import type { MenuItem, ModifierGroup, ModuleId, ModuleManifest, StaffMember, SystemContextPayload, UserRole } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
@@ -40,6 +45,7 @@ import { OrionAnalyticsCharts } from './OrionAnalyticsCharts.tsx';
 import { ChannelRevenueTrendChart } from './ChannelRevenueTrendChart.tsx';
 import { AccountingAndReportsPanel, PrintableA4ReportModal } from './AccountingAndReportsPanel.tsx';
 import { PlatformAdminConsole, SendqonOutboxPanel } from './PlatformAdminConsole.tsx';
+import { AggregatorPayoutReconciliationView } from './AggregatorPayoutReconciliationView.tsx';
 
 interface AdminOperqonAndEnterpriseProps {
   mode:
@@ -76,11 +82,16 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
   const [wizardMod, setWizardMod] = useState<ModuleManifest | null>(null);
   const [wizardStep, setWizardStep] = useState<1 | 2 | 3>(1);
   const [wizardMerchantId, setWizardMerchantId] = useState('');
+  const [wizardSecretKey, setWizardSecretKey] = useState('');
   const [wizardEndpointMode, setWizardEndpointMode] = useState<'CLOUD' | 'LOCAL_POS'>('CLOUD');
   const [wizardTesting, setWizardTesting] = useState(false);
 
-  // Pulse CCTV Snapshot Modal state
+  // Pulse CCTV Snapshot Modal & NVR Webhook state
   const [cctvModalLog, setCctvModalLog] = useState<SystemContextPayload['auditLogs'][number] | null>(null);
+  const [nvrEnabled, setNvrEnabled] = useState<boolean>(ctx.nvrWebhook?.enabled ?? true);
+  const [nvrEndpointUrl, setNvrEndpointUrl] = useState<string>(ctx.nvrWebhook?.endpointUrl ?? '');
+  const [nvrCameraPrefix, setNvrCameraPrefix] = useState<string>(ctx.nvrWebhook?.cameraPrefix ?? 'CAM-01-TILL');
+  const [nvrSaving, setNvrSaving] = useState(false);
 
   // Aggregator bulk sync state
   const [bulkTarget, setBulkTarget] = useState<'FOODPANDA' | 'KRAVE_MART' | 'YANGO'>('FOODPANDA');
@@ -91,6 +102,20 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
   const [poSupplierName, setPoSupplierName] = useState('Al-Makkah Fresh Meat Traders');
   const [peshgiPkr, setPeshgiPkr] = useState('2500');
   const [geoModalStaff, setGeoModalStaff] = useState<SystemContextPayload['staff'][number] | null>(null);
+  const [geoCoords, setGeoCoords] = useState<{
+    lat: number;
+    lng: number;
+    distanceMeters: number;
+    source: 'HARDWARE_GPS' | 'TERMINAL_OVERRIDE';
+  } | null>(null);
+  const [geoDetecting, setGeoDetecting] = useState(false);
+  const [geoError, setGeoError] = useState<string | null>(null);
+  const [selfieDataUrl, setSelfieDataUrl] = useState<string | null>(null);
+  const [cameraActive, setCameraActive] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const geoVideoRef = useRef<HTMLVideoElement | null>(null);
+  const geoStreamRef = useRef<MediaStream | null>(null);
+
   const [tipPoolPkr, setTipPoolPkr] = useState('2500');
   const [staffEditId, setStaffEditId] = useState('');
   const [staffName, setStaffName] = useState('');
@@ -107,6 +132,16 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
   const [reqItems, setReqItems] = useState('Marinated Zinger Fillets 20kg + Brioche Buns 100pcs');
   const [waVoiceText, setWaVoiceText] = useState('Salam 1 Lahori Chicken Karahi aur 4 garlic naan DHA bhej dein');
   const [waVoicePhone, setWaVoicePhone] = useState('0321-4490123');
+  const [voiceRecording, setVoiceRecording] = useState(false);
+  const [voiceAudioPayload, setVoiceAudioPayload] = useState<{
+    base64: string;
+    mimeType: string;
+    previewUrl: string;
+    label: string;
+  } | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const voiceStreamRef = useRef<MediaStream | null>(null);
+  const voiceChunksRef = useRef<Blob[]>([]);
 
   // Menu & Pricing Studio state
   const [menuEditId, setMenuEditId] = useState<string>('');
@@ -122,8 +157,61 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
   const [menuIsCombo, setMenuIsCombo] = useState(false);
   const [menuComboSideIds, setMenuComboSideIds] = useState<string[]>(['item-fries', 'item-drink']);
   const [menuBranchOverridePkr, setMenuBranchOverridePkr] = useState('');
+  const [menuBarcode, setMenuBarcode] = useState('');
+  const [menuBrandName, setMenuBrandName] = useState('');
+  const [menuAllergens, setMenuAllergens] = useState<string[]>([]);
+  const [barcodeLookupBusy, setBarcodeLookupBusy] = useState(false);
   const [modModalItem, setModModalItem] = useState<MenuItem | null>(null);
   const [modDraftGroups, setModDraftGroups] = useState<ModifierGroup[]>([]);
+
+  // Open APIs live panels (Pulse Visual Card, Workforce Holidays, Enterprise Weather)
+  const [pulseChartBusy, setPulseChartBusy] = useState(false);
+  const defaultHolidayCc =
+    ctx.currency === 'SAR' ? 'SA' : ctx.currency === 'AED' ? 'AE' : ctx.currency === 'GBP' ? 'GB' : 'PK';
+  const [holidayCountry, setHolidayCountry] = useState<string>(defaultHolidayCc);
+  const [holidayAlerts, setHolidayAlerts] = useState<
+    Array<{ date: string; name: string; daysUntil: number; isLongWeekend: boolean; rushRecommendation: string }>
+  >([]);
+  const [weatherCity, setWeatherCity] = useState<string>('Lahore');
+  const [weatherSurge, setWeatherSurge] = useState<{
+    city: string;
+    tempC: number;
+    condition: string;
+    rainChancePct: number;
+    surgeLevel: 'NORMAL' | 'HEAT_WAVE' | 'RAIN_SURGE';
+    deliveryBufferMinutes: number;
+    prepSuggestions: string[];
+  } | null>(null);
+
+  useEffect(() => {
+    if (mode !== 'WORKFORCE') return;
+    let active = true;
+    fetch(`/api/v1/open-apis/holidays?country=${encodeURIComponent(holidayCountry)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((env: { data?: Array<{ date: string; name: string; daysUntil: number; isLongWeekend: boolean; rushRecommendation: string }> } | null) => {
+        if (active && Array.isArray(env?.data)) {
+          setHolidayAlerts(env.data.filter((h) => h.daysUntil >= -2).sort((a, b) => a.daysUntil - b.daysUntil).slice(0, 4));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [mode, holidayCountry]);
+
+  useEffect(() => {
+    if (mode !== 'ENTERPRISE') return;
+    let active = true;
+    fetch(`/api/v1/open-apis/weather?city=${encodeURIComponent(weatherCity)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((env: { data?: typeof weatherSurge } | null) => {
+        if (active && env?.data) setWeatherSurge(env.data);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [mode, weatherCity]);
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -166,20 +254,47 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                 {pulseM08Active ? 'Live sales analytics, anomaly telemetry & CCTV bookmarks' : 'Live sales velocity, channel mix & instant 86 control'}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={async () => {
-                const res = await fetch('/api/v1/system/reset-demo', { method: 'POST' });
-                if (res.ok) {
-                  onRefresh(await res.json());
-                  notify('Demo environment reset to clean baseline');
-                }
-              }}
-              className="px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 rounded-lg flex items-center gap-1.5 cursor-pointer"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              <span>Reset Demo Data</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={pulseChartBusy}
+                onClick={async () => {
+                  setPulseChartBusy(true);
+                  try {
+                    const res = await fetch('/api/v1/open-apis/send-visual-pulse', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({}),
+                    });
+                    if (res.ok) {
+                      const d = await res.json();
+                      if (d.context) onRefresh(d.context);
+                      notify('Sent Native Visual Sales Chart Card to Sendqon WhatsApp Outbox');
+                    }
+                  } finally {
+                    setPulseChartBusy(false);
+                  }
+                }}
+                className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-xs font-semibold text-white rounded-lg flex items-center gap-1.5 cursor-pointer"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{pulseChartBusy ? 'Dispatching...' : 'Send Visual WhatsApp Pulse'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await fetch('/api/v1/system/reset-demo', { method: 'POST' });
+                  if (res.ok) {
+                    onRefresh(await res.json());
+                    notify('Demo environment reset to clean baseline');
+                  }
+                }}
+                className="px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-xs font-semibold text-slate-700 rounded-lg flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Reset Demo Data</span>
+              </button>
+            </div>
           </div>
 
           {/* 4 KPI Strip */}
@@ -307,6 +422,12 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                       </span>
                     </div>
                     <p className="text-xs text-slate-600">{log.detail}</p>
+                    {log.geoLocation && (
+                      <p className="text-[11px] font-mono-tabular text-slate-500">
+                        GeoJS: {log.geoLocation.city}, {log.geoLocation.country} ({log.geoLocation.ip}) · {log.geoLocation.isp}
+                        {log.geoLocation.suspicious ? ' · UNFAMILIAR LOCATION ALERT' : ''}
+                      </p>
+                    )}
                     {log.cctvBookmarkId && (
                       <div className="pt-1">
                         <button
@@ -366,6 +487,164 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
               </div>
             </div>
           </div>
+
+          {/* M-08 Open Bill Aging (>45 min Escalation) & CCTV / NVR Webhook Configuration */}
+          {pulseM08Active && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* Open Bills Aged >45m */}
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                {(() => {
+                  const openOrders = ctx.orders
+                    .filter((o) => o.status === 'HELD' || o.status === 'FIRED')
+                    .map((o) => ({
+                      ...o,
+                      ageMin: Math.max(0, Math.floor((Date.now() - new Date(o.createdAt).getTime()) / 60000)),
+                    }));
+                  const agedAlerts = openOrders.filter((o) => o.ageMin >= 45);
+                  return (
+                    <>
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                          <AlertTriangle className={`w-4 h-4 ${agedAlerts.length > 0 ? 'text-red-600' : 'text-emerald-600'}`} />
+                          <span>Open Bills Aging Monitor (&gt;45 Min Escalation)</span>
+                        </h3>
+                        <span
+                          className={`text-xs font-bold font-mono-tabular ${
+                            agedAlerts.length > 0 ? 'text-red-700' : 'text-emerald-700'
+                          }`}
+                        >
+                          {agedAlerts.length > 0 ? `${agedAlerts.length} Aged Alert(s)` : `${openOrders.length} Open · All <45m`}
+                        </span>
+                      </div>
+
+                      {openOrders.length === 0 ? (
+                        <p className="text-xs text-slate-500">
+                          No unpaid open/held orders currently pending settlement.
+                        </p>
+                      ) : (
+                        <div className="divide-y divide-slate-100 max-h-[220px] overflow-y-auto">
+                          {openOrders.map((ord) => {
+                            const overdue = ord.ageMin >= 45;
+                            return (
+                              <div key={ord.id} className="py-2.5 flex items-center justify-between gap-3 text-xs">
+                                <div>
+                                  <p className="font-bold text-slate-900 font-mono-tabular">
+                                    {ord.orderNumber} · {ord.tableName || ord.channel}
+                                  </p>
+                                  <p className="text-slate-500">
+                                    Status: {ord.status} · {ord.items.length} line(s)
+                                  </p>
+                                </div>
+                                <div className="text-right font-mono-tabular">
+                                  <p className="font-bold text-slate-900">{formatPKR(ord.totalPaisa)}</p>
+                                  <p className={`font-bold ${overdue ? 'text-red-700' : 'text-slate-500'}`}>
+                                    {ord.ageMin} min open {overdue ? '· ESCALATE' : ''}
+                                  </p>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+
+              {/* CCTV / NVR Webhook Dispatcher Config */}
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <Video className="w-4 h-4 text-blue-600" />
+                    <span>CCTV / NVR Webhook Dispatcher (Hikvision / Dahua / RTSP)</span>
+                  </h3>
+                  <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={nvrEnabled}
+                      onChange={(e) => setNvrEnabled(e.target.checked)}
+                      className="accent-emerald-600"
+                    />
+                    <span>Enabled</span>
+                  </label>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    type="url"
+                    value={nvrEndpointUrl}
+                    onChange={(e) => setNvrEndpointUrl(e.target.value)}
+                    placeholder="https://nvr.branch.local/hooks/bookmark (blank = local audit)"
+                    className="sm:col-span-2 h-9 px-3 border border-slate-300 rounded-lg text-xs font-mono-tabular"
+                  />
+                  <input
+                    type="text"
+                    value={nvrCameraPrefix}
+                    onChange={(e) => setNvrCameraPrefix(e.target.value)}
+                    placeholder="CAM-01-TILL"
+                    className="h-9 px-3 border border-slate-300 rounded-lg text-xs font-mono-tabular"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-slate-500">
+                    Fires automatically on every No-Sale Drawer Kick, Void, or Manager Refund.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={nvrSaving}
+                    onClick={async () => {
+                      setNvrSaving(true);
+                      try {
+                        const res = await fetch('/api/v1/pulse/nvr-webhook', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            enabled: nvrEnabled,
+                            endpointUrl: nvrEndpointUrl,
+                            cameraPrefix: nvrCameraPrefix,
+                            sendTest: true,
+                          }),
+                        });
+                        if (res.ok) {
+                          onRefresh(await res.json());
+                          notify('Saved NVR Webhook config & dispatched test CCTV bookmark');
+                        }
+                      } finally {
+                        setNvrSaving(false);
+                      }
+                    }}
+                    className="px-3.5 h-9 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold rounded-lg shrink-0 cursor-pointer"
+                  >
+                    {nvrSaving ? 'Dispatching...' : 'Save & Test NVR Hook'}
+                  </button>
+                </div>
+
+                {ctx.nvrWebhook?.deliveryLog && ctx.nvrWebhook.deliveryLog.length > 0 && (
+                  <div className="border-t border-slate-100 pt-2.5 space-y-1.5 max-h-[120px] overflow-y-auto">
+                    {ctx.nvrWebhook.deliveryLog.slice(0, 5).map((dl) => (
+                      <div key={dl.id} className="flex items-center justify-between text-[11px] font-mono-tabular">
+                        <span className="text-slate-700 truncate">
+                          <strong>{dl.bookmarkId}</strong> · {dl.event}
+                        </span>
+                        <span
+                          className={`font-bold shrink-0 ml-2 ${
+                            dl.status === 'SENT'
+                              ? 'text-emerald-700'
+                              : dl.status === 'UNCONFIGURED'
+                              ? 'text-amber-700'
+                              : 'text-rose-700'
+                          }`}
+                        >
+                          {dl.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* M-08 CCTV Bookmark Frame Inspection Modal */}
@@ -441,7 +720,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
     return (
       <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
         <div className="max-w-7xl mx-auto">
-          <AccountingAndReportsPanel ctx={ctx} />
+          <AccountingAndReportsPanel ctx={ctx} onRefresh={onRefresh} />
         </div>
       </div>
     );
@@ -697,6 +976,9 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
       setMenuIsCombo(Boolean(item.isCombo));
       const brPaisa = item.branchPrices?.[ctx.branchName];
       setMenuBranchOverridePkr(brPaisa ? String(Math.round(brPaisa / 100)) : '');
+      setMenuBarcode(item.barcode || '');
+      setMenuBrandName(item.brandName || '');
+      setMenuAllergens(item.allergens || []);
       if (item.comboSlots && item.comboSlots[0]?.options.length) {
         setMenuComboSideIds(item.comboSlots[0].options.map((o) => o.itemId));
       }
@@ -770,12 +1052,65 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                       setMenuName('');
                       setMenuUrdu('');
                       setMenuBranchOverridePkr('');
+                      setMenuBarcode('');
+                      setMenuBrandName('');
+                      setMenuAllergens([]);
                       setMenuIsCombo(false);
                     }}
                     className="text-xs font-semibold text-slate-500 hover:text-slate-900 cursor-pointer"
                   >
                     + New Item
                   </button>
+                )}
+              </div>
+
+              {/* Open Food Facts Barcode Auto-Fill */}
+              <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+                <label className="block text-[11px] font-semibold text-slate-600">
+                  Open Food Facts Barcode &amp; Allergen Auto-Fill
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    placeholder="EAN Barcode (e.g. 5449000000996)"
+                    value={menuBarcode}
+                    onChange={(e) => setMenuBarcode(e.target.value)}
+                    className="flex-1 h-9 px-2.5 bg-white border border-slate-300 rounded-md text-xs font-mono-tabular"
+                  />
+                  <button
+                    type="button"
+                    disabled={barcodeLookupBusy || !menuBarcode.trim()}
+                    onClick={async () => {
+                      setBarcodeLookupBusy(true);
+                      try {
+                        const res = await fetch(`/api/v1/open-apis/barcode/${encodeURIComponent(menuBarcode.trim())}`);
+                        const env = await res.json();
+                        if (!res.ok) {
+                          notify(env.message || 'Invalid barcode');
+                          return;
+                        }
+                        if (!env.data?.found) {
+                          notify('Barcode not found in Open Food Facts — enter details manually.');
+                          return;
+                        }
+                        setMenuName(env.data.productName);
+                        setMenuBrandName(env.data.brand || '');
+                        setMenuCategory(env.data.categoryHint || 'Sides');
+                        setMenuStation(env.data.categoryHint === 'Drinks' ? 'Drinks' : 'Fryer');
+                        setMenuAllergens(Array.isArray(env.data.allergens) ? env.data.allergens : []);
+                        notify(`Auto-filled "${env.data.productName}" (${(env.data.allergens || []).length} allergen tags)`);
+                      } finally {
+                        setBarcodeLookupBusy(false);
+                      }
+                    }}
+                    className="h-9 px-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-[11px] font-semibold rounded-md flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <Barcode className="w-3.5 h-3.5" />
+                    <span>{barcodeLookupBusy ? '...' : 'Auto-Fill'}</span>
+                  </button>
+                </div>
+                {menuBrandName && (
+                  <p className="text-[11px] text-slate-500">Brand: {menuBrandName}</p>
                 )}
               </div>
 
@@ -866,6 +1201,34 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                 </div>
               </div>
 
+              {/* Allergen Tag Selector (KDS & Kiosk Alerts) */}
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium text-slate-500">Allergens (shown on KDS, Kiosk &amp; QR Menu)</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {(['Gluten', 'Dairy', 'Nuts', 'Peanuts', 'Soy', 'Eggs', 'Sesame'] as const).map((alg) => {
+                    const active = menuAllergens.includes(alg);
+                    return (
+                      <button
+                        key={alg}
+                        type="button"
+                        onClick={() =>
+                          setMenuAllergens((prev) =>
+                            prev.includes(alg) ? prev.filter((a) => a !== alg) : [...prev, alg]
+                          )
+                        }
+                        className={`px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer ${
+                          active
+                            ? 'bg-amber-100 border-amber-400 text-amber-900'
+                            : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                        }`}
+                      >
+                        {alg}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div className="space-y-2">
                 <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
                   <input
@@ -952,6 +1315,9 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                       foodpandaPricePaisa: menuFpPricePkr ? Math.round(Number(menuFpPricePkr) * 100) : undefined,
                       branchPrices: nextBranchPrices,
                       prepMinutes: Number(menuPrepMins || 8),
+                      barcode: menuBarcode.trim() || undefined,
+                      brandName: menuBrandName.trim() || undefined,
+                      allergens: menuAllergens,
                       isQuickKey: menuQuickKey,
                       isCombo: menuIsCombo,
                       comboSlots,
@@ -964,6 +1330,9 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                   if (!menuEditId) {
                     setMenuName('');
                     setMenuUrdu('');
+                    setMenuBarcode('');
+                    setMenuBrandName('');
+                    setMenuAllergens([]);
                     setMenuBranchOverridePkr('');
                   }
                 }}
@@ -1407,7 +1776,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
               <div className="bg-slate-50 border border-slate-200 rounded-xl px-4 py-3">
                 <p className="text-[11px] font-semibold text-slate-500 mb-1">Tenant Base Currency</p>
                 <div className="flex items-center gap-1 flex-wrap">
-                  {(['PKR', 'SAR', 'AED', 'KWD'] as const).map((curr) => (
+                  {(['PKR', 'SAR', 'AED', 'KWD', 'BHD', 'GBP'] as const).map((curr) => (
                     <button
                       key={curr}
                       type="button"
@@ -1419,14 +1788,18 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                         });
                         if (res.ok) {
                           onRefresh(await res.json());
-                          notify(`Switched tenant currency precision to ${curr}${curr === 'KWD' ? ' (3 decimals)' : ''}`);
+                          notify(
+                            `Switched tenant currency precision to ${curr}${
+                              curr === 'KWD' || curr === 'BHD' ? ' (3 decimals)' : ''
+                            }`
+                          );
                         }
                       }}
                       className={`px-2.5 py-1 text-xs font-bold rounded cursor-pointer ${
                         ctx.currency === curr ? 'bg-slate-900 text-white' : 'bg-white border border-slate-200 text-slate-700'
                       }`}
                     >
-                      {curr === 'KWD' ? 'KWD (3-dec)' : curr}
+                      {curr === 'KWD' || curr === 'BHD' ? `${curr} (3-dec)` : curr}
                     </button>
                   ))}
                 </div>
@@ -1539,6 +1912,11 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                       Requires: {mod.dependencies.join(', ')}
                     </p>
                   )}
+                  {mod.layer === 'PLUGIN' && mod.wizardMeta?.secretPreview && (
+                    <p className="text-[11px] font-mono-tabular text-emerald-700 mt-2 font-semibold">
+                      Vault ({mod.wizardMeta.encryptionAlg || 'AES-256-GCM'}): {mod.wizardMeta.secretPreview}
+                    </p>
+                  )}
                 </div>
 
                 <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2 flex-wrap">
@@ -1549,6 +1927,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                         setWizardMod(mod);
                         setWizardStep(1);
                         setWizardMerchantId(mod.wizardMeta?.merchantId || `${mod.id}-PK-8841`);
+                        setWizardSecretKey('');
                       }}
                       className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-lg flex items-center gap-1.5 cursor-pointer"
                     >
@@ -1563,6 +1942,26 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                       className="px-3 py-2 bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 text-xs font-semibold rounded-lg cursor-pointer"
                     >
                       Try 14d Free
+                    </button>
+                  )}
+                  {mod.layer === 'PLUGIN' && (mod.id === 'P-04' || mod.id === 'P-05' || mod.id === 'P-06') && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await fetch('/api/v1/plugins/simulate-ipn', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ moduleId: mod.id, amountPaisa: 185000 }),
+                        });
+                        const data = await res.json();
+                        if (res.ok) {
+                          if (data.context) onRefresh(data.context);
+                          notify(`Verified HMAC-SHA256 IPN for ${data.provider} (${data.orderRef})`);
+                        }
+                      }}
+                      className="px-3 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-xs font-semibold rounded-lg cursor-pointer"
+                    >
+                      Test IPN
                     </button>
                   )}
                   <button
@@ -1675,6 +2074,21 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                       />
                     </div>
                     <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        API Bearer Secret / Integrity Salt (Encrypted with AES-256-GCM)
+                      </label>
+                      <input
+                        type="password"
+                        value={wizardSecretKey}
+                        onChange={(e) => setWizardSecretKey(e.target.value)}
+                        placeholder="sk_live_••••••••••••••••"
+                        className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
+                      />
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Encrypted server-side via AES-256-GCM; plaintext secret is never returned to browser clients.
+                      </p>
+                    </div>
+                    <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1">Connection Mode</label>
                       <select
                         value={wizardEndpointMode}
@@ -1707,7 +2121,10 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                       <CheckCircle2 className="w-6 h-6 text-emerald-600 shrink-0" />
                       <div className="text-sm">
                         <p className="font-bold">Handshake Verified (200 OK)</p>
-                        <p className="text-xs">ID: {wizardMerchantId} · {wizardEndpointMode}</p>
+                        <p className="text-xs">
+                          ID: {wizardMerchantId} · {wizardEndpointMode} ·{' '}
+                          {wizardSecretKey ? 'Secret Ready for AES-256-GCM Vault' : 'Default Tenant Vault'}
+                        </p>
                       </div>
                     </div>
                     <button
@@ -1720,17 +2137,19 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                             moduleId: wizardMod.id,
                             merchantId: wizardMerchantId,
                             endpointMode: wizardEndpointMode,
+                            secretKey: wizardSecretKey || undefined,
                           }),
                         });
                         if (res.ok) {
                           onRefresh(await res.json());
+                          setWizardSecretKey('');
                           setWizardMod(null);
-                          notify(`${wizardMod.shortName} verified and live!`);
+                          notify(`${wizardMod.shortName} encrypted (AES-256-GCM) and live!`);
                         }
                       }}
                       className="w-full py-3 bg-emerald-600 text-white font-bold rounded-lg cursor-pointer"
                     >
-                      Save & Activate Live
+                      Encrypt &amp; Activate Live
                     </button>
                   </div>
                 )}
@@ -1742,189 +2161,16 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
     );
   }
 
-  // Screen 22: Unified Aggregator Hub Matrix (M-10)
+  // Screen 22: 3rd-Party Delivery Aggregator Hub & Weekly Payout Reconciliation (M-10)
   if (mode === 'AGGREGATORS') {
     return (
-      <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
+      <div className="h-full relative">
         {toast && (
           <div className="fixed bottom-5 right-5 z-50 px-4 py-3 bg-emerald-900 text-white text-sm font-medium rounded-lg shadow-lg">
             {toast}
           </div>
         )}
-        <div className="max-w-7xl mx-auto space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-xl font-bold text-slate-900">Unified Aggregator Hub Matrix (M-10)</h2>
-              <p className="text-sm text-slate-500">
-                Manage Foodpanda, Krave Mart, and Yango pricing, store pause switches, and instant global 86 sync
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={async () => {
-                const res = await fetch('/api/v1/aggregators/simulate-order', { method: 'POST' });
-                const data = await res.json();
-                if (!res.ok) return notify(data.message);
-                onRefresh(data);
-                notify('Injected Foodpanda order to POS & KDS');
-              }}
-              className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
-            >
-              Simulate Incoming Foodpanda Order
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {ctx.aggregators.map((agg) => {
-              const commPaisa = Math.round((agg.salesPaisa * agg.commissionPct) / 100);
-              const netPaisa = agg.salesPaisa - commPaisa;
-              return (
-                <div key={agg.id} className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-base font-bold text-slate-900">{agg.name}</h3>
-                    <span className="text-xs font-mono-tabular text-slate-500">{agg.commissionPct}% Comm</span>
-                  </div>
-                  <div className="flex items-baseline justify-between font-mono-tabular">
-                    <span className="text-xl font-bold text-slate-900">{formatPKR(agg.salesPaisa)}</span>
-                    <span className="text-xs text-slate-500">{agg.ordersToday} orders today</span>
-                  </div>
-                  <div className="text-[11px] font-mono-tabular text-slate-600 flex justify-between border-t border-slate-100 pt-2">
-                    <span>Comm: -{formatPKR(commPaisa)}</span>
-                    <span className="font-bold text-emerald-700">Net: {formatPKR(netPaisa)}</span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      disabled={agg.paused}
-                      onClick={async () => {
-                        const res = await fetch('/api/v1/aggregators/simulate-order', {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ channelId: agg.id }),
-                        });
-                        const data = await res.json();
-                        if (!res.ok) return notify(data.message);
-                        onRefresh(data);
-                        notify(`Injected ${agg.name} order (${agg.commissionPct}% comm journal + KDS + stock)`);
-                      }}
-                      className="py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-semibold rounded-lg cursor-pointer"
-                    >
-                      Simulate Order
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const res = await fetch('/api/v1/aggregators/toggle-pause', {
-                          method: 'POST',
-                          headers: { 'Content-Type': 'application/json' },
-                          body: JSON.stringify({ channelId: agg.id }),
-                        });
-                        if (res.ok) onRefresh(await res.json());
-                      }}
-                      className={`py-2 rounded-lg text-xs font-semibold cursor-pointer ${
-                        agg.paused
-                          ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                          : 'bg-slate-900 text-white'
-                      }`}
-                    >
-                      {agg.paused ? 'Resume' : 'Pause 30m'}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <p className="text-sm font-bold text-slate-900">Bulk Channel Price Markup Sync</p>
-              <p className="text-xs text-slate-500">Adjust aggregator commission buffers across all catalog items in one click</p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={bulkTarget}
-                onChange={(e) => setBulkTarget(e.target.value as typeof bulkTarget)}
-                className="h-9 px-2.5 border border-slate-300 rounded-lg text-xs font-semibold"
-              >
-                <option value="FOODPANDA">Foodpanda</option>
-                <option value="KRAVE_MART">Krave Mart</option>
-                <option value="YANGO">Yango Food</option>
-              </select>
-              {[
-                { label: '+5%', delta: 5 },
-                { label: '+10%', delta: 10 },
-                { label: 'Reset Std Markup', delta: 0 },
-              ].map((btn) => (
-                <button
-                  key={btn.label}
-                  type="button"
-                  onClick={async () => {
-                    const res = await fetch('/api/v1/aggregators/bulk-price', {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ target: bulkTarget, pctDelta: btn.delta }),
-                    });
-                    if (res.ok) {
-                      onRefresh(await res.json());
-                      notify(`Synced ${bulkTarget} prices (${btn.label}) across catalog`);
-                    }
-                  }}
-                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-lg cursor-pointer"
-                >
-                  {btn.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead className="bg-slate-50 text-xs text-slate-500 border-b border-slate-200">
-                  <tr>
-                    <th className="text-left px-5 py-3 font-semibold">Menu Item</th>
-                    <th className="text-right px-4 py-3 font-semibold">POS Till</th>
-                    <th className="text-right px-4 py-3 font-semibold">Foodpanda</th>
-                    <th className="text-right px-4 py-3 font-semibold">Krave Mart</th>
-                    <th className="text-right px-4 py-3 font-semibold">Yango Food</th>
-                    <th className="text-right px-4 py-3 font-semibold">Direct Web (0%)</th>
-                    <th className="text-center px-4 py-3 font-semibold">Global 86 Sync</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 font-mono-tabular">
-                  {ctx.catalog.map((item) => (
-                    <tr key={item.id}>
-                      <td className="px-5 py-3 font-sans font-semibold text-slate-900">{item.name}</td>
-                      <td className="px-4 py-3 text-right">{formatPKR(item.pricePaisa)}</td>
-                      <td className="px-4 py-3 text-right">{formatPKR(item.channelPrices?.FOODPANDA || item.pricePaisa)}</td>
-                      <td className="px-4 py-3 text-right">{formatPKR(item.channelPrices?.KRAVE_MART || Math.round(item.pricePaisa * 1.15))}</td>
-                      <td className="px-4 py-3 text-right">{formatPKR(item.channelPrices?.YANGO || item.pricePaisa)}</td>
-                      <td className="px-4 py-3 text-right text-emerald-700 font-semibold">{formatPKR(item.pricePaisa)}</td>
-                      <td className="px-4 py-3 text-center">
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const res = await fetch('/api/v1/catalog/toggle-86', {
-                              method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({ itemId: item.id }),
-                            });
-                            if (res.ok) onRefresh(await res.json());
-                          }}
-                          className={`px-3 py-1 rounded text-xs font-sans font-bold cursor-pointer ${
-                            item.soldOut86 ? 'bg-red-600 text-white' : 'bg-emerald-50 text-emerald-800'
-                          }`}
-                        >
-                          {item.soldOut86 ? '86 Synced' : 'In Stock'}
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
+        <AggregatorPayoutReconciliationView ctx={ctx} onRefresh={onRefresh} notify={notify} />
       </div>
     );
   }
@@ -2166,6 +2412,41 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             </div>
           </div>
 
+          {/* Nager.Date Public Holidays & Peak Shift Roster Alert Strip */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-emerald-700" />
+                <span className="text-sm font-bold text-slate-900">Upcoming Public Holidays &amp; Peak Roster Alerts (Nager.Date)</span>
+              </div>
+              <select
+                aria-label="Holiday Region"
+                value={holidayCountry}
+                onChange={(e) => setHolidayCountry(e.target.value)}
+                className="h-8 px-2.5 border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 bg-white"
+              >
+                <option value="PK">Pakistan (PK)</option>
+                <option value="SA">Saudi Arabia (SA)</option>
+                <option value="AE">UAE (AE)</option>
+                <option value="GB">United Kingdom (GB)</option>
+              </select>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {holidayAlerts.map((h) => (
+                <div key={`${h.date}-${h.name}`} className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5">
+                  <div className="flex items-center justify-between gap-2 text-xs font-mono-tabular">
+                    <span className="font-bold text-slate-800">{h.date}</span>
+                    <span className={h.isLongWeekend ? 'font-bold text-amber-700' : 'text-slate-500'}>
+                      {h.daysUntil >= 0 ? `In ${h.daysUntil}d` : `${Math.abs(h.daysUntil)}d ago`}
+                    </span>
+                  </div>
+                  <p className="text-xs font-bold text-slate-900 mt-1 truncate">{h.name}</p>
+                  <p className="text-[11px] text-slate-600 mt-0.5">{h.rushRecommendation}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             {/* Issue Peshgi Card */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4 h-fit">
@@ -2249,11 +2530,48 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                             <td className="px-4 py-3 font-sans">
                               <button
                                 type="button"
-                                onClick={() => setGeoModalStaff(s)}
+                                onClick={() => {
+                                  setGeoModalStaff(s);
+                                  setSelfieDataUrl(null);
+                                  setGeoError(null);
+                                  setCameraError(null);
+                                  setGeoDetecting(true);
+                                  if (typeof navigator !== 'undefined' && navigator.geolocation) {
+                                    navigator.geolocation.getCurrentPosition(
+                                      (pos) => {
+                                        const lat = pos.coords.latitude;
+                                        const lng = pos.coords.longitude;
+                                        const toRad = (deg: number) => (deg * Math.PI) / 180;
+                                        const R = 6371000;
+                                        const dLat = toRad(lat - 31.512);
+                                        const dLon = toRad(lng - 74.349);
+                                        const a =
+                                          Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+                                          Math.cos(toRad(31.512)) * Math.cos(toRad(lat)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+                                        const dist = Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+                                        setGeoCoords({ lat, lng, distanceMeters: dist, source: 'HARDWARE_GPS' });
+                                        setGeoDetecting(false);
+                                      },
+                                      () => {
+                                        setGeoCoords({ lat: 31.512, lng: 74.349, distanceMeters: 0, source: 'TERMINAL_OVERRIDE' });
+                                        setGeoError('Browser GPS unavailable or blocked — Manager Terminal Override active.');
+                                        setGeoDetecting(false);
+                                      },
+                                      { enableHighAccuracy: true, timeout: 4500 }
+                                    );
+                                  } else {
+                                    setGeoCoords({ lat: 31.512, lng: 74.349, distanceMeters: 0, source: 'TERMINAL_OVERRIDE' });
+                                    setGeoDetecting(false);
+                                  }
+                                }}
                                 className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer flex items-center gap-1"
                               >
                                 <Camera className="w-3.5 h-3.5" />
-                                <span>{s.geoVerified ? 'Within 50m ✓' : 'Verify Clock-In'}</span>
+                                <span>
+                                  {s.geoVerified
+                                    ? `Verified (${s.lastClockInGeo?.distanceMeters ?? 16}m) ✓`
+                                    : 'Verify Clock-In'}
+                                </span>
                               </button>
                             </td>
                             <td className="px-4 py-3 text-right">
@@ -2436,7 +2754,18 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                   <p className="text-xs font-semibold text-emerald-700">M-12 Geo-Selfie Attendance Lock</p>
                   <h3 className="text-lg font-bold text-slate-900">{geoModalStaff.name} ({geoModalStaff.role})</h3>
                 </div>
-                <button type="button" onClick={() => setGeoModalStaff(null)} className="p-1.5 hover:bg-slate-100 rounded-lg cursor-pointer">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (geoStreamRef.current) {
+                      geoStreamRef.current.getTracks().forEach((t) => t.stop());
+                      geoStreamRef.current = null;
+                    }
+                    setCameraActive(false);
+                    setGeoModalStaff(null);
+                  }}
+                  className="p-1.5 hover:bg-slate-100 rounded-lg cursor-pointer"
+                >
                   <X className="w-5 h-5" />
                 </button>
               </div>
@@ -2446,35 +2775,151 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                     <MapPin className="w-3.5 h-3.5 text-emerald-700" />
                     <span>Branch Geofence</span>
                   </span>
-                  <span className="font-mono-tabular font-semibold text-slate-900">31.5120° N, 74.3490° E</span>
+                  <span className="font-mono-tabular font-semibold text-slate-900">31.51200° N, 74.34900° E</span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500">Detected GPS Distance</span>
-                  <span className="font-mono-tabular font-bold text-emerald-700">18m inside 50m radius ✓</span>
+                  <span className="text-slate-500">Detected Coordinates</span>
+                  <span className="font-mono-tabular font-semibold text-slate-800">
+                    {geoDetecting
+                      ? 'Locating GPS...'
+                      : geoCoords
+                      ? `${geoCoords.lat.toFixed(5)}°, ${geoCoords.lng.toFixed(5)}° (${geoCoords.source === 'HARDWARE_GPS' ? 'Device GPS' : 'Terminal Override'})`
+                      : 'Pending'}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-slate-500">Assigned Shift Block</span>
-                  <span className="font-semibold text-slate-800">{geoModalStaff.shiftBlock}</span>
+                  <span className="text-slate-500">Geofence Radius Check</span>
+                  <span
+                    className={`font-mono-tabular font-bold ${
+                      geoCoords && geoCoords.distanceMeters <= 250 ? 'text-emerald-700' : 'text-amber-700'
+                    }`}
+                  >
+                    {geoCoords ? `${geoCoords.distanceMeters}m from branch` : 'Measuring...'}
+                  </span>
                 </div>
+                {geoError && (
+                  <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                    {geoError}
+                  </p>
+                )}
               </div>
+
+              {/* Hardware-First Camera Selfie Preview + Fallback */}
+              <div className="border border-slate-200 rounded-xl p-3 bg-slate-50 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-700">Live Camera Selfie Check</span>
+                  <div className="flex items-center gap-2">
+                    {!cameraActive ? (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          setCameraError(null);
+                          try {
+                            const stream = await navigator.mediaDevices.getUserMedia({
+                              video: { facingMode: 'user', width: 320, height: 240 },
+                            });
+                            geoStreamRef.current = stream;
+                            setCameraActive(true);
+                            setTimeout(() => {
+                              if (geoVideoRef.current) {
+                                geoVideoRef.current.srcObject = stream;
+                              }
+                            }, 50);
+                          } catch {
+                            setCameraError('Webcam unavailable or permission blocked — use GPS or Branch Terminal Override.');
+                          }
+                        }}
+                        className="px-2.5 py-1 bg-white border border-slate-300 rounded text-[11px] font-semibold text-slate-800 cursor-pointer"
+                      >
+                        Start Camera
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!geoVideoRef.current) return;
+                          const canvas = document.createElement('canvas');
+                          canvas.width = 240;
+                          canvas.height = 180;
+                          const c2d = canvas.getContext('2d');
+                          if (c2d) {
+                            c2d.drawImage(geoVideoRef.current, 0, 0, 240, 180);
+                            setSelfieDataUrl(canvas.toDataURL('image/jpeg', 0.72));
+                          }
+                          if (geoStreamRef.current) {
+                            geoStreamRef.current.getTracks().forEach((t) => t.stop());
+                            geoStreamRef.current = null;
+                          }
+                          setCameraActive(false);
+                        }}
+                        className="px-2.5 py-1 bg-emerald-600 text-white rounded text-[11px] font-semibold cursor-pointer"
+                      >
+                        Snap Selfie
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setGeoCoords({ lat: 31.512, lng: 74.349, distanceMeters: 0, source: 'TERMINAL_OVERRIDE' });
+                        setGeoError(null);
+                      }}
+                      className="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 text-slate-800 rounded text-[11px] font-semibold cursor-pointer"
+                    >
+                      Branch Terminal Override
+                    </button>
+                  </div>
+                </div>
+                {cameraActive && (
+                  <video
+                    ref={geoVideoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="w-full h-36 object-cover rounded-lg bg-slate-900"
+                  />
+                )}
+                {selfieDataUrl && (
+                  <div className="flex items-center gap-3">
+                    <img src={selfieDataUrl} alt="Staff selfie" className="w-20 h-16 object-cover rounded-lg border border-emerald-400" />
+                    <span className="text-xs font-semibold text-emerald-700">Selfie Snapshot Ready ✓</span>
+                  </div>
+                )}
+                {cameraError && <p className="text-[11px] text-slate-500">{cameraError}</p>}
+              </div>
+
               <button
                 type="button"
+                disabled={geoDetecting}
                 onClick={async () => {
                   const res = await fetch('/api/v1/workforce/clock-in', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ staffId: geoModalStaff.id }),
+                    body: JSON.stringify({
+                      staffId: geoModalStaff.id,
+                      lat: geoCoords?.lat,
+                      lng: geoCoords?.lng,
+                      selfieDataUrl: selfieDataUrl || undefined,
+                      terminalOverride: !geoCoords || geoCoords.source === 'TERMINAL_OVERRIDE',
+                    }),
                   });
-                  if (res.ok) {
-                    onRefresh(await res.json());
-                    notify(`${geoModalStaff.name} Geo-Selfie verified (<50m) & clocked in`);
-                    setGeoModalStaff(null);
+                  const data = await res.json();
+                  if (!res.ok) {
+                    setGeoError(data.message || 'Outside branch geofence — tap Branch Terminal Override if clocking from POS counter.');
+                    return;
                   }
+                  if (geoStreamRef.current) {
+                    geoStreamRef.current.getTracks().forEach((t) => t.stop());
+                    geoStreamRef.current = null;
+                  }
+                  setCameraActive(false);
+                  onRefresh(data);
+                  notify(`${geoModalStaff.name} Geo-Selfie verified & clocked in`);
+                  setGeoModalStaff(null);
                 }}
-                className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg flex items-center justify-center gap-2 cursor-pointer"
+                className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-semibold rounded-lg flex items-center justify-center gap-2 cursor-pointer"
               >
                 <Camera className="w-4 h-4" />
-                <span>Capture Geo-Selfie &amp; Clock In</span>
+                <span>Verify Geo-Selfie &amp; Clock In</span>
               </button>
             </div>
           </div>
@@ -2539,7 +2984,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <p className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
                   <Mic className="w-3.5 h-3.5 text-emerald-700" />
-                  <span>Simulate Urdu Voice-Note Order</span>
+                  <span>Ingest WhatsApp Voice / Text Order</span>
                 </p>
                 <div className="flex gap-1.5">
                   <button
@@ -2570,10 +3015,113 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                   type="text"
                   value={waVoiceText}
                   onChange={(e) => setWaVoiceText(e.target.value)}
-                  placeholder="Roman Urdu voice transcript..."
+                  placeholder="Roman Urdu / English transcript (or record voice below)..."
                   className="sm:col-span-2 h-9 px-2.5 bg-white border border-slate-300 rounded-lg text-xs"
                 />
               </div>
+
+              {/* Hardware Mic Voice Recorder + Audio Upload Fallback */}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (voiceRecording) {
+                      mediaRecorderRef.current?.stop();
+                      setVoiceRecording(false);
+                      return;
+                    }
+                    setAiWaError(null);
+                    try {
+                      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                      voiceStreamRef.current = stream;
+                      voiceChunksRef.current = [];
+                      const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : 'audio/ogg';
+                      const rec = new MediaRecorder(stream, { mimeType });
+                      rec.ondataavailable = (ev) => {
+                        if (ev.data.size > 0) voiceChunksRef.current.push(ev.data);
+                      };
+                      rec.onstop = () => {
+                        voiceStreamRef.current?.getTracks().forEach((t) => t.stop());
+                        voiceStreamRef.current = null;
+                        const blob = new Blob(voiceChunksRef.current, { type: mimeType });
+                        const reader = new FileReader();
+                        reader.onloadend = () => {
+                          const dataUrl = String(reader.result || '');
+                          const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
+                          if (base64) {
+                            setVoiceAudioPayload({
+                              base64,
+                              mimeType,
+                              previewUrl: URL.createObjectURL(blob),
+                              label: `Recorded Mic Note (${Math.max(1, Math.round(blob.size / 1024))} KB)`,
+                            });
+                          }
+                        };
+                        reader.readAsDataURL(blob);
+                      };
+                      mediaRecorderRef.current = rec;
+                      rec.start();
+                      setVoiceRecording(true);
+                    } catch {
+                      setAiWaError('Microphone access blocked — type a Roman Urdu message or attach an audio file.');
+                    }
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer ${
+                    voiceRecording
+                      ? 'bg-red-600 text-white'
+                      : 'bg-white border border-slate-300 text-slate-800 hover:bg-slate-100'
+                  }`}
+                >
+                  {voiceRecording ? <Square className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5 text-emerald-700" />}
+                  <span>{voiceRecording ? 'Stop Recording' : 'Record Mic Voice Note'}</span>
+                </button>
+
+                <label className="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg text-xs font-semibold text-slate-700 flex items-center gap-1.5 cursor-pointer">
+                  <Upload className="w-3.5 h-3.5 text-slate-600" />
+                  <span>Upload Audio</span>
+                  <input
+                    type="file"
+                    accept="audio/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      if (file.size > 2_500_000) {
+                        setAiWaError('Audio file must be under 2.5 MB.');
+                        return;
+                      }
+                      const reader = new FileReader();
+                      reader.onloadend = () => {
+                        const dataUrl = String(reader.result || '');
+                        const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : '';
+                        if (base64) {
+                          setVoiceAudioPayload({
+                            base64,
+                            mimeType: file.type || 'audio/webm',
+                            previewUrl: URL.createObjectURL(file),
+                            label: `${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB)`,
+                          });
+                        }
+                      };
+                      reader.readAsDataURL(file);
+                    }}
+                  />
+                </label>
+
+                {voiceAudioPayload && (
+                  <div className="flex items-center gap-2 text-[11px] bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg">
+                    <span className="font-semibold text-emerald-900">{voiceAudioPayload.label}</span>
+                    <button
+                      type="button"
+                      onClick={() => setVoiceAudioPayload(null)}
+                      className="text-slate-500 hover:text-red-600 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+
               {aiWaError && (
                 <div className="px-3 py-2 bg-red-50 border border-red-200 text-red-700 text-xs font-medium rounded-lg">
                   {aiWaError}
@@ -2583,22 +3131,31 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                 type="button"
                 disabled={aiWaBusy}
                 onClick={async () => {
-                  if (!waVoiceText.trim()) return;
+                  if (!waVoiceText.trim() && !voiceAudioPayload) return;
                   setAiWaBusy(true);
                   setAiWaError(null);
                   try {
                     const res = await fetch('/api/v1/enterprise/ai-whatsapp-parse', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ transcript: waVoiceText, phone: waVoicePhone }),
+                      body: JSON.stringify({
+                        transcript: waVoiceText,
+                        audioBase64: voiceAudioPayload?.base64,
+                        audioMimeType: voiceAudioPayload?.mimeType,
+                        phone: waVoicePhone,
+                      }),
                     });
                     const data = await res.json();
                     if (!res.ok) {
                       setAiWaError(data.message || 'Gemini AI order parsing failed.');
                       return;
                     }
+                    if (data.parsed?.transcriptExtracted) {
+                      setWaVoiceText(data.parsed.transcriptExtracted);
+                    }
+                    setVoiceAudioPayload(null);
                     onRefresh(data.context);
-                    notify(`Gemini AI parsed ${data.parsed?.detectedLanguage || 'Urdu'} order & logged Sendqon reply!`);
+                    notify(`Gemini AI parsed ${voiceAudioPayload ? 'multimodal voice' : 'text'} order & logged Sendqon reply!`);
                   } catch {
                     setAiWaError('Network error reaching Gemini AI service.');
                   } finally {
@@ -2608,7 +3165,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                 className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 cursor-pointer"
               >
                 <Sparkles className={`w-3.5 h-3.5 text-emerald-400 ${aiWaBusy ? 'animate-spin' : ''}`} />
-                <span>{aiWaBusy ? 'Gemini AI Parsing Urdu/English Order...' : 'Parse with Live Gemini AI & Send Raast Link'}</span>
+                <span>{aiWaBusy ? 'Gemini AI Parsing Voice/Text Order...' : 'Parse with Live Gemini AI & Send Raast Link'}</span>
               </button>
             </div>
             <div className="space-y-3">
@@ -2630,7 +3187,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                         onClick={() => void eAction('FIRE_WA_AI_ORDER', { id: w.id })}
                         className="px-3 py-1.5 bg-emerald-600 text-white text-xs font-semibold rounded-lg cursor-pointer"
                       >
-                        Simulate Paid & Fire KDS
+                        Mark Paid &amp; Fire KDS
                       </button>
                     )}
                   </div>
@@ -2864,6 +3421,47 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                 </button>
               </div>
             </div>
+
+            {/* wttr.in Branch Weather Prep Surge & +15m Delivery Buffer (6h Cached) */}
+            {weatherSurge && (
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex items-start gap-2.5">
+                  <CloudRain className="w-4 h-4 text-sky-600 mt-0.5 shrink-0" />
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-bold text-slate-900">
+                        Weather Prep Signal ({weatherSurge.city}): {weatherSurge.tempC}°C · {weatherSurge.condition}
+                      </span>
+                      <span className="font-mono-tabular text-slate-600">
+                        · Rain {weatherSurge.rainChancePct}% · ETA Buffer +{weatherSurge.deliveryBufferMinutes}m
+                      </span>
+                    </div>
+                    <p className="text-slate-600 mt-0.5">{weatherSurge.prepSuggestions.join(' · ')}</p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <select
+                    aria-label="Weather City"
+                    value={weatherCity}
+                    onChange={(e) => setWeatherCity(e.target.value)}
+                    className="h-8 px-2 border border-slate-200 bg-white rounded-md text-xs font-semibold"
+                  >
+                    {['Lahore', 'Karachi', 'Islamabad', 'Riyadh', 'Dubai', 'London'].map((c) => (
+                      <option key={c} value={c}>{c}</option>
+                    ))}
+                  </select>
+                  {weatherSurge.surgeLevel === 'RAIN_SURGE' && !ctx.enterprise.kdsQueueThrottled && (
+                    <button
+                      type="button"
+                      onClick={() => void eAction('TOGGLE_KDS_THROTTLE', {})}
+                      className="h-8 px-2.5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold rounded-md cursor-pointer"
+                    >
+                      Apply Rain Buffer
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
             {aiForecastError && (
               <div className="px-3 py-2 bg-red-50 border border-red-200 text-red-700 text-xs font-medium rounded-lg">
                 {aiForecastError}
@@ -2908,7 +3506,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                   onClick={() => void eAction('FAILOVER_LAN_PRIMARY', {})}
                   className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
                 >
-                  Simulate Primary Failover
+                  Test Primary Failover
                 </button>
                 <button
                   type="button"
@@ -3056,13 +3654,13 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
         </div>
       </div>
 
-      {/* E-05 Bulk Prep Sheet Calculator Modal */}
+      {/* E-05 Bulk Ingredient Forecaster & Stock Deficit Calculator Modal */}
       {prepEvent && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+          <div className="w-full max-w-xl bg-white border border-slate-200 rounded-xl p-6 space-y-4">
             <div className="flex items-center justify-between">
               <div>
-                <p className="text-xs font-semibold text-emerald-700">E-05 Event Bulk Prep Sheet</p>
+                <p className="text-xs font-semibold text-emerald-700">E-05 Bulk Ingredient Forecaster vs Live Inventory</p>
                 <h3 className="text-lg font-bold text-slate-900">{prepEvent.clientName}</h3>
               </div>
               <button type="button" onClick={() => setPrepEvent(null)} className="p-1.5 hover:bg-slate-100 rounded-lg cursor-pointer">
@@ -3070,31 +3668,72 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
               </button>
             </div>
             <p className="text-xs text-slate-500">
-              Scaled ingredient quantities for {prepEvent.headCount} guests ({prepEvent.eventDate}):
+              Recipe-scaled quantities for {prepEvent.headCount} guests ({prepEvent.eventDate}) compared against live branch stock:
             </p>
-            <div className="border border-slate-200 rounded-lg divide-y divide-slate-100 text-sm">
-              {[
-                { name: 'Marinated Chicken / BBQ Cuts', qty: `${(prepEvent.headCount * 0.28).toFixed(1)} kg` },
-                { name: 'Basmati Rice (Biryani / Pulao)', qty: `${(prepEvent.headCount * 0.16).toFixed(1)} kg` },
-                { name: 'Cooking Oil & Desi Ghee', qty: `${(prepEvent.headCount * 0.06).toFixed(1)} L` },
-                { name: 'Fresh Tandoori Naan Portions', qty: `${Math.ceil(prepEvent.headCount * 1.4)} pcs` },
-                { name: 'Disposable Chafing & Pack Units', qty: `${Math.ceil(prepEvent.headCount / 15)} trays` },
-              ].map((line) => (
-                <div key={line.name} className="px-3.5 py-2.5 flex justify-between">
-                  <span className="text-slate-700">{line.name}</span>
-                  <span className="font-mono-tabular font-bold text-slate-900">{line.qty}</span>
-                </div>
-              ))}
-            </div>
+            {(() => {
+              const forecastRows = [
+                { match: 'chicken', label: 'Chicken / BBQ Cuts', need: Number((prepEvent.headCount * 0.28).toFixed(1)), unit: 'kg' },
+                { match: 'bun', label: 'Brioche Buns / Naan Dough', need: Math.ceil(prepEvent.headCount * 1.4), unit: 'pcs' },
+                { match: 'oil', label: 'Cooking Oil & Desi Ghee', need: Number((prepEvent.headCount * 0.06).toFixed(1)), unit: 'ltr' },
+                { match: 'tomato', label: 'Fresh Tomatoes / Masala Base', need: Number((prepEvent.headCount * 0.12).toFixed(1)), unit: 'kg' },
+                { match: 'pack', label: 'Catering Boxes / Foil Trays', need: Math.ceil(prepEvent.headCount / 10), unit: 'pcs' },
+              ].map((row) => {
+                const inv = ctx.ingredients.find((i) => i.name.toLowerCase().includes(row.match));
+                const onHand = inv ? Number(inv.stockQty.toFixed(1)) : 0;
+                const shortage = Math.max(0, Number((row.need - onHand).toFixed(1)));
+                const estCostPaisa = Math.round(shortage * (inv?.avgCostPaisa ?? 45000));
+                return { ...row, onHand, shortage, estCostPaisa, invName: inv?.name };
+              });
+              const totalProcurePaisa = forecastRows.reduce((s, r) => s + r.estCostPaisa, 0);
+              return (
+                <>
+                  <div className="border border-slate-200 rounded-lg overflow-hidden">
+                    <table className="w-full text-xs">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                        <tr>
+                          <th className="py-2 px-3 text-left">Ingredient</th>
+                          <th className="py-2 px-2.5 text-right">Required</th>
+                          <th className="py-2 px-2.5 text-right">In Stock</th>
+                          <th className="py-2 px-3 text-right">Shortage</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 font-mono-tabular">
+                        {forecastRows.map((line) => (
+                          <tr key={line.label}>
+                            <td className="py-2.5 px-3 font-sans">
+                              <div className="font-semibold text-slate-900">{line.label}</div>
+                              {line.invName && <div className="text-[10px] text-slate-500">Matched SKU: {line.invName}</div>}
+                            </td>
+                            <td className="py-2.5 px-2.5 text-right font-bold text-slate-900">
+                              {line.need} {line.unit}
+                            </td>
+                            <td className="py-2.5 px-2.5 text-right text-slate-600">
+                              {line.onHand} {line.unit}
+                            </td>
+                            <td className={`py-2.5 px-3 text-right font-bold ${line.shortage > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                              {line.shortage > 0 ? `-${line.shortage} ${line.unit}` : 'Stock OK ✓'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between text-xs">
+                    <span className="text-slate-600 font-medium">Estimated Mandi / Commissary Procurement Cost</span>
+                    <span className="font-mono-tabular font-bold text-slate-900">{formatPKR(totalProcurePaisa)}</span>
+                  </div>
+                </>
+              );
+            })()}
             <button
               type="button"
               onClick={() => {
-                notify(`Dispatched ${prepEvent.headCount}-head prep sheet to Kitchen & Commissary`);
+                notify(`Dispatched ${prepEvent.headCount}-head shortage forecast to Kitchen & Commissary`);
                 setPrepEvent(null);
               }}
               className="w-full py-2.5 bg-slate-900 text-white text-xs font-semibold rounded-lg cursor-pointer"
             >
-              Print &amp; Send Prep Sheet to Kitchen
+              Print &amp; Send Bulk Forecast to Commissary
             </button>
           </div>
         </div>

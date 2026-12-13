@@ -1,20 +1,115 @@
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq, sql } from 'drizzle-orm';
 import { sqlDb } from './index.ts';
 import {
+  aggregatorConnections,
+  aggregatorItemMappings,
+  aggregatorOrders,
+  aggregatorPayoutBatches,
+  aggregatorPayoutLines,
   appUsers,
   auditLogs,
+  branchIntegrations,
+  idempotencyKeys,
   journalEntries,
   ordersLedger,
   sendqonOutbox,
   tenants,
   tenantSnapshots,
+  webhookEvents,
 } from './schema.ts';
 import type {
+  AggregatorItemMapping,
+  AggregatorOrderMeta,
+  AggregatorPayoutBatch,
+  AggregatorPlatform,
+  BranchIntegrationConfig,
   CurrencyCode,
   SendqonMessage,
   TenantSummary,
+  WebhookEventSummary,
 } from '../types/rektrs.ts';
+import type { EncryptedSecretEnvelope } from '../lib/crypto-vault.ts';
 import type { RektrsDatabase } from '../../server/seed.ts';
+
+type SqlExecutor = Pick<typeof sqlDb, 'insert' | 'update' | 'select'>;
+
+const TRANSIENT_SQL_CODES = new Set([
+  '57P01', // terminating connection due to administrator command (scale-to-zero / restart)
+  '57P02', // terminating connection due to crash of another server process
+  '57P03', // cannot connect now (recovery / startup)
+  '08001',
+  '08003',
+  '08006',
+  'ECONNRESET',
+  'EPIPE',
+  'ETIMEDOUT',
+]);
+
+function isTransientSqlError(error: unknown): boolean {
+  let cur: unknown = error;
+  for (let depth = 0; depth < 5 && cur; depth++) {
+    if (typeof cur === 'object') {
+      const rec = cur as { code?: unknown; message?: unknown; cause?: unknown };
+      if (typeof rec.code === 'string' && TRANSIENT_SQL_CODES.has(rec.code)) {
+        return true;
+      }
+      if (typeof rec.message === 'string') {
+        const msg = rec.message.toLowerCase();
+        if (
+          msg.includes('terminating connection due to administrator command') ||
+          msg.includes('connection terminated unexpectedly') ||
+          msg.includes('connection ended unexpectedly') ||
+          msg.includes('econnreset')
+        ) {
+          return true;
+        }
+      }
+      cur = rec.cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+export async function withTransientSqlRetry<T>(operation: () => Promise<T>): Promise<T> {
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isTransientSqlError(error) || attempt >= maxAttempts) {
+        throw error;
+      }
+      const backoffMs = 500 * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 150);
+      await new Promise((resolve) => setTimeout(resolve, backoffMs));
+    }
+  }
+  throw new Error('Unexpected retry exhaustion');
+}
+
+function safeTimestamp(value?: string): Date {
+  if (!value) return new Date();
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+}
+
+/**
+ * Live readiness probe for /api/ready — runs SELECT 1 against Cloud SQL PostgreSQL.
+ */
+export async function checkDatabaseHealth(): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
+  const startedAt = Date.now();
+  try {
+    await withTransientSqlRetry(() => sqlDb.execute(sql`SELECT 1`));
+    return { ok: true, latencyMs: Date.now() - startedAt };
+  } catch (error) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      error: error instanceof Error ? error.message : 'Database unreachable',
+    };
+  }
+}
 
 export async function ensureTenantsSeeded(
   createSeedForTenant: (opts: {
@@ -23,11 +118,58 @@ export async function ensureTenantsSeeded(
     branchName: string;
     currency: CurrencyCode;
     packageTier: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
+    isSandbox?: boolean;
   }) => RektrsDatabase
 ): Promise<void> {
   try {
-    const existing = await sqlDb.select({ id: tenants.id }).from(tenants).limit(1);
-    if (existing.length > 0) return;
+    const existing = await withTransientSqlRetry(() =>
+      sqlDb.select({ id: tenants.id }).from(tenants).limit(1)
+    );
+    if (existing.length > 0) {
+      // Ensure dedicated Sandbox / Training tenant exists alongside production branches
+      const sandboxExists = await withTransientSqlRetry(() =>
+        sqlDb.select({ id: tenants.id }).from(tenants).where(eq(tenants.id, 'rektrs-sandbox')).limit(1)
+      );
+      if (sandboxExists.length === 0) {
+        const sandboxState = createSeedForTenant({
+          tenantId: 'rektrs-sandbox',
+          tenantName: 'Rektrs Training Sandbox',
+          branchName: 'Sandbox Training Branch',
+          currency: 'PKR',
+          packageTier: 'ENTERPRISE',
+          isSandbox: true,
+        });
+        await withTransientSqlRetry(() =>
+          sqlDb.transaction(async (tx) => {
+            await tx
+              .insert(tenants)
+              .values({
+                id: 'rektrs-sandbox',
+                slug: 'rektrs-sandbox',
+                name: 'Rektrs Training Sandbox',
+                branchName: 'Sandbox Training Branch',
+                currency: 'PKR',
+                packageTier: 'ENTERPRISE',
+                status: 'ACTIVE',
+                isSandbox: true,
+                onboarded: true,
+                monthlyMrrPkr: 0,
+              })
+              .onConflictDoNothing();
+            await tx
+              .insert(tenantSnapshots)
+              .values({
+                tenantId: 'rektrs-sandbox',
+                version: 1,
+                stateJson: sandboxState,
+              })
+              .onConflictDoNothing();
+            await syncNormalizedLedgerTables(tx, 'rektrs-sandbox', sandboxState);
+          })
+        );
+      }
+      return;
+    }
 
     const defaults: Array<{
       id: string;
@@ -36,6 +178,7 @@ export async function ensureTenantsSeeded(
       branchName: string;
       currency: CurrencyCode;
       packageTier: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
+      isSandbox: boolean;
       monthlyMrrPkr: number;
     }> = [
       {
@@ -45,6 +188,7 @@ export async function ensureTenantsSeeded(
         branchName: 'Gulberg III Flagship',
         currency: 'PKR',
         packageTier: 'SCALE',
+        isSandbox: false,
         monthlyMrrPkr: 18500,
       },
       {
@@ -54,6 +198,7 @@ export async function ensureTenantsSeeded(
         branchName: 'Clifton Block 4',
         currency: 'PKR',
         packageTier: 'GROWTH',
+        isSandbox: false,
         monthlyMrrPkr: 9500,
       },
       {
@@ -63,42 +208,61 @@ export async function ensureTenantsSeeded(
         branchName: 'Olaya District Riyadh',
         currency: 'SAR',
         packageTier: 'ENTERPRISE',
+        isSandbox: false,
         monthlyMrrPkr: 34000,
+      },
+      {
+        id: 'rektrs-sandbox',
+        slug: 'rektrs-sandbox',
+        name: 'Rektrs Training Sandbox',
+        branchName: 'Sandbox Training Branch',
+        currency: 'PKR',
+        packageTier: 'ENTERPRISE',
+        isSandbox: true,
+        monthlyMrrPkr: 0,
       },
     ];
 
     for (const t of defaults) {
-      await sqlDb
-        .insert(tenants)
-        .values({
-          id: t.id,
-          slug: t.slug,
-          name: t.name,
-          branchName: t.branchName,
-          currency: t.currency,
-          packageTier: t.packageTier,
-          status: 'ACTIVE',
-          monthlyMrrPkr: t.monthlyMrrPkr,
-        })
-        .onConflictDoNothing();
-
       const seedState = createSeedForTenant({
         tenantId: t.id,
         tenantName: t.name,
         branchName: t.branchName,
         currency: t.currency,
         packageTier: t.packageTier,
+        isSandbox: t.isSandbox,
       });
 
-      await sqlDb
-        .insert(tenantSnapshots)
-        .values({
-          tenantId: t.id,
-          stateJson: seedState,
-        })
-        .onConflictDoNothing();
+      await withTransientSqlRetry(() =>
+        sqlDb.transaction(async (tx) => {
+          await tx
+            .insert(tenants)
+            .values({
+              id: t.id,
+              slug: t.slug,
+              name: t.name,
+              branchName: t.branchName,
+              currency: t.currency,
+              packageTier: t.packageTier,
+              status: 'ACTIVE',
+              isSandbox: t.isSandbox,
+              onboarded: true,
+              monthlyMrrPkr: t.monthlyMrrPkr,
+            })
+            .onConflictDoNothing();
 
-      await syncNormalizedLedgerTables(t.id, seedState);
+          await tx
+            .insert(tenantSnapshots)
+            .values({
+              tenantId: t.id,
+              version: 1,
+              stateJson: seedState,
+            })
+            .onConflictDoNothing();
+
+          await syncNormalizedLedgerTables(tx, t.id, seedState);
+        })
+      );
     }
   } catch (error) {
     console.error('Failed ensuring initial Cloud SQL tenants:', error);
@@ -108,7 +272,9 @@ export async function ensureTenantsSeeded(
 
 export async function listTenantsFromSql(): Promise<TenantSummary[]> {
   try {
-    const rows = await sqlDb.select().from(tenants).orderBy(tenants.createdAt);
+    const rows = await withTransientSqlRetry(() =>
+      sqlDb.select().from(tenants).orderBy(tenants.createdAt)
+    );
     return rows.map((r) => ({
       id: r.id,
       slug: r.slug,
@@ -117,6 +283,8 @@ export async function listTenantsFromSql(): Promise<TenantSummary[]> {
       currency: r.currency as CurrencyCode,
       packageTier: r.packageTier as TenantSummary['packageTier'],
       status: r.status as 'ACTIVE' | 'SUSPENDED',
+      isSandbox: r.isSandbox,
+      onboarded: r.onboarded,
       monthlyMrrPkr: r.monthlyMrrPkr,
       createdAt: r.createdAt.toISOString(),
     }));
@@ -126,100 +294,164 @@ export async function listTenantsFromSql(): Promise<TenantSummary[]> {
   }
 }
 
-export async function loadTenantSnapshotFromSql(tenantId: string): Promise<RektrsDatabase | null> {
+export async function loadTenantSnapshotFromSql(
+  tenantId: string
+): Promise<{ state: RektrsDatabase; version: number } | null> {
   try {
-    const rows = await sqlDb
-      .select({ stateJson: tenantSnapshots.stateJson })
-      .from(tenantSnapshots)
-      .where(eq(tenantSnapshots.tenantId, tenantId))
-      .limit(1);
+    const rows = await withTransientSqlRetry(() =>
+      sqlDb
+        .select({ stateJson: tenantSnapshots.stateJson, version: tenantSnapshots.version })
+        .from(tenantSnapshots)
+        .where(eq(tenantSnapshots.tenantId, tenantId))
+        .limit(1)
+    );
     if (rows.length === 0) return null;
-    return rows[0].stateJson as RektrsDatabase;
+    return {
+      state: rows[0].stateJson as RektrsDatabase,
+      version: rows[0].version,
+    };
   } catch (error) {
     console.error('Failed loading tenant snapshot:', error);
     throw new Error('Failed to load restaurant workspace from database.', { cause: error });
   }
 }
 
-export async function saveTenantSnapshotToSql(tenantId: string, state: RektrsDatabase): Promise<void> {
-  try {
-    const activePaid = state.modules.filter((m) => m.active && m.pricePkr > 0);
-    const grossMrr = activePaid.reduce((s, m) => s + m.pricePkr, 0);
-    const netMrr = activePaid.length > 0 ? Math.max(0, grossMrr - Math.min(2000, activePaid[0].pricePkr)) : 0;
+// Per-tenant coalescing write queue with optimistic version tracking
+const activeTenantSaves = new Map<string, Promise<number>>();
+const queuedTenantSnapshots = new Map<string, RektrsDatabase>();
+const tenantSnapshotVersions = new Map<string, number>();
 
-    await sqlDb
-      .insert(tenantSnapshots)
-      .values({
-        tenantId,
-        stateJson: state,
-        updatedAt: new Date(),
-      })
-      .onConflictDoUpdate({
-        target: tenantSnapshots.tenantId,
-        set: {
-          stateJson: state,
-          updatedAt: new Date(),
-        },
-      });
-
-    await sqlDb
-      .update(tenants)
-      .set({
-        branchName: state.branchName,
-        currency: state.currency,
-        monthlyMrrPkr: netMrr,
-      })
-      .where(eq(tenants.id, tenantId));
-
-    await syncNormalizedLedgerTables(tenantId, state);
-  } catch (error) {
-    console.error('Failed persisting tenant snapshot to Cloud SQL:', error);
-    throw new Error('Failed to save changes to database.', { cause: error });
-  }
+export function getCachedSnapshotVersion(tenantId: string): number {
+  return tenantSnapshotVersions.get(tenantId) || 1;
 }
 
-async function syncNormalizedLedgerTables(tenantId: string, state: RektrsDatabase): Promise<void> {
-  // Upsert latest orders into orders_ledger
+export function setCachedSnapshotVersion(tenantId: string, version: number): void {
+  tenantSnapshotVersions.set(tenantId, version);
+}
+
+async function persistTenantSnapshotOnce(tenantId: string, state: RektrsDatabase): Promise<number> {
+  const activePaid = state.modules.filter((m) => m.active && m.pricePkr > 0);
+  const grossMrr = activePaid.reduce((s, m) => s + m.pricePkr, 0);
+  const netMrr = activePaid.length > 0 ? Math.max(0, grossMrr - Math.min(2000, activePaid[0].pricePkr)) : 0;
+
+  return withTransientSqlRetry(() =>
+    sqlDb.transaction(async (tx) => {
+      const [upserted] = await tx
+        .insert(tenantSnapshots)
+        .values({
+          tenantId,
+          version: 1,
+          stateJson: state,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: tenantSnapshots.tenantId,
+          set: {
+            version: sql`${tenantSnapshots.version} + 1`,
+            stateJson: state,
+            updatedAt: new Date(),
+          },
+        })
+        .returning({ version: tenantSnapshots.version });
+
+      await tx
+        .update(tenants)
+        .set({
+          branchName: state.branchName,
+          currency: state.currency,
+          monthlyMrrPkr: netMrr,
+        })
+        .where(eq(tenants.id, tenantId));
+
+      await syncNormalizedLedgerTables(tx, tenantId, state);
+      const nextVersion = upserted?.version ?? (tenantSnapshotVersions.get(tenantId) || 1) + 1;
+      tenantSnapshotVersions.set(tenantId, nextVersion);
+      return nextVersion;
+    })
+  );
+}
+
+export async function saveTenantSnapshotToSql(tenantId: string, state: RektrsDatabase): Promise<number> {
+  queuedTenantSnapshots.set(tenantId, state);
+  const inFlight = activeTenantSaves.get(tenantId);
+  if (inFlight) {
+    return await inFlight;
+  }
+
+  const runner = (async () => {
+    let latestVersion = tenantSnapshotVersions.get(tenantId) || 1;
+    try {
+      while (queuedTenantSnapshots.has(tenantId)) {
+        const nextState = queuedTenantSnapshots.get(tenantId)!;
+        queuedTenantSnapshots.delete(tenantId);
+        latestVersion = await persistTenantSnapshotOnce(tenantId, nextState);
+      }
+      return latestVersion;
+    } catch (error) {
+      console.error('Failed persisting tenant snapshot to Cloud SQL:', error);
+      throw new Error('Failed to save changes to database.', { cause: error });
+    } finally {
+      activeTenantSaves.delete(tenantId);
+    }
+  })();
+
+  activeTenantSaves.set(tenantId, runner);
+  return await runner;
+}
+
+async function syncNormalizedLedgerTables(
+  executor: SqlExecutor,
+  tenantId: string,
+  state: RektrsDatabase
+): Promise<void> {
+  const orderMap = new Map<string, typeof ordersLedger.$inferInsert>();
   for (const ord of state.orders.slice(0, 40)) {
-    await sqlDb
-      .insert(ordersLedger)
-      .values({
-        id: `${tenantId}:${ord.id}`,
+    const rowId = `${tenantId}:${ord.id}`;
+    if (!orderMap.has(rowId)) {
+      orderMap.set(rowId, {
+        id: rowId,
         tenantId,
         orderNumber: ord.orderNumber,
         channel: ord.channel,
         status: ord.status,
-        subtotalPaisa: ord.subtotalPaisa,
-        discountPaisa: ord.discountPaisa,
-        taxPaisa: ord.taxPaisa,
-        tipPaisa: ord.tipPaisa || 0,
-        totalPaisa: ord.totalPaisa,
-        taxRateLabel: ord.taxRateLabel,
+        subtotalPaisa: Math.round(ord.subtotalPaisa || 0),
+        discountPaisa: Math.round(ord.discountPaisa || 0),
+        taxPaisa: Math.round(ord.taxPaisa || 0),
+        tipPaisa: Math.round(ord.tipPaisa || 0),
+        totalPaisa: Math.round(ord.totalPaisa || 0),
+        taxRateLabel: ord.taxRateLabel || '16%',
         fiscalInvoiceNo: ord.fiscalInvoiceNo || null,
-        createdAt: new Date(ord.createdAt),
-      })
+        createdAt: safeTimestamp(ord.createdAt),
+      });
+    }
+  }
+  const orderRows = Array.from(orderMap.values());
+  if (orderRows.length > 0) {
+    await executor
+      .insert(ordersLedger)
+      .values(orderRows)
       .onConflictDoUpdate({
         target: ordersLedger.id,
         set: {
-          status: ord.status,
-          discountPaisa: ord.discountPaisa,
-          taxPaisa: ord.taxPaisa,
-          tipPaisa: ord.tipPaisa || 0,
-          totalPaisa: ord.totalPaisa,
-          taxRateLabel: ord.taxRateLabel,
-          fiscalInvoiceNo: ord.fiscalInvoiceNo || null,
+          status: sql`excluded.status`,
+          discountPaisa: sql`excluded.discount_paisa`,
+          taxPaisa: sql`excluded.tax_paisa`,
+          tipPaisa: sql`excluded.tip_paisa`,
+          totalPaisa: sql`excluded.total_paisa`,
+          taxRateLabel: sql`excluded.tax_rate_label`,
+          fiscalInvoiceNo: sql`excluded.fiscal_invoice_no`,
         },
       });
   }
 
-  // Insert latest balanced journal entries
+  const journalMap = new Map<string, typeof journalEntries.$inferInsert>();
   for (const j of state.journals.slice(0, 40)) {
-    const totalDebit = j.lines.reduce((s, l) => s + l.debitPaisa, 0);
-    const totalCredit = j.lines.reduce((s, l) => s + l.creditPaisa, 0);
-    await sqlDb
-      .insert(journalEntries)
-      .values({
-        id: `${tenantId}:${j.id}`,
+    const rowId = `${tenantId}:${j.id}`;
+    if (!journalMap.has(rowId)) {
+      const totalDebit = j.lines.reduce((s, l) => s + Math.round(l.debitPaisa || 0), 0);
+      const totalCredit = j.lines.reduce((s, l) => s + Math.round(l.creditPaisa || 0), 0);
+      journalMap.set(rowId, {
+        id: rowId,
         tenantId,
         reference: j.ref,
         sourceModule: j.sourceModule,
@@ -227,26 +459,34 @@ async function syncNormalizedLedgerTables(tenantId: string, state: RektrsDatabas
         linesJson: j.lines,
         totalDebitPaisa: totalDebit,
         totalCreditPaisa: totalCredit,
-        createdAt: new Date(j.createdAt),
-      })
-      .onConflictDoNothing();
+        createdAt: safeTimestamp(j.createdAt),
+      });
+    }
+  }
+  const journalRows = Array.from(journalMap.values());
+  if (journalRows.length > 0) {
+    await executor.insert(journalEntries).values(journalRows).onConflictDoNothing();
   }
 
-  // Insert latest audit logs
+  const auditMap = new Map<string, typeof auditLogs.$inferInsert>();
   for (const a of state.auditLogs.slice(0, 40)) {
-    await sqlDb
-      .insert(auditLogs)
-      .values({
-        id: `${tenantId}:${a.id}`,
+    const rowId = `${tenantId}:${a.id}`;
+    if (!auditMap.has(rowId)) {
+      auditMap.set(rowId, {
+        id: rowId,
         tenantId,
         actorName: a.actor,
         actorRole: a.role,
         action: a.action,
         detail: a.detail,
         severity: a.severity,
-        createdAt: new Date(a.timestamp),
-      })
-      .onConflictDoNothing();
+        createdAt: safeTimestamp(a.timestamp),
+      });
+    }
+  }
+  const auditRows = Array.from(auditMap.values());
+  if (auditRows.length > 0) {
+    await executor.insert(auditLogs).values(auditRows).onConflictDoNothing();
   }
 }
 
@@ -255,39 +495,52 @@ export async function createTenantInSql(params: {
   branchName: string;
   currency: CurrencyCode;
   packageTier: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
+  isSandbox?: boolean;
+  onboarded?: boolean;
   seedState: RektrsDatabase;
 }): Promise<TenantSummary> {
   try {
-    const slugBase = params.name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 28) || 'tenant';
+    const slugBase =
+      params.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 28) || 'tenant';
     const id = `${slugBase}-${Date.now().toString(36).slice(-4)}`;
     const activePaid = params.seedState.modules.filter((m) => m.active && m.pricePkr > 0);
     const grossMrr = activePaid.reduce((s, m) => s + m.pricePkr, 0);
     const netMrr = activePaid.length > 0 ? Math.max(0, grossMrr - Math.min(2000, activePaid[0].pricePkr)) : 0;
 
-    const [inserted] = await sqlDb
-      .insert(tenants)
-      .values({
-        id,
-        slug: id,
-        name: params.name.trim(),
-        branchName: params.branchName.trim(),
-        currency: params.currency,
-        packageTier: params.packageTier,
-        status: 'ACTIVE',
-        monthlyMrrPkr: netMrr,
+    const inserted = await withTransientSqlRetry(() =>
+      sqlDb.transaction(async (tx) => {
+        const [row] = await tx
+          .insert(tenants)
+          .values({
+            id,
+            slug: id,
+            name: params.name.trim(),
+            branchName: params.branchName.trim(),
+            currency: params.currency,
+            packageTier: params.packageTier,
+            status: 'ACTIVE',
+            isSandbox: Boolean(params.isSandbox),
+            onboarded: params.onboarded ?? true,
+            monthlyMrrPkr: params.isSandbox ? 0 : netMrr,
+          })
+          .returning();
+
+        await tx.insert(tenantSnapshots).values({
+          tenantId: id,
+          version: 1,
+          stateJson: params.seedState,
+        });
+
+        await syncNormalizedLedgerTables(tx, id, params.seedState);
+        return row;
       })
-      .returning();
+    );
 
-    await sqlDb.insert(tenantSnapshots).values({
-      tenantId: id,
-      stateJson: params.seedState,
-    });
-
-    await syncNormalizedLedgerTables(id, params.seedState);
+    tenantSnapshotVersions.set(inserted.id, 1);
 
     return {
       id: inserted.id,
@@ -297,6 +550,8 @@ export async function createTenantInSql(params: {
       currency: inserted.currency as CurrencyCode,
       packageTier: inserted.packageTier as TenantSummary['packageTier'],
       status: inserted.status as 'ACTIVE' | 'SUSPENDED',
+      isSandbox: inserted.isSandbox,
+      onboarded: inserted.onboarded,
       monthlyMrrPkr: inserted.monthlyMrrPkr,
       createdAt: inserted.createdAt.toISOString(),
     };
@@ -308,7 +563,9 @@ export async function createTenantInSql(params: {
 
 export async function setTenantStatusInSql(tenantId: string, status: 'ACTIVE' | 'SUSPENDED'): Promise<void> {
   try {
-    await sqlDb.update(tenants).set({ status }).where(eq(tenants.id, tenantId));
+    await withTransientSqlRetry(() =>
+      sqlDb.update(tenants).set({ status }).where(eq(tenants.id, tenantId))
+    );
   } catch (error) {
     console.error('Failed updating tenant status:', error);
     throw new Error('Could not update tenant status.', { cause: error });
@@ -323,37 +580,65 @@ export async function upsertFirebaseUserInSql(params: {
   role: string;
 }): Promise<void> {
   try {
-    await sqlDb
-      .insert(appUsers)
-      .values({
-        uid: params.uid,
-        email: params.email,
-        name: params.name,
-        tenantId: params.tenantId,
-        role: params.role,
-      })
-      .onConflictDoUpdate({
-        target: appUsers.uid,
-        set: {
+    await withTransientSqlRetry(() =>
+      sqlDb
+        .insert(appUsers)
+        .values({
+          uid: params.uid,
           email: params.email,
           name: params.name,
           tenantId: params.tenantId,
-        },
-      });
+          role: params.role,
+        })
+        .onConflictDoUpdate({
+          target: appUsers.uid,
+          set: {
+            email: params.email,
+            name: params.name,
+            tenantId: params.tenantId,
+          },
+        })
+    );
   } catch (error) {
     console.error('Failed upserting Firebase user:', error);
     throw new Error('User synchronization failed.', { cause: error });
   }
 }
 
+export async function getAppUserByUid(uid: string): Promise<{
+  uid: string;
+  email: string;
+  name: string;
+  tenantId: string;
+  role: string;
+} | null> {
+  try {
+    const rows = await withTransientSqlRetry(() =>
+      sqlDb.select().from(appUsers).where(eq(appUsers.uid, uid)).limit(1)
+    );
+    if (rows.length === 0 || !rows[0].uid) return null;
+    return {
+      uid: rows[0].uid,
+      email: rows[0].email,
+      name: rows[0].name,
+      tenantId: rows[0].tenantId,
+      role: rows[0].role,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function listSendqonOutboxFromSql(tenantId: string): Promise<SendqonMessage[]> {
   try {
-    const rows = await sqlDb
-      .select()
-      .from(sendqonOutbox)
-      .where(eq(sendqonOutbox.tenantId, tenantId))
-      .orderBy(desc(sendqonOutbox.createdAt))
-      .limit(80);
+    const rows = await withTransientSqlRetry(() =>
+      sqlDb
+        .select()
+        .from(sendqonOutbox)
+        .where(eq(sendqonOutbox.tenantId, tenantId))
+        .orderBy(desc(sendqonOutbox.createdAt))
+        .limit(80)
+    );
     return rows.map((r) => ({
       id: r.id,
       recipientPhone: r.recipientPhone,
@@ -376,16 +661,18 @@ export async function logSendqonMessageToSql(
   const id = `sq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const now = new Date();
   try {
-    await sqlDb.insert(sendqonOutbox).values({
-      id,
-      tenantId,
-      recipientPhone: msg.recipientPhone,
-      recipientName: msg.recipientName,
-      category: msg.category,
-      messageBody: msg.messageBody,
-      status: msg.status,
-      createdAt: now,
-    });
+    await withTransientSqlRetry(() =>
+      sqlDb.insert(sendqonOutbox).values({
+        id,
+        tenantId,
+        recipientPhone: msg.recipientPhone,
+        recipientName: msg.recipientName,
+        category: msg.category,
+        messageBody: msg.messageBody,
+        status: msg.status,
+        createdAt: now,
+      })
+    );
   } catch (error) {
     console.error('Failed logging Sendqon message:', error);
   }
@@ -394,4 +681,435 @@ export async function logSendqonMessageToSql(
     ...msg,
     createdAt: now.toISOString(),
   };
+}
+
+// Durable Idempotency Keys (Cloud SQL backed)
+export async function getIdempotencyRecordFromSql(
+  tenantId: string,
+  key: string
+): Promise<{ statusCode: number; responseJson: unknown } | null> {
+  const rowId = `${tenantId}:${key}`;
+  try {
+    const rows = await withTransientSqlRetry(() =>
+      sqlDb
+        .select({ statusCode: idempotencyKeys.statusCode, responseJson: idempotencyKeys.responseJson })
+        .from(idempotencyKeys)
+        .where(eq(idempotencyKeys.id, rowId))
+        .limit(1)
+    );
+    return rows[0] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveIdempotencyRecordToSql(params: {
+  tenantId: string;
+  key: string;
+  endpoint: string;
+  statusCode: number;
+  responseJson: unknown;
+}): Promise<void> {
+  const rowId = `${params.tenantId}:${params.key}`;
+  try {
+    await withTransientSqlRetry(() =>
+      sqlDb
+        .insert(idempotencyKeys)
+        .values({
+          id: rowId,
+          tenantId: params.tenantId,
+          endpoint: params.endpoint,
+          statusCode: params.statusCode,
+          responseJson: params.responseJson,
+          createdAt: new Date(),
+        })
+        .onConflictDoNothing()
+    );
+  } catch (error) {
+    console.error('Failed saving idempotency record:', error);
+  }
+}
+
+// Durable Webhook Events Log
+export async function hasWebhookEventInSql(
+  tenantId: string,
+  provider: string,
+  externalEventId: string
+): Promise<boolean> {
+  try {
+    const rows = await withTransientSqlRetry(() =>
+      sqlDb
+        .select({ id: webhookEvents.id })
+        .from(webhookEvents)
+        .where(
+          and(
+            eq(webhookEvents.tenantId, tenantId),
+            eq(webhookEvents.provider, provider),
+            eq(webhookEvents.externalEventId, externalEventId)
+          )
+        )
+        .limit(1)
+    );
+    return rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export async function recordWebhookEventToSql(params: {
+  tenantId: string;
+  provider: string;
+  externalEventId: string;
+  signatureVerified: boolean;
+  payloadJson: unknown;
+  status: WebhookEventSummary['status'];
+  errorMessage?: string;
+}): Promise<WebhookEventSummary> {
+  const id = `wh-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const now = new Date();
+  try {
+    await withTransientSqlRetry(() =>
+      sqlDb.insert(webhookEvents).values({
+        id,
+        tenantId: params.tenantId,
+        provider: params.provider,
+        externalEventId: params.externalEventId,
+        signatureVerified: params.signatureVerified,
+        payloadJson: params.payloadJson,
+        status: params.status,
+        errorMessage: params.errorMessage ?? null,
+        receivedAt: now,
+      })
+    );
+  } catch (error) {
+    console.error('Failed recording webhook event:', error);
+  }
+  return {
+    id,
+    provider: params.provider,
+    externalEventId: params.externalEventId,
+    signatureVerified: params.signatureVerified,
+    status: params.status,
+    errorMessage: params.errorMessage ?? null,
+    receivedAt: now.toISOString(),
+  };
+}
+
+export async function listWebhookEventsFromSql(tenantId: string): Promise<WebhookEventSummary[]> {
+  try {
+    const rows = await withTransientSqlRetry(() =>
+      sqlDb
+        .select()
+        .from(webhookEvents)
+        .where(eq(webhookEvents.tenantId, tenantId))
+        .orderBy(desc(webhookEvents.receivedAt))
+        .limit(30)
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      provider: r.provider,
+      externalEventId: r.externalEventId,
+      signatureVerified: r.signatureVerified,
+      status: r.status as WebhookEventSummary['status'],
+      errorMessage: r.errorMessage,
+      receivedAt: r.receivedAt.toISOString(),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+// Per-Branch Integration Adapter Credentials (AES-256-GCM encrypted in Cloud SQL)
+export interface StoredBranchIntegrationRow extends BranchIntegrationConfig {
+  encryptedSecretJson?: EncryptedSecretEnvelope | null;
+}
+
+export async function listBranchIntegrationsFromSql(
+  tenantId: string
+): Promise<StoredBranchIntegrationRow[]> {
+  try {
+    const rows = await withTransientSqlRetry(() =>
+      sqlDb
+        .select()
+        .from(branchIntegrations)
+        .where(eq(branchIntegrations.tenantId, tenantId))
+        .orderBy(branchIntegrations.providerId)
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      providerId: r.providerId,
+      category: r.category as BranchIntegrationConfig['category'],
+      endpointUrl: r.endpointUrl,
+      merchantId: r.merchantId,
+      enabled: r.enabled,
+      status: r.status as BranchIntegrationConfig['status'],
+      lastHttpStatus: r.lastHttpStatus,
+      lastError: r.lastError,
+      lastTestedAt: r.lastTestedAt ? r.lastTestedAt.toISOString() : null,
+      encryptedSecretJson: (r.encryptedSecretJson as EncryptedSecretEnvelope | null) ?? null,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function upsertBranchIntegrationToSql(params: {
+  tenantId: string;
+  providerId: string;
+  category: BranchIntegrationConfig['category'];
+  endpointUrl: string;
+  merchantId: string;
+  encryptedSecretJson?: EncryptedSecretEnvelope | null;
+  enabled: boolean;
+  status: BranchIntegrationConfig['status'];
+  lastHttpStatus?: number | null;
+  lastError?: string | null;
+  lastTestedAt?: Date | null;
+}): Promise<void> {
+  const id = `${params.tenantId}:${params.providerId}`;
+  const now = new Date();
+  await withTransientSqlRetry(() =>
+    sqlDb
+      .insert(branchIntegrations)
+      .values({
+        id,
+        tenantId: params.tenantId,
+        providerId: params.providerId,
+        category: params.category,
+        endpointUrl: params.endpointUrl,
+        merchantId: params.merchantId,
+        encryptedSecretJson: params.encryptedSecretJson ?? null,
+        enabled: params.enabled,
+        status: params.status,
+        lastHttpStatus: params.lastHttpStatus ?? null,
+        lastError: params.lastError ?? null,
+        lastTestedAt: params.lastTestedAt ?? null,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: branchIntegrations.id,
+        set: {
+          endpointUrl: params.endpointUrl,
+          merchantId: params.merchantId,
+          ...(params.encryptedSecretJson !== undefined
+            ? { encryptedSecretJson: params.encryptedSecretJson }
+            : {}),
+          enabled: params.enabled,
+          status: params.status,
+          lastHttpStatus: params.lastHttpStatus ?? null,
+          lastError: params.lastError ?? null,
+          lastTestedAt: params.lastTestedAt ?? null,
+          updatedAt: now,
+        },
+      })
+  );
+}
+
+// =============================================================================
+// 3rd-Party Delivery Aggregator Hub Persistence (Cloud SQL PostgreSQL)
+// =============================================================================
+
+export async function upsertAggregatorOrderToSql(params: {
+  tenantId: string;
+  posOrderId: string;
+  meta: AggregatorOrderMeta;
+}): Promise<void> {
+  const rowId = `${params.tenantId}:${params.meta.platform}:${params.meta.aggregatorOrderId}`;
+  const now = new Date();
+  try {
+    await withTransientSqlRetry(() =>
+      sqlDb
+        .insert(aggregatorOrders)
+        .values({
+          id: rowId,
+          tenantId: params.tenantId,
+          platform: params.meta.platform,
+          aggregatorOrderId: params.meta.aggregatorOrderId,
+          shortPickupCode: params.meta.shortPickupCode,
+          posOrderId: params.posOrderId,
+          expeditionType: params.meta.expeditionType,
+          externalRiderOnly: params.meta.externalRiderOnly,
+          riderPickupTime: params.meta.riderPickupTime ?? null,
+          state: params.meta.state,
+          riderState: params.meta.riderState,
+          settlementStatus: params.meta.settlementStatus,
+          ledgerAccountCode: params.meta.ledgerAccountCode,
+          aggregatorGrossPaisa: Math.round(params.meta.aggregatorGrossPaisa),
+          posBaseGrossPaisa: Math.round(params.meta.posBaseGrossPaisa),
+          expectedCommissionPaisa: Math.round(params.meta.expectedCommissionPaisa),
+          compensationClaimPaisa: Math.round(params.meta.compensationClaimPaisa),
+          prepMinutes: Math.round(params.meta.prepMinutes),
+          cookingStartedAt: params.meta.cookingStartedAt ?? null,
+          preparedAt: params.meta.preparedAt ?? null,
+          pickedUpAt: params.meta.pickedUpAt ?? null,
+          cancelledAt: params.meta.cancelledAt ?? null,
+          cancelReason: params.meta.cancelReason ?? null,
+          callbackUrlsJson: params.meta.callbackUrls,
+          callbackLogJson: params.meta.callbackLog,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: aggregatorOrders.id,
+          set: {
+            state: params.meta.state,
+            riderState: params.meta.riderState,
+            settlementStatus: params.meta.settlementStatus,
+            compensationClaimPaisa: Math.round(params.meta.compensationClaimPaisa),
+            prepMinutes: Math.round(params.meta.prepMinutes),
+            cookingStartedAt: params.meta.cookingStartedAt ?? null,
+            preparedAt: params.meta.preparedAt ?? null,
+            pickedUpAt: params.meta.pickedUpAt ?? null,
+            cancelledAt: params.meta.cancelledAt ?? null,
+            cancelReason: params.meta.cancelReason ?? null,
+            callbackLogJson: params.meta.callbackLog,
+            updatedAt: now,
+          },
+        })
+    );
+  } catch (error) {
+    console.error('Failed upserting aggregator order to Cloud SQL:', error);
+  }
+}
+
+export async function upsertAggregatorItemMappingToSql(
+  tenantId: string,
+  mapping: AggregatorItemMapping
+): Promise<void> {
+  const rowId = `${tenantId}:${mapping.platform}:${mapping.externalSku}`;
+  try {
+    await withTransientSqlRetry(() =>
+      sqlDb
+        .insert(aggregatorItemMappings)
+        .values({
+          id: rowId,
+          tenantId,
+          platform: mapping.platform,
+          externalSku: mapping.externalSku,
+          externalName: mapping.externalName,
+          internalItemId: mapping.internalItemId,
+          aggregatorGrossPricePaisa: Math.round(mapping.aggregatorGrossPricePaisa),
+          posBasePricePaisa: Math.round(mapping.posBasePricePaisa),
+          isAvailable: mapping.isAvailable,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: aggregatorItemMappings.id,
+          set: {
+            externalName: mapping.externalName,
+            internalItemId: mapping.internalItemId,
+            aggregatorGrossPricePaisa: Math.round(mapping.aggregatorGrossPricePaisa),
+            posBasePricePaisa: Math.round(mapping.posBasePricePaisa),
+            isAvailable: mapping.isAvailable,
+            updatedAt: new Date(),
+          },
+        })
+    );
+  } catch (error) {
+    console.error('Failed upserting aggregator item mapping:', error);
+  }
+}
+
+export async function saveAggregatorPayoutBatchToSql(
+  tenantId: string,
+  batch: AggregatorPayoutBatch
+): Promise<void> {
+  try {
+    await withTransientSqlRetry(() =>
+      sqlDb.transaction(async (tx) => {
+        await tx
+          .insert(aggregatorPayoutBatches)
+          .values({
+            id: batch.id,
+            tenantId,
+            platform: batch.platform,
+            statementReference: batch.statementReference,
+            periodStart: batch.periodStart ?? null,
+            periodEnd: batch.periodEnd ?? null,
+            grossSalesPaisa: Math.round(batch.grossSalesPaisa),
+            commissionPaisa: Math.round(batch.commissionPaisa),
+            promoDiscountPaisa: Math.round(batch.promoDiscountPaisa),
+            whtPaisa: Math.round(batch.whtPaisa),
+            netBankPayoutPaisa: Math.round(batch.netBankPayoutPaisa),
+            discrepancyCount: batch.discrepancyCount,
+            discrepancyTotalPaisa: Math.round(batch.discrepancyTotalPaisa),
+            status: batch.status,
+            journalEntryId: batch.journalEntryId ?? null,
+            uploadedBy: batch.uploadedBy ?? null,
+            createdAt: safeTimestamp(batch.createdAt),
+          })
+          .onConflictDoNothing();
+
+        if (batch.lines.length > 0) {
+          await tx
+            .insert(aggregatorPayoutLines)
+            .values(
+              batch.lines.map((line) => ({
+                id: `${batch.id}:${line.id}`,
+                tenantId,
+                batchId: batch.id,
+                aggregatorOrderId: line.aggregatorOrderId,
+                posOrderId: line.posOrderId ?? null,
+                csvGrossPaisa: Math.round(line.csvGrossPaisa),
+                posGrossPaisa: Math.round(line.posGrossPaisa),
+                commissionPaisa: Math.round(line.commissionPaisa),
+                expectedCommissionPaisa: Math.round(line.expectedCommissionPaisa),
+                promoDiscountPaisa: Math.round(line.promoDiscountPaisa),
+                whtPaisa: Math.round(line.whtPaisa),
+                netPayoutPaisa: Math.round(line.netPayoutPaisa),
+                compensationClaimPaisa: Math.round(line.compensationClaimPaisa),
+                discrepancyCode: line.discrepancyCode,
+                discrepancyPaisa: Math.round(line.discrepancyPaisa),
+                discrepancyNote: line.discrepancyNote,
+              }))
+            )
+            .onConflictDoNothing();
+        }
+      })
+    );
+  } catch (error) {
+    console.error('Failed saving aggregator payout batch:', error);
+  }
+}
+
+export async function upsertAggregatorConnectionToSql(params: {
+  tenantId: string;
+  platform: AggregatorPlatform;
+  vendorCode: string;
+  commissionBps: number;
+  whtBps: number;
+  storePaused: boolean;
+  defaultPrepMinutes: number;
+}): Promise<void> {
+  const rowId = `${params.tenantId}:${params.platform}`;
+  try {
+    await withTransientSqlRetry(() =>
+      sqlDb
+        .insert(aggregatorConnections)
+        .values({
+          id: rowId,
+          tenantId: params.tenantId,
+          platform: params.platform,
+          vendorCode: params.vendorCode,
+          commissionBps: params.commissionBps,
+          whtBps: params.whtBps,
+          storePaused: params.storePaused,
+          defaultPrepMinutes: params.defaultPrepMinutes,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: aggregatorConnections.id,
+          set: {
+            vendorCode: params.vendorCode,
+            commissionBps: params.commissionBps,
+            whtBps: params.whtBps,
+            storePaused: params.storePaused,
+            defaultPrepMinutes: params.defaultPrepMinutes,
+            updatedAt: new Date(),
+          },
+        })
+    );
+  } catch (error) {
+    console.error('Failed upserting aggregator connection:', error);
+  }
 }

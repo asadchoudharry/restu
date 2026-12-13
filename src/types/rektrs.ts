@@ -7,7 +7,7 @@ export type ModuleId =
   | 'E-01' | 'E-02' | 'E-03' | 'E-04' | 'E-05' | 'E-06' | 'E-07' | 'E-08';
 
 export type UserRole = 'PLATFORM_ADMIN' | 'OWNER' | 'MANAGER' | 'CASHIER' | 'WAITER' | 'KITCHEN';
-export type CurrencyCode = 'PKR' | 'AED' | 'SAR' | 'GBP';
+export type CurrencyCode = 'PKR' | 'AED' | 'SAR' | 'KWD' | 'BHD' | 'GBP';
 
 export interface TenantSummary {
   id: string;
@@ -17,8 +17,43 @@ export interface TenantSummary {
   currency: CurrencyCode;
   packageTier: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
   status: 'ACTIVE' | 'SUSPENDED';
+  isSandbox?: boolean;
+  onboarded?: boolean;
   monthlyMrrPkr: number;
   createdAt: string;
+}
+
+export interface BranchIntegrationConfig {
+  id: string;
+  providerId: string;
+  category: 'PAYMENT' | 'FISCAL' | 'WHATSAPP' | 'NVR' | 'AGGREGATOR';
+  endpointUrl: string;
+  merchantId: string;
+  secretPreview?: string;
+  enabled: boolean;
+  status: 'CONFIGURED' | 'UNCONFIGURED' | 'ERROR';
+  lastHttpStatus?: number | null;
+  lastError?: string | null;
+  lastTestedAt?: string | null;
+}
+
+export interface WebhookEventSummary {
+  id: string;
+  provider: string;
+  externalEventId: string;
+  signatureVerified: boolean;
+  status: 'PROCESSED' | 'DUPLICATE' | 'REJECTED_SIGNATURE' | 'UNCONFIGURED' | 'ERROR';
+  errorMessage?: string | null;
+  receivedAt: string;
+}
+
+export interface SendqonVisualChart {
+  title: string;
+  subtitle: string;
+  cashPaisa: number;
+  digitalPaisa: number;
+  ordersCount: number;
+  topItems: Array<{ name: string; qty: number; salesPaisa: number }>;
 }
 
 export interface SendqonMessage {
@@ -27,8 +62,9 @@ export interface SendqonMessage {
   recipientName: string;
   category: 'RECEIPT' | 'WAITLIST' | 'RIDER_PIN' | 'UDHAAR' | 'REVIEW' | 'SUPPLIER_PO' | 'PAYSLIP' | 'AI_BOT';
   messageBody: string;
-  status: 'SENT' | 'QUEUED' | 'FAILED';
+  status: 'SENT' | 'QUEUED' | 'UNCONFIGURED' | 'FAILED';
   createdAt: string;
+  visualChart?: SendqonVisualChart;
 }
 
 export type TenderMethod =
@@ -39,15 +75,145 @@ export type TenderMethod =
   | 'RAAST'
   | 'UDHAAR'
   | 'CORPORATE_KHATA'
-  | 'GIFT_CARD';
+  | 'GIFT_CARD'
+  | 'AGGREGATOR_RECEIVABLE';
 
-export type OrderChannel = 'TAKEAWAY' | 'DINE_IN' | 'DELIVERY' | 'FOODPANDA' | 'QR_GUEST' | 'WEBSTORE';
+export type OrderChannel =
+  | 'TAKEAWAY'
+  | 'DINE_IN'
+  | 'DELIVERY'
+  | 'FOODPANDA'
+  | 'YANGO_FOOD'
+  | 'KRAVE_MART'
+  | 'QR_GUEST'
+  | 'WEBSTORE';
+
+export type AggregatorPlatform = 'FOODPANDA' | 'YANGO_FOOD' | 'KRAVE_MART';
+
+export type AggregatorOrderState =
+  | 'RECEIVED'
+  | 'ACCEPTED'
+  | 'REJECTED'
+  | 'PREPARING'
+  | 'READY_FOR_PICKUP'
+  | 'HANDED_TO_PARTNER'
+  | 'CANCELLED_PRE_COOK'
+  | 'PARTNER_COMPENSATION_CLAIM';
+
+export type AggregatorRiderState =
+  | 'WAITING_ASSIGNMENT'
+  | 'RIDER_ARRIVING'
+  | 'COURIER_ARRIVED_AT_VENDOR'
+  | 'RIDER_WAITING_WARNING'
+  | 'ORDER_PICKED_UP';
+
+export interface AggregatorCallbackUrls {
+  orderAcceptedUrl?: string;
+  orderRejectedUrl?: string;
+  orderPreparedUrl?: string;
+  orderPreparationTimeAdjustmentUrl?: string;
+  orderPickedUpUrl?: string;
+}
+
+export interface AggregatorCallbackAttempt {
+  id: string;
+  eventType: 'ORDER_ACCEPTED' | 'ORDER_REJECTED' | 'ORDER_PREPARED' | 'PREP_TIME_ADJUSTED';
+  targetUrl: string;
+  status: 'DELIVERED' | 'QUEUED_NO_URL' | 'BLOCKED_SSRF' | 'FAILED';
+  httpStatus?: number | null;
+  detail: string;
+  attemptedAt: string;
+}
+
+export interface AggregatorOrderMeta {
+  platform: AggregatorPlatform;
+  aggregatorOrderId: string;
+  shortPickupCode: string;
+  expeditionType: 'delivery' | 'pickup';
+  externalRiderOnly: boolean;
+  riderPickupTime?: string | null;
+  state: AggregatorOrderState;
+  riderState: AggregatorRiderState;
+  settlementStatus: 'SETTLED_EXTERNAL' | 'REVERSED' | 'CLAIM_PENDING';
+  ledgerAccountCode: '1205';
+  aggregatorGrossPaisa: number;
+  posBaseGrossPaisa: number;
+  expectedCommissionPaisa: number;
+  compensationClaimPaisa: number;
+  prepMinutes: number;
+  cookingStartedAt?: string | null;
+  preparedAt?: string | null;
+  pickedUpAt?: string | null;
+  cancelledAt?: string | null;
+  cancelReason?: string | null;
+  callbackUrls: AggregatorCallbackUrls;
+  callbackLog: AggregatorCallbackAttempt[];
+}
+
+export interface AggregatorItemMapping {
+  id: string;
+  platform: AggregatorPlatform;
+  externalSku: string;
+  externalName: string;
+  internalItemId: string;
+  aggregatorGrossPricePaisa: number;
+  posBasePricePaisa: number;
+  isAvailable: boolean;
+  updatedAt: string;
+}
+
+export type PayoutDiscrepancyCode =
+  | 'MATCHED'
+  | 'MISSING_IN_POS'
+  | 'MISSING_PAYOUT'
+  | 'COMMISSION_OVERCHARGE'
+  | 'LATE_CANCEL_CLAIM_UNPAID'
+  | 'AMOUNT_MISMATCH';
+
+export interface AggregatorPayoutLine {
+  id: string;
+  aggregatorOrderId: string;
+  posOrderId?: string | null;
+  csvGrossPaisa: number;
+  posGrossPaisa: number;
+  commissionPaisa: number;
+  expectedCommissionPaisa: number;
+  promoDiscountPaisa: number;
+  whtPaisa: number;
+  netPayoutPaisa: number;
+  compensationClaimPaisa: number;
+  discrepancyCode: PayoutDiscrepancyCode;
+  discrepancyPaisa: number;
+  discrepancyNote: string;
+}
+
+export interface AggregatorPayoutBatch {
+  id: string;
+  platform: AggregatorPlatform;
+  statementReference: string;
+  periodStart?: string;
+  periodEnd?: string;
+  grossSalesPaisa: number;
+  commissionPaisa: number;
+  promoDiscountPaisa: number;
+  whtPaisa: number;
+  netBankPayoutPaisa: number;
+  discrepancyCount: number;
+  discrepancyTotalPaisa: number;
+  status: 'PREVIEW' | 'POSTED';
+  journalEntryId?: string | null;
+  uploadedBy?: string | null;
+  createdAt: string;
+  lines: AggregatorPayoutLine[];
+  journalPreview: JournalLine[];
+}
 
 export interface StaffMember {
   id: string;
   name: string;
   role: UserRole;
   pin?: string;
+  pinHash?: string;
   pinAttempts: number;
   lockedUntil?: string | null;
   branch: string;
@@ -59,6 +225,14 @@ export interface StaffMember {
   shiftBlock: string;
   clockedInAt?: string | null;
   geoVerified?: boolean;
+  lastClockInGeo?: {
+    lat: number;
+    lng: number;
+    distanceMeters: number;
+    selfieCaptured: boolean;
+    mode: 'HARDWARE_GPS' | 'TERMINAL_OVERRIDE';
+    verifiedAt: string;
+  };
   weeklyRoster?: Record<'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | 'Sat' | 'Sun', 'Morning 10-6' | 'Evening 6-2' | 'OFF'>;
 }
 
@@ -82,6 +256,15 @@ export interface ModuleManifest {
     merchantId?: string;
     endpointMode?: 'CLOUD' | 'LOCAL_POS';
     lastTestedAt?: string;
+    secretPreview?: string;
+    encryptionAlg?: 'AES-256-GCM';
+    encryptedSecret?: {
+      alg: 'AES-256-GCM';
+      iv: string;
+      tag: string;
+      ciphertext: string;
+      encryptedAt: string;
+    };
   };
 }
 
@@ -110,6 +293,10 @@ export interface ComboSlot {
 export interface RecipeComponent {
   ingredientId: string;
   qtyPerUnit: number;
+  yieldPct?: number;
+  /** Optional per-ingredient trimming / peeling / cooking loss % (0–60). Syncs with yieldPct = 100 - trimLossPct. */
+  trimLossPct?: number;
+  prepNote?: string;
 }
 
 export interface MenuItem {
@@ -129,6 +316,13 @@ export interface MenuItem {
   comboSlots?: ComboSlot[];
   modifierGroups: ModifierGroup[];
   recipe: RecipeComponent[];
+  recipeYieldQty?: number;
+  recipeYieldUnit?: 'portions' | 'servings' | 'plates' | 'trays' | 'kg' | 'ltr';
+  /** Optional toggle to include per-ingredient trim & kitchen wastage losses in net COGS (defaults to true) */
+  includeTrimWastage?: boolean;
+  /** Optional dish-level kitchen prep/spoilage wastage buffer % (0–25) applied on top of ingredient cost */
+  wastageBufferPct?: number;
+  targetFoodCostPct?: number;
   channelPrices?: {
     FOODPANDA?: number;
     KRAVE_MART?: number;
@@ -137,6 +331,8 @@ export interface MenuItem {
   };
   branchPrices?: Record<string, number>;
   virtualBrand?: 'REKTRS_MAIN' | 'NASHTA_EXPRESS' | 'BIRYANI_HUB';
+  allergens?: string[];
+  brandName?: string;
   platingSpec?: {
     targetGrams: number;
     toleranceGrams: number;
@@ -170,6 +366,7 @@ export interface OrderItem {
   modifiers: CartLineModifier[];
   comboChoices?: string[];
   comboItemIds?: string[];
+  allergens?: string[];
   modifiedDiff?: {
     previousLabel: string;
     newLabel: string;
@@ -199,13 +396,25 @@ export interface Order {
   deliveryZone?: string;
   deliveryFeePaisa: number;
   riderId?: string;
-  status: 'HELD' | 'FIRED' | 'PAID' | 'VOIDED' | 'REFUNDED';
+  status:
+    | 'HELD'
+    | 'FIRED'
+    | 'PAID'
+    | 'SETTLED_EXTERNAL'
+    | 'HANDED_TO_PARTNER'
+    | 'PARTNER_COMPENSATION_CLAIM'
+    | 'VOIDED'
+    | 'REFUNDED';
   items: OrderItem[];
   subtotalPaisa: number;
   discountPaisa: number;
   taxPaisa: number;
   taxRateLabel: string;
   tipPaisa: number;
+  serviceChargePaisa?: number;
+  taxExempt?: boolean;
+  guestsCount?: number;
+  orderNote?: string;
   totalPaisa: number;
   tenders: TenderLine[];
   changeDuePaisa: number;
@@ -218,6 +427,7 @@ export interface Order {
   refundedAt?: string;
   virtualBrand?: string;
   loyaltyRedeemedPaisa?: number;
+  aggregatorMeta?: AggregatorOrderMeta;
 }
 
 export interface KdsTicket {
@@ -236,6 +446,7 @@ export interface KdsTicket {
   items: OrderItem[];
   bagChecklistVerified?: boolean;
   virtualBrand?: string;
+  aggregatorMeta?: AggregatorOrderMeta;
 }
 
 export interface FloorTable {
@@ -281,6 +492,14 @@ export interface TableReservation {
   status: 'CONFIRMED' | 'SEATED' | 'CANCELLED';
 }
 
+export interface IngredientPricePoint {
+  ratePaisa: number;
+  avgCostPaisa: number;
+  source: 'SEED' | 'MANDI_BUY' | 'RATE_UPDATE' | 'SUPPLIER_PO';
+  recordedAt: string;
+  note?: string;
+}
+
 export interface Ingredient {
   id: string;
   name: string;
@@ -288,11 +507,16 @@ export interface Ingredient {
   stockQty: number;
   reorderLevel: number;
   avgCostPaisa: number;
+  previousAvgCostPaisa?: number;
+  lastMandiRatePaisa?: number;
+  defaultYieldPct?: number;
+  lastUpdatedAt?: string;
+  priceHistory?: IngredientPricePoint[];
 }
 
 export interface StockLog {
   id: string;
-  type: 'MANDI_PURCHASE' | 'WASTAGE' | 'STAFF_MEAL' | 'RECIPE_DEPLETION' | 'STOCK_COUNT_VARIANCE';
+  type: 'MANDI_PURCHASE' | 'MANDI_RATE_UPDATE' | 'WASTAGE' | 'STAFF_MEAL' | 'RECIPE_DEPLETION' | 'STOCK_COUNT_VARIANCE';
   ingredientName: string;
   qtyDelta: number;
   unit: string;
@@ -311,6 +535,59 @@ export interface Rider {
   codCollectedPaisa: number;
   assignedOrderIds: string[];
   settledAt?: string;
+  lat?: number;
+  lng?: number;
+  deliveryStage?: 'ASSIGNED' | 'PICKED_UP' | 'ARRIVED' | 'DELIVERED';
+  lastLocationAt?: string;
+}
+
+export interface IntercomPing {
+  id: string;
+  fromStation: string;
+  toStation: string;
+  message: string;
+  priority: 'NORMAL' | 'URGENT';
+  senderName: string;
+  acknowledged: boolean;
+  acknowledgedBy?: string;
+  createdAt: string;
+}
+
+export interface NvrWebhookConfig {
+  enabled: boolean;
+  endpointUrl: string;
+  cameraPrefix: string;
+  lastDeliveredAt?: string;
+  lastStatus?: string;
+  deliveryLog: Array<{
+    id: string;
+    event: string;
+    bookmarkId: string;
+    status: 'SENT' | 'UNCONFIGURED' | 'FAILED';
+    detail: string;
+    createdAt: string;
+  }>;
+}
+
+export interface ConsolidatedBranchPnlRow {
+  tenantId: string;
+  tenantName: string;
+  branchName: string;
+  currency: string;
+  packageTier: string;
+  ordersCount: number;
+  grossSalesPaisa: number;
+  discountsPaisa: number;
+  taxPaisa: number;
+  netSalesPaisa: number;
+  cogsPaisa: number;
+  grossProfitPaisa: number;
+  grossMarginPct: number;
+  wastagePaisa: number;
+  aggregatorCommissionPaisa: number;
+  payrollEstPaisa: number;
+  royaltyPaisa: number;
+  netOperatingProfitPaisa: number;
 }
 
 export interface Customer {
@@ -413,6 +690,13 @@ export interface AuditLogEntry {
   detail: string;
   severity: 'INFO' | 'WARNING' | 'CRITICAL';
   cctvBookmarkId?: string;
+  geoLocation?: {
+    ip: string;
+    city: string;
+    country: string;
+    isp: string;
+    suspicious: boolean;
+  };
 }
 
 export interface FeedbackEntry {
@@ -512,6 +796,10 @@ export interface EnterpriseState {
 export interface SystemContextPayload {
   tenantId: string;
   tenantName: string;
+  isSandbox: boolean;
+  onboarded: boolean;
+  snapshotVersion: number;
+  vaultPersistentKeyConfigured: boolean;
   tenants: TenantSummary[];
   branchName: string;
   currency: string;
@@ -544,4 +832,27 @@ export interface SystemContextPayload {
   sendqonOutbox: SendqonMessage[];
   enterprise: EnterpriseState;
   happyHourActive: boolean;
+  intercomPings: IntercomPing[];
+  nvrWebhook: NvrWebhookConfig;
+  fiscalOutbox: FiscalSyncEntry[];
+  branchIntegrations: BranchIntegrationConfig[];
+  webhookEvents: WebhookEventSummary[];
+  aggregatorItemMappings?: AggregatorItemMapping[];
+  aggregatorPayoutBatches?: AggregatorPayoutBatch[];
+}
+
+export interface FiscalSyncEntry {
+  id: string;
+  orderId: string;
+  orderNumber: string;
+  moduleId: ModuleId;
+  provider: string;
+  invoiceNo: string;
+  endpointMode: 'CLOUD' | 'LOCAL_POS';
+  status: 'SYNCED' | 'PENDING_LOCAL_IMS' | 'FAILED';
+  retryCount: number;
+  lastAttemptAt: string;
+  lastError?: string;
+  totalPaisa: number;
+  taxPaisa: number;
 }

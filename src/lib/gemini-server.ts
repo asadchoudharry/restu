@@ -18,6 +18,7 @@ function getGeminiClient(): GoogleGenAI {
 }
 
 export interface ParsedWhatsAppOrderResult {
+  transcriptExtracted: string;
   items: Array<{
     itemId: string;
     name: string;
@@ -34,7 +35,8 @@ export async function parseWhatsAppOrderWithGemini(
   rawText: string,
   catalog: MenuItem[],
   branchName: string,
-  currency: string
+  currency: string,
+  audio?: { base64: string; mimeType: string }
 ): Promise<ParsedWhatsAppOrderResult> {
   const ai = getGeminiClient();
   const menuContext = catalog
@@ -47,17 +49,30 @@ export async function parseWhatsAppOrderWithGemini(
       priceMajor: Math.round(c.pricePaisa / 100),
     }));
 
+  const textPrompt = `Customer WhatsApp message / voice note context: "${rawText || 'Listen to the attached Urdu/Roman-Urdu/English voice note and transcribe it accurately.'}"\nBranch: ${branchName}\nCurrency: ${currency}\nAvailable Menu Catalog JSON:\n${JSON.stringify(menuContext)}`;
+
+  const contents = audio
+    ? [
+        { inlineData: { data: audio.base64, mimeType: audio.mimeType } },
+        textPrompt,
+      ]
+    : textPrompt;
+
   const response = await ai.models.generateContent({
     model: 'gemini-4-hydrogen',
-    contents: `Customer WhatsApp message / voice transcript: "${rawText}"\nBranch: ${branchName}\nCurrency: ${currency}\nAvailable Menu Catalog JSON:\n${JSON.stringify(menuContext)}`,
+    contents,
     config: {
       systemInstruction:
-        'You are the Rektrs Restaurant WhatsApp AI Order Assistant for Pakistan & GCC. Parse the customer message (which may mix Urdu script, Roman Urdu like "do zinger aur char garlic naan DHA bhej dein", and English) into exact catalog items from the provided JSON. Only return itemId values that strictly exist in the provided catalog. Infer delivery area if mentioned (default to the branch area otherwise). Write a warm, concise Roman Urdu + English confirmation reply (under 25 words).',
+        'You are the Rektrs Restaurant WhatsApp AI Order Assistant for Pakistan & GCC. Transcribe any attached Urdu/Punjabi/English voice note or read the text message, then parse it into exact catalog items from the provided JSON. Only return itemId values that strictly exist in the provided catalog. Infer delivery area if mentioned (default to the branch area otherwise). Write a warm, concise Roman Urdu + English confirmation reply (under 25 words).',
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
       responseMimeType: 'application/json',
       responseSchema: {
         type: Type.OBJECT,
         properties: {
+          transcriptExtracted: {
+            type: Type.STRING,
+            description: 'Clean verbatim transcript of the voice note or customer message',
+          },
           items: {
             type: Type.ARRAY,
             items: {
@@ -76,7 +91,14 @@ export async function parseWhatsAppOrderWithGemini(
           replyUrduEnglish: { type: Type.STRING, description: 'Short polite confirmation reply in Roman Urdu/English' },
           confidenceLabel: { type: Type.STRING, description: 'High, Medium, or Needs Clarification' },
         },
-        required: ['items', 'deliveryArea', 'customerNotes', 'replyUrduEnglish', 'confidenceLabel'],
+        required: [
+          'transcriptExtracted',
+          'items',
+          'deliveryArea',
+          'customerNotes',
+          'replyUrduEnglish',
+          'confidenceLabel',
+        ],
       },
     },
   });

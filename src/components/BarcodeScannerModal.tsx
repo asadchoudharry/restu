@@ -27,7 +27,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   const lastCodeRef = useRef<string>('');
 
   const [cameraStatus, setCameraStatus] = useState<'IDLE' | 'LIVE' | 'UNAVAILABLE'>('IDLE');
-  const [cameraMessage, setCameraMessage] = useState<string>('Ready to start device camera or use laptop simulator below.');
+  const [cameraMessage, setCameraMessage] = useState<string>('Ready to start device camera, scan with USB HID gun, or pick a SKU below.');
   const [manualCode, setManualCode] = useState('');
   const [lastScanned, setLastScanned] = useState<string | null>(null);
 
@@ -56,7 +56,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
   const startCamera = async () => {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       setCameraStatus('UNAVAILABLE');
-      setCameraMessage('Camera API unavailable in this browser context. Use the Simulator Quick-Scan cards below.');
+      setCameraMessage('Camera API unavailable in this browser context. Use USB HID wedge input or quick SKU lookup below.');
       return;
     }
     try {
@@ -97,11 +97,11 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
         };
         rafRef.current = requestAnimationFrame(() => void scanLoop());
       } else {
-        setCameraMessage('Camera active (native BarcodeDetector unsupported here) — use manual input or Simulator Quick-Scan below.');
+        setCameraMessage('Camera active — use USB HID scanner, manual SKU entry, or quick lookup below.');
       }
     } catch {
       setCameraStatus('UNAVAILABLE');
-      setCameraMessage('Camera permission blocked or no webcam detected — Simulator Quick-Scan is ready below.');
+      setCameraMessage('Camera permission blocked or no webcam detected — use USB HID wedge input or SKU lookup below.');
     }
   };
 
@@ -125,7 +125,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                   : 'Hardware Hub Barcode & QR Scanner Test'}
               </h3>
               <p className="text-xs text-slate-500">
-                Uses native getUserMedia + BarcodeDetector with instant laptop simulator fallback
+                Uses native getUserMedia + BarcodeDetector, USB HID keyboard wedge &amp; quick SKU lookup
               </p>
             </div>
           </div>
@@ -192,6 +192,7 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
           >
             <input
               type="text"
+              autoFocus
               value={manualCode}
               onChange={(e) => setManualCode(e.target.value)}
               placeholder="Scan with USB HID wedge or type SKU / Gift Card code..."
@@ -205,13 +206,13 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
             </button>
           </form>
 
-          {/* Laptop Simulator Quick-Scan Deck */}
+          {/* Quick-Lookup Catalog & Gift Card Barcodes */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between">
               <p className="text-xs font-bold uppercase tracking-wider text-slate-500">
-                Laptop Simulator Quick-Scan Triggers
+                Quick-Lookup Catalog &amp; Gift Card Barcodes
               </p>
-              <span className="text-[11px] text-slate-400">1-click simulated barcode / QR decode</span>
+              <span className="text-[11px] text-slate-400">Tap item or scan EAN-13 / QR</span>
             </div>
 
             {mode === 'GRN' ? (

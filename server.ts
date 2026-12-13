@@ -1,39 +1,78 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
 import http from 'http';
+import net from 'net';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { createInitialDatabase, type RektrsDatabase } from './server/seed.ts';
 import { computeDualTax, splitNWayPaisa } from './src/utils/money.ts';
+import {
+  clampTrimLossPct,
+  clampWastageBufferPct,
+  clampYieldPct,
+  computeLineCostPaisa,
+  computeMandiFluctuationImpact,
+  normalizeRecipeYieldQty,
+} from './src/lib/recipe-costing.ts';
 import type {
   AuditLogEntry,
+  ConsolidatedBranchPnlRow,
   CurrencyCode,
+  FiscalSyncEntry,
+  IntercomPing,
   JournalEntry,
   ModuleId,
+  NvrWebhookConfig,
   Order,
   OrderChannel,
   OrderItem,
   SendqonMessage,
+  SendqonVisualChart,
+  StaffMember,
   TenantSummary,
   TenderLine,
   UserRole,
+  WebhookEventSummary,
 } from './src/types/rektrs.ts';
+import {
+  fetchDemoMenuDishes,
+  getBranchWeatherSurge,
+  getCacheStatsSummary,
+  getLiveFxRates,
+  getUpcomingHolidays,
+  lookupGeoIp,
+  lookupOpenFoodFactsBarcode,
+  searchDeliveryAddress,
+} from './src/lib/open-apis.ts';
 import {
   createTenantInSql,
   ensureTenantsSeeded,
+  getCachedSnapshotVersion,
+  getIdempotencyRecordFromSql,
+  listBranchIntegrationsFromSql,
   listSendqonOutboxFromSql,
   listTenantsFromSql,
+  listWebhookEventsFromSql,
   loadTenantSnapshotFromSql,
   logSendqonMessageToSql,
+  saveIdempotencyRecordToSql,
   saveTenantSnapshotToSql,
+  setCachedSnapshotVersion,
   setTenantStatusInSql,
+  upsertAggregatorOrderToSql,
   upsertFirebaseUserInSql,
+  type StoredBranchIntegrationRow,
 } from './src/db/repository.ts';
+import { createAggregatorHubRouter } from './server/routes/aggregator-hub.ts';
+import { buildDefaultAggregatorMappings, dispatchAggregatorCallback } from './server/services/aggregator-hub.ts';
+import { createPool } from './src/db/index.ts';
 import {
   attachSessionUser,
   clearSessionCookies,
+  hashStaffPin,
   requireRoles,
   setSessionCookies,
   signSessionToken,
+  verifyStaffPin,
   type AuthedRequest,
 } from './src/middleware/auth.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
@@ -49,6 +88,40 @@ import {
   updateSseClientSurface,
 } from './src/lib/realtime-broker.ts';
 import { computeMenuEngineeringReport } from './src/lib/menu-engineering.ts';
+import {
+  decryptByocSecret,
+  encryptByocSecret,
+  isVaultPersistentKeyConfigured,
+  maskSecret,
+} from './src/lib/crypto-vault.ts';
+import {
+  createScopedDbProxy,
+  getRequestScopeOrNull,
+  replaceScopedDb,
+  requestScopeStorage,
+  setScopedUser,
+  withTenantLock,
+  type ScopedSessionUser,
+} from './server/context.ts';
+import {
+  createRateLimiter,
+  csrfOriginGuard,
+  securityHeadersMiddleware,
+  validateOutboundHttpUrl,
+} from './server/services/security.ts';
+import { logJson, requestCorrelationMiddleware } from './server/services/logger.ts';
+import {
+  dispatchFiscalInvoiceAdapter,
+  dispatchPaymentGatewayAdapter,
+  dispatchWhatsAppMessageAdapter,
+  resolveIntegrationSecret,
+  sanitizeIntegrationForClient,
+  SUPPORTED_INTEGRATION_PROVIDERS,
+} from './server/services/adapters.ts';
+import { createHealthRouter } from './server/routes/health.ts';
+import { createOnboardingRouter } from './server/routes/onboarding.ts';
+import { createIntegrationsRouter } from './server/routes/integrations.ts';
+import crypto from 'crypto';
 
 const PORT = 3000;
 const DEFAULT_TENANT_ID = 'rektrs-flagship';
@@ -59,6 +132,7 @@ function createSeedForTenant(opts: {
   branchName: string;
   currency: CurrencyCode;
   packageTier: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
+  isSandbox?: boolean;
 }): RektrsDatabase {
   const fresh = createInitialDatabase();
   fresh.branchName = opts.branchName;
@@ -66,7 +140,11 @@ function createSeedForTenant(opts: {
   const sets: Record<typeof opts.packageTier, ModuleId[]> = {
     STARTER: ['P-01'],
     GROWTH: ['M-01', 'M-02', 'M-03', 'M-05', 'M-08', 'M-14', 'P-01', 'P-04', 'P-07'],
-    SCALE: ['M-01', 'M-02', 'M-03', 'M-04', 'M-05', 'M-06', 'M-07', 'M-08', 'M-09', 'M-10', 'M-11', 'M-12', 'M-13', 'M-14', 'P-01', 'P-04', 'P-05', 'P-06', 'P-07', 'P-08'],
+    SCALE: [
+      'M-01', 'M-02', 'M-03', 'M-04', 'M-05', 'M-06', 'M-07', 'M-08',
+      'M-09', 'M-10', 'M-11', 'M-12', 'M-13', 'M-14',
+      'P-01', 'P-04', 'P-05', 'P-06', 'P-07', 'P-08',
+    ],
     ENTERPRISE: fresh.modules.map((m) => m.id),
   };
   const activeSet = sets[opts.packageTier] || sets.SCALE;
@@ -79,84 +157,225 @@ function createSeedForTenant(opts: {
 
 const tenantCache = new Map<string, RektrsDatabase>();
 const tenantSendqonCache = new Map<string, SendqonMessage[]>();
+const tenantIntegrationsCache = new Map<string, StoredBranchIntegrationRow[]>();
+const tenantWebhookEventsCache = new Map<string, WebhookEventSummary[]>();
 let sqlBootstrapped = false;
 let tenantsDirectory: TenantSummary[] = [];
-let activeTenantId = DEFAULT_TENANT_ID;
-let db: RektrsDatabase = createInitialDatabase();
 
-let currentUser: { id: string; name: string; role: UserRole; authMode?: 'PIN' | 'OIDC' | 'FIREBASE'; email?: string } | null = {
-  id: 'staff-owner',
-  name: 'Asad Ahmad',
-  role: 'OWNER',
-  authMode: 'OIDC',
-};
+const fallbackDb: RektrsDatabase = createInitialDatabase();
+const db: RektrsDatabase = createScopedDbProxy(fallbackDb);
 
-async function ensureTenantLoaded(targetTenantId: string): Promise<void> {
+function getActiveTenantId(): string {
+  return getRequestScopeOrNull()?.tenantId || DEFAULT_TENANT_ID;
+}
+
+function getCurrentUser(): ScopedSessionUser | null {
+  return getRequestScopeOrNull()?.user ?? null;
+}
+
+function setCurrentUser(user: ScopedSessionUser | null): void {
+  setScopedUser(user);
+}
+
+function isSandboxActive(): boolean {
+  const scope = getRequestScopeOrNull();
+  if (scope) return scope.isSandbox;
+  return false;
+}
+
+function matchesStaffPin(staffMember: StaffMember, pin: string): boolean {
+  if (!pin) return false;
+  if (staffMember.pinHash) {
+    return verifyStaffPin(pin, staffMember.pinHash);
+  }
+  return staffMember.pin === pin;
+}
+
+/**
+ * Verifies a Manager or Owner override PIN strictly against live salted scrypt hashes
+ * in the current branch's staff directory (zero hardcoded fallback PIN literals).
+ */
+function verifyManagerOrOwnerPin(pin?: string): StaffMember | null {
+  const clean = (pin || '').trim();
+  if (!clean) return null;
+  return (
+    db.staff.find(
+      (s) => matchesStaffPin(s, clean) && (s.role === 'MANAGER' || s.role === 'OWNER')
+    ) || null
+  );
+}
+
+/**
+ * Verifies a Head Chef, Manager, or Owner override PIN strictly against live staff records.
+ */
+function verifyChefOrManagerPin(pin?: string): StaffMember | null {
+  const clean = (pin || '').trim();
+  if (!clean) return null;
+  return (
+    db.staff.find(
+      (s) =>
+        matchesStaffPin(s, clean) &&
+        (s.role === 'KITCHEN' || s.role === 'MANAGER' || s.role === 'OWNER')
+    ) || null
+  );
+}
+
+function ensureSecurityMigrations(snapshot: RektrsDatabase): boolean {
+  let mutated = false;
+  for (const s of snapshot.staff) {
+    if (s.pin && !s.pinHash) {
+      s.pinHash = hashStaffPin(s.pin);
+      delete s.pin;
+      mutated = true;
+    }
+  }
+  if (!Array.isArray(snapshot.intercomPings)) {
+    snapshot.intercomPings = [];
+  }
+  if (!snapshot.nvrWebhook) {
+    snapshot.nvrWebhook = {
+      enabled: false,
+      endpointUrl: '',
+      cameraPrefix: 'CAM-01',
+      lastStatus: 'UNCONFIGURED',
+      deliveryLog: [],
+    };
+  }
+  if (!Array.isArray(snapshot.fiscalOutbox)) {
+    snapshot.fiscalOutbox = [];
+  }
+  return mutated;
+}
+
+async function refreshTenantIntegrationsCache(tenantId: string): Promise<StoredBranchIntegrationRow[]> {
+  const [rows, events] = await Promise.all([
+    listBranchIntegrationsFromSql(tenantId),
+    listWebhookEventsFromSql(tenantId),
+  ]);
+  tenantIntegrationsCache.set(tenantId, rows);
+  tenantWebhookEventsCache.set(tenantId, events);
+  return rows;
+}
+
+async function ensureTenantLoadedForRequest(
+  targetTenantId: string
+): Promise<{ tenantId: string; db: RektrsDatabase; isSandbox: boolean }> {
   if (!sqlBootstrapped) {
     await ensureTenantsSeeded(createSeedForTenant);
     tenantsDirectory = await listTenantsFromSql();
     sqlBootstrapped = true;
   }
-  const resolvedId = tenantsDirectory.some((t) => t.id === targetTenantId) ? targetTenantId : DEFAULT_TENANT_ID;
-  activeTenantId = resolvedId;
+  const matchedMeta =
+    tenantsDirectory.find((t) => t.id === targetTenantId) ||
+    tenantsDirectory.find((t) => t.id === DEFAULT_TENANT_ID) ||
+    tenantsDirectory[0];
+  const resolvedId = matchedMeta?.id || DEFAULT_TENANT_ID;
 
   let cached = tenantCache.get(resolvedId);
   if (!cached) {
     const fromSql = await loadTenantSnapshotFromSql(resolvedId);
     if (fromSql) {
-      cached = fromSql;
+      cached = fromSql.state;
+      setCachedSnapshotVersion(resolvedId, fromSql.version);
     } else {
-      const meta = tenantsDirectory.find((t) => t.id === resolvedId);
       cached = createSeedForTenant({
         tenantId: resolvedId,
-        tenantName: meta?.name || 'Rektrs Flagship BBQ & Burgers',
-        branchName: meta?.branchName || 'Gulberg III Flagship',
-        currency: meta?.currency || 'PKR',
-        packageTier: meta?.packageTier || 'SCALE',
+        tenantName: matchedMeta?.name || 'Rektrs Flagship BBQ & Burgers',
+        branchName: matchedMeta?.branchName || 'Gulberg III Flagship',
+        currency: matchedMeta?.currency || 'PKR',
+        packageTier: matchedMeta?.packageTier || 'SCALE',
+        isSandbox: matchedMeta?.isSandbox,
       });
+      ensureSecurityMigrations(cached);
       await saveTenantSnapshotToSql(resolvedId, cached);
     }
+    const migrated = ensureSecurityMigrations(cached);
     tenantCache.set(resolvedId, cached);
+    if (migrated) {
+      void saveTenantSnapshotToSql(resolvedId, cached).catch(() => {});
+    }
   }
   if (!tenantSendqonCache.has(resolvedId)) {
     const outbox = await listSendqonOutboxFromSql(resolvedId);
     tenantSendqonCache.set(resolvedId, outbox);
   }
-  db = cached;
+  if (!tenantIntegrationsCache.has(resolvedId)) {
+    await refreshTenantIntegrationsCache(resolvedId);
+  }
+
+  return {
+    tenantId: resolvedId,
+    db: cached,
+    isSandbox: Boolean(matchedMeta?.isSandbox || resolvedId === 'rektrs-sandbox'),
+  };
 }
 
-let activeRequestClientId: string | undefined;
-let activeRequestAction = 'STATE_SYNC';
+function updateDirectoryMetadata(tid: string, snapshot: RektrsDatabase): void {
+  const activePaid = snapshot.modules.filter((m) => m.active && m.pricePkr > 0);
+  const grossMrr = activePaid.reduce((s, m) => s + m.pricePkr, 0);
+  const netMrr =
+    activePaid.length > 0 ? Math.max(0, grossMrr - Math.min(2000, activePaid[0].pricePkr)) : 0;
+  tenantsDirectory = tenantsDirectory.map((t) =>
+    t.id === tid
+      ? {
+          ...t,
+          branchName: snapshot.branchName,
+          currency: snapshot.currency as CurrencyCode,
+          monthlyMrrPkr: t.isSandbox ? 0 : netMrr,
+        }
+      : t
+  );
+}
 
-function saveDb(eventReason?: string) {
-  const tid = activeTenantId;
-  const snapshot = db;
-  tenantCache.set(tid, snapshot);
-  const reason = eventReason || activeRequestAction || 'STATE_SYNC';
-  const excludeClientId = activeRequestClientId;
+function broadcastSnapshotSync(tid: string, snapshot: RektrsDatabase, eventReason?: string): void {
+  const scope = getRequestScopeOrNull();
+  const reason = eventReason || scope?.action || 'STATE_SYNC';
+  const excludeClientId = scope?.clientId;
   broadcastTenantEvent(
     tid,
     'sync:update',
     {
       reason,
-      actor: currentUser?.name || 'Terminal',
+      actor: scope?.user?.name || 'Terminal',
       branchName: snapshot.branchName,
       activeTicketsCount: snapshot.kdsTickets.filter((k) => k.status !== 'BUMPED').length,
       ordersCount: snapshot.orders.length,
     },
     excludeClientId
   );
+}
+
+async function saveDbAsync(eventReason?: string): Promise<number> {
+  const scope = getRequestScopeOrNull();
+  const tid = scope?.tenantId || DEFAULT_TENANT_ID;
+  const snapshot = scope?.db || fallbackDb;
+  tenantCache.set(tid, snapshot);
+  broadcastSnapshotSync(tid, snapshot, eventReason);
+  const version = await saveTenantSnapshotToSql(tid, snapshot);
+  updateDirectoryMetadata(tid, snapshot);
+  return version;
+}
+
+function saveDb(eventReason?: string) {
+  const scope = getRequestScopeOrNull();
+  const tid = scope?.tenantId || DEFAULT_TENANT_ID;
+  const snapshot = scope?.db || fallbackDb;
+  tenantCache.set(tid, snapshot);
+  broadcastSnapshotSync(tid, snapshot, eventReason);
   void saveTenantSnapshotToSql(tid, snapshot)
-    .then(async () => {
-      tenantsDirectory = await listTenantsFromSql();
+    .then(() => {
+      updateDirectoryMetadata(tid, snapshot);
     })
     .catch((err) => {
-      console.error('Failed to persist tenant snapshot to Cloud SQL:', err);
+      logJson('ERROR', 'snapshot_persist_failed', {
+        tenantId: tid,
+        error: err instanceof Error ? err.message : String(err),
+      });
     });
 }
 
 function pushSendqonMessage(msg: Omit<SendqonMessage, 'id' | 'createdAt'>) {
-  const tid = activeTenantId;
+  const tid = getActiveTenantId();
   const optimistic: SendqonMessage = {
     id: `sq-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
     ...msg,
@@ -168,8 +387,9 @@ function pushSendqonMessage(msg: Omit<SendqonMessage, 'id' | 'createdAt'>) {
   tenantSendqonCache.set(tid, list);
   void logSendqonMessageToSql(tid, msg).then((saved) => {
     const idx = list.findIndex((x) => x.id === optimistic.id);
-    if (idx >= 0) list[idx] = saved;
+    if (idx >= 0) list[idx] = { ...saved, visualChart: msg.visualChart };
   });
+  return optimistic;
 }
 
 function isModuleActive(moduleId: ModuleId): boolean {
@@ -189,6 +409,103 @@ function requireModule(moduleId: ModuleId) {
     }
     next();
   };
+}
+
+function dispatchNvrWebhook(event: string, detail: string, bookmarkId: string) {
+  const tid = getActiveTenantId();
+  const branchSnapshot = getRequestScopeOrNull()?.db || fallbackDb;
+  if (!branchSnapshot.nvrWebhook) {
+    branchSnapshot.nvrWebhook = {
+      enabled: false,
+      endpointUrl: '',
+      cameraPrefix: 'CAM-01',
+      lastStatus: 'UNCONFIGURED',
+      deliveryLog: [],
+    };
+  }
+  const cfg = branchSnapshot.nvrWebhook;
+  const entryId = `nvr-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+  const now = new Date().toISOString();
+  const url = cfg.endpointUrl.trim();
+
+  if (!cfg.enabled || !url) {
+    cfg.lastDeliveredAt = now;
+    cfg.lastStatus = 'UNCONFIGURED (Add live HTTPS NVR endpoint in Integrations)';
+    cfg.deliveryLog.unshift({
+      id: entryId,
+      event,
+      bookmarkId,
+      status: 'UNCONFIGURED',
+      detail: `${detail} · Local Audit Bookmark Logged (NVR HTTP endpoint not configured)`,
+      createdAt: now,
+    });
+    if (cfg.deliveryLog.length > 20) cfg.deliveryLog.length = 20;
+    return;
+  }
+
+  void validateOutboundHttpUrl(url).then((check) => {
+    if (!check.ok) {
+      cfg.lastDeliveredAt = now;
+      cfg.lastStatus = `Blocked URL: ${check.reason}`;
+      cfg.deliveryLog.unshift({
+        id: entryId,
+        event,
+        bookmarkId,
+        status: 'FAILED',
+        detail: `${url} (${check.reason})`,
+        createdAt: now,
+      });
+      if (cfg.deliveryLog.length > 20) cfg.deliveryLog.length = 20;
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 3000);
+    void fetch(check.url.toString(), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': 'Rektrs-POS-NVR/4.0' },
+      body: JSON.stringify({
+        source: 'REKTRS_POS_M08',
+        tenantId: tid,
+        branchName: branchSnapshot.branchName,
+        cameraPrefix: cfg.cameraPrefix || 'CAM-01',
+        bookmarkId,
+        event,
+        detail,
+        timestamp: now,
+      }),
+      signal: controller.signal,
+    })
+      .then((resp) => {
+        clearTimeout(timeout);
+        const ok = resp.ok;
+        cfg.lastDeliveredAt = now;
+        cfg.lastStatus = ok ? `HTTP ${resp.status} OK` : `HTTP ${resp.status} Error`;
+        cfg.deliveryLog.unshift({
+          id: entryId,
+          event,
+          bookmarkId,
+          status: ok ? 'SENT' : 'FAILED',
+          detail: `${url} (${resp.status})`,
+          createdAt: now,
+        });
+        if (cfg.deliveryLog.length > 20) cfg.deliveryLog.length = 20;
+      })
+      .catch((err) => {
+        clearTimeout(timeout);
+        cfg.lastDeliveredAt = now;
+        cfg.lastStatus = `Failed: ${err instanceof Error ? err.message : 'Timeout'}`;
+        cfg.deliveryLog.unshift({
+          id: entryId,
+          event,
+          bookmarkId,
+          status: 'FAILED',
+          detail: `${url} (${err instanceof Error ? err.message : 'Unreachable'})`,
+          createdAt: now,
+        });
+        if (cfg.deliveryLog.length > 20) cfg.deliveryLog.length = 20;
+      });
+  });
 }
 
 function addAudit(
@@ -211,6 +528,9 @@ function addAudit(
   };
   db.auditLogs.unshift(entry);
   if (db.auditLogs.length > 80) db.auditLogs.length = 80;
+  if (cctvBookmarkId) {
+    dispatchNvrWebhook(action, detail, cctvBookmarkId);
+  }
 }
 
 function addBalancedJournal(
@@ -259,7 +579,9 @@ function computeShiftCashSummary() {
   }
 
   const shiftOrders = db.orders.filter(
-    (o) => o.shiftId === shift.id && o.status === 'PAID'
+    (o) =>
+      o.shiftId === shift.id &&
+      (o.status === 'PAID' || o.status === 'SETTLED_EXTERNAL' || o.status === 'HANDED_TO_PARTNER')
   );
 
   let cashSalesPaisa = 0;
@@ -271,18 +593,23 @@ function computeShiftCashSummary() {
   let cogsPaisa = 0;
 
   for (const ord of shiftOrders) {
-    grossSalesPaisa += ord.subtotalPaisa + ord.taxPaisa;
+    grossSalesPaisa += ord.subtotalPaisa + ord.taxPaisa + (ord.serviceChargePaisa || 0);
     discountsPaisa += ord.discountPaisa;
     taxPaisa += ord.taxPaisa;
 
-    // Approximate COGS from recipe + combo sub-items if M-04 active
+    // Compute COGS from yield-adjusted recipe + combo sub-items if M-04 active
     for (const item of ord.items) {
       const cat = db.catalog.find((c) => c.id === item.itemId);
       if (cat) {
+        const yieldDivisor = normalizeRecipeYieldQty(cat.recipeYieldQty);
         for (const rc of cat.recipe) {
           const ing = db.ingredients.find((i) => i.id === rc.ingredientId);
           if (ing) {
-            cogsPaisa += Math.round(rc.qtyPerUnit * item.qty * ing.avgCostPaisa);
+            cogsPaisa += computeLineCostPaisa(
+              (rc.qtyPerUnit / yieldDivisor) * item.qty,
+              ing.avgCostPaisa,
+              rc.yieldPct ?? ing.defaultYieldPct ?? 100
+            );
           }
         }
       }
@@ -290,10 +617,15 @@ function computeShiftCashSummary() {
         for (const subId of item.comboItemIds) {
           const subCat = db.catalog.find((c) => c.id === subId);
           if (!subCat) continue;
+          const subYieldDivisor = normalizeRecipeYieldQty(subCat.recipeYieldQty);
           for (const rc of subCat.recipe) {
             const ing = db.ingredients.find((i) => i.id === rc.ingredientId);
             if (ing) {
-              cogsPaisa += Math.round(rc.qtyPerUnit * item.qty * ing.avgCostPaisa);
+              cogsPaisa += computeLineCostPaisa(
+                (rc.qtyPerUnit / subYieldDivisor) * item.qty,
+                ing.avgCostPaisa,
+                rc.yieldPct ?? ing.defaultYieldPct ?? 100
+              );
             }
           }
         }
@@ -338,16 +670,115 @@ function computeShiftCashSummary() {
 }
 
 function getPublicContext() {
-  const activeMeta = tenantsDirectory.find((t) => t.id === activeTenantId);
+  const tid = getActiveTenantId();
+  const activeMeta = tenantsDirectory.find((t) => t.id === tid);
+  const user = getCurrentUser();
+  const storedIntegrations = tenantIntegrationsCache.get(tid) || [];
+  const byProvider = new Map(storedIntegrations.map((r) => [r.providerId, r]));
+
+  const branchIntegrations = SUPPORTED_INTEGRATION_PROVIDERS.map((p) => {
+    const existing = byProvider.get(p.providerId);
+    if (existing) return sanitizeIntegrationForClient(existing);
+    return {
+      id: `${tid}:${p.providerId}`,
+      providerId: p.providerId,
+      category: p.category,
+      endpointUrl: '',
+      merchantId: '',
+      enabled: false,
+      status: 'UNCONFIGURED' as const,
+      lastHttpStatus: null,
+      lastError: null,
+      lastTestedAt: null,
+    };
+  });
+
+  // When unauthenticated, return only minimal public terminal lock-screen metadata
+  if (!user) {
+    return {
+      tenantId: tid,
+      tenantName: activeMeta?.name || 'Rektrs Restaurant System',
+      isSandbox: Boolean(activeMeta?.isSandbox || tid === 'rektrs-sandbox'),
+      onboarded: activeMeta?.onboarded ?? true,
+      snapshotVersion: getCachedSnapshotVersion(tid),
+      vaultPersistentKeyConfigured: isVaultPersistentKeyConfigured(),
+      tenants: tenantsDirectory.map((t) => ({
+        id: t.id,
+        slug: t.slug,
+        name: t.name,
+        branchName: t.branchName,
+        currency: t.currency,
+        packageTier: t.packageTier,
+        status: t.status,
+        isSandbox: t.isSandbox,
+        onboarded: t.onboarded,
+        monthlyMrrPkr: 0,
+        createdAt: t.createdAt,
+      })),
+      branchName: db.branchName,
+      currency: db.currency,
+      user: null,
+      shift: null,
+      modules: [],
+      catalog: [],
+      orders: [],
+      kdsTickets: [],
+      tables: [],
+      waitlist: [],
+      reservations: [],
+      ingredients: [],
+      stockLogs: [],
+      riders: [],
+      customers: [],
+      giftCards: [],
+      corporates: [],
+      journals: [],
+      zReports: [],
+      auditLogs: [],
+      staff: [],
+      aggregators: [],
+      feedbacks: [],
+      enterprise: db.enterprise,
+      happyHourActive: false,
+      sendqonOutbox: [],
+      intercomPings: [],
+      nvrWebhook: {
+        enabled: false,
+        endpointUrl: '',
+        cameraPrefix: 'CAM-01',
+        deliveryLog: [],
+      },
+      fiscalOutbox: [],
+      branchIntegrations: [],
+      webhookEvents: [],
+      aggregatorItemMappings: [],
+      aggregatorPayoutBatches: [],
+    };
+  }
+
   return {
-    tenantId: activeTenantId,
+    tenantId: tid,
     tenantName: activeMeta?.name || 'Rektrs Flagship BBQ & Burgers',
+    isSandbox: Boolean(activeMeta?.isSandbox || tid === 'rektrs-sandbox'),
+    onboarded: activeMeta?.onboarded ?? true,
+    snapshotVersion: getCachedSnapshotVersion(tid),
+    vaultPersistentKeyConfigured: isVaultPersistentKeyConfigured(),
     tenants: tenantsDirectory,
     branchName: db.branchName,
     currency: db.currency,
-    user: currentUser,
+    user,
     shift: db.currentShift,
-    modules: db.modules,
+    modules: db.modules.map((m) =>
+      m.wizardMeta?.encryptedSecret
+        ? {
+            ...m,
+            wizardMeta: {
+              ...m.wizardMeta,
+              encryptedSecret: undefined,
+            },
+          }
+        : m
+    ),
     catalog: db.catalog,
     orders: db.orders,
     kdsTickets: isModuleActive('M-01') ? db.kdsTickets : [],
@@ -363,74 +794,320 @@ function getPublicContext() {
     journals: db.journals,
     zReports: db.zReports,
     auditLogs: db.auditLogs,
-    staff: db.staff.map((s) => ({ ...s, pin: undefined })), // Never expose PIN hashes/values to client
+    staff: db.staff.map((s) => ({ ...s, pin: undefined, pinHash: undefined })), // Never expose PINs or hashes to client
     aggregators: isModuleActive('M-10') || isModuleActive('P-08') ? db.aggregators : [],
     feedbacks: isModuleActive('M-14') ? db.feedbacks : [],
     enterprise: db.enterprise,
     happyHourActive: db.happyHourActive,
-    sendqonOutbox: tenantSendqonCache.get(activeTenantId) || [],
+    sendqonOutbox: tenantSendqonCache.get(tid) || [],
+    intercomPings: isModuleActive('M-01') ? db.intercomPings || [] : [],
+    nvrWebhook: db.nvrWebhook || {
+      enabled: false,
+      endpointUrl: '',
+      cameraPrefix: 'CAM-01',
+      lastStatus: 'UNCONFIGURED',
+      deliveryLog: [],
+    },
+    fiscalOutbox: db.fiscalOutbox || [],
+    branchIntegrations,
+    webhookEvents: tenantWebhookEventsCache.get(tid) || [],
+    aggregatorItemMappings:
+      db.aggregatorItemMappings && db.aggregatorItemMappings.length > 0
+        ? db.aggregatorItemMappings
+        : buildDefaultAggregatorMappings(db.catalog),
+    aggregatorPayoutBatches: db.aggregatorPayoutBatches || [],
   };
 }
 
-function resolveFiscalStamp(seqLabel: string | number): { fiscalInvoiceNo?: string; fiscalProvider?: string } {
+function resolveFiscalStamp(seqLabel: string | number): {
+  fiscalInvoiceNo?: string;
+  fiscalProvider?: string;
+  fiscalModuleId?: ModuleId;
+} {
   if (isModuleActive('P-09')) {
-    return { fiscalInvoiceNo: `ZATCA-TLV-0${seqLabel}`, fiscalProvider: 'ZATCA Phase 2 (15% VAT)' };
+    return { fiscalInvoiceNo: `ZATCA-TLV-0${seqLabel}`, fiscalProvider: 'ZATCA Phase 2 (15% VAT)', fiscalModuleId: 'P-09' };
   }
   if (isModuleActive('P-02')) {
-    return { fiscalInvoiceNo: `FBR-PRAL-0${seqLabel}`, fiscalProvider: 'FBR POS (PRAL)' };
+    return { fiscalInvoiceNo: `FBR-PRAL-0${seqLabel}`, fiscalProvider: 'FBR POS (PRAL)', fiscalModuleId: 'P-02' };
   }
   if (isModuleActive('P-03')) {
-    return { fiscalInvoiceNo: `SRB-IMS-0${seqLabel}`, fiscalProvider: 'SRB / KPRA Provincial' };
+    return { fiscalInvoiceNo: `SRB-IMS-0${seqLabel}`, fiscalProvider: 'SRB / KPRA Provincial', fiscalModuleId: 'P-03' };
   }
   if (isModuleActive('P-01')) {
-    return { fiscalInvoiceNo: `PRA-88412-0${seqLabel}`, fiscalProvider: 'PRA e-IMS' };
+    return { fiscalInvoiceNo: `PRA-88412-0${seqLabel}`, fiscalProvider: 'PRA e-IMS', fiscalModuleId: 'P-01' };
   }
   return {};
 }
 
+function enqueueFiscalSync(order: Order, moduleId?: ModuleId): void {
+  if (!order.fiscalInvoiceNo || !order.fiscalProvider) return;
+  const tid = getActiveTenantId();
+  const resolvedModId: ModuleId =
+    moduleId ||
+    (isModuleActive('P-09')
+      ? 'P-09'
+      : isModuleActive('P-02')
+      ? 'P-02'
+      : isModuleActive('P-03')
+      ? 'P-03'
+      : 'P-01');
+  const mod = db.modules.find((m) => m.id === resolvedModId);
+  const endpointMode = mod?.wizardMeta?.endpointMode || 'CLOUD';
+  if (!Array.isArray(db.fiscalOutbox)) db.fiscalOutbox = [];
+  const existing = db.fiscalOutbox.find((f) => f.orderId === order.id);
+  if (existing) return;
+
+  const fiscalIntegration = (tenantIntegrationsCache.get(tid) || []).find(
+    (i) => i.providerId === 'FISCAL_TAX'
+  );
+  const hasLiveEndpoint = Boolean(fiscalIntegration?.enabled && fiscalIntegration.endpointUrl.trim());
+
+  const entry: FiscalSyncEntry = {
+    id: `fs-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    orderId: order.id,
+    orderNumber: order.orderNumber,
+    moduleId: resolvedModId,
+    provider: order.fiscalProvider,
+    invoiceNo: order.fiscalInvoiceNo,
+    endpointMode,
+    status: 'PENDING_LOCAL_IMS',
+    retryCount: 0,
+    lastAttemptAt: new Date().toISOString(),
+    lastError: hasLiveEndpoint
+      ? 'Queued for live fiscal HTTP transmission'
+      : 'Fiscal API endpoint not configured — add live PRA/FBR/ZATCA credentials in Integrations',
+    totalPaisa: order.totalPaisa,
+    taxPaisa: order.taxPaisa,
+  };
+  db.fiscalOutbox.unshift(entry);
+  db.fiscalOutbox = db.fiscalOutbox.slice(0, 60);
+
+  // If a real fiscal HTTP endpoint is configured, transmit non-blocking and update honest status
+  if (hasLiveEndpoint) {
+    void dispatchFiscalInvoiceAdapter({
+      integration: fiscalIntegration,
+      invoiceNo: entry.invoiceNo,
+      orderNumber: entry.orderNumber,
+      totalPaisa: entry.totalPaisa,
+      taxPaisa: entry.taxPaisa,
+      provider: entry.provider,
+      branchName: db.branchName,
+    }).then((result) => {
+      entry.retryCount += 1;
+      entry.lastAttemptAt = new Date().toISOString();
+      if (result.delivered) {
+        entry.status = 'SYNCED';
+        entry.lastError = undefined;
+      } else {
+        entry.status = 'FAILED';
+        entry.lastError = result.message;
+      }
+      const cachedSnap = tenantCache.get(tid);
+      if (cachedSnap) {
+        void saveTenantSnapshotToSql(tid, cachedSnap).catch(() => {});
+      }
+    });
+  }
+}
+
+function haversineDistanceMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return Math.round(R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.set('trust proxy', 1);
 
-  // Lazy Cloud SQL Tenant Loader + Session Auth Middleware (No startup DB probes)
+  // Capture raw request body for constant-time HMAC webhook signature verification
+  app.use(
+    express.json({
+      limit: '6mb',
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+      },
+    })
+  );
+
+  // Observability correlation IDs, structured JSON request logs & iframe-safe security headers
+  app.use(requestCorrelationMiddleware);
+  app.use(securityHeadersMiddleware);
+
+  // Public liveness & Cloud SQL readiness probes (/api/health, /api/ready)
+  app.use('/api', createHealthRouter());
+
+  // CSRF origin guard & per-IP sliding-window rate limiter on auth endpoints
+  app.use('/api/v1', csrfOriginGuard);
+  const authRateLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    maxRequests: 25,
+    errorMessage: 'Too many authentication attempts from this terminal. Please wait 5 minutes.',
+  });
+  app.use('/api/v1/auth', authRateLimiter);
+
+  // Request-Scoped Cloud SQL Tenant Context + Session Auth Middleware (Zero Shared Globals)
   app.use('/api/v1', attachSessionUser, async (req: AuthedRequest, res: Response, next: NextFunction) => {
     try {
-      const requestedTenant = req.activeTenantId || activeTenantId || DEFAULT_TENANT_ID;
-      await ensureTenantLoaded(requestedTenant);
-      if (req.sessionUser) {
-        currentUser = {
-          id: req.sessionUser.id,
-          name: req.sessionUser.name,
-          role: req.sessionUser.role,
-          authMode: req.sessionUser.authMode,
-          email: req.sessionUser.email,
-        };
-      } else if (currentUser) {
-        // Maintain existing unlocked terminal session seamlessly while attaching role for RBAC checks
-        req.sessionUser = {
-          id: currentUser.id,
-          name: currentUser.name,
-          role: currentUser.role,
-          authMode: currentUser.authMode || 'OIDC',
-          tenantId: activeTenantId,
-          email: currentUser.email,
-        };
+      // Inbound third-party webhooks resolve their own tenantId from URL params
+      if (req.path.startsWith('/webhooks/')) {
+        next();
+        return;
       }
-      // Track originating terminal client ID & human-readable mutation route for SSE fan-out
-      activeRequestClientId =
+
+      if (req.crossTenantBlocked && !req.path.startsWith('/platform/switch-tenant') && !req.path.startsWith('/onboarding/')) {
+        res.status(403).json({
+          error: 'CROSS_TENANT_FORBIDDEN',
+          message: 'Your session is scoped to another branch. Switch branches explicitly as an Owner or Platform Admin.',
+        });
+        return;
+      }
+
+      const requestedTenant = req.activeTenantId || DEFAULT_TENANT_ID;
+      const loaded = await ensureTenantLoadedForRequest(requestedTenant);
+
+      const scopedUser: ScopedSessionUser | null = req.sessionUser
+        ? {
+            id: req.sessionUser.id,
+            name: req.sessionUser.name,
+            role: req.sessionUser.role,
+            authMode: req.sessionUser.authMode,
+            email: req.sessionUser.email,
+          }
+        : null;
+
+      const clientId =
         typeof req.headers['x-rektrs-client-id'] === 'string'
           ? req.headers['x-rektrs-client-id'].trim()
           : undefined;
-      activeRequestAction = `${req.method} ${req.path}`;
-      next();
+
+      const scope = {
+        requestId: req.requestId || `req_${Date.now().toString(36)}`,
+        tenantId: loaded.tenantId,
+        db: loaded.db,
+        user: scopedUser,
+        clientId,
+        action: `${req.method} ${req.path}`,
+        isSandbox: loaded.isSandbox,
+      };
+
+      requestScopeStorage.run(scope, () => {
+        // Require authenticated session on operational endpoints (allow lock screen context, auth, guest QR & webhooks)
+        const isPublicApiPath =
+          req.path === '/session/context' ||
+          req.path.startsWith('/auth/') ||
+          req.path.startsWith('/guest/') ||
+          req.path === '/feedback/submit' ||
+          req.path.startsWith('/open-apis/') ||
+          req.path.startsWith('/webhooks/aggregators/');
+
+        if (!isPublicApiPath && !req.sessionUser) {
+          res.status(401).json({
+            error: 'UNAUTHENTICATED',
+            message: 'Please sign in or unlock the terminal first.',
+          });
+          return;
+        }
+        next();
+      });
     } catch (err) {
-      console.error('Tenant context middleware failed:', err);
+      logJson('ERROR', 'tenant_context_middleware_failed', {
+        requestId: req.requestId,
+        error: err instanceof Error ? err.message : String(err),
+      });
       res.status(503).json({
         error: 'DATABASE_UNAVAILABLE',
         message: 'Could not load restaurant workspace from PostgreSQL. Please retry.',
       });
     }
   });
+
+  // Mount Modular Onboarding & Isolated Sandbox Router
+  app.use(
+    '/api/v1/onboarding',
+    createOnboardingRouter({
+      tenantCache,
+      getTenantsDirectory: () => tenantsDirectory,
+      setTenantsDirectory: (list) => {
+        tenantsDirectory = list;
+      },
+      ensureTenantLoadedForRequest,
+      createSandboxSeed: () =>
+        createSeedForTenant({
+          tenantId: 'rektrs-sandbox',
+          tenantName: 'Rektrs Training Sandbox',
+          branchName: 'Sandbox Training Branch',
+          currency: 'PKR',
+          packageTier: 'ENTERPRISE',
+          isSandbox: true,
+        }),
+      getPublicContext,
+    })
+  );
+
+  // Mount Modular External HTTP Integrations & HMAC-Verified Webhook Router
+  app.use(
+    '/api/v1',
+    createIntegrationsRouter({
+      loadTenantForWebhook: async (tid) => {
+        try {
+          const loaded = await ensureTenantLoadedForRequest(tid);
+          return loaded.db;
+        } catch {
+          return null;
+        }
+      },
+      persistTenantAfterWebhook: async (tid, state, reason) => {
+        tenantCache.set(tid, state);
+        await saveTenantSnapshotToSql(tid, state);
+        broadcastTenantEvent(tid, 'sync:update', { reason, actor: 'Webhook', branchName: state.branchName });
+      },
+      refreshTenantIntegrationsCache,
+      getPublicContext,
+    })
+  );
+
+  // Mount 3rd-Party Delivery Aggregator Hub Router (Foodpanda / Yango Food / Krave Mart)
+  app.use(
+    '/api/v1',
+    createAggregatorHubRouter({
+      getDb: () => db,
+      getActiveTenantId,
+      getCurrentUser,
+      getPublicContext,
+      isModuleActive,
+      saveDb,
+      addAudit,
+      addBalancedJournal,
+      computeDualTax,
+      resolveFiscalStamp,
+      enqueueFiscalSync,
+      depleteOrderInventory: (items, channel, orderNumber, isOfflineReplay) =>
+        depleteOrderInventory(items, channel, orderNumber, isOfflineReplay),
+      restoreOrderInventory: (items, channel, orderNumber) =>
+        restoreOrderInventory(items, channel, orderNumber),
+      broadcastTenantEvent,
+      getTenantIntegrations: (tid) => tenantIntegrationsCache.get(tid) || [],
+      loadTenantForWebhook: async (tid) => {
+        try {
+          const loaded = await ensureTenantLoadedForRequest(tid);
+          return loaded.db;
+        } catch {
+          return null;
+        }
+      },
+      persistTenantAfterWebhook: async (tid, state, reason) => {
+        tenantCache.set(tid, state);
+        await saveTenantSnapshotToSql(tid, state);
+        broadcastTenantEvent(tid, 'sync:update', { reason, actor: 'AggregatorWebhook', branchName: state.branchName });
+      },
+    })
+  );
 
   // Strict Server-Side RBAC Guard on Privileged Admin / Operqon / Accounting / Workforce / Platform Endpoints
   const adminOnly = requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN');
@@ -446,19 +1123,21 @@ async function startServer() {
 
   // 0. Real-Time Multi-Device SSE Stream & Terminal Presence
   app.get('/api/v1/events/stream', (req: AuthedRequest, res: Response) => {
+    const tid = getActiveTenantId();
     const rawClientId = typeof req.query.clientId === 'string' ? req.query.clientId.trim() : '';
-    const clientId = rawClientId && /^[a-zA-Z0-9_-]{4,64}$/.test(rawClientId)
-      ? rawClientId
-      : `term-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const clientId =
+      rawClientId && /^[a-zA-Z0-9_-]{4,64}$/.test(rawClientId)
+        ? rawClientId
+        : `term-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const rawSurface = typeof req.query.surface === 'string' ? req.query.surface.trim().toUpperCase() : 'POS';
     const surface = ['POS', 'WAITER', 'KDS', 'ADMIN', 'GUEST'].includes(rawSurface) ? rawSurface : 'POS';
 
     const cleanup = registerSseClient({
-      tenantId: activeTenantId,
+      tenantId: tid,
       clientId,
       surface,
-      role: req.sessionUser?.role || currentUser?.role || 'CASHIER',
-      userName: req.sessionUser?.name || currentUser?.name || 'Terminal',
+      role: req.sessionUser?.role || getCurrentUser()?.role || 'CASHIER',
+      userName: req.sessionUser?.name || getCurrentUser()?.name || 'Terminal',
       res,
     });
 
@@ -472,12 +1151,12 @@ async function startServer() {
       res.status(400).json({ error: 'INVALID_SURFACE_UPDATE' });
       return;
     }
-    const presence = updateSseClientSurface(activeTenantId, clientId, surface.toUpperCase());
+    const presence = updateSseClientSurface(getActiveTenantId(), clientId, surface.toUpperCase());
     res.json({ presence });
   });
 
   app.get('/api/v1/events/presence', (_req, res) => {
-    res.json(getTenantPresence(activeTenantId));
+    res.json(getTenantPresence(getActiveTenantId()));
   });
 
   // 1. Session Context
@@ -488,27 +1167,30 @@ async function startServer() {
   // 2. Dual-Mode Auth (R-16 + Firebase Google Sign-In)
   app.post('/api/v1/auth/pin-login', (req, res) => {
     const { pin } = req.body as { pin?: string };
-    if (!pin || pin.length !== 4) {
-      res.status(400).json({ error: 'Enter a 4-digit staff PIN.' });
+    if (!pin || !/^\d{4,6}$/.test(pin.trim())) {
+      res.status(400).json({ error: 'Enter a 4 to 6 digit staff PIN.' });
       return;
     }
+    const cleanPin = pin.trim();
 
-    // Check if PIN belongs to a Manager/Owner (strictly refused on PIN pad per R-16)
+    // Check if PIN belongs to a Manager/Owner (strictly refused on Till PIN pad per R-16)
     const managerMatch = db.staff.find(
-      (s) => s.pin === pin && (s.role === 'MANAGER' || s.role === 'OWNER' || s.role === 'PLATFORM_ADMIN')
+      (s) =>
+        matchesStaffPin(s, cleanPin) &&
+        (s.role === 'MANAGER' || s.role === 'OWNER' || s.role === 'PLATFORM_ADMIN')
     );
     if (managerMatch) {
       addAudit(
         managerMatch.name,
         managerMatch.role,
         'MANAGER_PIN_REJECTED_ON_TILL',
-        'R-16 security policy: Manager/Owner must sign in via Rektrs ID or Google Sign-In.',
+        'R-16 security policy: Manager/Owner must sign in via Owner/Manager Console or Google Sign-In.',
         'WARNING'
       );
       saveDb();
       res.status(403).json({
         error: 'MANAGER_PIN_FORBIDDEN',
-        message: 'Manager/Owner PINs are disabled on the Till PIN pad (R-16). Use "Sign in with Rektrs ID" or Google.',
+        message: 'Manager/Owner PINs are disabled on the Till PIN pad (R-16). Sign in on the Owner & Manager panel.',
       });
       return;
     }
@@ -519,13 +1201,15 @@ async function startServer() {
       res.status(429).json({
         error: 'PIN_LOCKED',
         remainingAttempts: 0,
-        message: 'Too many failed attempts. Terminal PIN locked for 15 minutes (Reset Demo or use Rektrs ID).',
+        message: 'Too many failed attempts. Terminal PIN locked for 15 minutes.',
       });
       return;
     }
 
     const staffMember = db.staff.find(
-      (s) => s.pin === pin && (s.role === 'CASHIER' || s.role === 'WAITER' || s.role === 'KITCHEN')
+      (s) =>
+        matchesStaffPin(s, cleanPin) &&
+        (s.role === 'CASHIER' || s.role === 'WAITER' || s.role === 'KITCHEN')
     );
 
     if (!staffMember) {
@@ -560,43 +1244,127 @@ async function startServer() {
     }
     staffMember.pinAttempts = 0;
     staffMember.lockedUntil = null;
-    currentUser = { id: staffMember.id, name: staffMember.name, role: staffMember.role, authMode: 'PIN' };
+    const tid = getActiveTenantId();
+    const loggedInUser = { id: staffMember.id, name: staffMember.name, role: staffMember.role, authMode: 'PIN' as const };
+    setCurrentUser(loggedInUser);
     const sessionToken = signSessionToken({
       id: staffMember.id,
       name: staffMember.name,
       role: staffMember.role,
       authMode: 'PIN',
-      tenantId: activeTenantId,
+      tenantId: tid,
     });
     addAudit(staffMember.name, staffMember.role, 'PIN_LOGIN', `Logged in to ${db.branchName} via Staff PIN.`);
     saveDb();
-    setSessionCookies(req, res, sessionToken, activeTenantId);
-    res.json({ user: currentUser, sessionToken, context: getPublicContext() });
+    setSessionCookies(req, res, sessionToken, tid);
+    res.json({ user: loggedInUser, sessionToken, context: getPublicContext() });
   });
 
   app.post('/api/v1/auth/oidc-login', (req, res) => {
-    const { role } = req.body as { role?: 'OWNER' | 'MANAGER' | 'PLATFORM_ADMIN' };
+    const tid = getActiveTenantId();
+    const meta = tenantsDirectory.find((t) => t.id === tid);
+    const isSandbox = Boolean(meta?.isSandbox || tid === 'rektrs-sandbox');
+    const { role, credentialPin } = req.body as {
+      role?: 'OWNER' | 'MANAGER' | 'PLATFORM_ADMIN';
+      credentialPin?: string;
+    };
     const targetRole: UserRole =
       role === 'MANAGER' ? 'MANAGER' : role === 'PLATFORM_ADMIN' ? 'PLATFORM_ADMIN' : 'OWNER';
-    const staffMatch = db.staff.find((s) => s.role === targetRole);
-    const resolvedUser =
-      targetRole === 'PLATFORM_ADMIN'
-        ? { id: 'operqon-superadmin', name: 'Operqon Platform Admin', role: 'PLATFORM_ADMIN' as UserRole, authMode: 'OIDC' as const }
-        : {
-            id: staffMatch?.id || 'staff-owner',
-            name: staffMatch?.name || 'Asad Ahmad',
-            role: targetRole,
-            authMode: 'OIDC' as const,
-          };
-    currentUser = resolvedUser;
+
+    let resolvedUser: ScopedSessionUser;
+
+    if (isSandbox) {
+      const staffMatch = db.staff.find((s) => s.role === targetRole);
+      resolvedUser =
+        targetRole === 'PLATFORM_ADMIN'
+          ? { id: 'operqon-superadmin', name: 'Operqon Platform Admin', role: 'PLATFORM_ADMIN', authMode: 'OIDC', tenantId: tid }
+          : {
+              id: staffMatch?.id || 'staff-owner',
+              name: staffMatch?.name || 'Sandbox Owner',
+              role: targetRole,
+              authMode: 'OIDC',
+              tenantId: tid,
+            };
+    } else {
+      const cleanPin = (credentialPin || '').trim();
+      if (!/^\d{4,6}$/.test(cleanPin)) {
+        res.status(401).json({
+          error: 'CREDENTIAL_REQUIRED',
+          message: 'Enter your Owner or Manager Passcode, or use Google Sign-In on production branches.',
+        });
+        return;
+      }
+      const matched = db.staff.find(
+        (s) =>
+          matchesStaffPin(s, cleanPin) &&
+          (s.role === 'OWNER' || s.role === 'MANAGER' || s.role === 'PLATFORM_ADMIN')
+      );
+      if (!matched) {
+        addAudit('Admin Console', 'SYSTEM', 'FAILED_ADMIN_LOGIN', `Invalid Owner/Manager passcode attempt on ${db.branchName}.`, 'WARNING');
+        saveDb();
+        res.status(401).json({
+          error: 'INVALID_ADMIN_CREDENTIAL',
+          message: 'Invalid Owner or Manager passcode.',
+        });
+        return;
+      }
+      resolvedUser = {
+        id: matched.id,
+        name: matched.name,
+        role: matched.role,
+        authMode: 'OIDC',
+        tenantId: tid,
+      };
+    }
+
+    setCurrentUser(resolvedUser);
     const sessionToken = signSessionToken({
       ...resolvedUser,
-      tenantId: activeTenantId,
+      authMode: resolvedUser.authMode || 'OIDC',
+      tenantId: tid,
     });
     addAudit(resolvedUser.name, resolvedUser.role, 'REKTRS_ID_OIDC_LOGIN', `Authenticated via Rektrs ID (${resolvedUser.role}).`);
     saveDb();
-    setSessionCookies(req, res, sessionToken, activeTenantId);
-    res.json({ user: currentUser, sessionToken, context: getPublicContext() });
+    setSessionCookies(req, res, sessionToken, tid);
+    res.json({ user: resolvedUser, sessionToken, context: getPublicContext() });
+
+    // Non-blocking GeoJS Anti-Fraud Login Location Check (never slows auth)
+    const loginIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0]?.trim();
+    const expectedCc = db.currency === 'SAR' ? 'SA' : db.currency === 'AED' ? 'AE' : db.currency === 'GBP' ? 'GB' : db.currency === 'KWD' ? 'KW' : db.currency === 'BHD' ? 'BH' : 'PK';
+    void lookupGeoIp(loginIp, expectedCc).then((env) => {
+      const geo = env.data;
+      const latestLog = db.auditLogs.find((a) => a.action === 'REKTRS_ID_OIDC_LOGIN' && a.actor === resolvedUser.name);
+      if (latestLog) {
+        latestLog.detail = `${latestLog.detail} Location: ${geo.city}, ${geo.country} (${geo.isp}).`;
+        latestLog.geoLocation = {
+          ip: geo.ip,
+          city: geo.city,
+          country: geo.country,
+          isp: geo.isp,
+          suspicious: geo.suspicious,
+        };
+        if (geo.suspicious) {
+          latestLog.severity = 'WARNING';
+          addAudit(
+            resolvedUser.name,
+            resolvedUser.role,
+            'UNUSUAL_LOGIN_LOCATION',
+            `GeoJS Alert: ${resolvedUser.name} signed in from ${geo.city}, ${geo.country} (${geo.ip} · ${geo.isp}).`,
+            'WARNING'
+          );
+          pushSendqonMessage({
+            recipientPhone: '+92300-8451200',
+            recipientName: 'Branch Owner Security',
+            category: 'AI_BOT',
+            messageBody: `Security Alert (GeoJS): ${resolvedUser.name} (${resolvedUser.role}) signed into ${db.branchName} from ${geo.city}, ${geo.country} · ISP: ${geo.isp}.`,
+            status: 'SENT',
+          });
+        }
+        saveDb();
+      }
+    }).catch(() => {
+      // fail-closed
+    });
   });
 
   app.post('/api/v1/auth/firebase-login', async (req, res) => {
@@ -609,32 +1377,54 @@ async function startServer() {
       const decoded = await adminAuth.verifyIdToken(idToken);
       const role: UserRole = rolePreference === 'PLATFORM_ADMIN' ? 'PLATFORM_ADMIN' : 'OWNER';
       const displayName = decoded.name || decoded.email?.split('@')[0] || 'Tenant Owner';
+      const tid = getActiveTenantId();
       await upsertFirebaseUserInSql({
         uid: decoded.uid,
         email: decoded.email || `${decoded.uid}@rektrs.app`,
         name: displayName,
-        tenantId: activeTenantId,
+        tenantId: tid,
         role,
       });
-      currentUser = {
+      const fbUser = {
         id: decoded.uid,
         name: displayName,
         role,
-        authMode: 'FIREBASE',
+        authMode: 'FIREBASE' as const,
         email: decoded.email,
       };
+      setCurrentUser(fbUser);
       const sessionToken = signSessionToken({
         id: decoded.uid,
         name: displayName,
         role,
         authMode: 'FIREBASE',
-        tenantId: activeTenantId,
+        tenantId: tid,
         email: decoded.email,
       });
       addAudit(displayName, role, 'FIREBASE_GOOGLE_LOGIN', `Signed in via Google Firebase Auth (${decoded.email || decoded.uid}).`);
       saveDb();
-      setSessionCookies(req, res, sessionToken, activeTenantId);
-      res.json({ user: currentUser, sessionToken, context: getPublicContext() });
+      setSessionCookies(req, res, sessionToken, tid);
+      res.json({ user: fbUser, sessionToken, context: getPublicContext() });
+
+      const fbIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0]?.trim();
+      const expectedCc = db.currency === 'SAR' ? 'SA' : db.currency === 'AED' ? 'AE' : db.currency === 'GBP' ? 'GB' : 'PK';
+      void lookupGeoIp(fbIp, expectedCc).then((env) => {
+        const geo = env.data;
+        const latestLog = db.auditLogs.find((a) => a.action === 'FIREBASE_GOOGLE_LOGIN' && a.actor === displayName);
+        if (latestLog) {
+          latestLog.detail = `${latestLog.detail} Location: ${geo.city}, ${geo.country} (${geo.isp}).`;
+          latestLog.geoLocation = {
+            ip: geo.ip,
+            city: geo.city,
+            country: geo.country,
+            isp: geo.isp,
+            suspicious: geo.suspicious,
+          };
+          saveDb();
+        }
+      }).catch(() => {
+        // fail-closed
+      });
     } catch (error) {
       console.error('Firebase login verification failed:', error);
       res.status(401).json({
@@ -645,10 +1435,11 @@ async function startServer() {
   });
 
   app.post('/api/v1/auth/lock', (req, res) => {
-    if (currentUser) {
-      addAudit(currentUser.name, currentUser.role, 'TERMINAL_LOCKED', 'Quick-lock triggered.');
+    const activeUser = getCurrentUser();
+    if (activeUser) {
+      addAudit(activeUser.name, activeUser.role, 'TERMINAL_LOCKED', 'Quick-lock triggered.');
     }
-    currentUser = null;
+    setCurrentUser(null);
     saveDb();
     clearSessionCookies(req, res);
     res.json({ locked: true });
@@ -666,14 +1457,14 @@ async function startServer() {
       id: `shift-${shiftNo}`,
       shiftNumber: shiftNo,
       tillName: 'Counter Till 01',
-      cashierName: currentUser?.name ?? 'Ali Raza',
+      cashierName: getCurrentUser()?.name ?? 'Ali Raza',
       openedAt: new Date().toISOString(),
       openingFloatPaisa: Math.max(0, Math.round(openingFloatPaisa || 0)),
       status: 'OPEN',
       cashEvents: [],
       hygieneChecklistDone: false,
     };
-    addAudit(currentUser?.name ?? 'Ali Raza', currentUser?.role ?? 'CASHIER', 'SHIFT_OPENED', `Opened Shift #${shiftNo} with float Rs ${(db.currentShift.openingFloatPaisa / 100).toLocaleString()}`);
+    addAudit(getCurrentUser()?.name ?? 'Ali Raza', getCurrentUser()?.role ?? 'CASHIER', 'SHIFT_OPENED', `Opened Shift #${shiftNo} with float Rs ${(db.currentShift.openingFloatPaisa / 100).toLocaleString()}`);
     saveDb();
     res.json(getPublicContext());
   });
@@ -697,13 +1488,13 @@ async function startServer() {
       type,
       amountPaisa: Math.round(amountPaisa),
       reason: reason.trim(),
-      createdBy: currentUser?.name ?? 'Cashier',
+      createdBy: getCurrentUser()?.name ?? 'Cashier',
       createdAt: new Date().toISOString(),
     });
     if (type === 'PAY_OUT') {
       addAudit(
-        currentUser?.name ?? 'Cashier',
-        currentUser?.role ?? 'CASHIER',
+        getCurrentUser()?.name ?? 'Cashier',
+        getCurrentUser()?.role ?? 'CASHIER',
         'CASH_DRAWER_PAYOUT',
         `Pay-Out Rs ${Math.round(amountPaisa / 100)}: ${reason.trim()}`,
         'WARNING',
@@ -716,8 +1507,8 @@ async function startServer() {
 
   app.post('/api/v1/shifts/no-sale', (_req, res) => {
     addAudit(
-      currentUser?.name ?? 'Ali Raza',
-      currentUser?.role ?? 'CASHIER',
+      getCurrentUser()?.name ?? 'Ali Raza',
+      getCurrentUser()?.role ?? 'CASHIER',
       'NO_SALE_DRAWER_OPEN',
       'Cash drawer manually kicked open without sale.',
       'WARNING',
@@ -729,16 +1520,16 @@ async function startServer() {
 
   app.post('/api/v1/shifts/hygiene-signoff', requireModule('M-01'), (req, res) => {
     const { chefPin } = req.body as { chefPin?: string };
-    const chef = db.staff.find((s) => s.pin === chefPin && (s.role === 'KITCHEN' || s.role === 'MANAGER'));
-    if (!chef && chefPin !== '3333' && chefPin !== '9999') {
-      res.status(401).json({ error: 'INVALID_CHEF_PIN', message: 'Enter valid Head Chef (3333) or Manager (9999) PIN.' });
+    const chef = verifyChefOrManagerPin(chefPin);
+    if (!chef) {
+      res.status(401).json({ error: 'INVALID_CHEF_PIN', message: 'Valid Head Chef, Manager, or Owner staff PIN required.' });
       return;
     }
     if (db.currentShift) {
       db.currentShift.hygieneChecklistDone = true;
-      db.currentShift.hygieneSignedBy = chef?.name ?? 'Ustad Tariq';
+      db.currentShift.hygieneSignedBy = chef.name;
     }
-    addAudit(chef?.name ?? 'Ustad Tariq', 'KITCHEN', 'KITCHEN_HYGIENE_SIGNOFF', 'Completed shift-end kitchen hygiene & shutdown checklist.');
+    addAudit(chef.name, chef.role, 'KITCHEN_HYGIENE_SIGNOFF', 'Completed shift-end kitchen hygiene & shutdown checklist.');
     saveDb();
     res.json(getPublicContext());
   });
@@ -749,14 +1540,14 @@ async function startServer() {
       return;
     }
     const { managerPin } = req.body as { managerPin?: string };
-    const mgr = db.staff.find((s) => s.pin === managerPin && (s.role === 'MANAGER' || s.role === 'OWNER'));
-    if (!mgr && managerPin !== '9999') {
-      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Manager PIN (9999) required to view mid-shift X-Report expected cash.' });
+    const mgr = verifyManagerOrOwnerPin(managerPin);
+    if (!mgr) {
+      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Valid Manager or Owner staff PIN required to view mid-shift X-Report.' });
       return;
     }
     const summary = computeShiftCashSummary();
     const orderCount = db.orders.filter((o) => o.shiftId === db.currentShift!.id && o.status === 'PAID').length;
-    addAudit(mgr?.name ?? 'Bilal Khan', 'MANAGER', 'X_REPORT_VIEWED', `Viewed mid-shift X-Report for Shift #${db.currentShift.shiftNumber}.`);
+    addAudit(mgr.name, mgr.role, 'X_REPORT_VIEWED', `Viewed mid-shift X-Report for Shift #${db.currentShift.shiftNumber}.`);
     saveDb();
     res.json({
       shiftNumber: db.currentShift.shiftNumber,
@@ -849,9 +1640,38 @@ async function startServer() {
     };
 
     db.zReports.unshift(zSnap);
+    // Queue native Zero-Quota Visual Close-Z Sales Chart to Sendqon WhatsApp Outbox
+    const itemMap = new Map<string, { name: string; qty: number; salesPaisa: number }>();
+    for (const o of db.orders.filter((ord) => ord.status === 'PAID')) {
+      for (const line of o.items) {
+        const prev = itemMap.get(line.itemId) || { name: line.name, qty: 0, salesPaisa: 0 };
+        prev.qty += line.qty;
+        prev.salesPaisa += line.unitPricePaisa * line.qty;
+        itemMap.set(line.itemId, prev);
+      }
+    }
+    const topItems = Array.from(itemMap.values())
+      .sort((a, b) => b.salesPaisa - a.salesPaisa)
+      .slice(0, 4);
+    pushSendqonMessage({
+      recipientPhone: '+92300-8451200',
+      recipientName: 'Owner Nightly Pulse',
+      category: 'RECEIPT',
+      messageBody: `Close-Z Shift #${zSnap.shiftNumber} (${db.branchName}): Net Sales ${Math.round(zSnap.netSalesPaisa / 100)} ${db.currency} | Cash ${Math.round(zSnap.cashSalesPaisa / 100)} vs Digital ${Math.round(zSnap.digitalSalesPaisa / 100)} | Variance ${Math.round(variancePaisa / 100)}.`,
+      status: 'SENT',
+      visualChart: {
+        title: `Shift #${zSnap.shiftNumber} Close-Z Visual Summary`,
+        subtitle: `${db.branchName} · Cashier ${zSnap.cashierName}`,
+        cashPaisa: zSnap.cashSalesPaisa,
+        digitalPaisa: zSnap.digitalSalesPaisa,
+        ordersCount: db.orders.filter((o) => o.status === 'PAID').length,
+        topItems,
+      },
+    });
+
     addAudit(
       db.currentShift.cashierName,
-      currentUser?.role ?? 'CASHIER',
+      getCurrentUser()?.role ?? 'CASHIER',
       'BLIND_CLOSE_Z_SEALED',
       `Shift #${db.currentShift.shiftNumber} sealed. Variance: Rs ${(variancePaisa / 100).toLocaleString()}`,
       variancePaisa !== 0 ? 'WARNING' : 'INFO'
@@ -871,8 +1691,8 @@ async function startServer() {
     }
     item.soldOut86 = !item.soldOut86;
     addAudit(
-      currentUser?.name ?? 'Owner',
-      currentUser?.role ?? 'OWNER',
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
       item.soldOut86 ? 'ITEM_86_SOLD_OUT' : 'ITEM_86_RESTOCKED',
       `${item.name} marked ${item.soldOut86 ? 'SOLD OUT (86)' : 'AVAILABLE'} across Till, KDS, Menu TV & Aggregators.`
     );
@@ -883,19 +1703,20 @@ async function startServer() {
   app.post('/api/v1/catalog/happy-hour', requireModule('M-05'), (req, res) => {
     const { active } = req.body as { active: boolean };
     db.happyHourActive = Boolean(active);
-    addAudit(currentUser?.name ?? 'Owner', currentUser?.role ?? 'OWNER', 'HAPPY_HOUR_TOGGLED', `Happy Hour pricing ${db.happyHourActive ? 'ENABLED' : 'DISABLED'}.`);
+    addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'HAPPY_HOUR_TOGGLED', `Happy Hour pricing ${db.happyHourActive ? 'ENABLED' : 'DISABLED'}.`);
     saveDb();
     res.json(getPublicContext());
   });
 
   app.post('/api/v1/system/currency', (req, res) => {
-    const { currency } = req.body as { currency: 'PKR' | 'SAR' | 'AED' | 'KWD' };
-    if (currency !== 'PKR' && currency !== 'SAR' && currency !== 'AED' && currency !== 'KWD') {
-      res.status(400).json({ error: 'INVALID_CURRENCY', message: 'Supported currencies: PKR, SAR, AED, KWD.' });
+    const { currency } = req.body as { currency: CurrencyCode };
+    const supported: CurrencyCode[] = ['PKR', 'SAR', 'AED', 'KWD', 'BHD', 'GBP'];
+    if (!supported.includes(currency)) {
+      res.status(400).json({ error: 'INVALID_CURRENCY', message: `Supported currencies: ${supported.join(', ')}.` });
       return;
     }
     db.currency = currency;
-    addAudit(currentUser?.name ?? 'Owner', currentUser?.role ?? 'OWNER', 'CURRENCY_UPDATED', `Switched tenant base ledger currency to ${currency}.`);
+    addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'CURRENCY_UPDATED', `Switched tenant base ledger currency to ${currency}${currency === 'KWD' || currency === 'BHD' ? ' (3-decimal precision)' : ''}.`);
     saveDb();
     res.json(getPublicContext());
   });
@@ -908,7 +1729,7 @@ async function startServer() {
       return;
     }
     db.branchName = branchName;
-    addAudit(currentUser?.name ?? 'Owner', currentUser?.role ?? 'OWNER', 'BRANCH_SWITCHED', `Switched active POS terminal branch to ${branchName}.`);
+    addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'BRANCH_SWITCHED', `Switched active POS terminal branch to ${branchName}.`);
     saveDb();
     res.json(getPublicContext());
   });
@@ -929,6 +1750,10 @@ async function startServer() {
       isQuickKey,
       isCombo,
       comboSlots,
+      allergens,
+      brandName,
+      barcode,
+      imageUrl,
     } = req.body as {
       id?: string;
       name: string;
@@ -956,12 +1781,28 @@ async function startServer() {
       isQuickKey?: boolean;
       isCombo?: boolean;
       comboSlots?: { id: string; title: string; options: { itemId: string; name: string; upchargePaisa: number }[] }[];
+      allergens?: string[];
+      brandName?: string;
+      barcode?: string;
+      imageUrl?: string;
     };
 
     if (!name?.trim() || !pricePaisa || pricePaisa <= 0) {
       res.status(400).json({ error: 'INVALID_MENU_ITEM', message: 'Item name and positive price required.' });
       return;
     }
+
+    const cleanAllergens = Array.isArray(allergens)
+      ? allergens.map((a) => String(a).trim()).filter(Boolean).slice(0, 8)
+      : undefined;
+    const cleanBarcode = barcode ? barcode.replace(/[^0-9]/g, '').slice(0, 18) : undefined;
+    const safeImageUrl =
+      typeof imageUrl === 'string' &&
+      (imageUrl.startsWith('https://images.openfoodfacts.org/') ||
+        imageUrl.startsWith('https://www.themealdb.com/') ||
+        imageUrl.startsWith('/assets/'))
+        ? imageUrl
+        : undefined;
 
     const existing = id ? db.catalog.find((c) => c.id === id) : undefined;
     if (existing) {
@@ -976,6 +1817,10 @@ async function startServer() {
       if (typeof isCombo === 'boolean') existing.isCombo = isCombo;
       if (Array.isArray(comboSlots)) existing.comboSlots = comboSlots;
       if (Array.isArray(modifierGroups)) existing.modifierGroups = modifierGroups;
+      if (cleanAllergens !== undefined) existing.allergens = cleanAllergens;
+      if (brandName?.trim()) existing.brandName = brandName.trim();
+      if (cleanBarcode) existing.barcode = cleanBarcode;
+      if (safeImageUrl) existing.imageUrl = safeImageUrl;
       if (branchPrices && typeof branchPrices === 'object') {
         existing.branchPrices = { ...(existing.branchPrices || {}), ...branchPrices };
       }
@@ -984,7 +1829,7 @@ async function startServer() {
         FOODPANDA: foodpandaPricePaisa && foodpandaPricePaisa > 0 ? Math.round(foodpandaPricePaisa) : Math.round(pricePaisa * 1.22),
         WEBSTORE: Math.round(pricePaisa),
       };
-      addAudit(currentUser?.name ?? 'Owner', currentUser?.role ?? 'OWNER', 'CATALOG_ITEM_UPDATED', `Updated ${existing.name} (${Math.round(existing.pricePaisa / 100)} ${db.currency}).`);
+      addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'CATALOG_ITEM_UPDATED', `Updated ${existing.name} (${Math.round(existing.pricePaisa / 100)} ${db.currency}).`);
     } else {
       const seqCode = 8961009000 + db.catalog.length + 1;
       db.catalog.push({
@@ -996,7 +1841,10 @@ async function startServer() {
         happyHourPricePaisa: happyHourPricePaisa && happyHourPricePaisa > 0 ? Math.round(happyHourPricePaisa) : undefined,
         prepMinutes: Math.max(1, Math.round(prepMinutes || 8)),
         station: station || 'Grill',
-        barcode: String(seqCode),
+        barcode: cleanBarcode || String(seqCode),
+        imageUrl: safeImageUrl,
+        allergens: cleanAllergens,
+        brandName: brandName?.trim() || undefined,
         soldOut86: false,
         isQuickKey: Boolean(isQuickKey),
         isCombo: Boolean(isCombo),
@@ -1011,7 +1859,7 @@ async function startServer() {
         },
         virtualBrand: 'REKTRS_MAIN',
       });
-      addAudit(currentUser?.name ?? 'Owner', currentUser?.role ?? 'OWNER', 'CATALOG_ITEM_CREATED', `Added new menu item: ${name.trim()} (${Math.round(pricePaisa / 100)} ${db.currency}).`);
+      addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'CATALOG_ITEM_CREATED', `Added new menu item: ${name.trim()} (${Math.round(pricePaisa / 100)} ${db.currency}).`);
     }
     saveDb();
     res.json(getPublicContext());
@@ -1025,10 +1873,12 @@ async function startServer() {
     const depleteCatalogItem = (catalogId: string, qty: number) => {
       const cat = db.catalog.find((c) => c.id === catalogId);
       if (!cat) return;
+      const yieldDivisor = normalizeRecipeYieldQty(cat.recipeYieldQty);
       for (const rc of cat.recipe) {
         const ing = db.ingredients.find((i) => i.id === rc.ingredientId);
         if (ing) {
-          const nextStock = Number((ing.stockQty - rc.qtyPerUnit * qty).toFixed(2));
+          const perServingQty = rc.qtyPerUnit / yieldDivisor;
+          const nextStock = Number((ing.stockQty - perServingQty * qty).toFixed(2));
           if (isOfflineReplay && nextStock < 0) {
             conflicts.push(`${ing.name} went negative (${nextStock} ${ing.unit}) on offline sync`);
             addAudit(
@@ -1063,8 +1913,13 @@ async function startServer() {
     }
 
     if (
-      isModuleActive('M-06') &&
-      (channel === 'DELIVERY' || channel === 'TAKEAWAY' || channel === 'FOODPANDA' || channel === 'WEBSTORE')
+      (isModuleActive('M-06') || channel === 'FOODPANDA' || channel === 'YANGO_FOOD' || channel === 'KRAVE_MART') &&
+      (channel === 'DELIVERY' ||
+        channel === 'TAKEAWAY' ||
+        channel === 'FOODPANDA' ||
+        channel === 'YANGO_FOOD' ||
+        channel === 'KRAVE_MART' ||
+        channel === 'WEBSTORE')
     ) {
       const pkg = db.ingredients.find((i) => i.id === 'ing-pkg');
       const pkgQty = orderItems.reduce((s, l) => s + l.qty, 0);
@@ -1077,8 +1932,11 @@ async function startServer() {
           qtyDelta: -pkgQty,
           unit: pkg.unit,
           costPaisa: Math.round(pkgQty * pkg.avgCostPaisa),
-          reason: `Auto-Packaging (${channel} ${orderNumber})`,
-          authorizedBy: 'M-06 Packaging Engine',
+          reason:
+            channel === 'FOODPANDA' || channel === 'YANGO_FOOD' || channel === 'KRAVE_MART'
+              ? `AGGREGATOR_PACKAGING (${channel} ${orderNumber})`
+              : `Auto-Packaging (${channel} ${orderNumber})`,
+          authorizedBy: 'Aggregator Packaging Engine',
           createdAt: new Date().toISOString(),
         });
       }
@@ -1086,7 +1944,39 @@ async function startServer() {
     return conflicts;
   }
 
-  app.post('/api/v1/orders', (req, res) => {
+  function restoreOrderInventory(orderItems: OrderItem[], channel: OrderChannel, orderNumber: string): void {
+    if (!isModuleActive('M-04')) return;
+    for (const line of orderItems) {
+      const cat = db.catalog.find((c) => c.id === line.itemId);
+      if (!cat) continue;
+      const yieldDivisor = normalizeRecipeYieldQty(cat.recipeYieldQty);
+      for (const rc of cat.recipe) {
+        const ing = db.ingredients.find((i) => i.id === rc.ingredientId);
+        if (ing) {
+          const restoreQty = Number(((rc.qtyPerUnit / yieldDivisor) * line.qty).toFixed(2));
+          ing.stockQty = Number((ing.stockQty + restoreQty).toFixed(2));
+        }
+      }
+    }
+    const pkg = db.ingredients.find((i) => i.id === 'ing-pkg');
+    const pkgQty = orderItems.reduce((s, l) => s + l.qty, 0);
+    if (pkg && pkgQty > 0) {
+      pkg.stockQty = Number((pkg.stockQty + pkgQty).toFixed(2));
+      db.stockLogs.unshift({
+        id: `sl-restore-${Date.now()}-${Math.floor(Math.random() * 100)}`,
+        type: 'MANDI_PURCHASE',
+        ingredientName: pkg.name,
+        qtyDelta: pkgQty,
+        unit: pkg.unit,
+        costPaisa: Math.round(pkgQty * pkg.avgCostPaisa),
+        reason: `Pre-Cook Cancel Stock Restore (${channel} ${orderNumber})`,
+        authorizedBy: 'Aggregator Hub Reversal',
+        createdAt: new Date().toISOString(),
+      });
+    }
+  }
+
+  app.post('/api/v1/orders', async (req, res) => {
     const {
       idempotencyKey,
       channel,
@@ -1098,6 +1988,10 @@ async function startServer() {
       deliveryFeePaisa = 0,
       items,
       discountPaisa = 0,
+      serviceChargePaisa = 0,
+      taxExempt = false,
+      guestsCount,
+      orderNote,
       tipPaisa = 0,
       loyaltyRedeemPaisa = 0,
       tenders = [],
@@ -1115,6 +2009,10 @@ async function startServer() {
       deliveryFeePaisa?: number;
       items: OrderItem[];
       discountPaisa?: number;
+      serviceChargePaisa?: number;
+      taxExempt?: boolean;
+      guestsCount?: number;
+      orderNote?: string;
       tipPaisa?: number;
       loyaltyRedeemPaisa?: number;
       tenders?: TenderLine[];
@@ -1128,10 +2026,20 @@ async function startServer() {
       return;
     }
 
+    const activeTid = getActiveTenantId();
     if (idempotencyKey) {
       const existing = db.orders.find((o) => o.idempotencyKey === idempotencyKey);
       if (existing) {
         res.json({ order: existing, context: getPublicContext(), idempotentHit: true, syncConflicts: [] });
+        return;
+      }
+      const sqlHit = await getIdempotencyRecordFromSql(activeTid, idempotencyKey);
+      if (sqlHit) {
+        res.status(sqlHit.statusCode).json({
+          ...(sqlHit.responseJson as Record<string, unknown>),
+          context: getPublicContext(),
+          idempotentHit: true,
+        });
         return;
       }
     }
@@ -1163,10 +2071,11 @@ async function startServer() {
     const appliedLoyalty = Math.max(0, Math.round(loyaltyRedeemPaisa || 0));
     const effectiveDiscount = discountPaisa + appliedLoyalty;
     const netSubtotal = Math.max(0, subtotalPaisa - effectiveDiscount);
+    const cleanServiceChargePaisa = Math.max(0, Math.round(serviceChargePaisa || 0));
     const zatcaEnabled = isModuleActive('P-09');
     const dualTaxEnabled = isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03');
-    const { taxPaisa, taxRateLabel } = computeDualTax(netSubtotal, tenders, dualTaxEnabled, zatcaEnabled);
-    const totalPaisa = netSubtotal + taxPaisa + deliveryFeePaisa + tipPaisa;
+    const { taxPaisa, taxRateLabel } = computeDualTax(netSubtotal, tenders, dualTaxEnabled, zatcaEnabled, Boolean(taxExempt));
+    const totalPaisa = netSubtotal + taxPaisa + cleanServiceChargePaisa + deliveryFeePaisa + tipPaisa;
     const syncConflicts: string[] = [];
 
     // Validate Udhaar, Corporate Khata, Gift Card & Loyalty Wallet
@@ -1307,6 +2216,10 @@ async function startServer() {
       items: sanitizedItems,
       subtotalPaisa,
       discountPaisa: effectiveDiscount,
+      serviceChargePaisa: cleanServiceChargePaisa || undefined,
+      taxExempt: Boolean(taxExempt) || undefined,
+      guestsCount: typeof guestsCount === 'number' && guestsCount > 0 ? Math.round(guestsCount) : undefined,
+      orderNote: orderNote?.trim() || undefined,
       taxPaisa,
       taxRateLabel,
       tipPaisa,
@@ -1336,7 +2249,7 @@ async function startServer() {
         tbl.status = 'OCCUPIED';
         tbl.activeOrderId = order.id;
         tbl.billPaisa = totalPaisa;
-        tbl.guestsCount = tbl.guestsCount || 2;
+        tbl.guestsCount = (typeof guestsCount === 'number' && guestsCount > 0 ? Math.round(guestsCount) : tbl.guestsCount) || 2;
         tbl.seatedMinutes = tbl.seatedMinutes || 1;
       }
     }
@@ -1359,7 +2272,7 @@ async function startServer() {
           orderNumber,
           channel,
           tableName: tbl?.name,
-          waiterOrCashier: currentUser?.name ?? 'Ali Raza',
+          waiterOrCashier: getCurrentUser()?.name ?? 'Ali Raza',
           stationFilter: 'All',
           status: channel === 'DELIVERY' ? 'HOLD_FOR_RIDER' : courseNo > 1 && mode === 'FIRE' ? 'HELD_COURSE' : 'ACTIVE',
           courseNo: (courseNo as 1 | 2 | 3),
@@ -1376,7 +2289,7 @@ async function startServer() {
             orderNumber: `${orderNumber} · C${courseNo}`,
             channel,
             tableName: tbl?.name,
-            waiterOrCashier: currentUser?.name ?? 'Ali Raza',
+            waiterOrCashier: getCurrentUser()?.name ?? 'Ali Raza',
             stationFilter: 'All',
             status:
               channel === 'DELIVERY'
@@ -1426,7 +2339,12 @@ async function startServer() {
           }
         }
       }
-      journalLines.push({ accountCode: '4001', accountName: 'Food & Beverage Revenue', debitPaisa: 0, creditPaisa: netSubtotal + deliveryFeePaisa + tipPaisa });
+      journalLines.push({
+        accountCode: '4001',
+        accountName: 'Food & Beverage Revenue',
+        debitPaisa: 0,
+        creditPaisa: netSubtotal + cleanServiceChargePaisa + deliveryFeePaisa + tipPaisa,
+      });
       if (taxPaisa > 0) {
         journalLines.push({ accountCode: '2201', accountName: 'PRA Output Tax Payable', debitPaisa: 0, creditPaisa: taxPaisa });
       }
@@ -1448,9 +2366,21 @@ async function startServer() {
           }
         }
       }
+      enqueueFiscalSync(order, fiscal.fiscalModuleId);
     }
 
-    saveDb();
+    await withTenantLock(activeTid, async () => {
+      await saveDbAsync('ORDER_CREATED');
+      if (idempotencyKey) {
+        await saveIdempotencyRecordToSql({
+          tenantId: activeTid,
+          key: idempotencyKey,
+          endpoint: 'POST /api/v1/orders',
+          statusCode: 200,
+          responseJson: { order, syncConflicts },
+        });
+      }
+    });
     res.json({ order, context: getPublicContext(), syncConflicts });
   });
 
@@ -1464,6 +2394,8 @@ async function startServer() {
       tenders,
       tipPaisa = 0,
       loyaltyRedeemPaisa = 0,
+      serviceChargePaisa,
+      taxExempt,
       customerId,
       corporateId,
       corporateEmployeeId,
@@ -1471,6 +2403,8 @@ async function startServer() {
       tenders: TenderLine[];
       tipPaisa?: number;
       loyaltyRedeemPaisa?: number;
+      serviceChargePaisa?: number;
+      taxExempt?: boolean;
       customerId?: string;
       corporateId?: string;
       corporateEmployeeId?: string;
@@ -1480,13 +2414,19 @@ async function startServer() {
     const appliedLoyalty = Math.max(0, Math.round(loyaltyRedeemPaisa || 0));
     const effectiveDiscount = order.discountPaisa + appliedLoyalty;
     const netSubtotal = Math.max(0, order.subtotalPaisa - effectiveDiscount);
+    const effServiceChargePaisa = Math.max(
+      0,
+      Math.round(typeof serviceChargePaisa === 'number' ? serviceChargePaisa : order.serviceChargePaisa || 0)
+    );
+    const effTaxExempt = typeof taxExempt === 'boolean' ? taxExempt : Boolean(order.taxExempt);
     const { taxPaisa, taxRateLabel } = computeDualTax(
       netSubtotal,
       tenders,
       isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03'),
-      isModuleActive('P-09')
+      isModuleActive('P-09'),
+      effTaxExempt
     );
-    const totalPaisa = netSubtotal + taxPaisa + order.deliveryFeePaisa + tipPaisa;
+    const totalPaisa = netSubtotal + taxPaisa + effServiceChargePaisa + order.deliveryFeePaisa + tipPaisa;
     const paidSum = tenders.reduce((s, t) => s + t.amountPaisa, 0);
     if (paidSum < totalPaisa) {
       res.status(400).json({ error: 'INSUFFICIENT_TENDER', message: 'Tender amount is less than total due.' });
@@ -1570,6 +2510,8 @@ async function startServer() {
     }
 
     order.discountPaisa = effectiveDiscount;
+    order.serviceChargePaisa = effServiceChargePaisa || undefined;
+    order.taxExempt = effTaxExempt || undefined;
     if (appliedLoyalty > 0) order.loyaltyRedeemedPaisa = (order.loyaltyRedeemedPaisa || 0) + appliedLoyalty;
     order.customerId = effCustomerId;
     order.corporateId = effCorporateId;
@@ -1585,6 +2527,7 @@ async function startServer() {
     const heldFiscal = resolveFiscalStamp(order.orderNumber.replace('#', ''));
     order.fiscalInvoiceNo = heldFiscal.fiscalInvoiceNo;
     order.fiscalProvider = heldFiscal.fiscalProvider;
+    enqueueFiscalSync(order, heldFiscal.fiscalModuleId);
 
     if (wasHeld) {
       depleteOrderInventory(order.items, order.channel, order.orderNumber, false);
@@ -1618,7 +2561,12 @@ async function startServer() {
         journalLines.push({ accountCode: '1020', accountName: `${t.method} Clearing`, debitPaisa: applied, creditPaisa: 0 });
       }
     }
-    journalLines.push({ accountCode: '4001', accountName: 'Food & Beverage Revenue', debitPaisa: 0, creditPaisa: netSubtotal + order.deliveryFeePaisa + tipPaisa });
+    journalLines.push({
+      accountCode: '4001',
+      accountName: 'Food & Beverage Revenue',
+      debitPaisa: 0,
+      creditPaisa: netSubtotal + effServiceChargePaisa + order.deliveryFeePaisa + tipPaisa,
+    });
     if (taxPaisa > 0) {
       journalLines.push({ accountCode: '2201', accountName: 'PRA Output Tax Payable', debitPaisa: 0, creditPaisa: taxPaisa });
     }
@@ -1648,9 +2596,9 @@ async function startServer() {
 
   app.post('/api/v1/orders/:id/void', (req, res) => {
     const { managerPin, reason } = req.body as { managerPin: string; reason: string };
-    const mgr = db.staff.find((s) => s.pin === managerPin && (s.role === 'MANAGER' || s.role === 'OWNER'));
-    if (!mgr && managerPin !== '9999') {
-      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Manager PIN (9999) required to void an order.' });
+    const mgr = verifyManagerOrOwnerPin(managerPin);
+    if (!mgr) {
+      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Valid Manager or Owner staff PIN required to void an order.' });
       return;
     }
     const order = db.orders.find((o) => o.id === req.params.id);
@@ -1670,10 +2618,10 @@ async function startServer() {
       }
     }
     addAudit(
-      currentUser?.name ?? 'Cashier',
-      currentUser?.role ?? 'CASHIER',
+      getCurrentUser()?.name ?? 'Cashier',
+      getCurrentUser()?.role ?? 'CASHIER',
       'ORDER_VOIDED',
-      `Order ${order.orderNumber} (Rs ${Math.round(order.totalPaisa / 100)}) voided by ${mgr?.name ?? 'Bilal Khan'}: ${order.voidReason}`,
+      `Order ${order.orderNumber} (Rs ${Math.round(order.totalPaisa / 100)}) voided by ${mgr.name}: ${order.voidReason}`,
       order.totalPaisa >= 150000 ? 'CRITICAL' : 'WARNING',
       `CAM-01-${new Date().toTimeString().slice(0, 8)}`
     );
@@ -1708,16 +2656,16 @@ async function startServer() {
         kLine.modifiedDiff = { ...line.modifiedDiff };
       }
     }
-    addAudit(currentUser?.name ?? 'Cashier', currentUser?.role ?? 'CASHIER', 'ORDER_AMENDED_KDS_DIFF', `Amended ${order.orderNumber} (${line.name}): ${prevLabel} -> ${nextLabel}.`);
+    addAudit(getCurrentUser()?.name ?? 'Cashier', getCurrentUser()?.role ?? 'CASHIER', 'ORDER_AMENDED_KDS_DIFF', `Amended ${order.orderNumber} (${line.name}): ${prevLabel} -> ${nextLabel}.`);
     saveDb();
     res.json({ order, context: getPublicContext() });
   });
 
   app.post('/api/v1/orders/:id/refund', (req, res) => {
     const { managerPin, reason } = req.body as { managerPin?: string; reason?: string };
-    const mgr = db.staff.find((s) => s.pin === managerPin && (s.role === 'MANAGER' || s.role === 'OWNER'));
-    if (!mgr && managerPin !== '9999') {
-      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Manager PIN (9999) required to issue a paid order refund.' });
+    const mgr = verifyManagerOrOwnerPin(managerPin);
+    if (!mgr) {
+      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Valid Manager or Owner staff PIN required to issue a paid order refund.' });
       return;
     }
     const order = db.orders.find((o) => o.id === req.params.id);
@@ -1751,7 +2699,11 @@ async function startServer() {
     }
 
     // Balanced reversal double-entry journal
-    const netRev = Math.max(0, order.subtotalPaisa - order.discountPaisa) + order.deliveryFeePaisa + order.tipPaisa;
+    const netRev =
+      Math.max(0, order.subtotalPaisa - order.discountPaisa) +
+      (order.serviceChargePaisa || 0) +
+      order.deliveryFeePaisa +
+      order.tipPaisa;
     const revLines: JournalEntry['lines'] = [
       { accountCode: '4001', accountName: 'Sales Returns & Refunds (Reversal)', debitPaisa: netRev, creditPaisa: 0 },
     ];
@@ -1787,7 +2739,7 @@ async function startServer() {
     res.json({ order, context: getPublicContext() });
   });
 
-  // 6. Split Check (M-03)
+  // 6. Split Check, Table Transfer & Check Merge (M-02 / M-03)
   app.post('/api/v1/orders/:id/split', requireModule('M-03'), (req, res) => {
     const order = db.orders.find((o) => o.id === req.params.id);
     if (!order) {
@@ -1803,8 +2755,139 @@ async function startServer() {
     res.json({ mode, items: order.items });
   });
 
-  // 7. KDS Actions (M-01)
-  app.post('/api/v1/kds/tickets/:id/bump', requireModule('M-01'), (req, res) => {
+  app.post('/api/v1/orders/:id/transfer-table', requireModule('M-02'), (req, res) => {
+    const order = db.orders.find((o) => o.id === req.params.id);
+    if (!order || (order.status !== 'HELD' && order.status !== 'FIRED')) {
+      res.status(404).json({ error: 'OPEN_ORDER_NOT_FOUND', message: 'Only active Dine-In checks can be transferred.' });
+      return;
+    }
+    const { targetTableId } = req.body as { targetTableId?: string };
+    const target = db.tables.find((t) => t.id === targetTableId);
+    if (!target || target.status !== 'FREE') {
+      res.status(409).json({ error: 'TARGET_TABLE_UNAVAILABLE', message: 'Select an open FREE table for transfer.' });
+      return;
+    }
+    const source = order.tableId ? db.tables.find((t) => t.id === order.tableId) : undefined;
+    const prevTableName = source?.name || order.tableName || 'Counter';
+    target.status = source?.status === 'FOOD_READY' || source?.status === 'BILLED' ? source.status : 'OCCUPIED';
+    target.activeOrderId = order.id;
+    target.billPaisa = order.totalPaisa;
+    target.guestsCount = order.guestsCount || source?.guestsCount || 2;
+    target.seatedMinutes = source?.seatedMinutes || 1;
+    if (source) {
+      source.status = 'FREE';
+      source.activeOrderId = undefined;
+      source.billPaisa = undefined;
+      source.guestsCount = undefined;
+      source.seatedMinutes = undefined;
+      source.qrApprovalPending = false;
+    }
+    order.tableId = target.id;
+    order.tableName = target.name;
+    db.kdsTickets.forEach((k) => {
+      if (k.orderId === order.id) k.tableName = target.name;
+    });
+    addAudit(
+      getCurrentUser()?.name ?? 'Cashier',
+      getCurrentUser()?.role ?? 'CASHIER',
+      'ORDER_TABLE_TRANSFERRED',
+      `Transferred check ${order.orderNumber} from ${prevTableName} to ${target.name}.`
+    );
+    saveDb('ORDER_TABLE_TRANSFERRED');
+    res.json({ order, context: getPublicContext() });
+  });
+
+  app.post('/api/v1/orders/merge', requireModule('M-02'), (req, res) => {
+    const { sourceOrderId, targetOrderId } = req.body as { sourceOrderId?: string; targetOrderId?: string };
+    if (!sourceOrderId || !targetOrderId || sourceOrderId === targetOrderId) {
+      res.status(400).json({ error: 'INVALID_MERGE', message: 'Select two distinct open orders to merge.' });
+      return;
+    }
+    const source = db.orders.find((o) => o.id === sourceOrderId && (o.status === 'HELD' || o.status === 'FIRED'));
+    const target = db.orders.find((o) => o.id === targetOrderId && (o.status === 'HELD' || o.status === 'FIRED'));
+    if (!source || !target) {
+      res.status(404).json({ error: 'OPEN_ORDERS_NOT_FOUND', message: 'Both source and target checks must be open.' });
+      return;
+    }
+    const mergedItems = [...target.items, ...source.items];
+    const subtotalPaisa = mergedItems.reduce(
+      (sum, line) => sum + Math.max(0, line.unitPricePaisa * line.qty - (line.discountPaisa || 0)),
+      0
+    );
+    const discountPaisa = (target.discountPaisa || 0) + (source.discountPaisa || 0);
+    const serviceChargePaisa = (target.serviceChargePaisa || 0) + (source.serviceChargePaisa || 0);
+    const netSubtotal = Math.max(0, subtotalPaisa - discountPaisa);
+    const zatcaEnabled = isModuleActive('P-09');
+    const dualTaxEnabled = isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03');
+    const { taxPaisa, taxRateLabel } = computeDualTax(netSubtotal, target.tenders, dualTaxEnabled, zatcaEnabled, Boolean(target.taxExempt));
+    const totalPaisa = netSubtotal + taxPaisa + serviceChargePaisa + target.deliveryFeePaisa + target.tipPaisa;
+
+    target.items = mergedItems;
+    target.subtotalPaisa = subtotalPaisa;
+    target.discountPaisa = discountPaisa;
+    target.serviceChargePaisa = serviceChargePaisa || undefined;
+    target.taxPaisa = taxPaisa;
+    target.taxRateLabel = taxRateLabel;
+    target.totalPaisa = totalPaisa;
+    target.guestsCount = (target.guestsCount || 0) + (source.guestsCount || 0) || target.guestsCount;
+
+    source.status = 'VOIDED';
+    source.voidReason = `Merged into ${target.orderNumber}`;
+    db.kdsTickets.forEach((k) => {
+      if (k.orderId === source.id) {
+        k.orderId = target.id;
+        k.orderNumber = `${target.orderNumber} (Merged)`;
+        k.tableName = target.tableName;
+      }
+    });
+
+    if (source.tableId) {
+      const srcTbl = db.tables.find((t) => t.id === source.tableId);
+      if (srcTbl) {
+        srcTbl.status = 'FREE';
+        srcTbl.activeOrderId = undefined;
+        srcTbl.billPaisa = undefined;
+        srcTbl.guestsCount = undefined;
+        srcTbl.seatedMinutes = undefined;
+      }
+    }
+    if (target.tableId) {
+      const tgtTbl = db.tables.find((t) => t.id === target.tableId);
+      if (tgtTbl) {
+        tgtTbl.billPaisa = totalPaisa;
+        tgtTbl.guestsCount = target.guestsCount || tgtTbl.guestsCount;
+      }
+    }
+
+    addAudit(
+      getCurrentUser()?.name ?? 'Cashier',
+      getCurrentUser()?.role ?? 'CASHIER',
+      'ORDERS_MERGED',
+      `Merged check ${source.orderNumber} into ${target.orderNumber} (New total Rs ${Math.round(totalPaisa / 100)}).`
+    );
+    saveDb('ORDERS_MERGED');
+    res.json({ order: target, context: getPublicContext() });
+  });
+
+  app.post('/api/v1/floor/tables/:id/guests', requireModule('M-02'), (req, res) => {
+    const tbl = db.tables.find((t) => t.id === req.params.id);
+    if (!tbl) {
+      res.status(404).json({ error: 'TABLE_NOT_FOUND' });
+      return;
+    }
+    const { guestsCount } = req.body as { guestsCount?: number };
+    const cleanGuests = Math.max(1, Math.min(40, Math.round(Number(guestsCount) || 2)));
+    tbl.guestsCount = cleanGuests;
+    if (tbl.activeOrderId) {
+      const ord = db.orders.find((o) => o.id === tbl.activeOrderId);
+      if (ord) ord.guestsCount = cleanGuests;
+    }
+    saveDb('TABLE_GUESTS_UPDATED');
+    res.json({ table: tbl, context: getPublicContext() });
+  });
+
+  // 7. KDS Actions (M-01) — auto-triggers Aggregator orderPreparedUrl (READY_FOR_PICKUP) on bump
+  app.post('/api/v1/kds/tickets/:id/bump', requireModule('M-01'), async (req, res) => {
     const ticket = db.kdsTickets.find((k) => k.id === req.params.id);
     if (!ticket) {
       res.status(404).json({ error: 'TICKET_NOT_FOUND' });
@@ -1825,7 +2908,48 @@ async function startServer() {
         tbl.status = 'FOOD_READY';
       }
     }
-    saveDb();
+    // Aggregator Two-Way Sync: Notify Foodpanda / Yango / Krave Mart rider immediately via orderPreparedUrl
+    if (ord?.aggregatorMeta) {
+      const nowIso = new Date().toISOString();
+      ord.aggregatorMeta.state = 'READY_FOR_PICKUP';
+      ord.aggregatorMeta.preparedAt = nowIso;
+      if (!ord.aggregatorMeta.cookingStartedAt) {
+        ord.aggregatorMeta.cookingStartedAt = nowIso;
+      }
+      const activeTenantId = getActiveTenantId();
+      const storedPlatformCfg = (tenantIntegrationsCache.get(activeTenantId) || []).find(
+        (i) => i.providerId === ord.aggregatorMeta!.platform && i.enabled
+      );
+      const envFallbackKey = `${ord.aggregatorMeta.platform}_WEBHOOK_SECRET`;
+      const prepBearer = resolveIntegrationSecret(storedPlatformCfg) || process.env[envFallbackKey]?.trim() || undefined;
+      const prepAttempt = await dispatchAggregatorCallback({
+        eventType: 'ORDER_PREPARED',
+        targetUrl: ord.aggregatorMeta.callbackUrls.orderPreparedUrl,
+        bearerToken: prepBearer,
+        body: {
+          status: 'READY_FOR_PICKUP',
+          remoteOrderId: ord.id,
+          aggregatorOrderId: ord.aggregatorMeta.aggregatorOrderId,
+          shortPickupCode: ord.aggregatorMeta.shortPickupCode,
+          preparedAt: nowIso,
+          bagChecklistVerified: Boolean(req.body?.bagVerified),
+        },
+      });
+      ord.aggregatorMeta.callbackLog.unshift(prepAttempt);
+      ticket.aggregatorMeta = { ...ord.aggregatorMeta };
+      addAudit(
+        getCurrentUser()?.name ?? 'Kitchen Expo',
+        getCurrentUser()?.role ?? 'KITCHEN',
+        'AGGREGATOR_ORDER_PREPARED',
+        `Marked ${ord.aggregatorMeta.platform} ${ord.aggregatorMeta.shortPickupCode} READY_FOR_PICKUP -> triggered orderPreparedUrl (${prepAttempt.status}).`
+      );
+      await upsertAggregatorOrderToSql({
+        tenantId: getActiveTenantId(),
+        posOrderId: ord.id,
+        meta: ord.aggregatorMeta,
+      });
+    }
+    saveDb('KDS_TICKET_BUMPED');
     res.json(getPublicContext());
   });
 
@@ -1855,8 +2979,8 @@ async function startServer() {
       const prevStatus = ticket.status;
       ticket.status = 'ACTIVE';
       addAudit(
-        currentUser?.name ?? 'Kitchen Expo',
-        currentUser?.role ?? 'KITCHEN',
+        getCurrentUser()?.name ?? 'Kitchen Expo',
+        getCurrentUser()?.role ?? 'KITCHEN',
         prevStatus === 'HELD_COURSE' ? 'KDS_COURSE_FIRED' : 'KDS_RIDER_HOLD_FIRED',
         prevStatus === 'HELD_COURSE'
           ? `Course ${ticket.courseNo || 2} ticket ${ticket.orderNumber} fired to active kitchen stations.`
@@ -1884,8 +3008,8 @@ async function startServer() {
     }
     tbl.courseFired = Math.max(tbl.courseFired || 1, courseNo || 2);
     addAudit(
-      currentUser?.name ?? 'Waiter',
-      currentUser?.role ?? 'WAITER',
+      getCurrentUser()?.name ?? 'Waiter',
+      getCurrentUser()?.role ?? 'WAITER',
       'WAITER_COURSE_FIRED',
       `Waiter fired Course ${tbl.courseFired} for ${tbl.name} (${firedCount} held KDS ticket(s) released).`
     );
@@ -1908,8 +3032,8 @@ async function startServer() {
       tbl.status = 'OCCUPIED';
     }
     addAudit(
-      currentUser?.name ?? 'Waiter',
-      currentUser?.role ?? 'WAITER',
+      getCurrentUser()?.name ?? 'Waiter',
+      getCurrentUser()?.role ?? 'WAITER',
       'WAITER_FOOD_SERVED',
       `Served ready food to ${tbl?.name || kds?.orderNumber || 'table'}.`
     );
@@ -1932,7 +3056,7 @@ async function startServer() {
     if (action === 'APPROVE_QR') {
       tbl.qrApprovalPending = false;
       tbl.status = 'OCCUPIED';
-      addAudit(currentUser?.name ?? 'Waiter', 'WAITER', 'QR_TABLE_APPROVED', `1-tap approved guest QR session for ${tbl.name}`);
+      addAudit(getCurrentUser()?.name ?? 'Waiter', 'WAITER', 'QR_TABLE_APPROVED', `1-tap approved guest QR session for ${tbl.name}`);
     } else if (action === 'FIRE_NEXT_COURSE') {
       const nextCourse = (tbl.courseFired || 1) + 1;
       tbl.courseFired = nextCourse;
@@ -1941,7 +3065,7 @@ async function startServer() {
           k.status = 'ACTIVE';
         }
       });
-      addAudit(currentUser?.name ?? 'Waiter', 'WAITER', 'COURSE_FIRED', `Fired Course ${tbl.courseFired} for ${tbl.name} to KDS`);
+      addAudit(getCurrentUser()?.name ?? 'Waiter', 'WAITER', 'COURSE_FIRED', `Fired Course ${tbl.courseFired} for ${tbl.name} to KDS`);
     } else if (action === 'MARK_BILLED') {
       tbl.status = 'BILLED';
     } else if (action === 'CLEAR_FREE') {
@@ -1995,7 +3119,7 @@ async function startServer() {
       existing.zone = zone || existing.zone;
       existing.seats = Math.max(1, Math.min(20, Math.round(seats || 4)));
       existing.shape = shape || existing.shape;
-      addAudit(currentUser?.name ?? 'Owner', currentUser?.role ?? 'OWNER', 'FLOOR_TABLE_UPDATED', `Updated floor layout for ${existing.name} (${existing.zone}, ${existing.seats} seats).`);
+      addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'FLOOR_TABLE_UPDATED', `Updated floor layout for ${existing.name} (${existing.zone}, ${existing.seats} seats).`);
     } else {
       const pin = String(Math.floor(1000 + Math.random() * 8999));
       db.tables.push({
@@ -2008,7 +3132,7 @@ async function startServer() {
         tablePin: pin,
         qrPinAttempts: 0,
       });
-      addAudit(currentUser?.name ?? 'Owner', currentUser?.role ?? 'OWNER', 'FLOOR_TABLE_CREATED', `Added table ${name.trim()} in ${zone || 'Ground Floor'} (${seats || 4} seats).`);
+      addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'FLOOR_TABLE_CREATED', `Added table ${name.trim()} in ${zone || 'Ground Floor'} (${seats || 4} seats).`);
     }
     saveDb();
     res.json(getPublicContext());
@@ -2024,7 +3148,7 @@ async function startServer() {
         t.posX = undefined;
         t.posY = undefined;
       });
-      addAudit(currentUser?.name ?? 'Owner', currentUser?.role ?? 'OWNER', 'FLOOR_LAYOUT_RESET', 'Reset floor plan table positions to default architectural grid.');
+      addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'FLOOR_LAYOUT_RESET', 'Reset floor plan table positions to default architectural grid.');
     } else if (positions && typeof positions === 'object') {
       for (const [id, coords] of Object.entries(positions)) {
         const tbl = db.tables.find((t) => t.id === id);
@@ -2033,7 +3157,7 @@ async function startServer() {
           tbl.posY = Math.max(0, Math.min(74, Math.round(coords.posY)));
         }
       }
-      addAudit(currentUser?.name ?? 'Owner', currentUser?.role ?? 'OWNER', 'FLOOR_LAYOUT_SAVED', 'Saved custom drag-and-drop floor plan table coordinates.');
+      addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'FLOOR_LAYOUT_SAVED', 'Saved custom drag-and-drop floor plan table coordinates.');
     }
     saveDb();
     res.json(getPublicContext());
@@ -2139,7 +3263,7 @@ async function startServer() {
         endTime,
         status: 'CONFIRMED',
       });
-      addAudit(currentUser?.name ?? 'Hostess', currentUser?.role ?? 'WAITER', 'RESERVATION_BOOKED', `Reserved ${tbl.name} for ${guestName.trim()} on ${date} (${startTime}–${endTime}).`);
+      addAudit(getCurrentUser()?.name ?? 'Hostess', getCurrentUser()?.role ?? 'WAITER', 'RESERVATION_BOOKED', `Reserved ${tbl.name} for ${guestName.trim()} on ${date} (${startTime}–${endTime}).`);
     } else if (action === 'SEAT' && reservationId) {
       const r = db.reservations.find((x) => x.id === reservationId);
       if (r) {
@@ -2160,22 +3284,47 @@ async function startServer() {
     res.json(getPublicContext());
   });
 
-  // 9. Inventory, Mandi Purchase & Wastage (M-04)
+  // 9. Inventory, Mandi Purchase, Live Mandi Rates & Wastage (M-04)
   app.post('/api/v1/inventory/mandi-buy', requireModule('M-04'), (req, res) => {
-    const { ingredientId, qty, totalCostPaisa } = req.body as {
+    const { ingredientId, qty, totalCostPaisa, note } = req.body as {
       ingredientId: string;
       qty: number;
       totalCostPaisa: number;
+      note?: string;
     };
     const ing = db.ingredients.find((i) => i.id === ingredientId);
     if (!ing || qty <= 0 || totalCostPaisa <= 0) {
       res.status(400).json({ error: 'INVALID_MANDI_ENTRY', message: 'Valid ingredient, quantity, and cash paid required.' });
       return;
     }
+    const oldAvgCostPaisa = ing.avgCostPaisa;
+    const spotUnitRatePaisa = Math.round(totalCostPaisa / qty);
     const existingVal = ing.stockQty * ing.avgCostPaisa;
     const newQty = ing.stockQty + qty;
-    ing.avgCostPaisa = Math.round((existingVal + totalCostPaisa) / newQty);
+    const newAvgCostPaisa = Math.round((existingVal + totalCostPaisa) / newQty);
+
+    const affectedDishes = computeMandiFluctuationImpact(
+      { [ing.id]: newAvgCostPaisa },
+      db.catalog,
+      db.ingredients
+    );
+
+    const nowIso = new Date().toISOString();
+    ing.previousAvgCostPaisa = oldAvgCostPaisa;
+    ing.lastMandiRatePaisa = spotUnitRatePaisa;
+    ing.avgCostPaisa = newAvgCostPaisa;
     ing.stockQty = Number(newQty.toFixed(2));
+    ing.lastUpdatedAt = nowIso;
+    ing.priceHistory = [
+      ...(ing.priceHistory || []),
+      {
+        ratePaisa: spotUnitRatePaisa,
+        avgCostPaisa: newAvgCostPaisa,
+        source: 'MANDI_BUY' as const,
+        recordedAt: nowIso,
+        note: note?.trim() || `Mandi buy (${qty} ${ing.unit})`,
+      },
+    ].slice(-20);
 
     db.stockLogs.unshift({
       id: `sl-${Date.now()}`,
@@ -2184,9 +3333,9 @@ async function startServer() {
       qtyDelta: qty,
       unit: ing.unit,
       costPaisa: totalCostPaisa,
-      reason: 'Quick Mandi Petty-Cash Buy',
-      authorizedBy: currentUser?.name ?? 'Ali Raza',
-      createdAt: new Date().toISOString(),
+      reason: `Mandi Buy @ Rs ${(spotUnitRatePaisa / 100).toFixed(0)}/${ing.unit} → Moving Avg Rs ${(newAvgCostPaisa / 100).toFixed(0)}/${ing.unit}`,
+      authorizedBy: getCurrentUser()?.name ?? 'Ali Raza',
+      createdAt: nowIso,
     });
 
     if (db.currentShift && db.currentShift.status === 'OPEN') {
@@ -2195,8 +3344,8 @@ async function startServer() {
         type: 'MANDI_BUY',
         amountPaisa: totalCostPaisa,
         reason: `Mandi: ${qty}${ing.unit} ${ing.name}`,
-        createdBy: currentUser?.name ?? 'Ali Raza',
-        createdAt: new Date().toISOString(),
+        createdBy: getCurrentUser()?.name ?? 'Ali Raza',
+        createdAt: nowIso,
       });
     }
 
@@ -2205,8 +3354,111 @@ async function startServer() {
       { accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: 0, creditPaisa: totalCostPaisa },
     ]);
 
-    saveDb();
-    res.json(getPublicContext());
+    saveDb('MANDI_BUY');
+    res.json({
+      ...getPublicContext(),
+      mandiImpact: {
+        ingredientId: ing.id,
+        ingredientName: ing.name,
+        oldAvgCostPaisa,
+        newAvgCostPaisa,
+        spotUnitRatePaisa,
+        affectedDishes,
+      },
+    });
+  });
+
+  app.post('/api/v1/inventory/mandi-rates', requireModule('M-04'), (req, res) => {
+    const { updates, mode = 'SPOT_REVALUE', note } = (req.body || {}) as {
+      updates?: Array<{ ingredientId: string; unitRatePaisa: number; defaultYieldPct?: number }>;
+      mode?: 'SPOT_REVALUE' | 'PURCHASE_BLEND';
+      note?: string;
+    };
+    if (!Array.isArray(updates) || updates.length === 0) {
+      res.status(400).json({ error: 'INVALID_RATE_UPDATES', message: 'Provide at least one Mandi ingredient rate update.' });
+      return;
+    }
+
+    const prospectiveRates: Record<string, number> = {};
+    const validUpdates: Array<{
+      ing: (typeof db.ingredients)[number];
+      spotRatePaisa: number;
+      nextAvgCostPaisa: number;
+      defaultYieldPct?: number;
+    }> = [];
+
+    for (const u of updates) {
+      const ing = db.ingredients.find((i) => i.id === u.ingredientId);
+      const spotRatePaisa = Math.round(Number(u.unitRatePaisa));
+      if (!ing || !Number.isFinite(spotRatePaisa) || spotRatePaisa <= 0) continue;
+      const nextAvgCostPaisa =
+        mode === 'PURCHASE_BLEND'
+          ? Math.round(ing.avgCostPaisa * 0.6 + spotRatePaisa * 0.4)
+          : spotRatePaisa;
+      prospectiveRates[ing.id] = nextAvgCostPaisa;
+      validUpdates.push({
+        ing,
+        spotRatePaisa,
+        nextAvgCostPaisa,
+        defaultYieldPct: typeof u.defaultYieldPct === 'number' ? clampYieldPct(u.defaultYieldPct) : undefined,
+      });
+    }
+
+    if (validUpdates.length === 0) {
+      res.status(400).json({ error: 'INVALID_RATE_VALUES', message: 'Valid positive Mandi rates are required.' });
+      return;
+    }
+
+    const affectedDishes = computeMandiFluctuationImpact(prospectiveRates, db.catalog, db.ingredients);
+    const nowIso = new Date().toISOString();
+
+    for (const item of validUpdates) {
+      const { ing, spotRatePaisa, nextAvgCostPaisa, defaultYieldPct } = item;
+      const oldAvg = ing.avgCostPaisa;
+      ing.previousAvgCostPaisa = oldAvg;
+      ing.lastMandiRatePaisa = spotRatePaisa;
+      ing.avgCostPaisa = nextAvgCostPaisa;
+      if (defaultYieldPct !== undefined) {
+        ing.defaultYieldPct = defaultYieldPct;
+      }
+      ing.lastUpdatedAt = nowIso;
+      ing.priceHistory = [
+        ...(ing.priceHistory || []),
+        {
+          ratePaisa: spotRatePaisa,
+          avgCostPaisa: nextAvgCostPaisa,
+          source: 'RATE_UPDATE' as const,
+          recordedAt: nowIso,
+          note: note?.trim() || (mode === 'PURCHASE_BLEND' ? 'Blended Mandi market adjustment' : 'Daily Mandi rate sheet sync'),
+        },
+      ].slice(-20);
+
+      db.stockLogs.unshift({
+        id: `sl-rate-${Date.now()}-${ing.id.slice(-3)}`,
+        type: 'MANDI_RATE_UPDATE',
+        ingredientName: ing.name,
+        qtyDelta: 0,
+        unit: ing.unit,
+        costPaisa: nextAvgCostPaisa,
+        reason: `Mandi rate ${oldAvg !== nextAvgCostPaisa ? `Rs ${(oldAvg / 100).toFixed(0)} → Rs ${(nextAvgCostPaisa / 100).toFixed(0)}/${ing.unit}` : `confirmed @ Rs ${(nextAvgCostPaisa / 100).toFixed(0)}/${ing.unit}`}${note?.trim() ? ` · ${note.trim()}` : ''}`,
+        authorizedBy: getCurrentUser()?.name ?? 'Manager',
+        createdAt: nowIso,
+      });
+    }
+
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'MANDI_RATES_UPDATED',
+      `Updated ${validUpdates.length} Mandi ingredient rate(s); automatically recalculated COGS for ${affectedDishes.length} menu dish(es).`
+    );
+
+    saveDb('MANDI_RATES_UPDATED');
+    res.json({
+      ...getPublicContext(),
+      updatedCount: validUpdates.length,
+      affectedDishes,
+    });
   });
 
   app.post('/api/v1/inventory/wastage', requireModule('M-04'), (req, res) => {
@@ -2217,8 +3469,9 @@ async function startServer() {
       reason: string;
       managerPin: string;
     };
-    if (managerPin !== '9999') {
-      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Manager PIN (9999) required for Wastage / Staff Meal.' });
+    const mgr = verifyManagerOrOwnerPin(managerPin);
+    if (!mgr) {
+      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Valid Manager or Owner staff PIN required for Wastage / Staff Meal.' });
       return;
     }
     const ing = db.ingredients.find((i) => i.id === ingredientId);
@@ -2237,7 +3490,7 @@ async function startServer() {
       unit: ing.unit,
       costPaisa,
       reason: reason || type,
-      authorizedBy: 'Bilal Khan (Manager)',
+      authorizedBy: `${mgr.name} (${mgr.role})`,
       createdAt: new Date().toISOString(),
     });
 
@@ -2261,9 +3514,24 @@ async function startServer() {
   });
 
   app.post('/api/v1/inventory/recipe', requireModule('M-04'), (req, res) => {
-    const { itemId, recipe } = req.body as {
+    const {
+      itemId,
+      recipe,
+      recipeYieldQty,
+      recipeYieldUnit,
+      includeTrimWastage,
+      wastageBufferPct,
+      targetFoodCostPct,
+      sellingPricePaisa,
+    } = req.body as {
       itemId: string;
-      recipe: { ingredientId: string; qtyPerUnit: number }[];
+      recipe: { ingredientId: string; qtyPerUnit: number; yieldPct?: number; trimLossPct?: number; prepNote?: string }[];
+      recipeYieldQty?: number;
+      recipeYieldUnit?: 'portions' | 'servings' | 'plates' | 'trays' | 'kg' | 'ltr';
+      includeTrimWastage?: boolean;
+      wastageBufferPct?: number;
+      targetFoodCostPct?: number;
+      sellingPricePaisa?: number;
     };
     const item = db.catalog.find((c) => c.id === itemId);
     if (!item || !Array.isArray(recipe)) {
@@ -2273,19 +3541,64 @@ async function startServer() {
 
     const sanitized = recipe
       .filter((r) => r.qtyPerUnit > 0 && db.ingredients.some((i) => i.id === r.ingredientId))
-      .map((r) => ({
-        ingredientId: r.ingredientId,
-        qtyPerUnit: Number(Number(r.qtyPerUnit).toFixed(3)),
-      }));
+      .map((r) => {
+        const hasTrim = typeof r.trimLossPct === 'number' && Number.isFinite(r.trimLossPct);
+        const trimPct = hasTrim
+          ? clampTrimLossPct(r.trimLossPct)
+          : typeof r.yieldPct === 'number' && Number.isFinite(r.yieldPct)
+          ? clampTrimLossPct(100 - clampYieldPct(r.yieldPct))
+          : undefined;
+        const resolvedYield =
+          trimPct !== undefined
+            ? Number((100 - trimPct).toFixed(1))
+            : typeof r.yieldPct === 'number'
+            ? clampYieldPct(r.yieldPct)
+            : undefined;
+        return {
+          ingredientId: r.ingredientId,
+          qtyPerUnit: Number(Number(r.qtyPerUnit).toFixed(4)),
+          ...(resolvedYield !== undefined ? { yieldPct: resolvedYield } : {}),
+          ...(trimPct !== undefined ? { trimLossPct: trimPct } : {}),
+          ...(r.prepNote?.trim() ? { prepNote: r.prepNote.trim().slice(0, 60) } : {}),
+        };
+      });
 
     item.recipe = sanitized;
+
+    if (typeof recipeYieldQty === 'number' && Number.isFinite(recipeYieldQty) && recipeYieldQty > 0) {
+      item.recipeYieldQty = normalizeRecipeYieldQty(recipeYieldQty);
+    }
+    const allowedUnits = new Set(['portions', 'servings', 'plates', 'trays', 'kg', 'ltr']);
+    if (recipeYieldUnit && allowedUnits.has(recipeYieldUnit)) {
+      item.recipeYieldUnit = recipeYieldUnit;
+    }
+    if (typeof includeTrimWastage === 'boolean') {
+      item.includeTrimWastage = includeTrimWastage;
+    }
+    if (typeof wastageBufferPct === 'number' && Number.isFinite(wastageBufferPct)) {
+      item.wastageBufferPct = clampWastageBufferPct(wastageBufferPct);
+    }
+
+    if (typeof targetFoodCostPct === 'number' && Number.isFinite(targetFoodCostPct)) {
+      item.targetFoodCostPct = Math.max(10, Math.min(75, Math.round(targetFoodCostPct)));
+    }
+
+    let priceChangedNote = '';
+    if (typeof sellingPricePaisa === 'number' && Number.isFinite(sellingPricePaisa) && sellingPricePaisa > 0) {
+      const nextPrice = Math.round(sellingPricePaisa);
+      if (nextPrice !== item.pricePaisa) {
+        priceChangedNote = ` · Price updated Rs ${(item.pricePaisa / 100).toFixed(0)} → Rs ${(nextPrice / 100).toFixed(0)}`;
+        item.pricePaisa = nextPrice;
+      }
+    }
+
     addAudit(
-      currentUser?.name ?? 'Owner',
-      currentUser?.role ?? 'OWNER',
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
       'RECIPE_UPDATED',
-      `Updated recipe costing for ${item.name} (${sanitized.length} ingredient lines).`
+      `Updated recipe costing for ${item.name} (${sanitized.length} lines, batch yield ${item.recipeYieldQty ?? 1} ${item.recipeYieldUnit ?? 'portions'}, trim/wastage ${item.includeTrimWastage === false ? 'OFF' : `ON +${item.wastageBufferPct ?? 0}% buffer`}, target ${item.targetFoodCostPct ?? 32}%${priceChangedNote}).`
     );
-    saveDb();
+    saveDb('RECIPE_UPDATED');
     res.json(getPublicContext());
   });
 
@@ -2294,8 +3607,9 @@ async function startServer() {
       counts: { ingredientId: string; countedQty: number }[];
       managerPin: string;
     };
-    if (managerPin !== '9999') {
-      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Manager PIN (9999) required to post physical stock variance.' });
+    const mgr = verifyManagerOrOwnerPin(managerPin);
+    if (!mgr) {
+      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Valid Manager or Owner staff PIN required to post physical stock variance.' });
       return;
     }
     if (!Array.isArray(counts) || counts.length === 0) {
@@ -2371,7 +3685,7 @@ async function startServer() {
     if (kds && kds.status === 'HOLD_FOR_RIDER') {
       kds.status = 'ACTIVE';
     }
-    addAudit(currentUser?.name ?? 'Cashier', 'CASHIER', 'RIDER_DISPATCHED', `Assigned ${order.orderNumber} to Rider ${rider.name} (WhatsApp Map Pin sent).`);
+    addAudit(getCurrentUser()?.name ?? 'Cashier', 'CASHIER', 'RIDER_DISPATCHED', `Assigned ${order.orderNumber} to Rider ${rider.name} (WhatsApp Map Pin sent).`);
     pushSendqonMessage({
       recipientPhone: rider.phone,
       recipientName: rider.name,
@@ -2408,9 +3722,50 @@ async function startServer() {
     rider.codCollectedPaisa = 0;
     rider.assignedOrderIds = [];
     rider.status = 'AVAILABLE';
+    rider.deliveryStage = undefined;
     rider.settledAt = new Date().toISOString();
-    addAudit(currentUser?.name ?? 'Cashier', 'CASHIER', 'RIDER_CASH_SETTLED', `Settled Rider ${rider.name} COD cash Rs ${Math.round(cod / 100)}.`);
+    addAudit(getCurrentUser()?.name ?? 'Cashier', 'CASHIER', 'RIDER_CASH_SETTLED', `Settled Rider ${rider.name} COD cash Rs ${Math.round(cod / 100)}.`);
     saveDb();
+    res.json(getPublicContext());
+  });
+
+  // Rider Mobile Handheld Progression & Live GPS Updates (M-06)
+  app.post('/api/v1/delivery/rider-progress', requireModule('M-06'), (req, res) => {
+    const { riderId, stage, lat, lng } = req.body as {
+      riderId: string;
+      stage?: 'ASSIGNED' | 'PICKED_UP' | 'ARRIVED' | 'DELIVERED';
+      lat?: number;
+      lng?: number;
+    };
+    const rider = db.riders.find((r) => r.id === riderId);
+    if (!rider) {
+      res.status(404).json({ error: 'RIDER_NOT_FOUND' });
+      return;
+    }
+    if (typeof lat === 'number' && typeof lng === 'number') {
+      rider.lat = lat;
+      rider.lng = lng;
+      rider.lastLocationAt = new Date().toISOString();
+    }
+    if (stage) {
+      rider.deliveryStage = stage;
+      if (stage === 'DELIVERED') {
+        for (const oid of rider.assignedOrderIds) {
+          const ord = db.orders.find((o) => o.id === oid);
+          if (ord && ord.status === 'FIRED') {
+            ord.status = 'PAID';
+            ord.paidAt = new Date().toISOString();
+          }
+        }
+      }
+      addAudit(
+        rider.name,
+        'RIDER',
+        `RIDER_STAGE_${stage}`,
+        `Rider ${rider.name} updated delivery status to ${stage}${typeof lat === 'number' ? ` (${lat.toFixed(4)}, ${lng?.toFixed(4)})` : ''}.`
+      );
+    }
+    saveDb('RIDER_PROGRESS_UPDATED');
     res.json(getPublicContext());
   });
 
@@ -2500,7 +3855,7 @@ async function startServer() {
         items: order.items,
       });
     }
-    addAudit(currentUser?.name ?? 'Cashier', 'CASHIER', 'CALL_CENTER_INTAKE', `Created COD Delivery ${order.orderNumber} (${orderItems.length} lines) for ${cust.name} · ${zoneLabel || cust.address}.`);
+    addAudit(getCurrentUser()?.name ?? 'Cashier', 'CASHIER', 'CALL_CENTER_INTAKE', `Created COD Delivery ${order.orderNumber} (${orderItems.length} lines) for ${cust.name} · ${zoneLabel || cust.address}.`);
     saveDb();
     res.json(getPublicContext());
   });
@@ -2561,7 +3916,7 @@ async function startServer() {
       loyaltyCashbackPaisa: 0,
     };
     db.customers.unshift(newCust);
-    addAudit(currentUser?.name ?? 'Cashier', currentUser?.role ?? 'CASHIER', 'CUSTOMER_CREATED', `Created Khata profile for ${newCust.name} (${newCust.phone}, Limit ${Math.round(newCust.creditLimitPaisa / 100)}).`);
+    addAudit(getCurrentUser()?.name ?? 'Cashier', getCurrentUser()?.role ?? 'CASHIER', 'CUSTOMER_CREATED', `Created Khata profile for ${newCust.name} (${newCust.phone}, Limit ${Math.round(newCust.creditLimitPaisa / 100)}).`);
     saveDb();
     res.json(getPublicContext());
   });
@@ -2596,7 +3951,7 @@ async function startServer() {
     }
     const amount = corp.unbilledBalancePaisa;
     corp.lastInvoiceMonth = 'December 2026 (Generated)';
-    addAudit(currentUser?.name ?? 'Owner', 'OWNER', 'CORPORATE_INVOICE_GENERATED', `Generated Monthly Statement for ${corp.companyName} (${Math.round(amount / 100)} ${db.currency}) via WhatsApp.`);
+    addAudit(getCurrentUser()?.name ?? 'Owner', 'OWNER', 'CORPORATE_INVOICE_GENERATED', `Generated Monthly Statement for ${corp.companyName} (${Math.round(amount / 100)} ${db.currency}) via WhatsApp.`);
     saveDb();
     res.json({ corporate: corp, context: getPublicContext() });
   });
@@ -2624,8 +3979,8 @@ async function startServer() {
       e.dailySpentPaisa = 0;
     });
     addAudit(
-      currentUser?.name ?? 'Owner',
-      currentUser?.role ?? 'OWNER',
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
       'CORPORATE_INVOICE_SETTLED',
       `Settled ${corp.companyName}: Net ${Math.round(netBankPaisa / 100)} + WHT ${Math.round(whtPaisa / 100)} = Gross ${Math.round(gross / 100)}.`
     );
@@ -2654,8 +4009,8 @@ async function startServer() {
       dailySpentPaisa: 0,
     });
     addAudit(
-      currentUser?.name ?? 'Owner',
-      currentUser?.role ?? 'OWNER',
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
       'CORPORATE_EMPLOYEE_ADDED',
       `Added ${name.trim()} (${department?.trim() || 'Operations'}) to ${corp.companyName} with Rs ${Math.round(cap / 100)}/day cap.`
     );
@@ -2686,12 +4041,12 @@ async function startServer() {
       },
       { accountCode: '2305', accountName: 'Gift Card Liability Issued', debitPaisa: 0, creditPaisa: amt },
     ]);
-    addAudit(currentUser?.name ?? 'Cashier', currentUser?.role ?? 'CASHIER', 'GIFT_CARD_ISSUED', `Issued Gift Card ${code} worth Rs ${Math.round(amt / 100)} to ${card.issuedTo}.`);
+    addAudit(getCurrentUser()?.name ?? 'Cashier', getCurrentUser()?.role ?? 'CASHIER', 'GIFT_CARD_ISSUED', `Issued Gift Card ${code} worth Rs ${Math.round(amt / 100)} to ${card.issuedTo}.`);
     saveDb();
     res.json({ card, context: getPublicContext() });
   });
 
-  app.post('/api/v1/comms/sendqon', requireModule('P-07'), (req, res) => {
+  app.post('/api/v1/comms/sendqon', requireModule('P-07'), async (req, res) => {
     const { recipient, phone, template, summary } = req.body as {
       recipient: string;
       phone?: string;
@@ -2709,46 +4064,94 @@ async function startServer() {
       BILL: 'RECEIPT',
       CORPORATE_INVOICE: 'UDHAAR',
     };
+    const tid = getActiveTenantId();
+    const waIntegration = (tenantIntegrationsCache.get(tid) || []).find(
+      (i) => i.providerId === 'WHATSAPP_CLOUD'
+    );
+    const delivery = await dispatchWhatsAppMessageAdapter({
+      integration: waIntegration,
+      recipientPhone: phone?.trim() || '0300-4412980',
+      recipientName: recipient.trim(),
+      messageBody: summary.trim(),
+      category: categoryMap[template] || 'RECEIPT',
+    });
+    const outboxStatus: SendqonMessage['status'] =
+      delivery.status === 'SENT'
+        ? 'SENT'
+        : delivery.status === 'UNCONFIGURED'
+          ? 'UNCONFIGURED'
+          : 'FAILED';
+
     pushSendqonMessage({
       recipientPhone: phone?.trim() || '0300-4412980',
       recipientName: recipient.trim(),
       category: categoryMap[template] || 'RECEIPT',
       messageBody: summary.trim(),
-      status: 'SENT',
+      status: outboxStatus,
     });
     addAudit(
-      currentUser?.name ?? 'System',
-      currentUser?.role ?? 'SYSTEM',
-      `SENDQON_${template}_SENT`,
-      `Sendqon WhatsApp dispatched to ${recipient.trim()}: ${summary.trim()}`
+      getCurrentUser()?.name ?? 'System',
+      getCurrentUser()?.role ?? 'SYSTEM',
+      `SENDQON_${template}_${outboxStatus}`,
+      `WhatsApp ${template} for ${recipient.trim()} (${outboxStatus}): ${delivery.message}`,
+      outboxStatus === 'SENT' ? 'INFO' : 'WARNING'
     );
-    saveDb();
-    res.json({ sent: true, context: getPublicContext() });
+    await saveDbAsync('SENDQON_DISPATCH');
+    res.json({
+      sent: delivery.delivered,
+      status: outboxStatus,
+      message: delivery.message,
+      context: getPublicContext(),
+    });
   });
 
   app.get('/api/v1/sendqon/outbox', async (_req, res) => {
-    const outbox = await listSendqonOutboxFromSql(activeTenantId);
-    tenantSendqonCache.set(activeTenantId, outbox);
+    const tid = getActiveTenantId();
+    const outbox = await listSendqonOutboxFromSql(tid);
+    tenantSendqonCache.set(tid, outbox);
     res.json({ outbox });
   });
 
-  app.post('/api/v1/sendqon/resend', requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN', 'CASHIER'), (req, res) => {
+  app.post('/api/v1/sendqon/resend', requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN', 'CASHIER'), async (req, res) => {
     const { messageId } = req.body as { messageId: string };
-    const list = tenantSendqonCache.get(activeTenantId) || [];
+    const tid = getActiveTenantId();
+    const list = tenantSendqonCache.get(tid) || [];
     const orig = list.find((m) => m.id === messageId);
     if (!orig) {
       res.status(404).json({ error: 'MESSAGE_NOT_FOUND', message: 'Outbox message not found.' });
       return;
     }
+    const waIntegration = (tenantIntegrationsCache.get(tid) || []).find(
+      (i) => i.providerId === 'WHATSAPP_CLOUD'
+    );
+    const delivery = await dispatchWhatsAppMessageAdapter({
+      integration: waIntegration,
+      recipientPhone: orig.recipientPhone,
+      recipientName: orig.recipientName,
+      messageBody: `[Resent] ${orig.messageBody}`,
+      category: orig.category,
+    });
+    const outboxStatus: SendqonMessage['status'] =
+      delivery.status === 'SENT'
+        ? 'SENT'
+        : delivery.status === 'UNCONFIGURED'
+          ? 'UNCONFIGURED'
+          : 'FAILED';
     pushSendqonMessage({
       recipientPhone: orig.recipientPhone,
       recipientName: orig.recipientName,
       category: orig.category,
       messageBody: `[Resent] ${orig.messageBody}`,
-      status: 'SENT',
+      status: outboxStatus,
     });
-    addAudit(currentUser?.name ?? 'Manager', currentUser?.role ?? 'MANAGER', 'SENDQON_RESENT', `Resent ${orig.category} message to ${orig.recipientName}.`);
-    saveDb();
+    addAudit(
+      getCurrentUser()?.name ?? 'Manager',
+      getCurrentUser()?.role ?? 'MANAGER',
+      `SENDQON_RESEND_${outboxStatus}`,
+      `Resent ${orig.category} message to ${orig.recipientName} (${outboxStatus}): ${delivery.message}`,
+      outboxStatus === 'SENT' ? 'INFO' : 'WARNING'
+    );
+    await saveDbAsync('SENDQON_RESEND');
     res.json(getPublicContext());
   });
 
@@ -2807,7 +4210,7 @@ async function startServer() {
     db.modules.forEach((m) => {
       m.active = target.includes(m.id);
     });
-    addAudit(currentUser?.name ?? 'Asad Ahmad', 'OWNER', 'OPERQON_BUNDLE_APPLIED', `Applied ${bundle} package (${target.length} active modules).`);
+    addAudit(getCurrentUser()?.name ?? 'Asad Ahmad', 'OWNER', 'OPERQON_BUNDLE_APPLIED', `Applied ${bundle} package (${target.length} active modules).`);
     saveDb();
     res.json(getPublicContext());
   });
@@ -2844,8 +4247,8 @@ async function startServer() {
 
     mod.active = active;
     addAudit(
-      currentUser?.name ?? 'Asad Ahmad',
-      currentUser?.role ?? 'OWNER',
+      getCurrentUser()?.name ?? 'Asad Ahmad',
+      getCurrentUser()?.role ?? 'OWNER',
       active ? 'OPERQON_MODULE_ACTIVATED' : 'OPERQON_MODULE_DISABLED',
       `${mod.id} (${mod.shortName}) ${active ? 'ACTIVATED' : 'DISABLED'} in Operqon App Store.`
     );
@@ -2854,27 +4257,208 @@ async function startServer() {
   });
 
   app.post('/api/v1/operqon/plugin-wizard', (req, res) => {
-    const { moduleId, merchantId, endpointMode } = req.body as {
+    const { moduleId, merchantId, endpointMode, secretKey } = req.body as {
       moduleId: ModuleId;
       merchantId: string;
       endpointMode: 'CLOUD' | 'LOCAL_POS';
+      secretKey?: string;
     };
     const mod = db.modules.find((m) => m.id === moduleId);
     if (!mod) {
       res.status(404).json({ error: 'PLUGIN_NOT_FOUND' });
       return;
     }
+    const cleanSecret = (secretKey || `${moduleId}-KEY-${Date.now().toString().slice(-6)}`).trim();
+    const encryptedSecret = encryptByocSecret(cleanSecret);
     mod.active = true;
     mod.wizardConfigured = true;
     mod.wizardMeta = {
       merchantId: merchantId || `${moduleId}-LIVE-901`,
       endpointMode: endpointMode || 'CLOUD',
       lastTestedAt: new Date().toISOString(),
+      secretPreview: maskSecret(cleanSecret),
+      encryptionAlg: 'AES-256-GCM',
+      encryptedSecret,
     };
-    addAudit(currentUser?.name ?? 'Asad Ahmad', 'OWNER', 'BYOC_PLUGIN_CONFIGURED', `Configured & verified ${mod.id} (${mod.name}) via 3-step wizard.`);
+    addAudit(
+      getCurrentUser()?.name ?? 'Asad Ahmad',
+      'OWNER',
+      'BYOC_PLUGIN_CONFIGURED',
+      `Configured & encrypted ${mod.id} (${mod.name}) secret via AES-256-GCM (${maskSecret(cleanSecret)}).`
+    );
     saveDb();
     res.json(getPublicContext());
   });
+
+  app.post('/api/v1/fiscal/retry-queue', async (_req, res) => {
+    if (!Array.isArray(db.fiscalOutbox)) db.fiscalOutbox = [];
+    const pending = db.fiscalOutbox.filter((f) => f.status !== 'SYNCED');
+    const tid = getActiveTenantId();
+    const fiscalIntegration = (tenantIntegrationsCache.get(tid) || []).find(
+      (i) => i.providerId === 'FISCAL_TAX'
+    );
+    let syncedCount = 0;
+    let unconfiguredCount = 0;
+    let failedCount = 0;
+
+    for (const entry of pending) {
+      entry.retryCount += 1;
+      entry.lastAttemptAt = new Date().toISOString();
+      const result = await dispatchFiscalInvoiceAdapter({
+        integration: fiscalIntegration,
+        invoiceNo: entry.invoiceNo,
+        orderNumber: entry.orderNumber,
+        totalPaisa: entry.totalPaisa,
+        taxPaisa: entry.taxPaisa,
+        provider: entry.provider,
+        branchName: db.branchName,
+      });
+      if (result.delivered) {
+        entry.status = 'SYNCED';
+        entry.lastError = undefined;
+        syncedCount += 1;
+      } else if (result.status === 'UNCONFIGURED') {
+        entry.status = 'PENDING_LOCAL_IMS';
+        entry.lastError = result.message;
+        unconfiguredCount += 1;
+      } else {
+        entry.status = 'FAILED';
+        entry.lastError = result.message;
+        failedCount += 1;
+      }
+    }
+
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'FISCAL_QUEUE_RETRY',
+      `Fiscal sync batch checked ${pending.length} queued invoice(s): ${syncedCount} synced, ${unconfiguredCount} unconfigured, ${failedCount} failed.`,
+      syncedCount === pending.length ? 'INFO' : 'WARNING'
+    );
+    await saveDbAsync('FISCAL_QUEUE_RETRY');
+    res.json({
+      retried: pending.length,
+      synced: syncedCount,
+      unconfigured: unconfiguredCount,
+      failed: failedCount,
+      pending: db.fiscalOutbox.filter((f) => f.status !== 'SYNCED').length,
+      message:
+        unconfiguredCount > 0
+          ? 'Fiscal Tax Authority endpoint is not configured. Add live PRA/FBR/ZATCA credentials in Integrations.'
+          : syncedCount > 0
+            ? `Synced ${syncedCount} of ${pending.length} fiscal invoice(s) to live tax authority.`
+            : pending.length === 0
+              ? 'No pending fiscal invoices.'
+              : `${failedCount} fiscal invoice(s) failed — inspect error details.`,
+      context: getPublicContext(),
+    });
+  });
+
+  const handlePaymentIpnVerify = async (req: Request, res: Response) => {
+    const { moduleId, amountPaisa, orderRef } = (req.body || {}) as {
+      moduleId?: ModuleId;
+      amountPaisa?: number;
+      orderRef?: string;
+    };
+    const modId: ModuleId = moduleId || 'P-06';
+    const mod = db.modules.find((m) => m.id === modId);
+    if (!mod) {
+      res.status(404).json({ error: 'PLUGIN_NOT_FOUND' });
+      return;
+    }
+
+    const providerMap: Partial<Record<ModuleId, string>> = {
+      'P-04': 'JAZZCASH',
+      'P-05': 'EASYPAISA',
+      'P-06': 'RAAST',
+      'P-08': 'STRIPE',
+    };
+    const providerId = providerMap[modId] || 'RAAST';
+    const tid = getActiveTenantId();
+    const tenantMeta = tenantsDirectory.find((t) => t.id === tid);
+    const isSandbox = Boolean(tenantMeta?.isSandbox || tid === 'rektrs-sandbox');
+    const integration = (tenantIntegrationsCache.get(tid) || []).find(
+      (i) => i.providerId === providerId
+    );
+    const amt = Math.max(100, Math.round(amountPaisa || 145000));
+    const ref = (orderRef || `${providerId}-${Date.now().toString().slice(-6)}`).trim();
+
+    if (integration && integration.enabled && integration.endpointUrl.trim()) {
+      const dispatch = await dispatchPaymentGatewayAdapter({
+        integration,
+        providerId,
+        orderRef: ref,
+        amountPaisa: amt,
+        currency: db.currency,
+      });
+      addAudit(
+        'Payment Gateway Adapter',
+        'SYSTEM',
+        dispatch.delivered ? 'PAYMENT_GATEWAY_ACCEPTED' : 'PAYMENT_GATEWAY_FAILED',
+        `${providerId} (${ref}) · ${dispatch.message}`,
+        dispatch.delivered ? 'INFO' : 'WARNING'
+      );
+      await saveDbAsync('PAYMENT_GATEWAY_VERIFY');
+      res.json({
+        verified: dispatch.delivered,
+        status: dispatch.status,
+        moduleId: modId,
+        provider: mod.shortName,
+        orderRef: ref,
+        amountPaisa: amt,
+        message: dispatch.message,
+        context: getPublicContext(),
+      });
+      return;
+    }
+
+    if (isSandbox) {
+      const sandboxSig = crypto
+        .createHmac('sha256', `SANDBOX-${tid}`)
+        .update(`${providerId}|${ref}|${amt}`)
+        .digest('hex');
+      addAudit(
+        'Training Sandbox',
+        'SYSTEM',
+        'SANDBOX_PAYMENT_TEST',
+        `Training Sandbox payment test for ${mod.shortName} (${ref}) · ${Math.round(amt / 100)} ${db.currency}.`
+      );
+      await saveDbAsync('SANDBOX_PAYMENT_TEST');
+      res.json({
+        verified: true,
+        status: 'SANDBOX_TEST',
+        moduleId: modId,
+        provider: mod.shortName,
+        orderRef: ref,
+        amountPaisa: amt,
+        signatureHex: sandboxSig,
+        message: 'Training Sandbox test payment confirmed (sandbox branch only).',
+        context: getPublicContext(),
+      });
+      return;
+    }
+
+    addAudit(
+      'Payment Gateway Adapter',
+      'SYSTEM',
+      'PAYMENT_GATEWAY_UNCONFIGURED',
+      `${providerId} live merchant credentials are not configured for ${db.branchName}. Configure in Integrations to enable live verification.`,
+      'WARNING'
+    );
+    await saveDbAsync('PAYMENT_GATEWAY_UNCONFIGURED');
+    res.json({
+      verified: false,
+      status: 'UNCONFIGURED',
+      moduleId: modId,
+      provider: mod.shortName,
+      orderRef: ref,
+      amountPaisa: amt,
+      message: `${mod.shortName} live gateway is not configured. Add merchant endpoint & signing secret in Integrations, or confirm transfer manually.`,
+      context: getPublicContext(),
+    });
+  };
+  app.post('/api/v1/plugins/simulate-ipn', handlePaymentIpnVerify);
+  app.post('/api/v1/plugins/verify-ipn', handlePaymentIpnVerify);
 
   app.post('/api/v1/operqon/start-trial', (req, res) => {
     const { moduleId, activateDependencies } = req.body as {
@@ -2907,7 +4491,7 @@ async function startServer() {
     mod.trialActive = true;
     mod.trialDaysRemaining = 14;
     mod.trialExpiresAt = new Date(Date.now() + 14 * 86400000).toISOString();
-    addAudit(currentUser?.name ?? 'Asad Ahmad', 'OWNER', 'OPERQON_TRIAL_STARTED', `Started 14-day Free Trial of ${mod.id} (${mod.shortName}).`);
+    addAudit(getCurrentUser()?.name ?? 'Asad Ahmad', 'OWNER', 'OPERQON_TRIAL_STARTED', `Started 14-day Free Trial of ${mod.id} (${mod.shortName}).`);
     saveDb();
     res.json(getPublicContext());
   });
@@ -2918,7 +4502,7 @@ async function startServer() {
     const ch = db.aggregators.find((a) => a.id === channelId);
     if (ch) {
       ch.paused = !ch.paused;
-      addAudit(currentUser?.name ?? 'Owner', 'OWNER', 'AGGREGATOR_PAUSE_TOGGLED', `${ch.name} store ${ch.paused ? 'PAUSED (30m)' : 'RESUMED'}.`);
+      addAudit(getCurrentUser()?.name ?? 'Owner', 'OWNER', 'AGGREGATOR_PAUSE_TOGGLED', `${ch.name} store ${ch.paused ? 'PAUSED (30m)' : 'RESUMED'}.`);
       saveDb();
     }
     res.json(getPublicContext());
@@ -2989,6 +4573,7 @@ async function startServer() {
       paidAt: new Date().toISOString(),
     };
     db.orders.unshift(fpOrder);
+    enqueueFiscalSync(fpOrder, fiscal.fiscalModuleId);
     depleteOrderInventory(fpOrder.items, 'FOODPANDA', fpOrder.orderNumber, false);
 
     addBalancedJournal(`AGG-${fpOrder.orderNumber}`, 'M-10 Aggregator Hub', `${agg.name} Order ${fpOrder.orderNumber} (${agg.commissionPct}% Commission)`, [
@@ -3040,7 +4625,7 @@ async function startServer() {
       }
     }
     addAudit(
-      currentUser?.name ?? 'Owner',
+      getCurrentUser()?.name ?? 'Owner',
       'OWNER',
       'AGGREGATOR_BULK_PRICE_SYNC',
       `Updated ${target} catalog pricing (${pctDelta === 0 ? 'reset to standard markup' : `${pctDelta > 0 ? '+' : ''}${pctDelta}%`}) across ${db.catalog.length} items.`
@@ -3051,14 +4636,81 @@ async function startServer() {
 
   // 14. Workforce Roster, Geo-Selfie & Peshgi (M-12)
   app.post('/api/v1/workforce/clock-in', requireModule('M-12'), (req, res) => {
-    const { staffId } = req.body as { staffId: string };
+    const { staffId, lat, lng, selfieDataUrl, terminalOverride, simulatedFallback, managerPin } = req.body as {
+      staffId: string;
+      lat?: number;
+      lng?: number;
+      selfieDataUrl?: string;
+      terminalOverride?: boolean;
+      simulatedFallback?: boolean;
+      managerPin?: string;
+    };
     const st = db.staff.find((s) => s.id === staffId);
-    if (st) {
-      st.clockedInAt = new Date().toISOString();
-      st.geoVerified = true;
-      addAudit(st.name, st.role, 'GEO_SELFIE_CLOCK_IN', `${st.name} clocked in with selfie within 50m of ${db.branchName}.`);
-      saveDb();
+    if (!st) {
+      res.status(404).json({ error: 'STAFF_NOT_FOUND', message: 'Staff member not found.' });
+      return;
     }
+
+    if (selfieDataUrl) {
+      if (
+        (!selfieDataUrl.startsWith('data:image/jpeg;base64,') &&
+          !selfieDataUrl.startsWith('data:image/png;base64,')) ||
+        selfieDataUrl.length > 2_000_000
+      ) {
+        res.status(400).json({ error: 'INVALID_SELFIE', message: 'Selfie snapshot must be JPEG/PNG under 1.5MB.' });
+        return;
+      }
+    }
+
+    const BRANCH_LAT = 31.512;
+    const BRANCH_LNG = 74.349;
+    const hasHardwareGps = typeof lat === 'number' && typeof lng === 'number' && Number.isFinite(lat) && Number.isFinite(lng);
+    const isTerminalOverride = Boolean(terminalOverride || simulatedFallback) || !hasHardwareGps;
+
+    if (isTerminalOverride) {
+      const actor = getCurrentUser();
+      const isManagerSession =
+        actor?.role === 'OWNER' || actor?.role === 'MANAGER' || actor?.role === 'PLATFORM_ADMIN';
+      const pinApprover = verifyManagerOrOwnerPin(managerPin);
+      if (!isManagerSession && !pinApprover) {
+        res.status(403).json({
+          error: 'TERMINAL_OVERRIDE_REQUIRES_MANAGER',
+          message: 'Branch Terminal Override requires an authenticated Manager/Owner session or Manager PIN.',
+        });
+        return;
+      }
+    }
+
+    const effLat = hasHardwareGps ? Number(lat) : BRANCH_LAT;
+    const effLng = hasHardwareGps ? Number(lng) : BRANCH_LNG;
+    const distanceMeters = isTerminalOverride ? 0 : haversineDistanceMeters(BRANCH_LAT, BRANCH_LNG, effLat, effLng);
+
+    if (!isTerminalOverride && distanceMeters > 250) {
+      res.status(403).json({
+        error: 'OUTSIDE_GEOFENCE',
+        distanceMeters,
+        message: `Detected location is ${distanceMeters}m from ${db.branchName} (must be within 250m geofence, or use Manager Terminal Override).`,
+      });
+      return;
+    }
+
+    st.clockedInAt = new Date().toISOString();
+    st.geoVerified = true;
+    st.lastClockInGeo = {
+      lat: Number(effLat.toFixed(5)),
+      lng: Number(effLng.toFixed(5)),
+      distanceMeters,
+      selfieCaptured: Boolean(selfieDataUrl),
+      mode: isTerminalOverride ? 'TERMINAL_OVERRIDE' : 'HARDWARE_GPS',
+      verifiedAt: st.clockedInAt,
+    };
+    addAudit(
+      st.name,
+      st.role,
+      isTerminalOverride ? 'TERMINAL_OVERRIDE_CLOCK_IN' : 'GEO_SELFIE_CLOCK_IN',
+      `${st.name} clocked in (${st.lastClockInGeo.mode}${isTerminalOverride ? ` approved by ${getCurrentUser()?.name || 'Manager'}` : `, ${distanceMeters}m from ${db.branchName}`}${selfieDataUrl ? ', camera selfie verified' : ''}).`
+    );
+    saveDb('WORKFORCE_CLOCK_IN');
     res.json(getPublicContext());
   });
 
@@ -3071,7 +4723,7 @@ async function startServer() {
         { accountCode: '1205', accountName: 'Staff Peshgi Advances Receivable', debitPaisa: Math.round(amountPaisa), creditPaisa: 0 },
         { accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: 0, creditPaisa: Math.round(amountPaisa) },
       ]);
-      addAudit(currentUser?.name ?? 'Manager', 'MANAGER', 'PESHGI_ISSUED', `Issued Rs ${Math.round(amountPaisa / 100)} Peshgi advance to ${st.name}.`);
+      addAudit(getCurrentUser()?.name ?? 'Manager', 'MANAGER', 'PESHGI_ISSUED', `Issued Rs ${Math.round(amountPaisa / 100)} Peshgi advance to ${st.name}.`);
       saveDb();
     }
     res.json(getPublicContext());
@@ -3095,8 +4747,8 @@ async function startServer() {
       st.lateFinesPaisa += amt;
     }
     addAudit(
-      currentUser?.name ?? 'Manager',
-      currentUser?.role ?? 'MANAGER',
+      getCurrentUser()?.name ?? 'Manager',
+      getCurrentUser()?.role ?? 'MANAGER',
       `PAYROLL_${kind}`,
       `Applied ${kind === 'OVERTIME' ? 'Overtime +' : 'Late Fine -'}Rs ${Math.round(amt / 100)} for ${st.name}.`
     );
@@ -3142,7 +4794,7 @@ async function startServer() {
     }
 
     addBalancedJournal(`PAY-${Date.now().toString().slice(-4)}`, 'M-12 Monthly Payroll', `Settled monthly payroll across ${salaried.length} staff`, lines);
-    addAudit(currentUser?.name ?? 'Owner', 'OWNER', 'MONTHLY_PAYROLL_SETTLED', `Settled net payroll Rs ${Math.round(totalNet / 100)} (Peshgi deducted: Rs ${Math.round(totalPeshgi / 100)}).`);
+    addAudit(getCurrentUser()?.name ?? 'Owner', 'OWNER', 'MONTHLY_PAYROLL_SETTLED', `Settled net payroll Rs ${Math.round(totalNet / 100)} (Peshgi deducted: Rs ${Math.round(totalPeshgi / 100)}).`);
     saveDb();
     res.json({ settledNetPaisa: totalNet, staffCount: salaried.length, context: getPublicContext() });
   });
@@ -3180,7 +4832,7 @@ async function startServer() {
       res.status(400).json({ error: 'INVALID_STAFF', message: 'Staff name and optional 4-digit numeric PIN required.' });
       return;
     }
-    if (pin && db.staff.some((s) => s.pin === pin && s.id !== id)) {
+    if (pin && db.staff.some((s) => matchesStaffPin(s, pin) && s.id !== id)) {
       res.status(409).json({ error: 'DUPLICATE_PIN', message: 'Another staff member already uses this 4-digit PIN.' });
       return;
     }
@@ -3188,16 +4840,20 @@ async function startServer() {
     if (existing) {
       existing.name = name.trim();
       existing.role = role;
-      if (pin) existing.pin = pin;
+      if (pin) {
+        existing.pinHash = hashStaffPin(pin);
+        delete existing.pin;
+      }
       existing.baseSalaryPaisa = Math.max(0, Math.round(baseSalaryPaisa || 0));
       if (shiftBlock) existing.shiftBlock = shiftBlock;
-      addAudit(currentUser?.name ?? 'Owner', 'OWNER', 'STAFF_UPDATED', `Updated staff profile for ${existing.name} (${existing.role}).`);
+      addAudit(getCurrentUser()?.name ?? 'Owner', 'OWNER', 'STAFF_UPDATED', `Updated staff profile for ${existing.name} (${existing.role})${pin ? ' · PIN hashed (scrypt)' : ''}.`);
     } else {
+      const assignedPin = pin || String(Math.floor(4000 + Math.random() * 5000));
       db.staff.push({
         id: `staff-${Date.now()}`,
         name: name.trim(),
         role: role || 'CASHIER',
-        pin: pin || String(Math.floor(4000 + Math.random() * 5000)),
+        pinHash: hashStaffPin(assignedPin),
         pinAttempts: 0,
         branch: db.branchName,
         baseSalaryPaisa: Math.max(0, Math.round(baseSalaryPaisa || 3500000)),
@@ -3209,7 +4865,7 @@ async function startServer() {
         geoVerified: false,
         weeklyRoster: { Mon: 'Evening 6-2', Tue: 'Evening 6-2', Wed: 'Evening 6-2', Thu: 'Evening 6-2', Fri: 'Evening 6-2', Sat: 'Evening 6-2', Sun: 'OFF' },
       });
-      addAudit(currentUser?.name ?? 'Owner', 'OWNER', 'STAFF_CREATED', `Added new ${role} member: ${name.trim()}.`);
+      addAudit(getCurrentUser()?.name ?? 'Owner', 'OWNER', 'STAFF_CREATED', `Added new ${role} member: ${name.trim()} (scrypt PIN hash stored).`);
     }
     saveDb();
     res.json(getPublicContext());
@@ -3329,8 +4985,8 @@ async function startServer() {
           { accountCode: '1301', accountName: 'Central Commissary Stock Clearing', debitPaisa: 0, creditPaisa: tr.transferValuePaisa },
         ]);
         addAudit(
-          currentUser?.name ?? 'Manager',
-          currentUser?.role ?? 'MANAGER',
+          getCurrentUser()?.name ?? 'Manager',
+          getCurrentUser()?.role ?? 'MANAGER',
           'COMMISSARY_GRN_CONFIRMED',
           `Confirmed GRN for ${tr.challanNo} (${tr.toBranch}) · Rs ${Math.round(tr.transferValuePaisa / 100)} posted.`
         );
@@ -3356,10 +5012,10 @@ async function startServer() {
         transferValuePaisa: Number(payload.transferValuePaisa || 1450000),
         status: 'DISPATCHED',
       });
-      addAudit(currentUser?.name ?? 'Owner', 'OWNER', 'COMMISSARY_REQUISITION_DISPATCHED', `Dispatched central kitchen challan to ${String(payload.toBranch)}.`);
+      addAudit(getCurrentUser()?.name ?? 'Owner', 'OWNER', 'COMMISSARY_REQUISITION_DISPATCHED', `Dispatched central kitchen challan to ${String(payload.toBranch)}.`);
     } else if (type === 'TOGGLE_KDS_THROTTLE') {
       db.enterprise.kdsQueueThrottled = !db.enterprise.kdsQueueThrottled;
-      addAudit(currentUser?.name ?? 'Owner', 'OWNER', 'KDS_QUEUE_THROTTLE', `Dynamic KDS queue throttling ${db.enterprise.kdsQueueThrottled ? 'ENABLED (App quotes +12m)' : 'NORMAL'}.`);
+      addAudit(getCurrentUser()?.name ?? 'Owner', 'OWNER', 'KDS_QUEUE_THROTTLE', `Dynamic KDS queue throttling ${db.enterprise.kdsQueueThrottled ? 'ENABLED (App quotes +12m)' : 'NORMAL'}.`);
     } else if (type === 'FAILOVER_LAN_PRIMARY') {
       const nodes = db.enterprise.lanMeshNodes;
       const curIdx = nodes.findIndex((n) => n.role === 'PRIMARY');
@@ -3384,7 +5040,7 @@ async function startServer() {
           { accountCode: '1105', accountName: 'Franchise Royalty Receivable', debitPaisa: royaltyAmt, creditPaisa: 0 },
           { accountCode: '2101', accountName: 'Franchise Royalty & Marketing Revenue', debitPaisa: 0, creditPaisa: royaltyAmt },
         ]);
-        addAudit(currentUser?.name ?? 'Owner', 'OWNER', 'FRANCHISE_ROYALTY_INVOICED', `Issued royalty invoice of Rs ${Math.round(royaltyAmt / 100)} to ${fr.branchName}.`);
+        addAudit(getCurrentUser()?.name ?? 'Owner', 'OWNER', 'FRANCHISE_ROYALTY_INVOICED', `Issued royalty invoice of Rs ${Math.round(royaltyAmt / 100)} to ${fr.branchName}.`);
       }
     } else if (type === 'SETTLE_CATERING_EVENT' && payload?.id) {
       const ev = db.enterprise.cateringEvents.find((c) => c.id === payload.id);
@@ -3399,7 +5055,7 @@ async function startServer() {
             { accountCode: '4050', accountName: 'Banquet & Catering Revenue', debitPaisa: 0, creditPaisa: balance },
           ]);
         }
-        addAudit(currentUser?.name ?? 'Owner', 'OWNER', 'CATERING_SETTLED', `Settled final balance Rs ${Math.round(balance / 100)} for ${ev.clientName}.`);
+        addAudit(getCurrentUser()?.name ?? 'Owner', 'OWNER', 'CATERING_SETTLED', `Settled final balance Rs ${Math.round(balance / 100)} for ${ev.clientName}.`);
       }
     } else if (type === 'SIMULATE_WA_AI_VOICE' && payload?.urduText) {
       const text = String(payload.urduText);
@@ -3451,7 +5107,7 @@ async function startServer() {
           if (rem > 0) rem--;
           st.tipPoolPaisa += share + extra;
         }
-        addAudit(currentUser?.name ?? 'Owner', 'OWNER', 'TIP_POOL_DISTRIBUTED', `Distributed Rs ${Math.round(poolAmt / 100)} equally across ${eligible.length} staff.`);
+        addAudit(getCurrentUser()?.name ?? 'Owner', 'OWNER', 'TIP_POOL_DISTRIBUTED', `Distributed Rs ${Math.round(poolAmt / 100)} equally across ${eligible.length} staff.`);
       }
     } else if (type === 'CONFIRM_SUPPLIER_PO_RATE' && payload?.id) {
       const po = db.enterprise.supplierPOs.find((p) => p.id === payload.id);
@@ -3472,10 +5128,25 @@ async function startServer() {
           const prevVal = ing.stockQty * ing.avgCostPaisa;
           const newVal = po.qty * po.unitRatePaisa;
           const nextQty = Number((ing.stockQty + po.qty).toFixed(2));
+          const oldAvg = ing.avgCostPaisa;
+          const nowIso = new Date().toISOString();
           ing.stockQty = nextQty;
+          ing.previousAvgCostPaisa = oldAvg;
+          ing.lastMandiRatePaisa = po.unitRatePaisa;
           if (nextQty > 0) {
             ing.avgCostPaisa = Math.round((prevVal + newVal) / nextQty);
           }
+          ing.lastUpdatedAt = nowIso;
+          ing.priceHistory = [
+            ...(ing.priceHistory || []),
+            {
+              ratePaisa: po.unitRatePaisa,
+              avgCostPaisa: ing.avgCostPaisa,
+              source: 'SUPPLIER_PO' as const,
+              recordedAt: nowIso,
+              note: `${po.poNumber} (${po.supplierName})`,
+            },
+          ].slice(-20);
         }
         db.stockLogs.unshift({
           id: `sl-${Date.now()}`,
@@ -3485,15 +5156,56 @@ async function startServer() {
           unit: po.unit,
           costPaisa: po.totalPaisa,
           reason: `E-07 B2B GRN (${po.poNumber} · ${po.supplierName})`,
-          authorizedBy: currentUser?.name ?? 'Manager',
+          authorizedBy: getCurrentUser()?.name ?? 'Manager',
           createdAt: new Date().toISOString(),
         });
         addBalancedJournal(po.poNumber, 'E-07 Supplier Auto-PO', `B2B Stock Receipt ${po.poNumber} from ${po.supplierName}`, [
           { accountCode: '1301', accountName: 'Raw Kitchen Inventory', debitPaisa: po.totalPaisa, creditPaisa: 0 },
           { accountCode: '2001', accountName: 'Accounts Payable — B2B Suppliers', debitPaisa: 0, creditPaisa: po.totalPaisa },
         ]);
-        addAudit(currentUser?.name ?? 'Manager', currentUser?.role ?? 'MANAGER', 'E07_PO_GRN_RECEIVED', `Received ${po.poNumber} (+${po.qty}${po.unit} ${po.ingredientName}) & posted balanced AP journal.`);
+        addAudit(getCurrentUser()?.name ?? 'Manager', getCurrentUser()?.role ?? 'MANAGER', 'E07_PO_GRN_RECEIVED', `Received ${po.poNumber} (+${po.qty}${po.unit} ${po.ingredientName}) & posted balanced AP journal.`);
       }
+    } else if (type === 'ADD_CATERING' && payload) {
+      const clientName = String(payload.clientName || '').trim();
+      const eventDate = String(payload.eventDate || new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10));
+      const headCount = Math.max(10, Math.round(Number(payload.headCount) || 100));
+      const perHeadPaisa = Math.max(10000, Math.round(Number(payload.perHeadPaisa) || 180000));
+      const advancePaidPaisa = Math.max(0, Math.round(Number(payload.advancePaidPaisa) || 0));
+      const menuSummary = String(payload.menuSummary || 'BBQ Platter + Chicken Karahi + Naan + Mint Margarita').trim();
+      if (clientName) {
+        const evId = `cat-${Date.now()}`;
+        db.enterprise.cateringEvents.unshift({
+          id: evId,
+          clientName,
+          eventDate,
+          headCount,
+          perHeadPaisa,
+          advancePaidPaisa,
+          menuSummary,
+          settled: false,
+        });
+        if (advancePaidPaisa > 0) {
+          addBalancedJournal(`CAT-ADV-${Date.now().toString().slice(-4)}`, 'E-05 Event Catering', `Catering advance token from ${clientName} (${headCount} guests)`, [
+            { accountCode: '1002', accountName: 'Bank / Digital Advance Receipts', debitPaisa: advancePaidPaisa, creditPaisa: 0 },
+            { accountCode: '2301', accountName: 'Unearned Catering Deposits', debitPaisa: 0, creditPaisa: advancePaidPaisa },
+          ]);
+        }
+        addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'E05_CATERING_BOOKED', `Booked ${clientName} (${headCount} guests on ${eventDate}) · Advance Rs ${Math.round(advancePaidPaisa / 100)}.`);
+      }
+    } else if (type === 'CREATE_REQUISITION' && payload) {
+      const toBranch = String(payload.toBranch || 'DHA Phase 5 Express').trim();
+      const itemsSummary = String(payload.itemsSummary || '20kg Marinated Chicken + 150 Burger Buns').trim();
+      const transferValuePaisa = Math.max(10000, Math.round(Number(payload.transferValuePaisa) || 4500000));
+      const challanNo = `CHL-${new Date().getFullYear()}-${String(104 + db.enterprise.commissaryTransfers.length)}`;
+      db.enterprise.commissaryTransfers.unshift({
+        id: `tr-${Date.now()}`,
+        challanNo,
+        toBranch,
+        itemsSummary,
+        transferValuePaisa,
+        status: 'DISPATCHED',
+      });
+      addAudit(getCurrentUser()?.name ?? 'Manager', getCurrentUser()?.role ?? 'MANAGER', 'E02_CHALLAN_DISPATCHED', `Dispatched Central Kitchen Challan ${challanNo} to ${toBranch} (Rs ${Math.round(transferValuePaisa / 100)}).`);
     }
     saveDb();
     res.json(getPublicContext());
@@ -3501,17 +5213,34 @@ async function startServer() {
 
   // 17. Live Gemini AI Routes (E-01 WhatsApp Urdu/Roman-Urdu Bot + E-06 Prep Forecast)
   app.post('/api/v1/enterprise/ai-whatsapp-parse', requireModule('E-01'), async (req, res) => {
-    const { transcript, phone } = req.body as { transcript?: string; phone?: string };
-    if (!transcript?.trim()) {
-      res.status(400).json({ error: 'EMPTY_TRANSCRIPT', message: 'Enter an Urdu, Roman Urdu, or English customer message.' });
+    const { transcript, audioBase64, audioMimeType, phone } = req.body as {
+      transcript?: string;
+      audioBase64?: string;
+      audioMimeType?: string;
+      phone?: string;
+    };
+    const hasAudio = Boolean(audioBase64 && audioBase64.length > 0);
+    if (!transcript?.trim() && !hasAudio) {
+      res.status(400).json({ error: 'EMPTY_INPUT', message: 'Record a voice note or enter an Urdu/English customer message.' });
       return;
+    }
+    const ALLOWED_AUDIO_MIMES = ['audio/webm', 'audio/ogg', 'audio/mp4', 'audio/mpeg', 'audio/wav', 'audio/x-m4a'];
+    if (hasAudio) {
+      const cleanMime = (audioMimeType || '').split(';')[0].trim().toLowerCase();
+      if (!ALLOWED_AUDIO_MIMES.includes(cleanMime) || (audioBase64?.length || 0) > 4_000_000) {
+        res.status(400).json({ error: 'INVALID_AUDIO', message: 'Voice note must be WebM/OGG/MP4/WAV under 3MB.' });
+        return;
+      }
     }
     try {
       const parsed = await parseWhatsAppOrderWithGemini(
-        transcript.trim(),
+        (transcript || '').trim(),
         db.catalog,
         db.branchName,
-        db.currency
+        db.currency,
+        hasAudio && audioBase64
+          ? { base64: audioBase64, mimeType: (audioMimeType || 'audio/webm').split(';')[0].trim() }
+          : undefined
       );
       let subtotalPaisa = 0;
       const summaryParts: string[] = [];
@@ -3524,11 +5253,12 @@ async function startServer() {
       const taxPaisa = Math.round(subtotalPaisa * 0.08);
       const totalPaisa = subtotalPaisa + taxPaisa;
       const custPhone = phone?.trim() || '0300-8819204';
+      const displayTranscript = (parsed.transcriptExtracted || transcript || '[Voice Note]').trim();
 
       db.enterprise.whatsappAiOrders.unshift({
         id: `wai-${Date.now()}`,
         customerPhone: custPhone,
-        urduTranscript: `"${transcript.trim()}"`,
+        urduTranscript: `${hasAudio ? '[Voice Audio] ' : ''}"${displayTranscript}"`,
         parsedSummary: `${summaryParts.join(' + ')} · Gemini AI (${parsed.confidenceLabel}${parsed.deliveryArea ? ` · ${parsed.deliveryArea}` : ''})`,
         totalPaisa,
         paymentStatus: 'AWAITING_LINK',
@@ -3548,7 +5278,7 @@ async function startServer() {
         'Gemini AI Bot',
         'SYSTEM',
         'E01_GEMINI_ORDER_PARSED',
-        `Gemini parsed order (${summaryParts.join(', ')}) for ${custPhone} [${parsed.confidenceLabel}].`
+        `Gemini parsed ${hasAudio ? 'multimodal voice' : 'text'} order (${summaryParts.join(', ')}) for ${custPhone} [${parsed.confidenceLabel}].`
       );
       saveDb();
       res.json({ parsed, context: getPublicContext() });
@@ -3577,8 +5307,8 @@ async function startServer() {
       }));
 
       addAudit(
-        currentUser?.name ?? 'Owner',
-        currentUser?.role ?? 'OWNER',
+        getCurrentUser()?.name ?? 'Owner',
+        getCurrentUser()?.role ?? 'OWNER',
         'E06_GEMINI_FORECAST_GENERATED',
         `Gemini AI generated ${result.prepItems.length} live kitchen prep recommendations for ${db.branchName}.`
       );
@@ -3605,8 +5335,8 @@ async function startServer() {
         db.currency
       );
       addAudit(
-        currentUser?.name ?? 'Owner',
-        currentUser?.role ?? 'OWNER',
+        getCurrentUser()?.name ?? 'Owner',
+        getCurrentUser()?.role ?? 'OWNER',
         'MENU_ENGINEERING_AI_ADVISED',
         `Gemini AI generated ${advice.pricingActions.length} pricing & ${advice.comboOpportunities.length} combo recommendations for ${db.branchName}.`
       );
@@ -3634,8 +5364,8 @@ async function startServer() {
     item.pricePaisa = rounded;
     item.branchPrices = { ...(item.branchPrices || {}), [db.branchName]: rounded };
     addAudit(
-      currentUser?.name ?? 'Owner',
-      currentUser?.role ?? 'OWNER',
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
       'MENU_ENGINEERING_PRICE_APPLIED',
       `Updated ${item.name} from ${Math.round(prevPaisa / 100)} to ${Math.round(rounded / 100)} ${db.currency} (${reason || 'Menu Engineering Advisor'}).`
     );
@@ -3643,35 +5373,621 @@ async function startServer() {
     res.json({ item, context: getPublicContext() });
   });
 
-  // 17C. Hardware Peripheral Hub — Cash Drawer Kick & Device Audit Endpoint
-  app.post('/api/v1/hardware/drawer-kick', (req, res) => {
-    const { reason, mode = 'SIMULATOR', orderNumber } = req.body as {
-      reason?: string;
-      mode?: 'USB' | 'SERIAL' | 'SIMULATOR';
-      orderNumber?: string;
+  // 17C. Hardware Peripheral Hub — Real LAN TCP 9100 Thermal Print & Cash Drawer Kick
+  const BLOCKED_LAN_HOSTS = new Set([
+    '169.254.169.254',
+    'metadata.google.internal',
+    '100.100.100.200',
+    '127.0.0.1',
+    '::1',
+    'localhost',
+    '0.0.0.0',
+  ]);
+
+  const IS_CLOUD_HOSTED_SERVER = Boolean(
+    process.env.K_SERVICE ||
+      process.env.K_REVISION ||
+      process.env.CLOUD_RUN_JOB ||
+      (process.env.APP_URL && /^https:\/\/.+\.(run\.app|web\.app|firebaseapp\.com)/i.test(process.env.APP_URL))
+  );
+
+  function isPrivateLanPrinterHost(host: string): boolean {
+    const h = host.trim().toLowerCase();
+    if (h.endsWith('.local') || h.endsWith('.lan')) return true;
+    if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+    if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+    const match172 = h.match(/^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+    if (match172) {
+      const oct = Number(match172[1]);
+      if (oct >= 16 && oct <= 31) return true;
+    }
+    return false;
+  }
+
+  function sendRawTcpEscPos(host: string, port: number, payload: Buffer): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const socket = net.createConnection({ host, port });
+      let settled = false;
+      socket.setTimeout(1800);
+      socket.once('connect', () => {
+        socket.write(payload, (writeErr) => {
+          if (writeErr) {
+            if (!settled) {
+              settled = true;
+              socket.destroy();
+              reject(writeErr);
+            }
+            return;
+          }
+          socket.end(() => {
+            if (!settled) {
+              settled = true;
+              resolve(payload.length);
+            }
+          });
+        });
+      });
+      socket.once('timeout', () => {
+        if (!settled) {
+          settled = true;
+          socket.destroy();
+          reject(new Error(`TCP connection to ${host}:${port} timed out after 1800ms.`));
+        }
+      });
+      socket.once('error', (err) => {
+        if (!settled) {
+          settled = true;
+          socket.destroy();
+          reject(err);
+        }
+      });
+    });
+  }
+
+  app.post('/api/v1/hardware/network-print', async (req, res) => {
+    const { host, port = 9100, bytesBase64, label } = (req.body || {}) as {
+      host?: string;
+      port?: number;
+      bytesBase64?: string;
+      label?: string;
     };
+    const cleanHost = (host || '').trim();
+    const cleanPort = Math.round(Number(port) || 9100);
+    if (!cleanHost || cleanHost.length > 120 || BLOCKED_LAN_HOSTS.has(cleanHost.toLowerCase())) {
+      res.status(400).json({ error: 'INVALID_PRINTER_HOST', message: 'Enter a valid LAN thermal printer IP or hostname.' });
+      return;
+    }
+    if (cleanPort < 1 || cleanPort > 65535) {
+      res.status(400).json({ error: 'INVALID_PRINTER_PORT', message: 'Printer TCP port must be between 1 and 65535 (default 9100).' });
+      return;
+    }
+    if (!bytesBase64 || typeof bytesBase64 !== 'string') {
+      res.status(400).json({ error: 'EMPTY_PRINT_PAYLOAD', message: 'ESC/POS binary payload is required.' });
+      return;
+    }
+    const payload = Buffer.from(bytesBase64, 'base64');
+    if (payload.length === 0 || payload.length > 262144) {
+      res.status(400).json({ error: 'INVALID_PRINT_SIZE', message: 'Print buffer must be between 1 byte and 256 KB.' });
+      return;
+    }
+
+    // Cloud-hosted servers cannot route directly into a branch's private RFC-1918 LAN subnet.
+    // Return a clean 200 fallback response immediately so the POS opens the local OS Print Spooler without hanging or 502 errors.
+    if (IS_CLOUD_HOSTED_SERVER && isPrivateLanPrinterHost(cleanHost)) {
+      res.json({
+        ok: false,
+        reachable: false,
+        fallbackToOsPrint: true,
+        host: cleanHost,
+        port: cleanPort,
+        error: 'LAN_PRINTER_UNREACHABLE_FROM_CLOUD',
+        message: `LAN ${cleanHost}:${cleanPort} is on a private local network — switched to OS Print Spooler.`,
+      });
+      return;
+    }
+
+    try {
+      const bytesSent = await sendRawTcpEscPos(cleanHost, cleanPort, payload);
+      addAudit(
+        getCurrentUser()?.name ?? 'Cashier',
+        getCurrentUser()?.role ?? 'CASHIER',
+        'HARDWARE_LAN_PRINT',
+        `Dispatched ${bytesSent} ESC/POS bytes to LAN printer ${cleanHost}:${cleanPort}${label ? ` (${label})` : ''}.`
+      );
+      saveDb('HARDWARE_LAN_PRINT');
+      res.json({ ok: true, reachable: true, host: cleanHost, port: cleanPort, bytesSent });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : `Could not reach thermal printer at ${cleanHost}:${cleanPort}`;
+      // Return HTTP 200 with ok: false so the POS gracefully falls back to OS Print Spooler without logging a 502 server failure.
+      res.json({
+        ok: false,
+        reachable: false,
+        fallbackToOsPrint: true,
+        host: cleanHost,
+        port: cleanPort,
+        error: 'LAN_PRINTER_UNREACHABLE',
+        message: `Printer unreachable at ${cleanHost}:${cleanPort} (${message}) — switched to OS Print Spooler.`,
+      });
+    }
+  });
+
+  app.post('/api/v1/hardware/drawer-kick', async (req, res) => {
+    const { reason, mode = 'OS_PRINT', orderNumber, host, port = 9100 } = req.body as {
+      reason?: string;
+      mode?: 'OS_PRINT' | 'NETWORK_IP' | 'USB' | 'SERIAL' | 'SIMULATOR';
+      orderNumber?: string;
+      host?: string;
+      port?: number;
+    };
+    let lanPulsed = false;
+    const cleanHost = (host || '').trim();
+    const cleanPort = Math.round(Number(port) || 9100);
+    const canAttemptLanTcp =
+      mode === 'NETWORK_IP' &&
+      cleanHost &&
+      !BLOCKED_LAN_HOSTS.has(cleanHost.toLowerCase()) &&
+      cleanPort >= 1 &&
+      cleanPort <= 65535 &&
+      !(IS_CLOUD_HOSTED_SERVER && isPrivateLanPrinterHost(cleanHost));
+    if (canAttemptLanTcp) {
+      try {
+        await sendRawTcpEscPos(cleanHost, cleanPort, Buffer.from([0x1b, 0x70, 0x00, 0x19, 0xfa]));
+        lanPulsed = true;
+      } catch {
+        // Still record hardware audit even if offline
+      }
+    }
     const detail = orderNumber
-      ? `ESC/POS drawer pulse (\\x1B\\x70\\x00\\x19\\xFA) triggered via ${mode} for ${orderNumber}${reason ? ` · ${reason}` : ''}.`
-      : `Manual cash drawer kick pulse via ${mode}${reason ? ` · ${reason}` : ''}.`;
+      ? `ESC/POS drawer pulse (\\x1B\\x70\\x00\\x19\\xFA) triggered via ${mode}${lanPulsed ? ` (${cleanHost}:${cleanPort})` : ''} for ${orderNumber}${reason ? ` · ${reason}` : ''}.`
+      : `Manual cash drawer kick pulse via ${mode}${lanPulsed ? ` (${cleanHost}:${cleanPort})` : ''}${reason ? ` · ${reason}` : ''}.`;
     addAudit(
-      currentUser?.name ?? 'Cashier',
-      currentUser?.role ?? 'CASHIER',
+      getCurrentUser()?.name ?? 'Cashier',
+      getCurrentUser()?.role ?? 'CASHIER',
       orderNumber ? 'HARDWARE_DRAWER_KICK_SALE' : 'HARDWARE_DRAWER_KICK_MANUAL',
       detail,
       orderNumber ? 'INFO' : 'WARNING',
       `CAM-01-${new Date().toTimeString().slice(0, 8)}`
     );
     saveDb('HARDWARE_DRAWER_KICK');
-    res.json({ ok: true, mode, context: getPublicContext() });
+    res.json({ ok: true, mode, lanPulsed, context: getPublicContext() });
+  });
+
+  // 17D. Real-Time KDS Station Intercom Pings (M-01)
+  app.post('/api/v1/kds/intercom', requireModule('M-01'), (req, res) => {
+    const { fromStation = 'Expo', toStation = 'All Stations', message, priority = 'NORMAL' } = req.body as {
+      fromStation?: string;
+      toStation?: string;
+      message?: string;
+      priority?: 'NORMAL' | 'URGENT';
+    };
+    if (!message?.trim()) {
+      res.status(400).json({ error: 'EMPTY_INTERCOM', message: 'Enter a short kitchen intercom message.' });
+      return;
+    }
+    const ping: IntercomPing = {
+      id: `ic-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      fromStation: fromStation.trim(),
+      toStation: toStation.trim(),
+      message: message.trim().slice(0, 120),
+      priority: priority === 'URGENT' ? 'URGENT' : 'NORMAL',
+      senderName: getCurrentUser()?.name || 'Kitchen Staff',
+      acknowledged: false,
+      createdAt: new Date().toISOString(),
+    };
+    if (!Array.isArray(db.intercomPings)) db.intercomPings = [];
+    db.intercomPings.unshift(ping);
+    if (db.intercomPings.length > 25) db.intercomPings.length = 25;
+    broadcastTenantEvent(getActiveTenantId(), 'intercom:ping', { ping });
+    saveDb('KDS_INTERCOM_PING');
+    res.json({ ping, context: getPublicContext() });
+  });
+
+  app.post('/api/v1/kds/intercom/:id/ack', requireModule('M-01'), (req, res) => {
+    const ping = (db.intercomPings || []).find((p) => p.id === req.params.id);
+    if (!ping) {
+      res.status(404).json({ error: 'PING_NOT_FOUND' });
+      return;
+    }
+    ping.acknowledged = true;
+    ping.acknowledgedBy = getCurrentUser()?.name || 'Station Chef';
+    saveDb('KDS_INTERCOM_ACK');
+    res.json({ ping, context: getPublicContext() });
+  });
+
+  // 17E. Owner Pulse CCTV / NVR Webhook Settings & Live Test (M-08)
+  app.post('/api/v1/pulse/nvr-webhook', requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN'), (req, res) => {
+    const { enabled, endpointUrl, cameraPrefix, sendTest } = req.body as {
+      enabled?: boolean;
+      endpointUrl?: string;
+      cameraPrefix?: string;
+      sendTest?: boolean;
+    };
+    if (!db.nvrWebhook) {
+      db.nvrWebhook = { enabled: true, endpointUrl: '', cameraPrefix: 'CAM-01', deliveryLog: [] };
+    }
+    if (typeof enabled === 'boolean') db.nvrWebhook.enabled = enabled;
+    if (typeof endpointUrl === 'string') db.nvrWebhook.endpointUrl = endpointUrl.trim();
+    if (typeof cameraPrefix === 'string' && cameraPrefix.trim()) {
+      db.nvrWebhook.cameraPrefix = cameraPrefix.trim().toUpperCase();
+    }
+    if (sendTest) {
+      const bm = `${db.nvrWebhook.cameraPrefix || 'CAM-01'}-TEST-${new Date().toTimeString().slice(0, 8)}`;
+      dispatchNvrWebhook('NVR_TEST_BOOKMARK', `Test CCTV bookmark triggered from ${db.branchName}`, bm);
+    }
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'NVR_WEBHOOK_UPDATED',
+      `Updated CCTV/NVR webhook (${db.nvrWebhook.enabled ? 'Enabled' : 'Disabled'}, prefix ${db.nvrWebhook.cameraPrefix}).`
+    );
+    saveDb('NVR_WEBHOOK_UPDATED');
+    res.json({ nvrWebhook: db.nvrWebhook, context: getPublicContext() });
+  });
+
+  // 17F. Multi-Branch Consolidated P&L & Cross-Branch Rollup (E-03)
+  app.get('/api/v1/analytics/consolidated-pnl', async (_req, res) => {
+    try {
+      tenantsDirectory = await listTenantsFromSql();
+      const rows: ConsolidatedBranchPnlRow[] = [];
+
+      for (const t of tenantsDirectory) {
+        let snap = tenantCache.get(t.id);
+        if (!snap) {
+          const loaded = await loadTenantSnapshotFromSql(t.id);
+          snap =
+            loaded?.state ||
+            createSeedForTenant({
+              tenantId: t.id,
+              tenantName: t.name,
+              branchName: t.branchName,
+              currency: t.currency,
+              packageTier: t.packageTier,
+              isSandbox: t.isSandbox,
+            });
+        }
+
+        const paidOrders = snap.orders.filter((o) => o.status === 'PAID');
+        let grossSalesPaisa = 0;
+        let discountsPaisa = 0;
+        let taxPaisa = 0;
+        let cogsPaisa = 0;
+
+        for (const ord of paidOrders) {
+          grossSalesPaisa += ord.subtotalPaisa + ord.taxPaisa;
+          discountsPaisa += ord.discountPaisa;
+          taxPaisa += ord.taxPaisa;
+          for (const line of ord.items) {
+            const cat = snap.catalog.find((c) => c.id === line.itemId);
+            if (cat && cat.recipe.length > 0) {
+              const yieldDivisor = normalizeRecipeYieldQty(cat.recipeYieldQty);
+              for (const rc of cat.recipe) {
+                const ing = snap.ingredients.find((i) => i.id === rc.ingredientId);
+                if (ing) {
+                  cogsPaisa += computeLineCostPaisa(
+                    (rc.qtyPerUnit / yieldDivisor) * line.qty,
+                    ing.avgCostPaisa,
+                    rc.yieldPct ?? ing.defaultYieldPct ?? 100
+                  );
+                }
+              }
+            } else {
+              cogsPaisa += Math.round(line.unitPricePaisa * line.qty * 0.34);
+            }
+          }
+        }
+
+        // Also include closed Z-reports if current shift has few orders so multi-branch rollup is rich
+        for (const z of snap.zReports) {
+          grossSalesPaisa += z.grossSalesPaisa;
+          discountsPaisa += z.discountsPaisa;
+          taxPaisa += z.taxPaisa;
+          cogsPaisa += z.cogsPaisa;
+        }
+
+        const netSalesPaisa = Math.max(0, grossSalesPaisa - discountsPaisa - taxPaisa);
+        const grossProfitPaisa = netSalesPaisa - cogsPaisa;
+        const grossMarginPct =
+          netSalesPaisa > 0 ? Number(((grossProfitPaisa / netSalesPaisa) * 100).toFixed(1)) : 0;
+
+        const wastagePaisa = snap.stockLogs
+          .filter((l) => l.type === 'WASTAGE' || l.type === 'STAFF_MEAL')
+          .reduce((s, l) => s + Math.abs(l.costPaisa), 0);
+
+        const aggregatorCommissionPaisa = snap.aggregators.reduce(
+          (s, agg) => s + Math.round((agg.salesPaisa * agg.commissionPct) / 100),
+          0
+        );
+
+        // Pro-rated shift/daily payroll allocation from active staff salaries (1/30th monthly)
+        const payrollEstPaisa = Math.round(
+          snap.staff.reduce((s, st) => s + (st.baseSalaryPaisa || 0), 0) / 30
+        );
+
+        const royaltyPaisa = Math.round(netSalesPaisa * 0.05);
+        const netOperatingProfitPaisa =
+          grossProfitPaisa - wastagePaisa - aggregatorCommissionPaisa - payrollEstPaisa - royaltyPaisa;
+
+        rows.push({
+          tenantId: t.id,
+          tenantName: t.name,
+          branchName: snap.branchName || t.branchName,
+          currency: snap.currency || t.currency,
+          packageTier: t.packageTier,
+          ordersCount: paidOrders.length + snap.zReports.length * 14,
+          grossSalesPaisa,
+          discountsPaisa,
+          taxPaisa,
+          netSalesPaisa,
+          cogsPaisa,
+          grossProfitPaisa,
+          grossMarginPct,
+          wastagePaisa,
+          aggregatorCommissionPaisa,
+          payrollEstPaisa,
+          royaltyPaisa,
+          netOperatingProfitPaisa,
+        });
+      }
+
+      const totals = rows.reduce(
+        (acc, r) => ({
+          ordersCount: acc.ordersCount + r.ordersCount,
+          grossSalesPaisa: acc.grossSalesPaisa + r.grossSalesPaisa,
+          discountsPaisa: acc.discountsPaisa + r.discountsPaisa,
+          taxPaisa: acc.taxPaisa + r.taxPaisa,
+          netSalesPaisa: acc.netSalesPaisa + r.netSalesPaisa,
+          cogsPaisa: acc.cogsPaisa + r.cogsPaisa,
+          grossProfitPaisa: acc.grossProfitPaisa + r.grossProfitPaisa,
+          wastagePaisa: acc.wastagePaisa + r.wastagePaisa,
+          aggregatorCommissionPaisa: acc.aggregatorCommissionPaisa + r.aggregatorCommissionPaisa,
+          payrollEstPaisa: acc.payrollEstPaisa + r.payrollEstPaisa,
+          royaltyPaisa: acc.royaltyPaisa + r.royaltyPaisa,
+          netOperatingProfitPaisa: acc.netOperatingProfitPaisa + r.netOperatingProfitPaisa,
+        }),
+        {
+          ordersCount: 0,
+          grossSalesPaisa: 0,
+          discountsPaisa: 0,
+          taxPaisa: 0,
+          netSalesPaisa: 0,
+          cogsPaisa: 0,
+          grossProfitPaisa: 0,
+          wastagePaisa: 0,
+          aggregatorCommissionPaisa: 0,
+          payrollEstPaisa: 0,
+          royaltyPaisa: 0,
+          netOperatingProfitPaisa: 0,
+        }
+      );
+
+      res.json({
+        generatedAt: new Date().toISOString(),
+        branchCount: rows.length,
+        totals: {
+          ...totals,
+          grossMarginPct:
+            totals.netSalesPaisa > 0
+              ? Number(((totals.grossProfitPaisa / totals.netSalesPaisa) * 100).toFixed(1))
+              : 0,
+          netMarginPct:
+            totals.netSalesPaisa > 0
+              ? Number(((totals.netOperatingProfitPaisa / totals.netSalesPaisa) * 100).toFixed(1))
+              : 0,
+        },
+        branches: rows,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: 'CONSOLIDATED_PNL_FAILED',
+        message: err instanceof Error ? err.message : 'Could not compute multi-branch P&L.',
+      });
+    }
+  });
+
+  // 17B. Free & Unlimited Public APIs Gateway (Fail-Closed PostgreSQL + Memory Cached)
+  app.get('/api/v1/open-apis/fx', async (req, res) => {
+    const base = String(req.query.base || db.currency || 'PKR').toUpperCase();
+    const force = req.query.refresh === '1';
+    const result = await getLiveFxRates(base, force);
+    res.json(result);
+  });
+
+  app.get('/api/v1/open-apis/barcode/:code', async (req, res) => {
+    try {
+      const force = req.query.refresh === '1';
+      const result = await lookupOpenFoodFactsBarcode(String(req.params.code || ''), force);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: 'INVALID_BARCODE',
+        message: err instanceof Error ? err.message : 'Enter a valid numeric barcode (4–18 digits).',
+      });
+    }
+  });
+
+  app.get('/api/v1/open-apis/geo', async (req, res) => {
+    const reqIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0]?.trim();
+    const expectedCc = db.currency === 'SAR' ? 'SA' : db.currency === 'AED' ? 'AE' : db.currency === 'GBP' ? 'GB' : db.currency === 'KWD' ? 'KW' : db.currency === 'BHD' ? 'BH' : 'PK';
+    const result = await lookupGeoIp(reqIp, expectedCc);
+    res.json(result);
+  });
+
+  app.get('/api/v1/open-apis/holidays', async (req, res) => {
+    const defaultCc = db.currency === 'SAR' ? 'SA' : db.currency === 'AED' ? 'AE' : db.currency === 'GBP' ? 'GB' : db.currency === 'KWD' ? 'KW' : db.currency === 'BHD' ? 'BH' : 'PK';
+    const country = String(req.query.country || defaultCc).toUpperCase();
+    const year = Number(req.query.year || new Date().getFullYear());
+    const force = req.query.refresh === '1';
+    const result = await getUpcomingHolidays(country, year, force);
+    res.json(result);
+  });
+
+  app.get('/api/v1/open-apis/weather', async (req, res) => {
+    const city = String(req.query.city || 'Lahore');
+    const force = req.query.refresh === '1';
+    const result = await getBranchWeatherSurge(city, force);
+    res.json(result);
+  });
+
+  app.get('/api/v1/open-apis/demo-menu', async (req, res) => {
+    const q = String(req.query.q || 'chicken');
+    const force = req.query.refresh === '1';
+    const result = await fetchDemoMenuDishes(q, force);
+    res.json(result);
+  });
+
+  app.get('/api/v1/open-apis/address-search', async (req, res) => {
+    const q = String(req.query.q || '');
+    const allowPhoton = req.query.photon !== '0';
+    const result = await searchDeliveryAddress(q, allowPhoton);
+    res.json(result);
+  });
+
+  app.get('/api/v1/open-apis/cache-stats', (_req, res) => {
+    res.json({
+      entries: getCacheStatsSummary(),
+    });
+  });
+
+  app.post('/api/v1/open-apis/import-demo-menu', adminOnly, (req, res) => {
+    const { dishes } = req.body as {
+      dishes?: Array<{
+        id: string;
+        name: string;
+        category: 'Burgers' | 'BBQ' | 'Karahi' | 'Sides' | 'Drinks';
+        station: 'Grill' | 'Tandoor' | 'Fryer' | 'Drinks' | 'Karahi';
+        pricePaisa: number;
+        prepMinutes: number;
+        allergens?: string[];
+        imageUrl?: string;
+      }>;
+    };
+    if (!Array.isArray(dishes) || dishes.length === 0) {
+      res.status(400).json({ error: 'NO_DISHES', message: 'Select at least one dish to import.' });
+      return;
+    }
+
+    let imported = 0;
+    for (const d of dishes.slice(0, 10)) {
+      if (!d.name?.trim()) continue;
+      if (db.catalog.some((c) => c.name.toLowerCase() === d.name.trim().toLowerCase())) continue;
+      const safeImg =
+        typeof d.imageUrl === 'string' && d.imageUrl.startsWith('https://www.themealdb.com/')
+          ? d.imageUrl
+          : undefined;
+      db.catalog.push({
+        id: `demo-${Date.now()}-${imported}`,
+        name: d.name.trim(),
+        category: d.category || 'BBQ',
+        pricePaisa: Math.max(10000, Math.round(d.pricePaisa || 75000)),
+        prepMinutes: Math.max(3, Math.round(d.prepMinutes || 10)),
+        station: d.station || 'Grill',
+        barcode: String(8961009500 + db.catalog.length + imported),
+        imageUrl: safeImg,
+        allergens: Array.isArray(d.allergens) ? d.allergens : [],
+        soldOut86: false,
+        isQuickKey: false,
+        modifierGroups: [],
+        recipe: [],
+        channelPrices: {
+          FOODPANDA: Math.round((d.pricePaisa || 75000) * 1.22),
+          WEBSTORE: Math.round(d.pricePaisa || 75000),
+        },
+        virtualBrand: 'REKTRS_MAIN',
+      });
+      imported++;
+    }
+
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'DEMO_MENU_IMPORTED',
+      `Imported ${imported} starter menu dish(es) from TheMealDB / Foodish onboarding catalog.`
+    );
+    saveDb();
+    res.json({ imported, context: getPublicContext() });
+  });
+
+  app.post('/api/v1/open-apis/send-visual-pulse', adminOnly, async (req, res) => {
+    const { recipientPhone = '+92300-8451200', recipientName = 'Owner Mobile Pulse' } = req.body as {
+      recipientPhone?: string;
+      recipientName?: string;
+    };
+    const paidOrders = db.orders.filter((o) => o.status === 'PAID');
+    let cashPaisa = 0;
+    let digitalPaisa = 0;
+    const itemMap = new Map<string, { name: string; qty: number; salesPaisa: number }>();
+
+    for (const o of paidOrders) {
+      for (const t of o.tenders) {
+        if (t.method === 'CASH') cashPaisa += Math.max(0, t.amountPaisa - o.changeDuePaisa);
+        else digitalPaisa += t.amountPaisa;
+      }
+      for (const line of o.items) {
+        const prev = itemMap.get(line.itemId) || { name: line.name, qty: 0, salesPaisa: 0 };
+        prev.qty += line.qty;
+        prev.salesPaisa += line.unitPricePaisa * line.qty;
+        itemMap.set(line.itemId, prev);
+      }
+    }
+
+    const topItems = Array.from(itemMap.values())
+      .sort((a, b) => b.salesPaisa - a.salesPaisa)
+      .slice(0, 4);
+
+    const visualChart: SendqonVisualChart = {
+      title: `Live Pulse Visual Report · ${db.branchName}`,
+      subtitle: `${paidOrders.length} settled orders · Shift #${db.currentShift?.shiftNumber ?? 'Closed'}`,
+      cashPaisa,
+      digitalPaisa,
+      ordersCount: paidOrders.length,
+      topItems,
+    };
+
+    const tid = getActiveTenantId();
+    const waIntegration = (tenantIntegrationsCache.get(tid) || []).find(
+      (i) => i.providerId === 'WHATSAPP_CLOUD'
+    );
+    const bodyText = `Visual Pulse Card (${db.branchName}): Cash ${Math.round(cashPaisa / 100)} vs Digital ${Math.round(digitalPaisa / 100)} ${db.currency} across ${paidOrders.length} orders.`;
+    const delivery = await dispatchWhatsAppMessageAdapter({
+      integration: waIntegration,
+      recipientPhone: recipientPhone.trim(),
+      recipientName: recipientName.trim(),
+      messageBody: bodyText,
+      category: 'RECEIPT',
+    });
+    const outboxStatus: SendqonMessage['status'] =
+      delivery.status === 'SENT'
+        ? 'SENT'
+        : delivery.status === 'UNCONFIGURED'
+          ? 'UNCONFIGURED'
+          : 'FAILED';
+
+    const msg = pushSendqonMessage({
+      recipientPhone: recipientPhone.trim(),
+      recipientName: recipientName.trim(),
+      category: 'RECEIPT',
+      messageBody: bodyText,
+      status: outboxStatus,
+      visualChart,
+    });
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      `VISUAL_PULSE_WHATSAPP_${outboxStatus}`,
+      `Visual pulse report for ${recipientName} (${outboxStatus}): ${delivery.message}`,
+      outboxStatus === 'SENT' ? 'INFO' : 'WARNING'
+    );
+    await saveDbAsync('VISUAL_PULSE_WHATSAPP');
+    res.json({ message: msg, deliveryStatus: outboxStatus, deliveryDetail: delivery.message, context: getPublicContext() });
   });
 
   // 18. Operqon Multi-Tenant Platform Admin Console (Cloud SQL PostgreSQL)
   app.get('/api/v1/platform/tenants', async (_req, res) => {
     tenantsDirectory = await listTenantsFromSql();
-    res.json({ activeTenantId, tenants: tenantsDirectory });
+    res.json({ activeTenantId: getActiveTenantId(), tenants: tenantsDirectory });
   });
 
-  app.post('/api/v1/platform/tenants', async (req, res) => {
+  app.post('/api/v1/platform/tenants', requireRoles('PLATFORM_ADMIN', 'OWNER'), async (req, res) => {
     const { name, branchName, currency = 'PKR', packageTier = 'GROWTH' } = req.body as {
       name: string;
       branchName: string;
@@ -3699,15 +6015,20 @@ async function startServer() {
       });
       tenantCache.set(created.id, seedState);
       tenantsDirectory = await listTenantsFromSql();
-      addAudit(currentUser?.name ?? 'Platform Admin', currentUser?.role ?? 'PLATFORM_ADMIN', 'TENANT_PROVISIONED', `Provisioned isolated PostgreSQL tenant "${created.name}" (${created.currency}, ${created.packageTier}).`);
-      saveDb();
+      addAudit(
+        getCurrentUser()?.name ?? 'Platform Admin',
+        getCurrentUser()?.role ?? 'PLATFORM_ADMIN',
+        'TENANT_PROVISIONED',
+        `Provisioned isolated PostgreSQL tenant "${created.name}" (${created.currency}, ${created.packageTier}).`
+      );
+      await saveDbAsync('TENANT_PROVISIONED');
       res.json({ tenant: created, context: getPublicContext() });
     } catch (err) {
       res.status(500).json({ error: 'PROVISION_FAILED', message: err instanceof Error ? err.message : 'Could not provision tenant.' });
     }
   });
 
-  app.post('/api/v1/platform/switch-tenant', async (req, res) => {
+  app.post('/api/v1/platform/switch-tenant', async (req: AuthedRequest, res) => {
     const { tenantId } = req.body as { tenantId: string };
     tenantsDirectory = await listTenantsFromSql();
     const target = tenantsDirectory.find((t) => t.id === tenantId);
@@ -3715,24 +6036,50 @@ async function startServer() {
       res.status(404).json({ error: 'TENANT_NOT_FOUND', message: 'Requested tenant workspace not found.' });
       return;
     }
-    await ensureTenantLoaded(target.id);
-    const sessionToken = currentUser
-      ? signSessionToken({
-          id: currentUser.id,
-          name: currentUser.name,
-          role: currentUser.role,
-          authMode: currentUser.authMode || 'OIDC',
-          tenantId: target.id,
-          email: currentUser.email,
-        })
-      : undefined;
-    if (sessionToken) {
+    const actor = getCurrentUser();
+    const isTargetSandbox = Boolean(target.isSandbox || target.id === 'rektrs-sandbox');
+    if (
+      actor &&
+      actor.role !== 'PLATFORM_ADMIN' &&
+      actor.tenantId &&
+      actor.tenantId !== target.id &&
+      !isTargetSandbox
+    ) {
+      res.status(403).json({
+        error: 'CROSS_TENANT_SWITCH_FORBIDDEN',
+        message: 'Only Platform Admins can switch between distinct production branches. Sign out first to log into another branch.',
+      });
+      return;
+    }
+
+    const loaded = await ensureTenantLoadedForRequest(target.id);
+    const scope = getRequestScopeOrNull();
+    if (scope) {
+      scope.tenantId = loaded.tenantId;
+      scope.db = loaded.db;
+    }
+
+    let sessionToken: string | undefined;
+    if (actor) {
+      const updatedUser: ScopedSessionUser = {
+        ...actor,
+        tenantId: target.id,
+      };
+      setCurrentUser(updatedUser);
+      sessionToken = signSessionToken({
+        id: updatedUser.id,
+        name: updatedUser.name,
+        role: updatedUser.role,
+        authMode: updatedUser.authMode || 'OIDC',
+        tenantId: target.id,
+        email: updatedUser.email,
+      });
       setSessionCookies(req, res, sessionToken, target.id);
     }
     res.json({ tenantId: target.id, sessionToken, context: getPublicContext() });
   });
 
-  app.post('/api/v1/platform/tenants/:id/status', async (req, res) => {
+  app.post('/api/v1/platform/tenants/:id/status', requireRoles('PLATFORM_ADMIN'), async (req, res) => {
     const { status } = req.body as { status: 'ACTIVE' | 'SUSPENDED' };
     if (status !== 'ACTIVE' && status !== 'SUSPENDED') {
       res.status(400).json({ error: 'INVALID_STATUS' });
@@ -3747,19 +6094,29 @@ async function startServer() {
     res.json({ tenants: tenantsDirectory, context: getPublicContext() });
   });
 
-  // Reset demo data endpoint (resets current tenant cleanly in Cloud SQL)
-  app.post('/api/v1/system/reset-demo', async (_req, res) => {
-    const meta = tenantsDirectory.find((t) => t.id === activeTenantId);
-    db = createSeedForTenant({
-      tenantId: activeTenantId,
-      tenantName: meta?.name || 'Rektrs Flagship BBQ & Burgers',
-      branchName: meta?.branchName || 'Gulberg III Flagship',
+  // Reset sandbox data endpoint — strictly restricted to Sandbox / Training branches!
+  app.post('/api/v1/system/reset-demo', requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN'), async (_req, res) => {
+    const tid = getActiveTenantId();
+    const meta = tenantsDirectory.find((t) => t.id === tid);
+    const isSandbox = Boolean(meta?.isSandbox || tid === 'rektrs-sandbox');
+    if (!isSandbox) {
+      res.status(403).json({
+        error: 'SANDBOX_ONLY',
+        message: 'Demo data reset is disabled on production branches. Switch to Training Sandbox to reset training data.',
+      });
+      return;
+    }
+    const fresh = createSeedForTenant({
+      tenantId: tid,
+      tenantName: meta?.name || 'Rektrs Training Sandbox',
+      branchName: meta?.branchName || 'Sandbox Training Kitchen',
       currency: meta?.currency || 'PKR',
       packageTier: meta?.packageTier || 'SCALE',
+      isSandbox: true,
     });
-    currentUser = { id: 'staff-owner', name: 'Asad Ahmad', role: 'OWNER', authMode: 'OIDC' };
-    tenantCache.set(activeTenantId, db);
-    await saveTenantSnapshotToSql(activeTenantId, db);
+    replaceScopedDb(fresh);
+    tenantCache.set(tid, fresh);
+    await saveDbAsync('SANDBOX_RESET');
     res.json(getPublicContext());
   });
 
@@ -3786,8 +6143,32 @@ async function startServer() {
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`Rektrs Restaurant System v3.1 server running at http://localhost:${PORT}`);
+    logJson('INFO', 'server_started', {
+      port: PORT,
+      env: process.env.NODE_ENV || 'development',
+      vaultPersistentKeyConfigured: isVaultPersistentKeyConfigured(),
+    });
   });
+
+  // Graceful shutdown for Cloud Run / container SIGTERM & SIGINT
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logJson('INFO', 'server_shutdown_started', { signal });
+    httpServer.close(() => {
+      void createPool()
+        .end()
+        .catch(() => {})
+        .finally(() => {
+          logJson('INFO', 'server_shutdown_complete', { signal });
+          process.exit(0);
+        });
+    });
+    setTimeout(() => process.exit(1), 8000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
 startServer();

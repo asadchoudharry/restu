@@ -1,17 +1,22 @@
 import type {
   AggregatorChannel,
+  AggregatorItemMapping,
+  AggregatorPayoutBatch,
   AuditLogEntry,
   CorporateAccount,
   Customer,
   EnterpriseState,
   FeedbackEntry,
+  FiscalSyncEntry,
   FloorTable,
   GiftCard,
   Ingredient,
+  IntercomPing,
   JournalEntry,
   KdsTicket,
   MenuItem,
   ModuleManifest,
+  NvrWebhookConfig,
   Order,
   Rider,
   ShiftState,
@@ -49,6 +54,11 @@ export interface RektrsDatabase {
   aggregators: AggregatorChannel[];
   feedbacks: FeedbackEntry[];
   enterprise: EnterpriseState;
+  intercomPings?: IntercomPing[];
+  aggregatorItemMappings?: AggregatorItemMapping[];
+  aggregatorPayoutBatches?: AggregatorPayoutBatch[];
+  nvrWebhook?: NvrWebhookConfig;
+  fiscalOutbox?: FiscalSyncEntry[];
 }
 
 export function createInitialDatabase(): RektrsDatabase {
@@ -817,16 +827,156 @@ export function createInitialDatabase(): RektrsDatabase {
     },
   ];
 
+  const t48h = new Date(Date.now() - 48 * 3600000).toISOString();
+  const t24h = new Date(Date.now() - 24 * 3600000).toISOString();
+  const t2h = new Date(Date.now() - 2 * 3600000).toISOString();
+
   const ingredients: Ingredient[] = [
-    { id: 'ing-chicken', name: 'Chicken Breast & Thigh (Fresh)', unit: 'kg', stockQty: 42.5, reorderLevel: 15, avgCostPaisa: 74000 },
-    { id: 'ing-beef', name: 'Beef Boneless & Marrow', unit: 'kg', stockQty: 6.2, reorderLevel: 8, avgCostPaisa: 118000 },
-    { id: 'ing-tomato', name: 'Fresh Red Tomatoes (Mandi)', unit: 'kg', stockQty: 18.0, reorderLevel: 10, avgCostPaisa: 16000 },
-    { id: 'ing-potato', name: 'French Fries Cut Potatoes', unit: 'kg', stockQty: 26.0, reorderLevel: 12, avgCostPaisa: 14000 },
-    { id: 'ing-oil', name: 'Cooking Oil (Canola Bulk)', unit: 'ltr', stockQty: 34.0, reorderLevel: 12, avgCostPaisa: 52000 },
-    { id: 'ing-flour', name: 'Fine Maida / Atta', unit: 'kg', stockQty: 48.0, reorderLevel: 20, avgCostPaisa: 15500 },
-    { id: 'ing-bun', name: 'Brioche Burger Buns', unit: 'pcs', stockQty: 110, reorderLevel: 40, avgCostPaisa: 5500 },
-    { id: 'ing-lemon', name: 'Fresh Mint & Lime', unit: 'kg', stockQty: 4.1, reorderLevel: 5, avgCostPaisa: 28000 },
-    { id: 'ing-pkg', name: 'Takeaway Box, Foil & Cutlery Kit', unit: 'pcs', stockQty: 240, reorderLevel: 60, avgCostPaisa: 3800 },
+    {
+      id: 'ing-chicken',
+      name: 'Chicken Breast & Thigh (Fresh)',
+      unit: 'kg',
+      stockQty: 42.5,
+      reorderLevel: 15,
+      avgCostPaisa: 74000,
+      previousAvgCostPaisa: 69500,
+      lastMandiRatePaisa: 76000,
+      defaultYieldPct: 90,
+      lastUpdatedAt: t2h,
+      priceHistory: [
+        { ratePaisa: 68000, avgCostPaisa: 68000, source: 'SEED', recordedAt: t48h, note: 'Tollinton Market opening rate' },
+        { ratePaisa: 71000, avgCostPaisa: 69500, source: 'MANDI_BUY', recordedAt: t24h, note: 'Morning poultry lot' },
+        { ratePaisa: 76000, avgCostPaisa: 74000, source: 'RATE_UPDATE', recordedAt: t2h, note: 'Weekend Mandi poultry surge' },
+      ],
+    },
+    {
+      id: 'ing-beef',
+      name: 'Beef Boneless & Marrow',
+      unit: 'kg',
+      stockQty: 6.2,
+      reorderLevel: 8,
+      avgCostPaisa: 118000,
+      previousAvgCostPaisa: 114000,
+      lastMandiRatePaisa: 120000,
+      defaultYieldPct: 88,
+      lastUpdatedAt: t2h,
+      priceHistory: [
+        { ratePaisa: 112000, avgCostPaisa: 112000, source: 'SEED', recordedAt: t48h, note: 'Al-Makkah base contract' },
+        { ratePaisa: 115000, avgCostPaisa: 114000, source: 'SUPPLIER_PO', recordedAt: t24h, note: 'PO-B2B-099 delivery' },
+        { ratePaisa: 120000, avgCostPaisa: 118000, source: 'RATE_UPDATE', recordedAt: t2h, note: 'Wholesale carcass adjustment' },
+      ],
+    },
+    {
+      id: 'ing-tomato',
+      name: 'Fresh Red Tomatoes (Mandi)',
+      unit: 'kg',
+      stockQty: 18.0,
+      reorderLevel: 10,
+      avgCostPaisa: 16000,
+      previousAvgCostPaisa: 13500,
+      lastMandiRatePaisa: 17500,
+      defaultYieldPct: 92,
+      lastUpdatedAt: t2h,
+      priceHistory: [
+        { ratePaisa: 12500, avgCostPaisa: 12500, source: 'SEED', recordedAt: t48h, note: 'Badami Bagh Sabzi Mandi' },
+        { ratePaisa: 14000, avgCostPaisa: 13500, source: 'MANDI_BUY', recordedAt: t24h, note: 'Morning crate buy' },
+        { ratePaisa: 17500, avgCostPaisa: 16000, source: 'RATE_UPDATE', recordedAt: t2h, note: 'Swat supply tighter today' },
+      ],
+    },
+    {
+      id: 'ing-potato',
+      name: 'French Fries Cut Potatoes',
+      unit: 'kg',
+      stockQty: 26.0,
+      reorderLevel: 12,
+      avgCostPaisa: 14000,
+      previousAvgCostPaisa: 14500,
+      lastMandiRatePaisa: 13500,
+      defaultYieldPct: 90,
+      lastUpdatedAt: t24h,
+      priceHistory: [
+        { ratePaisa: 15000, avgCostPaisa: 15000, source: 'SEED', recordedAt: t48h, note: 'Okara cold-store lot' },
+        { ratePaisa: 13500, avgCostPaisa: 14000, source: 'MANDI_BUY', recordedAt: t24h, note: 'Fresh crop dip' },
+      ],
+    },
+    {
+      id: 'ing-oil',
+      name: 'Cooking Oil (Canola Bulk)',
+      unit: 'ltr',
+      stockQty: 34.0,
+      reorderLevel: 12,
+      avgCostPaisa: 52000,
+      previousAvgCostPaisa: 51000,
+      lastMandiRatePaisa: 52500,
+      defaultYieldPct: 100,
+      lastUpdatedAt: t24h,
+      priceHistory: [
+        { ratePaisa: 50500, avgCostPaisa: 50500, source: 'SEED', recordedAt: t48h, note: '16L tin wholesale' },
+        { ratePaisa: 52500, avgCostPaisa: 52000, source: 'SUPPLIER_PO', recordedAt: t24h, note: 'Distributor fuel surcharge' },
+      ],
+    },
+    {
+      id: 'ing-flour',
+      name: 'Fine Maida / Atta',
+      unit: 'kg',
+      stockQty: 48.0,
+      reorderLevel: 20,
+      avgCostPaisa: 15500,
+      previousAvgCostPaisa: 15500,
+      lastMandiRatePaisa: 15500,
+      defaultYieldPct: 100,
+      lastUpdatedAt: t48h,
+      priceHistory: [
+        { ratePaisa: 15500, avgCostPaisa: 15500, source: 'SEED', recordedAt: t48h, note: 'Mill bag rate' },
+      ],
+    },
+    {
+      id: 'ing-bun',
+      name: 'Brioche Burger Buns',
+      unit: 'pcs',
+      stockQty: 110,
+      reorderLevel: 40,
+      avgCostPaisa: 5500,
+      previousAvgCostPaisa: 5200,
+      lastMandiRatePaisa: 5500,
+      defaultYieldPct: 100,
+      lastUpdatedAt: t24h,
+      priceHistory: [
+        { ratePaisa: 5200, avgCostPaisa: 5200, source: 'SEED', recordedAt: t48h, note: 'Bakery morning tray' },
+        { ratePaisa: 5500, avgCostPaisa: 5500, source: 'MANDI_BUY', recordedAt: t24h, note: 'Butter glaze batch update' },
+      ],
+    },
+    {
+      id: 'ing-lemon',
+      name: 'Fresh Mint & Lime',
+      unit: 'kg',
+      stockQty: 4.1,
+      reorderLevel: 5,
+      avgCostPaisa: 28000,
+      previousAvgCostPaisa: 24000,
+      lastMandiRatePaisa: 31000,
+      defaultYieldPct: 82,
+      lastUpdatedAt: t2h,
+      priceHistory: [
+        { ratePaisa: 24000, avgCostPaisa: 24000, source: 'SEED', recordedAt: t48h, note: 'Sabzi Mandi morning rate' },
+        { ratePaisa: 31000, avgCostPaisa: 28000, source: 'RATE_UPDATE', recordedAt: t2h, note: 'Seasonal lime spike' },
+      ],
+    },
+    {
+      id: 'ing-pkg',
+      name: 'Takeaway Box, Foil & Cutlery Kit',
+      unit: 'pcs',
+      stockQty: 240,
+      reorderLevel: 60,
+      avgCostPaisa: 3800,
+      previousAvgCostPaisa: 3800,
+      lastMandiRatePaisa: 3800,
+      defaultYieldPct: 100,
+      lastUpdatedAt: t48h,
+      priceHistory: [
+        { ratePaisa: 3800, avgCostPaisa: 3800, source: 'SEED', recordedAt: t48h, note: 'Bulk carton price' },
+      ],
+    },
   ];
 
   const tables: FloorTable[] = [

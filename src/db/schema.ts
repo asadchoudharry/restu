@@ -1,5 +1,5 @@
 import { relations } from 'drizzle-orm';
-import { integer, jsonb, pgTable, serial, text, timestamp } from 'drizzle-orm/pg-core';
+import { boolean, integer, jsonb, pgTable, serial, text, timestamp } from 'drizzle-orm/pg-core';
 
 export const tenants = pgTable('tenants', {
   id: text('id').primaryKey(),
@@ -9,6 +9,8 @@ export const tenants = pgTable('tenants', {
   currency: text('currency').notNull().default('PKR'),
   packageTier: text('package_tier').notNull().default('SCALE'),
   status: text('status').notNull().default('ACTIVE'),
+  isSandbox: boolean('is_sandbox').notNull().default(false),
+  onboarded: boolean('onboarded').notNull().default(true),
   monthlyMrrPkr: integer('monthly_mrr_pkr').notNull().default(0),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
@@ -30,6 +32,7 @@ export const tenantSnapshots = pgTable('tenant_snapshots', {
   tenantId: text('tenant_id')
     .primaryKey()
     .references(() => tenants.id, { onDelete: 'cascade' }),
+  version: integer('version').notNull().default(1),
   stateJson: jsonb('state_json').notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -75,7 +78,7 @@ export const sendqonOutbox = pgTable('sendqon_outbox', {
   recipientName: text('recipient_name').notNull(),
   category: text('category').notNull(),
   messageBody: text('message_body').notNull(),
-  status: text('status').notNull().default('SENT'),
+  status: text('status').notNull().default('QUEUED'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -92,6 +95,161 @@ export const auditLogs = pgTable('audit_logs', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+export const idempotencyKeys = pgTable('idempotency_keys', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id')
+    .references(() => tenants.id, { onDelete: 'cascade' })
+    .notNull(),
+  endpoint: text('endpoint').notNull(),
+  statusCode: integer('status_code').notNull().default(200),
+  responseJson: jsonb('response_json').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const webhookEvents = pgTable('webhook_events', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id')
+    .references(() => tenants.id, { onDelete: 'cascade' })
+    .notNull(),
+  provider: text('provider').notNull(),
+  externalEventId: text('external_event_id').notNull(),
+  signatureVerified: boolean('signature_verified').notNull().default(false),
+  payloadJson: jsonb('payload_json').notNull(),
+  status: text('status').notNull().default('PROCESSED'),
+  errorMessage: text('error_message'),
+  receivedAt: timestamp('received_at').defaultNow().notNull(),
+});
+
+export const branchIntegrations = pgTable('branch_integrations', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id')
+    .references(() => tenants.id, { onDelete: 'cascade' })
+    .notNull(),
+  providerId: text('provider_id').notNull(),
+  category: text('category').notNull(),
+  endpointUrl: text('endpoint_url').notNull().default(''),
+  merchantId: text('merchant_id').notNull().default(''),
+  encryptedSecretJson: jsonb('encrypted_secret_json'),
+  enabled: boolean('enabled').notNull().default(false),
+  status: text('status').notNull().default('UNCONFIGURED'),
+  lastHttpStatus: integer('last_http_status'),
+  lastError: text('last_error'),
+  lastTestedAt: timestamp('last_tested_at'),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const aggregatorConnections = pgTable('aggregator_connections', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id')
+    .references(() => tenants.id, { onDelete: 'cascade' })
+    .notNull(),
+  platform: text('platform').notNull(), // FOODPANDA | YANGO_FOOD | KRAVE_MART
+  vendorCode: text('vendor_code').notNull().default(''),
+  encryptedApiKey: text('encrypted_api_key').notNull().default(''),
+  encryptedWebhookSecret: text('encrypted_webhook_secret').notNull().default(''),
+  commissionBps: integer('commission_bps').notNull().default(2200),
+  whtBps: integer('wht_bps').notNull().default(200),
+  autoAcceptOrders: boolean('auto_accept_orders').notNull().default(true),
+  storePaused: boolean('store_paused').notNull().default(false),
+  defaultPrepMinutes: integer('default_prep_minutes').notNull().default(20),
+  packagingSkuId: text('packaging_sku_id'),
+  lastWebhookAt: timestamp('last_webhook_at'),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const aggregatorItemMappings = pgTable('aggregator_item_mappings', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id')
+    .references(() => tenants.id, { onDelete: 'cascade' })
+    .notNull(),
+  platform: text('platform').notNull(),
+  externalSku: text('external_sku').notNull(),
+  externalName: text('external_name').notNull(),
+  internalItemId: text('internal_item_id').notNull(),
+  aggregatorGrossPricePaisa: integer('aggregator_gross_price_paisa').notNull().default(0),
+  posBasePricePaisa: integer('pos_base_price_paisa').notNull().default(0),
+  isAvailable: boolean('is_available').notNull().default(true),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const aggregatorOrders = pgTable('aggregator_orders', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id')
+    .references(() => tenants.id, { onDelete: 'cascade' })
+    .notNull(),
+  platform: text('platform').notNull(),
+  aggregatorOrderId: text('aggregator_order_id').notNull(),
+  shortPickupCode: text('short_pickup_code').notNull(),
+  posOrderId: text('pos_order_id'),
+  expeditionType: text('expedition_type').notNull().default('delivery'),
+  externalRiderOnly: boolean('external_rider_only').notNull().default(true),
+  riderPickupTime: text('rider_pickup_time'),
+  state: text('state').notNull().default('RECEIVED'),
+  riderState: text('rider_state').notNull().default('WAITING_ASSIGNMENT'),
+  settlementStatus: text('settlement_status').notNull().default('SETTLED_EXTERNAL'),
+  ledgerAccountCode: text('ledger_account_code').notNull().default('1205'),
+  aggregatorGrossPaisa: integer('aggregator_gross_paisa').notNull().default(0),
+  posBaseGrossPaisa: integer('pos_base_gross_paisa').notNull().default(0),
+  expectedCommissionPaisa: integer('expected_commission_paisa').notNull().default(0),
+  compensationClaimPaisa: integer('compensation_claim_paisa').notNull().default(0),
+  prepMinutes: integer('prep_minutes').notNull().default(20),
+  cookingStartedAt: text('cooking_started_at'),
+  preparedAt: text('prepared_at'),
+  pickedUpAt: text('picked_up_at'),
+  cancelledAt: text('cancelled_at'),
+  cancelReason: text('cancel_reason'),
+  callbackUrlsJson: jsonb('callback_urls_json').notNull(),
+  callbackLogJson: jsonb('callback_log_json').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const aggregatorPayoutBatches = pgTable('aggregator_payout_batches', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id')
+    .references(() => tenants.id, { onDelete: 'cascade' })
+    .notNull(),
+  platform: text('platform').notNull(),
+  statementReference: text('statement_reference').notNull(),
+  periodStart: text('period_start'),
+  periodEnd: text('period_end'),
+  grossSalesPaisa: integer('gross_sales_paisa').notNull().default(0),
+  commissionPaisa: integer('commission_paisa').notNull().default(0),
+  promoDiscountPaisa: integer('promo_discount_paisa').notNull().default(0),
+  whtPaisa: integer('wht_paisa').notNull().default(0),
+  netBankPayoutPaisa: integer('net_bank_payout_paisa').notNull().default(0),
+  discrepancyCount: integer('discrepancy_count').notNull().default(0),
+  discrepancyTotalPaisa: integer('discrepancy_total_paisa').notNull().default(0),
+  status: text('status').notNull().default('POSTED'),
+  journalEntryId: text('journal_entry_id'),
+  uploadedBy: text('uploaded_by'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const aggregatorPayoutLines = pgTable('aggregator_payout_lines', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id')
+    .references(() => tenants.id, { onDelete: 'cascade' })
+    .notNull(),
+  batchId: text('batch_id')
+    .references(() => aggregatorPayoutBatches.id, { onDelete: 'cascade' })
+    .notNull(),
+  aggregatorOrderId: text('aggregator_order_id').notNull(),
+  posOrderId: text('pos_order_id'),
+  csvGrossPaisa: integer('csv_gross_paisa').notNull().default(0),
+  posGrossPaisa: integer('pos_gross_paisa').notNull().default(0),
+  commissionPaisa: integer('commission_paisa').notNull().default(0),
+  expectedCommissionPaisa: integer('expected_commission_paisa').notNull().default(0),
+  promoDiscountPaisa: integer('promo_discount_paisa').notNull().default(0),
+  whtPaisa: integer('wht_paisa').notNull().default(0),
+  netPayoutPaisa: integer('net_payout_paisa').notNull().default(0),
+  compensationClaimPaisa: integer('compensation_claim_paisa').notNull().default(0),
+  discrepancyCode: text('discrepancy_code').notNull().default('MATCHED'),
+  discrepancyPaisa: integer('discrepancy_paisa').notNull().default(0),
+  discrepancyNote: text('discrepancy_note').notNull().default(''),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
 export const tenantsRelations = relations(tenants, ({ many, one }) => ({
   users: many(appUsers),
   snapshot: one(tenantSnapshots, {
@@ -102,6 +260,13 @@ export const tenantsRelations = relations(tenants, ({ many, one }) => ({
   journals: many(journalEntries),
   outbox: many(sendqonOutbox),
   audits: many(auditLogs),
+  idempotency: many(idempotencyKeys),
+  webhooks: many(webhookEvents),
+  integrations: many(branchIntegrations),
+  aggregatorConnections: many(aggregatorConnections),
+  aggregatorItemMappings: many(aggregatorItemMappings),
+  aggregatorOrders: many(aggregatorOrders),
+  aggregatorPayoutBatches: many(aggregatorPayoutBatches),
 }));
 
 export const appUsersRelations = relations(appUsers, ({ one }) => ({

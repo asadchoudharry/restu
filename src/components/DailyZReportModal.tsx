@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import type { Order, SystemContextPayload, ZReportSnapshot } from '../types/rektrs.ts';
+import { hardwareHub } from '../lib/hardware-hub.ts';
 import { formatPKR, isDigitalTender } from '../utils/money.ts';
 
 interface DailyZReportModalProps {
@@ -778,7 +779,34 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
         <div className="no-print px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2.5">
           <button
             type="button"
-            onClick={() => window.print()}
+            onClick={async () => {
+              const job = await hardwareHub.printZReport({
+                branchName: ctx.branchName,
+                layout: layoutMode,
+                shiftNumber: display.shiftNumber,
+                cashierName: display.cashierName,
+                isSealed: isSealedView,
+                fiscalAuthorityLabel,
+                orderCount: isSealedView
+                  ? ctx.orders.filter((o) => o.shiftId === `shift-${display.shiftNumber}` && o.status === 'PAID').length || display.taxBreakdown.slabs.reduce((s, r) => s + r.billCount, 0)
+                  : liveSnapshot.paidCount,
+                grossSalesPaisa: display.grossSalesPaisa,
+                discountsPaisa: display.discountsPaisa,
+                taxPaisa: display.taxPaisa,
+                netSalesPaisa: display.netSalesPaisa,
+                cashSalesPaisa: display.cashSalesPaisa,
+                digitalSalesPaisa: display.digitalSalesPaisa,
+                udhaarSalesPaisa: display.udhaarSalesPaisa,
+                openingFloatPaisa: display.openingFloatPaisa,
+                payInPaisa: display.payInPaisa,
+                payOutPaisa: display.payOutPaisa,
+                expectedCashPaisa: display.expectedCashPaisa,
+                countedCashPaisa: display.countedCashPaisa,
+                variancePaisa: display.variancePaisa,
+                taxSlabs: display.taxBreakdown.slabs,
+              });
+              onNotify('ok', `Z-Report Shift #${display.shiftNumber}: ${job.statusMessage}`);
+            }}
             className="px-3.5 py-2 bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
             <Printer className="w-3.5 h-3.5" />

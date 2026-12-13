@@ -424,9 +424,12 @@ export const PrintableA4ReportModal: React.FC<{
 
 export const AccountingAndReportsPanel: React.FC<{
   ctx: SystemContextPayload;
-}> = ({ ctx }) => {
+  onRefresh?: (next: SystemContextPayload) => void;
+}> = ({ ctx, onRefresh }) => {
   const [subTab, setSubTab] = useState<'COA' | 'TAX' | 'JOURNALS' | 'Z_REPORTS'>('COA');
   const [printReport, setPrintReport] = useState<A4ReportSpec | null>(null);
+  const [fiscalBusy, setFiscalBusy] = useState(false);
+  const [fiscalMsg, setFiscalMsg] = useState<string | null>(null);
 
   const trialBalance = useMemo<TrialBalanceRow[]>(() => {
     const map = new Map<string, TrialBalanceRow>();
@@ -748,6 +751,122 @@ export const AccountingAndReportsPanel: React.FC<{
                   ))}
               </tbody>
             </table>
+          </div>
+
+          {/* Fiscal Sync Outbox & Local IMS Retry Queue (P-01 / P-02 / P-03 / P-09) */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Fiscal e-IMS Sync Outbox &amp; Retry Queue</h3>
+                <p className="text-[11px] text-slate-500">
+                  Tracks Cloud Gateway stamps and queued Local IMS (localhost:8524) offline fiscal retries.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={fiscalBusy}
+                  onClick={async () => {
+                    setFiscalBusy(true);
+                    setFiscalMsg(null);
+                    try {
+                      const res = await fetch('/api/v1/fiscal/retry-queue', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ forceCloudBridge: false }),
+                      });
+                      const data = await res.json();
+                      if (res.ok) {
+                        if (onRefresh && data.context) onRefresh(data.context);
+                        setFiscalMsg(
+                          `Checked ${data.retried} queued invoice(s): ${data.synced} synced, ${data.pending} pending local IMS.`
+                        );
+                      }
+                    } finally {
+                      setFiscalBusy(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-slate-800 cursor-pointer"
+                >
+                  {fiscalBusy ? 'Retrying...' : 'Retry Local IMS (8524)'}
+                </button>
+                <button
+                  type="button"
+                  disabled={fiscalBusy}
+                  onClick={async () => {
+                    setFiscalBusy(true);
+                    setFiscalMsg(null);
+                    try {
+                      const res = await fetch('/api/v1/fiscal/retry-queue', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ forceCloudBridge: true }),
+                      });
+                      const data = await res.json();
+                      if (res.ok) {
+                        if (onRefresh && data.context) onRefresh(data.context);
+                        setFiscalMsg(`Cloud Gateway fallback synced ${data.synced} queued invoice(s).`);
+                      }
+                    } finally {
+                      setFiscalBusy(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-bold text-white cursor-pointer"
+                >
+                  Bridge via Cloud
+                </button>
+              </div>
+            </div>
+
+            {fiscalMsg && (
+              <div className="px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-900">
+                {fiscalMsg}
+              </div>
+            )}
+
+            {(ctx.fiscalOutbox || []).length === 0 ? (
+              <p className="text-xs text-slate-500 py-3">
+                Settle any order to inspect its real-time PRA / FBR / ZATCA fiscal outbox transmission status.
+              </p>
+            ) : (
+              <div className="overflow-x-auto border border-slate-100 rounded-xl">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-[11px] uppercase text-slate-500 border-b border-slate-200">
+                    <tr>
+                      <th className="px-3 py-2">Order</th>
+                      <th className="px-3 py-2">Fiscal Invoice #</th>
+                      <th className="px-3 py-2">Provider · Mode</th>
+                      <th className="px-3 py-2">Status</th>
+                      <th className="px-3 py-2 text-right">Retries</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {(ctx.fiscalOutbox || []).slice(0, 10).map((f) => (
+                      <tr key={f.id}>
+                        <td className="px-3 py-2 font-mono font-bold text-slate-900">{f.orderNumber}</td>
+                        <td className="px-3 py-2 font-mono text-slate-700">{f.invoiceNo}</td>
+                        <td className="px-3 py-2 text-slate-600">
+                          {f.provider} · {f.endpointMode}
+                        </td>
+                        <td className="px-3 py-2">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                              f.status === 'SYNCED'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {f.status}
+                          </span>
+                          {f.lastError && <span className="ml-2 text-[10px] text-slate-500">{f.lastError}</span>}
+                        </td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-600">{f.retryCount}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         </div>
       )}

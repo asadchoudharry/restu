@@ -1,4 +1,5 @@
 import type { Ingredient, MenuItem, Order } from '../types/rektrs.ts';
+import { computeRecipeCosting } from './recipe-costing.ts';
 
 export type BcgQuadrant = 'STAR' | 'PLOWHORSE' | 'PUZZLE' | 'DOG';
 
@@ -39,42 +40,10 @@ export interface MenuEngineeringReport {
 function computeRecipeCostForItem(
   item: MenuItem,
   catalog: MenuItem[],
-  ingredients: Ingredient[],
-  visited = new Set<string>()
+  ingredients: Ingredient[]
 ): { costPaisa: number; hasRecipe: boolean } {
-  if (visited.has(item.id)) return { costPaisa: 0, hasRecipe: false };
-  visited.add(item.id);
-
-  let costPaisa = 0;
-  let hasRecipe = false;
-
-  if (item.recipe && item.recipe.length > 0) {
-    hasRecipe = true;
-    for (const rc of item.recipe) {
-      const ing = ingredients.find((i) => i.id === rc.ingredientId);
-      if (ing) {
-        costPaisa += Math.round(rc.qtyPerUnit * ing.avgCostPaisa);
-      }
-    }
-  }
-
-  // Include default first option from each combo slot when evaluating bundle COGS
-  if (item.isCombo && item.comboSlots && item.comboSlots.length > 0) {
-    for (const slot of item.comboSlots) {
-      const firstOpt = slot.options[0];
-      if (!firstOpt) continue;
-      const subItem = catalog.find((c) => c.id === firstOpt.itemId);
-      if (subItem) {
-        const sub = computeRecipeCostForItem(subItem, catalog, ingredients, visited);
-        if (sub.hasRecipe) {
-          hasRecipe = true;
-          costPaisa += sub.costPaisa;
-        }
-      }
-    }
-  }
-
-  return { costPaisa, hasRecipe };
+  const breakdown = computeRecipeCosting(item, catalog, ingredients);
+  return { costPaisa: breakdown.recipeCostPaisa, hasRecipe: breakdown.hasRecipe };
 }
 
 export function computeMenuEngineeringReport(

@@ -3,6 +3,7 @@ import {
   Check,
   Code2,
   Cpu,
+  Globe,
   HardDrive,
   Printer,
   RotateCcw,
@@ -31,9 +32,13 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
   const [inspectHex, setInspectHex] = useState(false);
   const [scaleDishId, setScaleDishId] = useState<string>(ctx.catalog[0]?.id || '');
 
+  const [lanIp, setLanIp] = useState(hw.networkPrinterIp || '192.168.1.87');
+  const [lanPort, setLanPort] = useState(String(hw.networkPrinterPort || 9100));
+  const [kotIp, setKotIp] = useState(hw.kotPrinterIp || '');
+
   const notify = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 3500);
+    setTimeout(() => setToast(null), 4000);
   };
 
   const selectedScaleDish = useMemo(
@@ -69,16 +74,18 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-xl font-bold text-slate-900 tracking-tight">
-              Hardware Peripheral Hub &amp; Laptop Simulator
+              POS Hardware &amp; Peripheral Hub
             </h2>
             <p className="text-sm text-slate-500 mt-0.5">
-              Direct browser WebUSB, Web Serial &amp; Camera APIs for {ctx.branchName} — seamless virtual fallbacks on laptops without POS gear
+              Production OS Print Spooler, LAN TCP/IP :9100 ESC/POS, WebUSB, Web Serial &amp; Camera APIs for {ctx.branchName}
             </p>
           </div>
           <div className="flex items-center gap-3 text-xs font-mono-tabular text-slate-600">
-            <span>WebUSB: {hardwareHub.isWebUsbSupported() ? 'Supported' : 'Simulator'}</span>
+            <span>LAN Print: Port 9100 Ready</span>
             <span className="opacity-35">·</span>
-            <span>Web Serial: {hardwareHub.isWebSerialSupported() ? 'Supported' : 'Simulator'}</span>
+            <span>WebUSB: {hardwareHub.isWebUsbSupported() ? 'Supported' : 'Unavailable'}</span>
+            <span className="opacity-35">·</span>
+            <span>Web Serial: {hardwareHub.isWebSerialSupported() ? 'Supported' : 'Unavailable'}</span>
           </div>
         </div>
 
@@ -93,20 +100,11 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                     <Printer className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900">ESC/POS Thermal Printer</h3>
+                    <h3 className="text-sm font-bold text-slate-900">Receipt &amp; Kitchen ESC/POS Printer</h3>
                     <p className="text-xs text-slate-500">{hw.printerDeviceName}</p>
                   </div>
                 </div>
-                <span
-                  className={`text-xs font-bold inline-flex items-center gap-1.5 ${
-                    hw.printerTransport === 'SIMULATOR' ? 'text-blue-700' : 'text-emerald-700'
-                  }`}
-                >
-                  <span
-                    className={`w-2 h-2 rounded-full ${
-                      hw.printerTransport === 'SIMULATOR' ? 'bg-blue-600' : 'bg-emerald-500'
-                    }`}
-                  />
+                <span className="text-xs font-bold text-emerald-700 whitespace-nowrap">
                   {hw.printerTransport}
                 </span>
               </div>
@@ -128,17 +126,50 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                   ))}
                 </div>
               </div>
-            </div>
 
-            <div className="space-y-2.5">
-              <div className="grid grid-cols-3 gap-2">
+              {/* Transport Selector */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    hardwareHub.switchPrinterToOsSpooler();
+                    notify('Using OS System Print Spooler (system print dialog & Save as PDF).');
+                  }}
+                  className={`h-9 px-2.5 border rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                    hw.printerTransport === 'OS_PRINT'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                      : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <HardDrive className="w-3.5 h-3.5" />
+                  <span>OS Spooler</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    hardwareHub.setNetworkPrinterConfig(lanIp, Number(lanPort) || 9100, kotIp, true);
+                    notify(`Active transport set to LAN TCP ${lanIp}:${Number(lanPort) || 9100}.`);
+                  }}
+                  className={`h-9 px-2.5 border rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                    hw.printerTransport === 'NETWORK_IP'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                      : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <Globe className="w-3.5 h-3.5" />
+                  <span>LAN IP :9100</span>
+                </button>
                 <button
                   type="button"
                   onClick={async () => {
                     const res = await hardwareHub.connectUsbPrinter();
                     notify(res.message);
                   }}
-                  className="h-9 px-2.5 border border-slate-200 hover:bg-slate-50 rounded-lg text-xs font-semibold text-slate-700 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  className={`h-9 px-2.5 border rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                    hw.printerTransport === 'USB'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                      : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
                 >
                   <Usb className="w-3.5 h-3.5" />
                   <span>WebUSB</span>
@@ -149,56 +180,122 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                     const res = await hardwareHub.connectSerialPrinter();
                     notify(res.message);
                   }}
-                  className="h-9 px-2.5 border border-slate-200 hover:bg-slate-50 rounded-lg text-xs font-semibold text-slate-700 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                  className={`h-9 px-2.5 border rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                    hw.printerTransport === 'SERIAL'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                      : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                  }`}
                 >
                   <Cpu className="w-3.5 h-3.5" />
                   <span>Web Serial</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    hardwareHub.switchPrinterToSimulator();
-                    notify('Switched thermal printer to Virtual 80mm/58mm Tape Simulator.');
-                  }}
-                  className={`h-9 px-2.5 border rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
-                    hw.printerTransport === 'SIMULATOR'
-                      ? 'bg-blue-50 border-blue-200 text-blue-800'
-                      : 'border-slate-200 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  <HardDrive className="w-3.5 h-3.5" />
-                  <span>Simulator</span>
-                </button>
               </div>
 
-              <div className="flex gap-2">
+              {/* LAN IP Config Strip */}
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <div className="sm:col-span-5">
+                    <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">
+                      Receipt Printer IP
+                    </label>
+                    <input
+                      type="text"
+                      value={lanIp}
+                      onChange={(e) => setLanIp(e.target.value)}
+                      placeholder="192.168.1.87"
+                      className="w-full h-8 px-2.5 bg-white border border-slate-300 rounded text-xs font-mono-tabular"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">Port</label>
+                    <input
+                      type="number"
+                      value={lanPort}
+                      onChange={(e) => setLanPort(e.target.value)}
+                      placeholder="9100"
+                      className="w-full h-8 px-2 bg-white border border-slate-300 rounded text-xs font-mono-tabular"
+                    />
+                  </div>
+                  <div className="sm:col-span-5">
+                    <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">
+                      Kitchen KOT IP (Optional)
+                    </label>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={kotIp}
+                        onChange={(e) => setKotIp(e.target.value)}
+                        placeholder="192.168.1.92"
+                        className="flex-1 min-w-0 h-8 px-2.5 bg-white border border-slate-300 rounded text-xs font-mono-tabular"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          hardwareHub.setNetworkPrinterConfig(
+                            lanIp,
+                            Number(lanPort) || 9100,
+                            kotIp,
+                            hw.printerTransport === 'NETWORK_IP'
+                          );
+                          notify(`Saved LAN printer settings (${lanIp}:${Number(lanPort) || 9100}).`);
+                        }}
+                        className="h-8 px-2.5 bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold rounded cursor-pointer shrink-0"
+                      >
+                        Save
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-4 pt-1 border-t border-slate-200/80 text-xs">
+                  <label className="inline-flex items-center gap-1.5 font-medium text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={hw.autoPrintReceipt}
+                      onChange={(e) => hardwareHub.setAutoPrintReceipt(e.target.checked)}
+                      className="accent-emerald-600"
+                    />
+                    <span>Auto-print Customer Receipt on Checkout</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 font-medium text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={hw.autoPrintKot}
+                      onChange={(e) => hardwareHub.setAutoPrintKot(e.target.checked)}
+                      className="accent-emerald-600"
+                    />
+                    <span>Auto-print Kitchen KOT on Fire</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  const job = await hardwareHub.printTestSlip(ctx.branchName, true);
+                  setSelectedJob(job);
+                  notify(`${job.statusMessage} (${job.byteLength} ESC/POS bytes).`);
+                }}
+                className="flex-1 h-10 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                Print Self-Test Slip
+              </button>
+              {latestPaidOrder && (
                 <button
                   type="button"
                   onClick={async () => {
-                    const job = await hardwareHub.printTestSlip(ctx.branchName);
+                    const job = await hardwareHub.printOrderReceipt(latestPaidOrder, ctx.branchName, {
+                      openOsPrint: true,
+                    });
                     setSelectedJob(job);
-                    notify(`Sent ${job.byteLength} ESC/POS bytes (${job.transport}).`);
+                    notify(`Printed ${latestPaidOrder.orderNumber}: ${job.statusMessage}`);
                   }}
-                  className="flex-1 h-10 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  className="flex-1 h-10 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
                 >
-                  Print ESC/POS Self-Test
+                  Print Last Order ({latestPaidOrder.orderNumber})
                 </button>
-                {latestPaidOrder && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const job = await hardwareHub.printOrderReceipt(latestPaidOrder, ctx.branchName, {
-                        openSimulatorPreview: true,
-                      });
-                      setSelectedJob(job);
-                      notify(`Printed ${latestPaidOrder.orderNumber} via ${job.transport} (${job.byteLength} bytes).`);
-                    }}
-                    className="flex-1 h-10 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
-                  >
-                    Print Last Order ({latestPaidOrder.orderNumber})
-                  </button>
-                )}
-              </div>
+              )}
             </div>
           </div>
 
@@ -249,7 +346,6 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                   reason: 'Hardware Hub Manual Test Kick',
                 });
                 setSelectedJob(job);
-                // Refresh context to reflect new audit log entry
                 const ctxRes = await fetch('/api/v1/session/context');
                 if (ctxRes.ok) onRefresh(await ctxRes.json());
                 notify(`Cash drawer kicked via ${transport} — audited with CCTV bookmark.`);
@@ -260,7 +356,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
             </button>
           </div>
 
-          {/* Device 3: Camera Barcode & QR Scanner */}
+          {/* Device 3: Camera, USB HID & Gift Card Scanner */}
           <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between space-y-4">
             <div className="space-y-3">
               <div className="flex items-start justify-between gap-3">
@@ -269,9 +365,9 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                     <ScanBarcode className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900">Camera Barcode &amp; QR Scanner</h3>
+                    <h3 className="text-sm font-bold text-slate-900">Camera, USB HID &amp; QR Barcode Scanner</h3>
                     <p className="text-xs text-slate-500">
-                      Live in Till POS (SKU + Gift Cards) &amp; Inventory GRN Receiving
+                      Live in Till POS (Auto-Wedge + Camera), Gift Cards &amp; Inventory GRN Receiving
                     </p>
                   </div>
                 </div>
@@ -280,7 +376,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
 
               {scanHistory.length === 0 ? (
                 <p className="text-xs text-slate-500 p-3 bg-slate-50 border border-slate-200 rounded-lg">
-                  Test scanning EAN-13 menu items, Gift Card QR codes, or supplier lot barcodes using your laptop camera or 1-click simulator deck.
+                  Scan EAN-13 items, Gift Card QR codes, or supplier lot barcodes with your USB HID gun, webcam BarcodeDetector, or SKU quick-lookup triggers.
                 </p>
               ) : (
                 <div className="space-y-1.5 max-h-28 overflow-y-auto">
@@ -303,7 +399,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
               className="w-full h-10 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
             >
               <ScanBarcode className="w-4 h-4 text-emerald-400" />
-              <span>Launch Camera / Simulator Scanner</span>
+              <span>Open Barcode &amp; Gift Card Scanner</span>
             </button>
           </div>
 
@@ -316,7 +412,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                     <Scale className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900">Kitchen Portion Scale (RS-232)</h3>
+                    <h3 className="text-sm font-bold text-slate-900">Kitchen Portion Scale (RS-232 / Manual)</h3>
                     <p className="text-xs text-slate-500">{hw.scaleDeviceName}</p>
                   </div>
                 </div>
@@ -368,12 +464,17 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                     min={0}
                     max={600}
                     value={hw.scaleRawGrams}
-                    onChange={(e) => hardwareHub.setSimulatedScaleGrams(Number(e.target.value))}
+                    onChange={(e) => hardwareHub.setManualScaleGrams(Number(e.target.value))}
                     className="flex-1 accent-emerald-600 cursor-pointer"
                   />
-                  <span className="text-[11px] font-mono-tabular text-slate-500 w-10 text-right">
-                    {hw.scaleRawGrams}g
-                  </span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={5000}
+                    value={hw.scaleRawGrams}
+                    onChange={(e) => hardwareHub.setManualScaleGrams(Number(e.target.value) || 0)}
+                    className="w-16 h-8 px-2 border border-slate-200 rounded text-xs font-mono-tabular text-right"
+                  />
                 </div>
               </div>
             </div>
@@ -387,7 +488,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                 }}
                 className="flex-1 h-9 px-3 border border-slate-200 hover:bg-slate-50 rounded-lg text-xs font-semibold text-slate-700 cursor-pointer"
               >
-                Connect Serial Scale
+                Pair RS-232 Serial Scale
               </button>
               <button
                 type="button"
@@ -408,19 +509,19 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
           </div>
         </div>
 
-        {/* Bottom Split: Virtual 80mm/58mm Thermal Tape Inspector + Command Queue Log */}
+        {/* Bottom Split: Thermal Tape & ESC/POS Byte Inspector + Command Queue Log */}
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-          {/* Left 7 cols: Live Thermal Tape & Raw ESC/POS Hex Dump */}
+          {/* Left 7 cols */}
           <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl p-5 flex flex-col">
             <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-100">
               <div>
                 <h3 className="text-sm font-bold text-slate-900">
-                  Virtual ESC/POS Thermal Tape &amp; Byte Inspector
+                  ESC/POS Print Spooler Tape &amp; Binary Byte Inspector
                 </h3>
                 <p className="text-xs text-slate-500">
                   {activePreviewJob
-                    ? `${activePreviewJob.title} · ${activePreviewJob.byteLength} bytes via ${activePreviewJob.transport}`
-                    : 'Print a receipt or self-test slip to inspect rendered thermal output & raw ESC/POS bytes'}
+                    ? `${activePreviewJob.title} · ${activePreviewJob.byteLength} bytes (${activePreviewJob.statusMessage})`
+                    : 'Print a receipt, pre-bill, KOT, or self-test slip to verify thermal formatting & ESC/POS bytes'}
                 </p>
               </div>
               {activePreviewJob && (
@@ -453,7 +554,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
               </div>
             ) : (
               <div className="mt-4 py-12 text-center text-xs text-slate-400 border border-dashed border-slate-200 rounded-xl">
-                No ESC/POS jobs yet in this session. Click <strong>Print ESC/POS Self-Test</strong> above.
+                No ESC/POS jobs yet in this session. Click <strong>Print Self-Test Slip</strong> above.
               </div>
             )}
           </div>
@@ -461,7 +562,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
           {/* Right 5 cols: Recent Peripheral Command Log */}
           <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-5 flex flex-col">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <h3 className="text-sm font-bold text-slate-900">Peripheral Command Log ({hw.jobs.length})</h3>
+              <h3 className="text-sm font-bold text-slate-900">Peripheral Command Queue ({hw.jobs.length})</h3>
               {selectedJob && (
                 <button
                   type="button"

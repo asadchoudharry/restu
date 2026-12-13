@@ -25,6 +25,18 @@ import {
   FileText,
   Delete,
   ScanBarcode,
+  Keyboard,
+  LayoutGrid,
+  List,
+  Zap,
+  Store,
+  ArrowRightLeft,
+  Flame,
+  Merge,
+  RotateCw,
+  StickyNote,
+  UserPlus,
+  Users,
 } from 'lucide-react';
 import type {
   CartLineModifier,
@@ -40,8 +52,10 @@ import type {
 import { computeDualTax, formatPKR, generateZatcaTlvBase64, isDigitalTender, splitNWayPaisa } from '../utils/money.ts';
 import { playBeep } from '../utils/sound.ts';
 import { hardwareHub } from '../lib/hardware-hub.ts';
+import { broadcastPoleDisplayState, mapCartItemsForPole } from '../lib/pole-display-channel.ts';
 import { DailyZReportModal } from './DailyZReportModal.tsx';
 import { BarcodeScannerModal } from './BarcodeScannerModal.tsx';
+import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 
 interface TillWorkspaceProps {
   ctx: SystemContextPayload;
@@ -55,8 +69,9 @@ interface TillWorkspaceProps {
   setActiveSubPanel: (p: 'TILL' | 'HELD' | 'CASH_DRAWER' | 'CLOSE_Z') => void;
 }
 
-const CATEGORIES: Array<'All' | MenuItem['category']> = [
+const CATEGORIES: Array<'All' | 'Popular' | MenuItem['category']> = [
   'All',
+  'Popular',
   'Burgers',
   'BBQ',
   'Karahi',
@@ -64,6 +79,17 @@ const CATEGORIES: Array<'All' | MenuItem['category']> = [
   'Sides',
   'Drinks',
 ];
+
+const CATEGORY_TOP_ACCENT: Record<string, string> = {
+  All: 'border-t-slate-900',
+  Popular: 'border-t-emerald-600',
+  Burgers: 'border-t-amber-500',
+  BBQ: 'border-t-rose-500',
+  Karahi: 'border-t-orange-500',
+  Deals: 'border-t-blue-600',
+  Sides: 'border-t-teal-600',
+  Drinks: 'border-t-indigo-500',
+};
 
 const DENOMINATIONS = [
   { label: 'Rs 5,000', valuePaisa: 500000 },
@@ -102,7 +128,16 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const raastActive = isActive('P-06');
   const darkKitchenActive = isActive('E-04');
 
-  const [selectedCategory, setSelectedCategory] = useState<'All' | MenuItem['category']>('All');
+  const [selectedCategory, setSelectedCategory] = useState<'All' | 'Popular' | MenuItem['category']>('All');
+  const [stationFilter, setStationFilter] = useState<'All' | MenuItem['station']>('All');
+  const [catalogDensity, setCatalogDensity] = useState<'cards' | 'compact'>(() => {
+    try {
+      return localStorage.getItem('rektrs_till_density') === 'compact' ? 'compact' : 'cards';
+    } catch {
+      return 'cards';
+    }
+  });
+  const [activeVirtualBrand, setActiveVirtualBrand] = useState<string>(ctx.enterprise.activeDarkBrand);
   const [searchQuery, setSearchQuery] = useState('');
   const [channel, setChannel] = useState<OrderChannel>(preselectedTableId && tablesActive ? 'DINE_IN' : 'TAKEAWAY');
   const [selectedTableId, setSelectedTableId] = useState<string>(preselectedTableId || ctx.tables[0]?.id || '');
@@ -113,6 +148,17 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
     label: 'Gulberg III · 2.1 km',
     feePaisa: 10000,
   });
+  const [tillAddrQuery, setTillAddrQuery] = useState('');
+  const [tillAddrBusy, setTillAddrBusy] = useState(false);
+  const [tillAddrResults, setTillAddrResults] = useState<
+    Array<{
+      label: string;
+      roadDistanceKm: number;
+      etaMinutes: number;
+      deliveryFeePaisa: number;
+      feeTier: string;
+    }>
+  >([]);
 
   const [cart, setCart] = useState<OrderItem[]>([]);
   const [billDiscountPaisa, setBillDiscountPaisa] = useState<number>(0);
@@ -138,6 +184,22 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [applyTillCashback, setApplyTillCashback] = useState(false);
   const [checkoutTipMode, setCheckoutTipMode] = useState<'NONE' | '5PCT' | '10PCT' | '100PKR'>('NONE');
+  const [fxRates, setFxRates] = useState<Record<string, number> | null>(null);
+  const [touristCurrency, setTouristCurrency] = useState<string>(ctx.currency === 'USD' ? 'PKR' : 'USD');
+
+  useEffect(() => {
+    if (!checkoutOpen) return;
+    let active = true;
+    fetch(`/api/v1/open-apis/fx?base=${encodeURIComponent(ctx.currency)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((env: { data?: { rates?: Record<string, number> } } | null) => {
+        if (active && env?.data?.rates) setFxRates(env.data.rates);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [checkoutOpen, ctx.currency]);
 
   // Split Check Modal state (Screen 05)
   const [splitOpen, setSplitOpen] = useState(false);
@@ -146,6 +208,9 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const [guest2Ids, setGuest2Ids] = useState<string[]>([]);
   const [splitGuestTenders, setSplitGuestTenders] = useState<Record<number, 'CASH' | 'CARD' | 'RAAST'>>({});
   const [paidSplitShares, setPaidSplitShares] = useState<Record<number, string>>({});
+  const [splitSourceOrderId, setSplitSourceOrderId] = useState<string | null>(null);
+  const [serverSplitShares, setServerSplitShares] = useState<number[] | null>(null);
+  const [splitVerifyError, setSplitVerifyError] = useState<string | null>(null);
 
   // Cash Drawer Pay-In/Out state
   const [cashEventType, setCashEventType] = useState<'PAY_IN' | 'PAY_OUT'>('PAY_OUT');
@@ -202,22 +267,40 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const [zPreviewOpen, setZPreviewOpen] = useState(false);
   const [barcodeScannerOpen, setBarcodeScannerOpen] = useState(false);
   const [customerDisplayOpen, setCustomerDisplayOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [editingLineId, setEditingLineId] = useState<string | null>(null);
+  const [editingDrawerLineId, setEditingDrawerLineId] = useState<string | null>(null);
+  const [billDiscOpen, setBillDiscOpen] = useState(false);
+  const [customBillDiscPkr, setCustomBillDiscPkr] = useState('');
+  const [serviceChargePct, setServiceChargePct] = useState<0 | 5 | 10>(0);
+  const [taxExempt, setTaxExempt] = useState(false);
+  const [guestsCount, setGuestsCount] = useState<number>(2);
+  const [orderNote, setOrderNote] = useState<string>('');
+  const [orderNoteOpen, setOrderNoteOpen] = useState(false);
+  const [customerPhoneQuery, setCustomerPhoneQuery] = useState('');
+  const [quickGuestOpen, setQuickGuestOpen] = useState(false);
+  const [quickGuestName, setQuickGuestName] = useState('');
+  const [quickGuestPhone, setQuickGuestPhone] = useState('');
+  const [quickGuestBusy, setQuickGuestBusy] = useState(false);
+  const [tableTransferOpen, setTableTransferOpen] = useState(false);
+  const [transferMode, setTransferMode] = useState<'TRANSFER' | 'MERGE'>('TRANSFER');
+  const [transferBusy, setTransferBusy] = useState(false);
+  const [ipnVerifying, setIpnVerifying] = useState(false);
   const [hygieneChefPin, setHygieneChefPin] = useState('');
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const hidBarcodeHandlerRef = useRef<(code: string) => void>(() => {});
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (activeSubPanel !== 'TILL' || checkoutOpen || splitOpen || drawerItem) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (e.key === '/') {
-        e.preventDefault();
-        searchInputRef.current?.focus();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeSubPanel, checkoutOpen, splitOpen, drawerItem]);
+    setActiveVirtualBrand(ctx.enterprise.activeDarkBrand);
+  }, [ctx.enterprise.activeDarkBrand]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('rektrs_till_density', catalogDensity);
+    } catch {
+      // ignore storage errors
+    }
+  }, [catalogDensity]);
 
   React.useEffect(() => {
     if (preselectedTableId && tablesActive) {
@@ -229,7 +312,12 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         if (ord && ord.items.length > 0) {
           setCart(ord.items);
           setActiveHeldOrder(null);
+          setSplitSourceOrderId(ord.id);
+        } else {
+          setSplitSourceOrderId(null);
         }
+        setServerSplitShares(null);
+        setSplitVerifyError(null);
         setPaidSplitShares({});
         setSplitGuestTenders({});
         setSplitOpen(true);
@@ -237,6 +325,38 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       onClearPreselectedTable?.();
     }
   }, [preselectedTableId, preselectSplit, tablesActive, onClearPreselectedTable, ctx.tables, ctx.orders]);
+
+  // Verify M-03 Split Check calculation against server route POST /api/v1/orders/:id/split when splitting an existing order
+  useEffect(() => {
+    if (!splitOpen || !splitSourceOrderId || offlineMode) {
+      setServerSplitShares(null);
+      setSplitVerifyError(null);
+      return;
+    }
+    let active = true;
+    fetch(`/api/v1/orders/${splitSourceOrderId}/split`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: splitMode, guestCount: nWayCount }),
+    })
+      .then(async (res) => {
+        const data = (await res.json()) as { shares?: number[]; message?: string };
+        if (!active) return;
+        if (!res.ok) {
+          setSplitVerifyError(data.message || 'Server split verification denied.');
+          setServerSplitShares(null);
+          return;
+        }
+        setSplitVerifyError(null);
+        setServerSplitShares(Array.isArray(data.shares) ? data.shares : null);
+      })
+      .catch(() => {
+        if (active) setServerSplitShares(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [splitOpen, splitSourceOrderId, splitMode, nWayCount, offlineMode]);
 
   const showToast = (kind: 'ok' | 'err', msg: string) => {
     setToast({ kind, msg });
@@ -251,10 +371,31 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
     return branchBase;
   };
 
+  const popularItemIds = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const o of ctx.orders) {
+      if (o.status === 'VOIDED') continue;
+      for (const it of o.items) {
+        counts.set(it.itemId, (counts.get(it.itemId) || 0) + it.qty);
+      }
+    }
+    const set = new Set<string>(ctx.catalog.filter((c) => c.isQuickKey).map((c) => c.id));
+    Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .forEach(([id]) => set.add(id));
+    return set;
+  }, [ctx.orders, ctx.catalog]);
+
   const filteredCatalog = useMemo(() => {
     return ctx.catalog.filter((item) => {
       if (item.isCombo && !combosActive) return false;
-      if (selectedCategory !== 'All' && item.category !== selectedCategory) return false;
+      if (selectedCategory === 'Popular') {
+        if (!popularItemIds.has(item.id)) return false;
+      } else if (selectedCategory !== 'All' && item.category !== selectedCategory) {
+        return false;
+      }
+      if (stationFilter !== 'All' && item.station !== stationFilter) return false;
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
         return (
@@ -265,7 +406,21 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       }
       return true;
     });
-  }, [ctx.catalog, combosActive, selectedCategory, searchQuery]);
+  }, [ctx.catalog, combosActive, selectedCategory, popularItemIds, stationFilter, searchQuery]);
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<string, number> = { All: 0, Popular: 0 };
+    for (const item of ctx.catalog) {
+      if (item.isCombo && !combosActive) continue;
+      if (stationFilter !== 'All' && item.station !== stationFilter) continue;
+      counts.All = (counts.All || 0) + 1;
+      if (popularItemIds.has(item.id)) {
+        counts.Popular = (counts.Popular || 0) + 1;
+      }
+      counts[item.category] = (counts[item.category] || 0) + 1;
+    }
+    return counts;
+  }, [ctx.catalog, combosActive, popularItemIds, stationFilter]);
 
   const handleBarcodeOrSearchKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && searchQuery.trim()) {
@@ -295,6 +450,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         discountPaisa: 0,
         seatNo: channel === 'DINE_IN' ? seatNo : undefined,
         modifiers: [],
+        allergens: item.allergens,
       });
       return;
     }
@@ -316,6 +472,28 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
     }
     setSelectedMods(initMods);
     setComboSelections(initCombos);
+    setEditingDrawerLineId(null);
+    setDrawerItem(item);
+  };
+
+  const openEditLineDrawer = (line: OrderItem) => {
+    const item = ctx.catalog.find((c) => c.id === line.itemId);
+    if (!item) return;
+    const initMods: Record<string, CartLineModifier[]> = {};
+    item.modifierGroups.forEach((g) => {
+      initMods[g.id] = line.modifiers.filter((m) => m.groupId === g.id);
+    });
+    const initCombos: Record<string, { itemId: string; name: string; upchargePaisa: number }> = {};
+    if (item.comboSlots) {
+      item.comboSlots.forEach((slot) => {
+        const chosen = slot.options.find((opt) => line.comboChoices?.includes(opt.name)) || slot.options[0];
+        if (chosen) initCombos[slot.id] = chosen;
+      });
+    }
+    if (line.seatNo) setSeatNo(line.seatNo);
+    setSelectedMods(initMods);
+    setComboSelections(initCombos);
+    setEditingDrawerLineId(line.lineId);
     setDrawerItem(item);
   };
 
@@ -325,6 +503,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         (p) =>
           p.itemId === line.itemId &&
           p.seatNo === line.seatNo &&
+          (p.courseNo || 1) === (line.courseNo || 1) &&
           JSON.stringify(p.modifiers) === JSON.stringify(line.modifiers) &&
           JSON.stringify(p.comboChoices) === JSON.stringify(line.comboChoices)
       );
@@ -334,6 +513,23 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         return clone;
       }
       return [...prev, line];
+    });
+  };
+
+  const adjustCatalogItemQty = (item: MenuItem, delta: 1 | -1) => {
+    if (delta > 0) {
+      addDirectOrOpenDrawer(item);
+      return;
+    }
+    setCart((prev) => {
+      const idx = [...prev].reverse().findIndex((p) => p.itemId === item.id);
+      if (idx === -1) return prev;
+      const targetIdx = prev.length - 1 - idx;
+      const target = prev[targetIdx];
+      if (target.qty <= 1) {
+        return prev.filter((_, i) => i !== targetIdx);
+      }
+      return prev.map((p, i) => (i === targetIdx ? { ...p, qty: p.qty - 1 } : p));
     });
   };
 
@@ -362,6 +558,25 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
     const selectedCombos = Object.values(comboSelections);
     const comboChoices = selectedCombos.map((c) => c.name);
     const comboItemIds = selectedCombos.map((c) => c.itemId).filter(Boolean);
+    if (editingDrawerLineId) {
+      setCart((prev) =>
+        prev.map((line) =>
+          line.lineId === editingDrawerLineId
+            ? {
+                ...line,
+                unitPricePaisa: drawerTotalPaisa,
+                seatNo: channel === 'DINE_IN' ? seatNo : line.seatNo,
+                modifiers: flatMods,
+                comboChoices: comboChoices.length > 0 ? comboChoices : undefined,
+                comboItemIds: comboItemIds.length > 0 ? comboItemIds : undefined,
+              }
+            : line
+        )
+      );
+      setEditingDrawerLineId(null);
+      setDrawerItem(null);
+      return;
+    }
     addToCart({
       lineId: `ln-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       itemId: drawerItem.id,
@@ -376,6 +591,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       modifiers: flatMods,
       comboChoices: comboChoices.length > 0 ? comboChoices : undefined,
       comboItemIds: comboItemIds.length > 0 ? comboItemIds : undefined,
+      allergens: drawerItem.allergens,
     });
     setDrawerItem(null);
   };
@@ -393,6 +609,10 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       ? Math.min(activeCheckoutCustomer.loyaltyCashbackPaisa, baseNetSubtotalPaisa)
       : 0;
   const netSubtotalPaisa = Math.max(0, baseNetSubtotalPaisa - appliedCashbackPaisa);
+  const serviceChargePaisa = activeHeldOrder
+    ? activeHeldOrder.serviceChargePaisa || 0
+    : Math.round((netSubtotalPaisa * serviceChargePct) / 100);
+  const effectiveTaxExempt = activeHeldOrder ? Boolean(activeHeldOrder.taxExempt) : taxExempt;
   const deliveryFeePaisa = channel === 'DELIVERY' && deliveryActive && !activeHeldOrder ? deliveryZone.feePaisa : 0;
   const checkoutTipPaisa =
     checkoutTipMode === '5PCT'
@@ -413,14 +633,74 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
     netSubtotalPaisa,
     previewTenders,
     dualTaxActive,
-    zatcaActive
+    zatcaActive,
+    effectiveTaxExempt
   );
-  const cashTaxCompare = computeDualTax(netSubtotalPaisa, [{ method: 'CASH', amountPaisa: netSubtotalPaisa }], dualTaxActive, zatcaActive).taxPaisa;
+  const cashTaxCompare = computeDualTax(
+    netSubtotalPaisa,
+    [{ method: 'CASH', amountPaisa: netSubtotalPaisa }],
+    dualTaxActive,
+    zatcaActive,
+    effectiveTaxExempt
+  ).taxPaisa;
   const digitalSavingsPaisa = Math.max(0, cashTaxCompare - checkoutTaxPaisa);
-  const checkoutTotalPaisa = netSubtotalPaisa + checkoutTaxPaisa + deliveryFeePaisa + checkoutTipPaisa;
+  const checkoutTotalPaisa = netSubtotalPaisa + checkoutTaxPaisa + serviceChargePaisa + deliveryFeePaisa + checkoutTipPaisa;
   const paidSoFarPaisa = tenderLines.reduce((s, t) => s + t.amountPaisa, 0);
   const remainingDuePaisa = Math.max(0, checkoutTotalPaisa - paidSoFarPaisa);
   const changeDuePaisa = Math.max(0, paidSoFarPaisa - checkoutTotalPaisa);
+
+  // Mirror live Till cart & payment confirmation to Second-Screen Customer Pole Display (?view=pole-display)
+  useEffect(() => {
+    const digitalTaxPaisa = computeDualTax(
+      netSubtotalPaisa,
+      [{ method: 'RAAST', amountPaisa: netSubtotalPaisa }],
+      dualTaxActive,
+      zatcaActive,
+      effectiveTaxExempt
+    ).taxPaisa;
+    const mode = receiptOrder
+      ? 'PAID'
+      : activeCartItems.length > 0
+      ? 'CART'
+      : 'IDLE';
+
+    broadcastPoleDisplayState({
+      tenantId: ctx.tenantId || 'rektrs-flagship',
+      branchName: ctx.branchName,
+      currency: ctx.currency,
+      mode,
+      items: mapCartItemsForPole(activeCartItems),
+      subtotalPaisa: cartSubtotalPaisa,
+      discountPaisa: (activeHeldOrder ? activeHeldOrder.discountPaisa : billDiscountPaisa) + appliedCashbackPaisa,
+      cashTaxPaisa: cashTaxCompare,
+      digitalTaxPaisa,
+      totalCashPaisa: netSubtotalPaisa + cashTaxCompare + serviceChargePaisa + deliveryFeePaisa,
+      totalDigitalPaisa: netSubtotalPaisa + digitalTaxPaisa + serviceChargePaisa + deliveryFeePaisa,
+      paidTotalPaisa: receiptOrder?.totalPaisa,
+      changeDuePaisa: receiptOrder?.changeDuePaisa,
+      orderNumber: receiptOrder?.orderNumber,
+      customerName: receiptOrder?.customerName || activeCheckoutCustomer?.name,
+      updatedAt: new Date().toISOString(),
+    });
+  }, [
+    ctx.tenantId,
+    ctx.branchName,
+    ctx.currency,
+    activeCartItems,
+    cartSubtotalPaisa,
+    netSubtotalPaisa,
+    serviceChargePaisa,
+    effectiveTaxExempt,
+    billDiscountPaisa,
+    appliedCashbackPaisa,
+    activeHeldOrder,
+    cashTaxCompare,
+    dualTaxActive,
+    zatcaActive,
+    deliveryFeePaisa,
+    receiptOrder,
+    activeCheckoutCustomer?.name,
+  ]);
 
   // Open Shift handler
   const handleOpenShift = async () => {
@@ -452,10 +732,15 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       deliveryFeePaisa,
       items: activeCartItems,
       discountPaisa: billDiscountPaisa,
-      tipPaisa: mode === 'PAY' ? checkoutTipPaisa : 0,
-      loyaltyRedeemPaisa: mode === 'PAY' ? appliedCashbackPaisa : 0,
+      serviceChargePaisa: !activeHeldOrder ? serviceChargePaisa : 0,
+      taxExempt: effectiveTaxExempt,
+      guestsCount: channel === 'DINE_IN' ? guestsCount : undefined,
+      orderNote: orderNote.trim() || undefined,
+      tipPaisa: mode === 'PAY' && checkoutOpen ? checkoutTipPaisa : 0,
+      loyaltyRedeemPaisa: mode === 'PAY' && checkoutOpen ? appliedCashbackPaisa : 0,
       tenders: overrideTenders || tenderLines,
       mode,
+      virtualBrand: darkKitchenActive ? activeVirtualBrand : undefined,
     };
 
     // Offline Edge Bridge execution (Section 6 of PRD)
@@ -480,6 +765,10 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       onQueueOfflineOrder(payload);
       setCart([]);
       setBillDiscountPaisa(0);
+      setServiceChargePct(0);
+      setTaxExempt(false);
+      setOrderNote('');
+      setOrderNoteOpen(false);
       setTenderLines([]);
       setApplyTillCashback(false);
       setCheckoutTipMode('NONE');
@@ -504,6 +793,8 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 tenders: overrideTenders || tenderLines,
                 tipPaisa: checkoutTipPaisa,
                 loyaltyRedeemPaisa: appliedCashbackPaisa,
+                serviceChargePaisa,
+                taxExempt: effectiveTaxExempt,
                 customerId: selectedCustomerId || undefined,
                 corporateId: selectedCorporateId || undefined,
               }
@@ -520,6 +811,10 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       onRefresh(data.context);
       setCart([]);
       setBillDiscountPaisa(0);
+      setServiceChargePct(0);
+      setTaxExempt(false);
+      setOrderNote('');
+      setOrderNoteOpen(false);
       setTenderLines([]);
       setApplyTillCashback(false);
       setCheckoutTipMode('NONE');
@@ -528,13 +823,33 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       playBeep(1120, 120);
       if (mode === 'PAY') {
         setReceiptOrder(data.order);
+        const hwState = hardwareHub.getState();
         const usedCash = (overrideTenders || tenderLines).some((t) => t.method === 'CASH' && t.amountPaisa > 0);
-        if (usedCash && hardwareHub.getState().drawerAutoKickOnCash) {
+        if (usedCash && hwState.drawerAutoKickOnCash) {
           void hardwareHub.kickCashDrawer({
             reason: 'Cash Checkout Settlement',
             orderNumber: data.order.orderNumber,
           });
         }
+        if (hwState.autoPrintReceipt) {
+          void hardwareHub.printOrderReceipt(data.order, ctx.branchName, {
+            width: receiptWidth,
+            openOsPrint: true,
+            zatcaActive,
+          });
+        }
+      } else if (mode === 'FIRE' && hardwareHub.getState().autoPrintKot) {
+        void hardwareHub.printKitchenKot(
+          {
+            orderNumber: data.order.orderNumber,
+            channel: data.order.channel,
+            tableName: data.order.tableName,
+            waiterOrCashier: ctx.user?.name || 'Till 01',
+            items: data.order.items,
+            orderNote: data.order.orderNote,
+          },
+          ctx.branchName
+        );
       }
       showToast(
         'ok',
@@ -583,6 +898,110 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
     }
     setQrWaiting(true);
   };
+
+  hidBarcodeHandlerRef.current = (code: string) => {
+    const exact = ctx.catalog.find((c) => !c.soldOut86 && (c.barcode === code || c.id === code));
+    if (exact) {
+      playBeep(980, 110);
+      addDirectOrOpenDrawer(exact);
+      showToast('ok', `USB HID Scanned: ${exact.name}`);
+      return;
+    }
+    const gc = ctx.giftCards.find((g) => g.code.toUpperCase() === code.toUpperCase());
+    if (gc) {
+      playBeep(980, 110);
+      setSelectedMethod('GIFT_CARD');
+      setTenderRef(gc.code);
+      showToast('ok', `Gift Card ${gc.code} loaded (${formatPKR(gc.balancePaisa)})`);
+    }
+  };
+
+  // Global USB HID Keyboard-Wedge Barcode Burst Listener
+  useEffect(() => {
+    let buffer = '';
+    let lastTs = 0;
+    const onHidKey = (e: KeyboardEvent) => {
+      if (activeSubPanel !== 'TILL' || barcodeScannerOpen || checkoutOpen || quickGuestOpen || tableTransferOpen) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const now = performance.now();
+      if (e.key === 'Enter') {
+        if (buffer.length >= 4 && now - lastTs < 120) {
+          e.preventDefault();
+          hidBarcodeHandlerRef.current(buffer);
+        }
+        buffer = '';
+        lastTs = 0;
+        return;
+      }
+      if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (now - lastTs > 65) buffer = '';
+        buffer += e.key;
+        lastTs = now;
+      }
+    };
+    window.addEventListener('keydown', onHidKey);
+    return () => window.removeEventListener('keydown', onHidKey);
+  }, [activeSubPanel, barcodeScannerOpen, checkoutOpen, quickGuestOpen, tableTransferOpen]);
+
+  // Global Till Keyboard Shortcuts (/, F2, F4, F8, Esc)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (shortcutsOpen) setShortcutsOpen(false);
+        else if (quickGuestOpen) setQuickGuestOpen(false);
+        else if (tableTransferOpen) setTableTransferOpen(false);
+        else if (drawerItem) {
+          setEditingDrawerLineId(null);
+          setDrawerItem(null);
+        }
+        else if (checkoutOpen) setCheckoutOpen(false);
+        else if (splitOpen) setSplitOpen(false);
+        else if (customerDisplayOpen) setCustomerDisplayOpen(false);
+        else if (zPreviewOpen) setZPreviewOpen(false);
+        else if (barcodeScannerOpen) setBarcodeScannerOpen(false);
+        else if (receiptOrder) setReceiptOrder(null);
+        return;
+      }
+      if (activeSubPanel !== 'TILL' || checkoutOpen || splitOpen || drawerItem || quickGuestOpen || tableTransferOpen) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === '/') {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if (e.key === 'F2' && cart.length > 0) {
+        e.preventDefault();
+        void submitOrder('HOLD');
+      } else if (e.key === 'F4' && cart.length > 0 && kdsActive) {
+        e.preventDefault();
+        void submitOrder('FIRE');
+      } else if (e.key === 'F8' && cart.length > 0) {
+        e.preventDefault();
+        setActiveHeldOrder(null);
+        setTenderLines([]);
+        setSelectedMethod('CASH');
+        setApplyTillCashback(false);
+        setCheckoutTipMode('NONE');
+        setCheckoutOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeSubPanel,
+    checkoutOpen,
+    splitOpen,
+    drawerItem,
+    quickGuestOpen,
+    tableTransferOpen,
+    shortcutsOpen,
+    customerDisplayOpen,
+    zPreviewOpen,
+    barcodeScannerOpen,
+    receiptOrder,
+    cart.length,
+    kdsActive,
+  ]);
 
   const handleCloseZ = async () => {
     const countedCashPaisa = DENOMINATIONS.reduce(
@@ -854,6 +1273,40 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                         >
                           Void
                         </button>
+                        {splitActive && ord.items.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCart(ord.items);
+                              setActiveHeldOrder(null);
+                              setSplitSourceOrderId(ord.id);
+                              setServerSplitShares(null);
+                              setSplitVerifyError(null);
+                              setPaidSplitShares({});
+                              setSplitGuestTenders({});
+                              setSplitOpen(true);
+                            }}
+                            className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                          >
+                            Split
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCart(ord.items.map((it) => ({ ...it })));
+                            setChannel(ord.channel);
+                            if (ord.tableId) setSelectedTableId(ord.tableId);
+                            if (ord.customerId) setSelectedCustomerId(ord.customerId);
+                            setBillDiscountPaisa(ord.discountPaisa || 0);
+                            setActiveHeldOrder(null);
+                            setActiveSubPanel('TILL');
+                            showToast('ok', `Loaded ${ord.orderNumber} items into Till`);
+                          }}
+                          className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
+                        >
+                          Edit in Till
+                        </button>
                         <button
                           type="button"
                           onClick={() => {
@@ -1010,7 +1463,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 <div>
                   <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
                     <FileText className="w-4 h-4 text-blue-600" />
-                    <span>Mid-Shift X-Report (Manager PIN 9999 Required)</span>
+                    <span>Mid-Shift X-Report (Manager Authorization Required)</span>
                   </h3>
                   <p className="text-xs text-slate-500">
                     Cashiers cannot see expected till totals during Blind Close-Z; Manager PIN unlocks a live X-Report snapshot.
@@ -1019,7 +1472,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 <div className="flex items-center gap-2">
                   <input
                     type="password"
-                    placeholder="Manager PIN (9999)"
+                    placeholder="Manager PIN"
                     value={xReportPin}
                     onChange={(e) => setXReportPin(e.target.value)}
                     className="w-36 h-9 px-3 border border-slate-300 rounded-lg text-xs font-mono-tabular"
@@ -1100,15 +1553,15 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   <p className="text-xs text-slate-600">
                     {ctx.shift.hygieneChecklistDone
                       ? 'Fryer, chiller <4°C, gas manifold, and exhaust hood verified before Close-Z.'
-                      : 'Sign off with Head Chef PIN (3333) or Manager PIN (9999) before sealing Close-Z.'}
+                      : 'Sign off with Head Chef PIN or Manager PIN before sealing Close-Z.'}
                   </p>
                 </div>
                 {!ctx.shift.hygieneChecklistDone && (
                   <div className="flex items-center gap-2">
                     <input
                       type="password"
-                      maxLength={4}
-                      placeholder="Chef PIN (3333)"
+                      maxLength={6}
+                      placeholder="Chef or Manager PIN"
                       value={hygieneChefPin}
                       onChange={(e) => setHygieneChefPin(e.target.value)}
                       className="w-32 h-9 px-2.5 bg-white border border-amber-300 rounded-lg text-xs font-mono-tabular"
@@ -1233,9 +1686,9 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         <div className="flex-1 flex flex-col lg:flex-row overflow-hidden">
           {/* Center Catalog Zone */}
           <div className="flex-1 flex flex-col overflow-hidden p-4 lg:p-5 gap-3">
-            {/* Search & Quick Keys */}
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="relative flex-1 min-w-[240px]">
+            {/* Search & Single-Line Command Toolbar */}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="relative flex-1 min-w-[230px]">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
                   ref={searchInputRef}
@@ -1244,7 +1697,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   onKeyDown={handleBarcodeOrSearchKey}
-                  placeholder="Search menu or scan barcode (8961001001 + Enter)..."
+                  placeholder="Search menu, Urdu name, or scan barcode... ( / )"
                   className="w-full h-11 pl-10 pr-24 bg-white border border-slate-200 rounded-xl text-sm shadow-xs focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500"
                 />
                 <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
@@ -1261,14 +1714,56 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => setBarcodeScannerOpen(true)}
-                    title="Open Camera / Simulator Barcode & Gift Card Scanner"
-                    className="h-7 px-2 rounded-md bg-slate-100 hover:bg-emerald-50 hover:text-emerald-700 border border-slate-200 text-slate-600 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                    title="Open Camera, USB HID & Gift Card Scanner"
+                    className="h-7 px-2 rounded-md bg-slate-100 hover:bg-emerald-50 hover:text-emerald-700 border border-slate-200 text-slate-600 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors whitespace-nowrap shrink-0"
                   >
                     <ScanBarcode className="w-3.5 h-3.5" />
                     <span className="hidden sm:inline">Scan</span>
                   </button>
                 </div>
               </div>
+
+              {/* Grid Density Switcher */}
+              <div className="flex items-center p-0.5 bg-slate-200/70 rounded-lg border border-slate-200 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setCatalogDensity('cards')}
+                  title="Visual Photo Cards"
+                  className={`h-9 px-2.5 rounded-md text-xs font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                    catalogDensity === 'cards' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  <span className="hidden xl:inline">Cards</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCatalogDensity('compact')}
+                  title="Compact Fast-Tap Grid"
+                  className={`h-9 px-2.5 rounded-md text-xs font-semibold flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
+                    catalogDensity === 'compact' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <List className="w-3.5 h-3.5" />
+                  <span className="hidden xl:inline">Fast</span>
+                </button>
+              </div>
+
+              {darkKitchenActive && (
+                <div className="h-11 px-2.5 rounded-lg border border-slate-200 bg-white flex items-center gap-1.5 shrink-0">
+                  <Store className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <select
+                    aria-label="Order Virtual Brand"
+                    value={activeVirtualBrand}
+                    onChange={(e) => setActiveVirtualBrand(e.target.value)}
+                    className="bg-transparent text-xs font-semibold text-slate-800 focus:outline-none cursor-pointer pr-1"
+                  >
+                    <option value="REKTRS_MAIN">Rektrs Main</option>
+                    <option value="NASHTA_EXPRESS">Nashta Express</option>
+                    <option value="BIRYANI_HUB">Biryani Hub</option>
+                  </select>
+                </div>
+              )}
 
               {combosActive && (
                 <>
@@ -1282,7 +1777,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                       });
                       if (res.ok) onRefresh(await res.json());
                     }}
-                    className={`h-11 px-3.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                    className={`h-11 px-3 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
                       ctx.happyHourActive
                         ? 'bg-amber-50 border-amber-300 text-amber-800'
                         : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -1294,10 +1789,10 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   <button
                     type="button"
                     onClick={() => setCustomerDisplayOpen(true)}
-                    className="h-11 px-3.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    className="h-11 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
                   >
                     <Monitor className="w-3.5 h-3.5" />
-                    <span>Customer Display</span>
+                    <span className="hidden md:inline">Pole Display</span>
                   </button>
                 </>
               )}
@@ -1309,10 +1804,10 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                     const lastPaid = ctx.orders.find((o) => o.status === 'PAID');
                     if (lastPaid) setReceiptOrder(lastPaid);
                   }}
-                  className="h-11 px-3.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  className="h-11 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <Receipt className="w-3.5 h-3.5" />
-                  <span>Last Receipt</span>
+                  <span className="hidden md:inline">Last Receipt</span>
                 </button>
               )}
 
@@ -1322,19 +1817,56 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 className="h-11 px-3.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
               >
                 <FileText className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Daily Z-Report</span>
+                <span>Z-Report</span>
               </button>
 
-              {darkKitchenActive && (
-                <span className="h-11 px-3.5 rounded-lg border border-blue-200 bg-blue-50 text-blue-800 text-xs font-semibold flex items-center whitespace-nowrap">
-                  Brand: {ctx.enterprise.activeDarkBrand.replace('_', ' ')}
-                </span>
-              )}
+              <div className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShortcutsOpen((v) => !v)}
+                  title="Cashier Keyboard Shortcuts"
+                  className="h-11 w-11 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 flex items-center justify-center cursor-pointer"
+                >
+                  <Keyboard className="w-4 h-4" />
+                </button>
+                {shortcutsOpen && (
+                  <div className="absolute right-0 mt-1.5 w-64 bg-white border border-slate-200 rounded-xl shadow-lg p-3.5 z-30 space-y-2">
+                    <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                      <span className="text-xs font-bold text-slate-900">Till Hotkeys</span>
+                      <button
+                        type="button"
+                        onClick={() => setShortcutsOpen(false)}
+                        className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="space-y-1.5 text-xs">
+                      {[
+                        ['/', 'Focus search / barcode'],
+                        ['F2', 'Park / Hold active ticket'],
+                        ['F4', 'Fire ticket to Kitchen KDS'],
+                        ['F8', 'Open Multi-Tender Checkout'],
+                        ['Esc', 'Close active modal / drawer'],
+                      ].map(([k, desc]) => (
+                        <div key={k} className="flex items-center justify-between text-slate-600">
+                          <span>{desc}</span>
+                          <kbd className="px-1.5 py-0.5 bg-slate-100 border border-slate-200 rounded text-[11px] font-mono-tabular font-bold text-slate-800">
+                            {k}
+                          </kbd>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Quick Keys Strip */}
-            <div className="flex items-center gap-2 overflow-x-auto pb-1">
-              <span className="text-xs font-medium text-slate-500 whitespace-nowrap">Quick Keys:</span>
+            <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+              <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-400 whitespace-nowrap shrink-0">
+                Quick Keys
+              </span>
               {ctx.catalog
                 .filter((c) => c.isQuickKey && !c.soldOut86)
                 .map((qk) => (
@@ -1342,119 +1874,250 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                     key={qk.id}
                     type="button"
                     onClick={() => addDirectOrOpenDrawer(qk)}
-                    className="h-9 px-3 bg-white hover:bg-emerald-50 hover:border-emerald-300 border border-slate-200 rounded-lg text-xs font-semibold text-slate-800 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                    className="h-9 px-3 bg-white hover:bg-emerald-50 hover:border-emerald-400 border border-slate-200 rounded-lg text-xs font-semibold text-slate-800 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                   >
-                    {qk.name} · <span className="tabular-nums text-emerald-700">{formatPKR(getEffectivePrice(qk))}</span>
+                    {qk.name} · <span className="font-mono-tabular text-emerald-700">{formatPKR(getEffectivePrice(qk))}</span>
                   </button>
                 ))}
             </div>
 
-            {/* Category Tabs */}
-            <div className="flex items-center gap-1 p-1 bg-slate-200/60 rounded-lg w-fit overflow-x-auto max-w-full">
-              {CATEGORIES.map((cat) => {
-                if (cat === 'Deals' && !combosActive) return null;
-                return (
+            {/* Lightspeed Top-Accented Category Tabs + Station Filter */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 overflow-x-auto max-w-full pb-0.5">
+                {CATEGORIES.map((cat) => {
+                  if (cat === 'Deals' && !combosActive) return null;
+                  const count = categoryCounts[cat] || 0;
+                  const accentTop = CATEGORY_TOP_ACCENT[cat] || 'border-t-slate-700';
+                  const isSel = selectedCategory === cat;
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setSelectedCategory(cat)}
+                      className={`px-3 py-1.5 rounded-lg border border-t-[3px] text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-all flex items-center gap-1.5 ${accentTop} ${
+                        isSel
+                          ? 'bg-white border-slate-300 text-slate-900 shadow-xs'
+                          : 'bg-slate-100/80 border-slate-200/80 text-slate-600 hover:bg-white hover:text-slate-900'
+                      }`}
+                    >
+                      {cat === 'Popular' && <Flame className="w-3.5 h-3.5 text-emerald-600 shrink-0" />}
+                      <span>{cat}</span>
+                      <span className="text-[11px] font-mono-tabular text-slate-400">{count}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex items-center gap-1 overflow-x-auto max-w-full">
+                {(['All', 'Grill', 'Fryer', 'Karahi', 'Tandoor', 'Drinks'] as const).map((st) => (
                   <button
-                    key={cat}
+                    key={st}
                     type="button"
-                    onClick={() => setSelectedCategory(cat)}
-                    className={`px-3.5 py-2 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                      selectedCategory === cat
-                        ? 'bg-white text-slate-900 shadow-sm'
-                        : 'text-slate-600 hover:text-slate-900'
+                    onClick={() => setStationFilter(st)}
+                    className={`h-8 px-2.5 rounded-md border text-[11px] font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                      stationFilter === st
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
                     }`}
                   >
-                    {cat}
+                    {st === 'All' ? 'All Stations' : st}
                   </button>
-                );
-              })}
+                ))}
+              </div>
             </div>
 
-            {/* Menu Grid — Orion POS Visual Catalog */}
-            <div className="flex-1 overflow-y-auto grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3.5 content-start pr-1 pb-2">
-              {filteredCatalog.map((item) => {
-                const effPrice = getEffectivePrice(item);
-                const discounted = effPrice < item.pricePaisa;
-                const inCartQty = cart
-                  .filter((c) => c.itemId === item.id)
-                  .reduce((sum, c) => sum + c.qty, 0);
-                return (
+            {/* Menu Grid — Visual Cards or Compact Fast Grid */}
+            <div
+              className={`flex-1 overflow-y-auto content-start pr-1 pb-2 ${
+                catalogDensity === 'compact'
+                  ? 'grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-2.5'
+                  : 'grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3.5'
+              }`}
+            >
+              {filteredCatalog.length === 0 ? (
+                <div className="col-span-full py-12 bg-white border border-slate-200 rounded-xl text-center space-y-2">
+                  <p className="text-sm font-semibold text-slate-700">No menu items match this filter</p>
                   <button
-                    key={item.id}
                     type="button"
-                    disabled={item.soldOut86}
-                    onClick={() => addDirectOrOpenDrawer(item)}
-                    className={`group relative text-left bg-white border rounded-xl overflow-hidden flex flex-col transition-all duration-150 min-h-[168px] ${
-                      item.soldOut86
-                        ? 'border-slate-200 opacity-55 grayscale cursor-not-allowed'
-                        : inCartQty > 0
-                        ? 'border-emerald-500 ring-1 ring-emerald-500/25 shadow-sm cursor-pointer'
-                        : 'border-slate-200/90 hover:border-emerald-500 hover:shadow-sm cursor-pointer'
-                    }`}
+                    onClick={() => {
+                      setSearchQuery('');
+                      setSelectedCategory('All');
+                      setStationFilter('All');
+                    }}
+                    className="px-3.5 py-1.5 bg-slate-900 text-white text-xs font-semibold rounded-lg cursor-pointer"
                   >
-                    {item.imageUrl ? (
-                      <div className="h-28 w-full bg-slate-100 overflow-hidden relative">
-                        <img
-                          src={item.imageUrl}
-                          alt={item.name}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                        />
-                        {inCartQty > 0 && !item.soldOut86 && (
-                          <span className="absolute top-2 right-2 min-w-[26px] h-[26px] px-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold font-mono-tabular flex items-center justify-center shadow-sm">
-                            {inCartQty}
-                          </span>
-                        )}
-                        {item.isCombo && !item.soldOut86 && (
-                          <span className="absolute bottom-2 left-2 px-2 py-0.5 bg-slate-900/80 text-white text-[10px] font-bold tracking-wide rounded">
-                            COMBO
-                          </span>
-                        )}
-                        {item.soldOut86 && (
-                          <div className="absolute inset-0 bg-slate-900/65 flex items-center justify-center">
-                            <span className="px-2.5 py-1 bg-red-600 text-white text-xs font-bold tracking-wide rounded">
-                              86 · SOLD OUT
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="h-28 w-full bg-slate-50 border-b border-slate-100 p-3 flex flex-col justify-between relative">
-                        <span className="text-xs font-medium text-slate-500">
-                          {item.station} · {item.prepMinutes}m
-                        </span>
-                        {item.urduName && (
-                          <span className="font-urdu text-lg font-bold text-slate-700 text-right">
-                            {item.urduName}
-                          </span>
-                        )}
-                        {inCartQty > 0 && !item.soldOut86 && (
-                          <span className="absolute top-2 right-2 min-w-[26px] h-[26px] px-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold font-mono-tabular flex items-center justify-center">
-                            {inCartQty}
-                          </span>
-                        )}
-                        {item.soldOut86 && (
-                          <div className="absolute inset-0 bg-slate-900/65 flex items-center justify-center">
-                            <span className="px-2.5 py-1 bg-red-600 text-white text-xs font-bold tracking-wide rounded">
-                              86 · SOLD OUT
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    )}
+                    Reset Filters
+                  </button>
+                </div>
+              ) : (
+                filteredCatalog.map((item) => {
+                  const effPrice = getEffectivePrice(item);
+                  const discounted = effPrice < item.pricePaisa;
+                  const inCartQty = cart
+                    .filter((c) => c.itemId === item.id)
+                    .reduce((sum, c) => sum + c.qty, 0);
 
-                    <div className="p-3 flex-1 flex flex-col justify-between gap-2">
-                      <div>
-                        <p className="text-sm font-semibold text-slate-900 leading-snug line-clamp-2">
-                          {item.name}
-                        </p>
-                        {item.urduName && (
-                          <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+                  if (catalogDensity === 'compact') {
+                    return (
+                      <div
+                        key={item.id}
+                        className={`relative bg-white border rounded-xl p-3 flex flex-col justify-between gap-2 transition-colors min-h-[104px] ${
+                          item.soldOut86
+                            ? 'border-slate-200 opacity-55 grayscale'
+                            : inCartQty > 0
+                            ? 'border-emerald-500 ring-1 ring-emerald-500/20'
+                            : 'border-slate-200 hover:border-emerald-500'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          disabled={item.soldOut86}
+                          onClick={() => addDirectOrOpenDrawer(item)}
+                          className="text-left flex-1 cursor-pointer disabled:cursor-not-allowed space-y-1"
+                        >
+                          <div className="flex items-start justify-between gap-1.5">
+                            <p className="text-xs font-bold text-slate-900 leading-snug line-clamp-2">{item.name}</p>
+                            {inCartQty > 0 && (
+                              <span className="min-w-[22px] h-[22px] px-1 rounded-md bg-emerald-600 text-white text-[11px] font-bold font-mono-tabular flex items-center justify-center shrink-0">
+                                {inCartQty}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-400 truncate">
                             {item.station} · {item.prepMinutes}m
+                            {item.isCombo ? ' · Combo' : ''}
+                            {item.allergens && item.allergens.length > 0 ? ` · ${item.allergens.join(', ')}` : ''}
                           </p>
-                        )}
+                        </button>
+                        <div className="flex items-center justify-between gap-1.5 pt-1.5 border-t border-slate-100">
+                          <div className="flex items-baseline gap-1">
+                            <span className="text-xs font-bold text-emerald-700 font-mono-tabular">
+                              {formatPKR(effPrice)}
+                            </span>
+                            {discounted && (
+                              <span className="text-[10px] text-slate-400 line-through font-mono-tabular">
+                                {formatPKR(item.pricePaisa)}
+                              </span>
+                            )}
+                          </div>
+                          {item.soldOut86 ? (
+                            <span className="text-[10px] font-bold text-red-600">86 OUT</span>
+                          ) : inCartQty > 0 ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => adjustCatalogItemQty(item, -1)}
+                                className="w-7 h-7 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                              >
+                                <Minus className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => adjustCatalogItemQty(item, 1)}
+                                className="w-7 h-7 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center cursor-pointer"
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-[10px] font-medium text-slate-400">
+                              {item.modifierGroups.length > 0 ? 'Options' : '+ Add'}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                      <div className="flex items-baseline justify-between gap-2 pt-1 border-t border-slate-100">
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={item.id}
+                      className={`group relative bg-white border rounded-xl overflow-hidden flex flex-col transition-all duration-150 min-h-[176px] ${
+                        item.soldOut86
+                          ? 'border-slate-200 opacity-55 grayscale'
+                          : inCartQty > 0
+                          ? 'border-emerald-500 ring-1 ring-emerald-500/25 shadow-sm'
+                          : 'border-slate-200/90 hover:border-emerald-500 hover:shadow-sm'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        disabled={item.soldOut86}
+                        onClick={() => addDirectOrOpenDrawer(item)}
+                        className="text-left flex-1 flex flex-col cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        {item.imageUrl ? (
+                          <div className="h-28 w-full bg-slate-100 overflow-hidden relative">
+                            <img
+                              src={item.imageUrl}
+                              alt={item.name}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+                            />
+                            {inCartQty > 0 && !item.soldOut86 && (
+                              <span className="absolute top-2 right-2 min-w-[26px] h-[26px] px-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold font-mono-tabular flex items-center justify-center shadow-sm">
+                                {inCartQty}
+                              </span>
+                            )}
+                            {item.isCombo && !item.soldOut86 && (
+                              <span className="absolute bottom-2 left-2 px-2 py-0.5 bg-slate-900/80 text-white text-[10px] font-bold tracking-wide rounded">
+                                COMBO
+                              </span>
+                            )}
+                            {item.soldOut86 && (
+                              <div className="absolute inset-0 bg-slate-900/65 flex items-center justify-center">
+                                <span className="px-2.5 py-1 bg-red-600 text-white text-xs font-bold tracking-wide rounded">
+                                  86 · SOLD OUT
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="h-28 w-full bg-slate-50 border-b border-slate-100 p-3 flex flex-col justify-between relative">
+                            <span className="text-xs font-medium text-slate-500">
+                              {item.station} · {item.prepMinutes}m
+                            </span>
+                            {item.urduName && (
+                              <span className="font-urdu text-lg font-bold text-slate-700 text-right">
+                                {item.urduName}
+                              </span>
+                            )}
+                            {inCartQty > 0 && !item.soldOut86 && (
+                              <span className="absolute top-2 right-2 min-w-[26px] h-[26px] px-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold font-mono-tabular flex items-center justify-center">
+                                {inCartQty}
+                              </span>
+                            )}
+                            {item.soldOut86 && (
+                              <div className="absolute inset-0 bg-slate-900/65 flex items-center justify-center">
+                                <span className="px-2.5 py-1 bg-red-600 text-white text-xs font-bold tracking-wide rounded">
+                                  86 · SOLD OUT
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        <div className="p-3 pb-2 flex-1 flex flex-col justify-between gap-1">
+                          <div>
+                            <div className="flex items-start justify-between gap-1.5">
+                              <p className="text-sm font-semibold text-slate-900 leading-snug line-clamp-2">
+                                {item.name}
+                              </p>
+                              {item.imageUrl && item.urduName && (
+                                <span className="font-urdu text-xs text-slate-500 shrink-0 leading-none pt-0.5">
+                                  {item.urduName}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+                              {item.station} · {item.prepMinutes}m
+                              {item.allergens && item.allergens.length > 0 ? ` · Allergens: ${item.allergens.join(', ')}` : ''}
+                            </p>
+                          </div>
+                        </div>
+                      </button>
+
+                      <div className="px-3 py-2 border-t border-slate-100 flex items-center justify-between gap-2">
                         <div className="flex items-baseline gap-1.5">
                           <span className="text-sm font-bold text-emerald-700 font-mono-tabular">
                             {formatPKR(effPrice)}
@@ -1465,40 +2128,73 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                             </span>
                           )}
                         </div>
-                        <span className="text-[11px] font-medium text-slate-400">
-                          {item.modifierGroups.length > 0 ? 'Customize' : '1-Tap'}
-                        </span>
+                        {inCartQty > 0 && !item.soldOut86 ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => adjustCatalogItemQty(item, -1)}
+                              className="w-7 h-7 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 flex items-center justify-center cursor-pointer"
+                              title="Decrease quantity"
+                            >
+                              <Minus className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => adjustCatalogItemQty(item, 1)}
+                              className="w-7 h-7 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center cursor-pointer"
+                              title="Add one more"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-[11px] font-medium text-slate-400">
+                            {item.modifierGroups.length > 0 ? 'Customize' : '1-Tap'}
+                          </span>
+                        )}
                       </div>
                     </div>
-                  </button>
-                );
-              })}
+                  );
+                })
+              )}
             </div>
           </div>
 
           {/* Right Cart / Order Panel */}
-          <div className="w-full lg:w-[390px] xl:w-[420px] bg-white border-t lg:border-t-0 lg:border-l border-slate-200 flex flex-col shrink-0">
+          <div className="w-full lg:w-[400px] xl:w-[430px] bg-white border-t lg:border-t-0 lg:border-l border-slate-200 flex flex-col shrink-0">
             {/* Channel & Table / Customer Header */}
             <div className="p-4 border-b border-slate-200 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-baseline gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-baseline gap-2 min-w-0">
                   <h3 className="text-sm font-bold text-slate-900">Active Ticket</h3>
-                  <span className="text-xs text-slate-500 font-mono-tabular">
+                  <span className="text-xs text-slate-500 font-mono-tabular truncate">
                     {cart.reduce((s, c) => s + c.qty, 0)} items · Shift #{ctx.shift.shiftNumber}
                   </span>
                 </div>
-                {cart.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCart([]);
-                      setBillDiscountPaisa(0);
-                    }}
-                    className="text-xs font-semibold text-slate-400 hover:text-red-600 cursor-pointer transition-colors"
-                  >
-                    Clear
-                  </button>
-                )}
+                <div className="flex items-center gap-2.5 shrink-0">
+                  {heldOrFiredOrders.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveSubPanel('HELD')}
+                      className="text-xs font-semibold text-amber-700 hover:underline cursor-pointer whitespace-nowrap"
+                    >
+                      Recall ({heldOrFiredOrders.length})
+                    </button>
+                  )}
+                  {cart.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCart([]);
+                        setBillDiscountPaisa(0);
+                        setEditingLineId(null);
+                      }}
+                      className="text-xs font-semibold text-slate-400 hover:text-red-600 cursor-pointer transition-colors"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg">
                 <button
@@ -1538,7 +2234,12 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 {channel === 'DINE_IN' && tablesActive && (
                   <select
                     value={selectedTableId}
-                    onChange={(e) => setSelectedTableId(e.target.value)}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      setSelectedTableId(nextId);
+                      const tbl = ctx.tables.find((t) => t.id === nextId);
+                      if (tbl?.guestsCount) setGuestsCount(tbl.guestsCount);
+                    }}
                     className="h-10 px-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold text-slate-800"
                   >
                     {ctx.tables.map((t) => (
@@ -1550,265 +2251,808 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 )}
 
                 {channel === 'DELIVERY' && deliveryActive && (
-                  <select
-                    value={deliveryZone.label}
-                    onChange={(e) => {
-                      const zones = [
-                        { label: 'Gulberg III · 2.1 km', feePaisa: 10000 },
-                        { label: 'DHA Phase 5 · 4.2 km', feePaisa: 15000 },
-                        { label: 'Johar Town · 7.5 km', feePaisa: 25000 },
-                      ];
-                      const found = zones.find((z) => z.label === e.target.value);
-                      if (found) setDeliveryZone(found);
-                    }}
-                    className="h-10 px-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold text-slate-800"
-                  >
-                    <option value="Gulberg III · 2.1 km">Gulberg III (Rs 100)</option>
-                    <option value="DHA Phase 5 · 4.2 km">DHA Ph 5 (Rs 150)</option>
-                    <option value="Johar Town · 7.5 km">Johar Town (Rs 250)</option>
-                  </select>
+                  <div className="space-y-1.5">
+                    <select
+                      value={deliveryZone.label}
+                      onChange={(e) => {
+                        const zones = [
+                          { label: 'Gulberg III · 2.1 km', feePaisa: 10000 },
+                          { label: 'DHA Phase 5 · 4.2 km', feePaisa: 15000 },
+                          { label: 'Johar Town · 7.5 km', feePaisa: 25000 },
+                        ];
+                        const found = zones.find((z) => z.label === e.target.value)
+                          || tillAddrResults
+                            .map((r) => ({ label: `${r.label} · ${r.roadDistanceKm} km`, feePaisa: r.deliveryFeePaisa }))
+                            .find((z) => z.label === e.target.value);
+                        if (found) setDeliveryZone(found);
+                      }}
+                      className="w-full h-10 px-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold text-slate-800"
+                    >
+                      <option value="Gulberg III · 2.1 km">Gulberg III (Rs 100)</option>
+                      <option value="DHA Phase 5 · 4.2 km">DHA Ph 5 (Rs 150)</option>
+                      <option value="Johar Town · 7.5 km">Johar Town (Rs 250)</option>
+                      {tillAddrResults.map((r) => {
+                        const lbl = `${r.label} · ${r.roadDistanceKm} km`;
+                        return (
+                          <option key={lbl} value={lbl}>
+                            {r.label} ({r.roadDistanceKm} km · {formatPKR(r.deliveryFeePaisa)})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
                 )}
 
-                <select
-                  value={selectedCustomerId}
-                  onChange={(e) => setSelectedCustomerId(e.target.value)}
-                  className={`h-10 px-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-700 ${
-                    channel === 'TAKEAWAY' ? 'col-span-2' : ''
+                <div className={`flex items-center gap-1.5 ${channel === 'TAKEAWAY' ? 'col-span-2' : ''}`}>
+                  <select
+                    value={selectedCustomerId}
+                    onChange={(e) => setSelectedCustomerId(e.target.value)}
+                    className="flex-1 min-w-0 h-10 px-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs font-medium text-slate-700"
+                  >
+                    <option value="">Walk-In / Loyalty Guest...</option>
+                    {ctx.customers
+                      .filter(
+                        (c) =>
+                          !customerPhoneQuery.trim() ||
+                          c.phone.includes(customerPhoneQuery.trim()) ||
+                          c.name.toLowerCase().includes(customerPhoneQuery.trim().toLowerCase())
+                      )
+                      .map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({c.phone}) · Bal {formatPKR(c.loyaltyCashbackPaisa)}
+                        </option>
+                      ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setQuickGuestOpen(true)}
+                    title="Quick Add Loyalty / Khata Guest"
+                    className="h-10 w-9 shrink-0 rounded-lg border border-slate-200 bg-slate-50 hover:bg-emerald-50 hover:border-emerald-300 text-slate-700 flex items-center justify-center cursor-pointer"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Customer Phone Lookup & Order Note Strip */}
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={customerPhoneQuery}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setCustomerPhoneQuery(val);
+                    if (val.trim().length >= 4) {
+                      const match = ctx.customers.find(
+                        (c) => c.phone.replace(/\D/g, '').includes(val.replace(/\D/g, ''))
+                      );
+                      if (match) setSelectedCustomerId(match.id);
+                    }
+                  }}
+                  placeholder="Guest phone lookup (0300...)"
+                  className="flex-1 h-8 px-2.5 bg-slate-50 border border-slate-200 rounded-md text-[11px] font-mono-tabular text-slate-700"
+                />
+                <button
+                  type="button"
+                  onClick={() => setOrderNoteOpen((v) => !v)}
+                  className={`h-8 px-2.5 rounded-md border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0 ${
+                    orderNote.trim() || orderNoteOpen
+                      ? 'bg-amber-50 border-amber-300 text-amber-900'
+                      : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
                   }`}
                 >
-                  <option value="">Walk-In / Select Khata Customer...</option>
-                  {ctx.customers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} (Due: {formatPKR(c.currentDuePaisa)})
-                    </option>
-                  ))}
-                </select>
+                  <StickyNote className="w-3 h-3" />
+                  <span>{orderNote.trim() ? 'Note ✓' : 'Order Note'}</span>
+                </button>
               </div>
+
+              {orderNoteOpen && (
+                <input
+                  type="text"
+                  value={orderNote}
+                  onChange={(e) => setOrderNote(e.target.value)}
+                  placeholder="Check-level kitchen / VIP note (e.g. Nut allergy, Birthday table)..."
+                  className="w-full h-8 px-2.5 bg-amber-50/50 border border-amber-200 rounded-md text-xs text-slate-800"
+                />
+              )}
+
+              {/* Toast Dine-In Hospitality Controls: Seat, Guest Covers, Pre-Bill & Transfer/Merge */}
+              {channel === 'DINE_IN' && tablesActive && (() => {
+                const activeTableObj = ctx.tables.find((t) => t.id === selectedTableId);
+                const activeTableOrder = activeTableObj?.activeOrderId
+                  ? ctx.orders.find((o) => o.id === activeTableObj.activeOrderId && (o.status === 'HELD' || o.status === 'FIRED'))
+                  : undefined;
+                return (
+                  <div className="space-y-1.5 pt-0.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1">
+                        <Users className="w-3.5 h-3.5 text-slate-400" />
+                        <span className="text-[11px] font-semibold text-slate-500">Guests</span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const next = Math.max(1, guestsCount - 1);
+                            setGuestsCount(next);
+                            if (activeTableObj) {
+                              await fetch(`/api/v1/floor/tables/${activeTableObj.id}/guests`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ guestsCount: next }),
+                              }).catch(() => {});
+                            }
+                          }}
+                          className="w-6 h-6 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-bold cursor-pointer"
+                        >
+                          -
+                        </button>
+                        <span className="w-5 text-center text-xs font-bold font-mono-tabular text-slate-900">
+                          {guestsCount}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const next = Math.min(40, guestsCount + 1);
+                            setGuestsCount(next);
+                            if (activeTableObj) {
+                              await fetch(`/api/v1/floor/tables/${activeTableObj.id}/guests`, {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ guestsCount: next }),
+                              }).catch(() => {});
+                            }
+                          }}
+                          className="w-6 h-6 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-bold cursor-pointer"
+                        >
+                          +
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-1">
+                        <span className="text-[10px] font-semibold text-slate-400 mr-0.5">Seat</span>
+                        {[1, 2, 3, 4].map((s) => (
+                          <button
+                            key={s}
+                            type="button"
+                            onClick={() => setSeatNo(s)}
+                            className={`h-6 px-2 rounded text-[11px] font-bold border cursor-pointer transition-colors ${
+                              seatNo === s
+                                ? 'bg-slate-900 text-white border-slate-900'
+                                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            S{s}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={cart.length === 0 && !activeTableOrder}
+                        onClick={async () => {
+                          const targetItems = cart.length > 0 ? cart : activeTableOrder?.items || [];
+                          if (targetItems.length === 0) return;
+                          const sub = targetItems.reduce((s, l) => s + Math.max(0, l.unitPricePaisa * l.qty - l.discountPaisa), 0);
+                          const disc = cart.length > 0 ? billDiscountPaisa : activeTableOrder?.discountPaisa || 0;
+                          const netSub = Math.max(0, sub - disc);
+                          const svc = Math.round((netSub * serviceChargePct) / 100);
+                          const cTax = computeDualTax(netSub, [{ method: 'CASH', amountPaisa: netSub }], dualTaxActive, zatcaActive, taxExempt).taxPaisa;
+                          const dTax = computeDualTax(netSub, [{ method: 'RAAST', amountPaisa: netSub }], dualTaxActive, zatcaActive, taxExempt).taxPaisa;
+                          const job = await hardwareHub.printGuestPreBill({
+                            branchName: ctx.branchName,
+                            tableName: activeTableObj?.name || 'Counter',
+                            guestsCount,
+                            items: targetItems,
+                            subtotalPaisa: sub,
+                            discountPaisa: disc,
+                            serviceChargePaisa: svc,
+                            cashTaxPaisa: cTax,
+                            digitalTaxPaisa: dTax,
+                            cashTotalPaisa: netSub + cTax + svc,
+                            digitalTotalPaisa: netSub + dTax + svc,
+                            customerName: activeCheckoutCustomer?.name,
+                            dualTaxActive: dualTaxActive && !zatcaActive && !taxExempt,
+                          });
+                          showToast('ok', `Pre-Bill Check for ${activeTableObj?.name || 'Table'}: ${job.statusMessage}`);
+                        }}
+                        className="flex-1 h-7 px-2 rounded border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 text-[11px] font-semibold text-slate-700 inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
+                      >
+                        <Printer className="w-3 h-3" />
+                        <span>Pre-Bill Check</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!activeTableOrder && heldOrFiredOrders.length < 2}
+                        onClick={() => {
+                          setTransferMode(activeTableOrder ? 'TRANSFER' : 'MERGE');
+                          setTableTransferOpen(true);
+                        }}
+                        className="flex-1 h-7 px-2 rounded border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 text-[11px] font-semibold text-slate-700 inline-flex items-center justify-center gap-1 cursor-pointer whitespace-nowrap"
+                      >
+                        <ArrowRightLeft className="w-3 h-3" />
+                        <span>Transfer / Merge</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {channel === 'DELIVERY' && deliveryActive && (
+                <div className="mt-2 flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={tillAddrQuery}
+                    onChange={(e) => setTillAddrQuery(e.target.value)}
+                    onKeyDown={async (e) => {
+                      if (e.key === 'Enter' && tillAddrQuery.trim().length >= 2) {
+                        setTillAddrBusy(true);
+                        try {
+                          const res = await fetch(`/api/v1/open-apis/address-search?q=${encodeURIComponent(tillAddrQuery.trim())}`);
+                          if (res.ok) {
+                            const payload = (await res.json()) as { data?: typeof tillAddrResults };
+                            const list = payload.data || [];
+                            setTillAddrResults(list);
+                            if (list[0]) {
+                              setDeliveryZone({
+                                label: `${list[0].label} · ${list[0].roadDistanceKm} km`,
+                                feePaisa: list[0].deliveryFeePaisa,
+                              });
+                            }
+                          }
+                        } finally {
+                          setTillAddrBusy(false);
+                        }
+                      }
+                    }}
+                    placeholder="Address fee lookup (e.g. Bahria, Model Town)..."
+                    className="flex-1 h-8 px-2.5 bg-slate-50 border border-slate-200 rounded-md text-[11px] text-slate-800"
+                  />
+                  <button
+                    type="button"
+                    disabled={tillAddrBusy || tillAddrQuery.trim().length < 2}
+                    onClick={async () => {
+                      setTillAddrBusy(true);
+                      try {
+                        const res = await fetch(`/api/v1/open-apis/address-search?q=${encodeURIComponent(tillAddrQuery.trim())}`);
+                        if (res.ok) {
+                          const payload = (await res.json()) as { data?: typeof tillAddrResults };
+                          const list = payload.data || [];
+                          setTillAddrResults(list);
+                          if (list[0]) {
+                            setDeliveryZone({
+                              label: `${list[0].label} · ${list[0].roadDistanceKm} km`,
+                              feePaisa: list[0].deliveryFeePaisa,
+                            });
+                            showToast('ok', `Delivery fee set: ${list[0].roadDistanceKm} km (${formatPKR(list[0].deliveryFeePaisa)})`);
+                          }
+                        }
+                      } finally {
+                        setTillAddrBusy(false);
+                      }
+                    }}
+                    className="h-8 px-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-[11px] font-semibold rounded-md cursor-pointer"
+                  >
+                    {tillAddrBusy ? '...' : 'Calc KM'}
+                  </button>
+                </div>
+              )}
             </div>
 
             {/* Cart Items List */}
-            <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+            <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5">
               {cart.length === 0 ? (
                 <div className="h-full min-h-[180px] flex flex-col items-center justify-center text-center text-slate-400 px-4">
                   <Receipt className="w-8 h-8 mb-2 text-slate-300" />
                   <p className="text-sm font-medium text-slate-600">Current Ticket Empty</p>
                   <p className="text-xs text-slate-400 mt-1">
-                    Tap menu items or scan a barcode to start billing in 3 taps.
+                    Tap menu items, use Quick Keys, or press <kbd className="px-1 py-0.5 bg-slate-100 border border-slate-200 rounded text-[10px] font-mono-tabular">/</kbd> to scan a barcode.
                   </p>
                 </div>
               ) : (
-                cart.map((line) => (
-                  <div key={line.lineId} className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold text-slate-900 leading-tight">
-                          {line.name}
-                          {line.seatNo ? (
-                            <span className="ml-1.5 text-xs font-normal text-slate-500">· Seat {line.seatNo}</span>
-                          ) : null}
-                        </p>
-                        {line.modifiers.length > 0 && (
-                          <p className="text-xs text-slate-600 mt-0.5">
-                            {line.modifiers.map((m) => m.label).join(' · ')}
+                cart.map((line) => {
+                  const isEditing = editingLineId === line.lineId;
+                  const lineGross = line.unitPricePaisa * line.qty;
+                  return (
+                    <div key={line.lineId} className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-slate-900 leading-tight">
+                            {line.name}
+                            {line.seatNo ? (
+                              <span className="ml-1.5 text-xs font-normal text-slate-500">· S{line.seatNo}</span>
+                            ) : null}
+                            {kdsActive && (line.courseNo || 1) > 1 ? (
+                              <span className="ml-1.5 text-xs font-semibold text-amber-700">· Course {line.courseNo}</span>
+                            ) : null}
                           </p>
-                        )}
-                        {line.comboChoices && line.comboChoices.length > 0 && (
-                          <p className="text-xs text-emerald-700 mt-0.5">
-                            {line.comboChoices.join(' + ')}
-                          </p>
-                        )}
-                        {line.note && (
-                          <p className="text-[11px] font-medium text-amber-800 mt-0.5">Note: {line.note}</p>
-                        )}
-                      </div>
-                      <div className="text-right shrink-0">
-                        <span className="text-sm font-bold text-slate-900 font-mono-tabular block">
-                          {formatPKR(Math.max(0, line.unitPricePaisa * line.qty - line.discountPaisa))}
-                        </span>
-                        {line.discountPaisa > 0 && (
-                          <span className="text-[10px] font-mono-tabular text-emerald-700">
-                            -{formatPKR(line.discountPaisa)} line disc
+                          {line.modifiers.length > 0 && (
+                            <p className="text-xs text-slate-600 mt-0.5">
+                              {line.modifiers.map((m) => m.label).join(' · ')}
+                            </p>
+                          )}
+                          {line.comboChoices && line.comboChoices.length > 0 && (
+                            <p className="text-xs text-emerald-700 mt-0.5">
+                              {line.comboChoices.join(' + ')}
+                            </p>
+                          )}
+                          {line.note && (
+                            <p className="text-[11px] font-medium text-amber-800 mt-0.5">Note: {line.note}</p>
+                          )}
+                        </div>
+                        <div className="text-right shrink-0">
+                          <span className="text-sm font-bold text-slate-900 font-mono-tabular block">
+                            {formatPKR(Math.max(0, lineGross - line.discountPaisa))}
                           </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between pt-1 gap-2">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCart((prev) =>
-                              prev
-                                .map((p) => (p.lineId === line.lineId ? { ...p, qty: p.qty - 1 } : p))
-                                .filter((p) => p.qty > 0)
-                            )
-                          }
-                          className="w-8 h-8 bg-white border border-slate-200 rounded-md flex items-center justify-center hover:bg-slate-100 cursor-pointer"
-                        >
-                          <Minus className="w-3.5 h-3.5" />
-                        </button>
-                        <span className="w-7 text-center text-sm font-semibold tabular-nums">{line.qty}</span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCart((prev) =>
-                              prev.map((p) => (p.lineId === line.lineId ? { ...p, qty: p.qty + 1 } : p))
-                            )
-                          }
-                          className="w-8 h-8 bg-white border border-slate-200 rounded-md flex items-center justify-center hover:bg-slate-100 cursor-pointer"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                        </button>
+                          {line.discountPaisa > 0 && (
+                            <span className="text-[10px] font-mono-tabular text-emerald-700">
+                              -{formatPKR(line.discountPaisa)} disc
+                            </span>
+                          )}
+                        </div>
                       </div>
 
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCart((prev) =>
-                              prev.map((p) =>
-                                p.lineId === line.lineId
-                                  ? { ...p, discountPaisa: p.discountPaisa > 0 ? 0 : Math.round(p.unitPricePaisa * p.qty * 0.1) }
-                                  : p
+                      <div className="flex items-center justify-between pt-1 gap-1.5">
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCart((prev) =>
+                                prev
+                                  .map((p) => (p.lineId === line.lineId ? { ...p, qty: p.qty - 1 } : p))
+                                  .filter((p) => p.qty > 0)
                               )
-                            )
-                          }
-                          className={`px-2 py-1 rounded text-[10px] font-semibold border cursor-pointer ${
-                            line.discountPaisa > 0
-                              ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
-                              : 'bg-white border-slate-200 text-slate-600'
-                          }`}
-                        >
-                          {line.discountPaisa > 0 ? '-10% ✓' : '-10%'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCart((prev) =>
-                              prev.map((p) =>
-                                p.lineId === line.lineId
-                                  ? { ...p, note: p.note ? undefined : 'Make Extra Crispy / Serve Hot' }
-                                  : p
+                            }
+                            className="w-8 h-8 bg-white border border-slate-200 rounded-md flex items-center justify-center hover:bg-slate-100 cursor-pointer"
+                          >
+                            <Minus className="w-3.5 h-3.5" />
+                          </button>
+                          <span className="w-7 text-center text-sm font-semibold tabular-nums">{line.qty}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCart((prev) =>
+                                prev.map((p) => (p.lineId === line.lineId ? { ...p, qty: p.qty + 1 } : p))
                               )
-                            )
-                          }
-                          className={`px-2 py-1 rounded text-[10px] font-semibold border cursor-pointer ${
-                            line.note
-                              ? 'bg-amber-50 border-amber-300 text-amber-800'
-                              : 'bg-white border-slate-200 text-slate-600'
-                          }`}
-                        >
-                          Note
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setCart((prev) => prev.filter((p) => p.lineId !== line.lineId))}
-                          className="p-1.5 text-slate-400 hover:text-red-600 cursor-pointer"
-                          title="Remove line"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                            }
+                            className="w-8 h-8 bg-white border border-slate-200 rounded-md flex items-center justify-center hover:bg-slate-100 cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-1 flex-wrap justify-end">
+                          <button
+                            type="button"
+                            title="Repeat / Duplicate this exact line"
+                            onClick={() => {
+                              playBeep(860, 50);
+                              setCart((prev) => [
+                                ...prev,
+                                {
+                                  ...line,
+                                  lineId: `ln-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                                  qty: 1,
+                                  discountPaisa: 0,
+                                },
+                              ]);
+                            }}
+                            className="px-1.5 py-1 rounded text-[10px] font-semibold border border-slate-200 bg-white text-slate-600 hover:bg-slate-100 inline-flex items-center gap-0.5 cursor-pointer"
+                          >
+                            <RotateCw className="w-2.5 h-2.5" />
+                            <span>Repeat</span>
+                          </button>
+                          {(() => {
+                            const catItem = ctx.catalog.find((c) => c.id === line.itemId);
+                            if (!catItem || (catItem.modifierGroups.length === 0 && !catItem.isCombo)) return null;
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => openEditLineDrawer(line)}
+                                className="px-1.5 py-1 rounded text-[10px] font-semibold border border-slate-200 bg-white text-blue-700 hover:bg-blue-50 cursor-pointer"
+                              >
+                                Edit
+                              </button>
+                            );
+                          })()}
+                          {kdsActive && (
+                            <button
+                              type="button"
+                              title="Cycle KDS Course (C1 Starter -> C2 Main -> C3 Dessert/Drink)"
+                              onClick={() =>
+                                setCart((prev) =>
+                                  prev.map((p) => {
+                                    if (p.lineId !== line.lineId) return p;
+                                    const cur = p.courseNo || 1;
+                                    const next: 1 | 2 | 3 = cur === 1 ? 2 : cur === 2 ? 3 : 1;
+                                    return { ...p, courseNo: next };
+                                  })
+                                )
+                              }
+                              className={`px-2 py-1 rounded text-[10px] font-bold border cursor-pointer font-mono-tabular ${
+                                (line.courseNo || 1) > 1
+                                  ? 'bg-amber-50 border-amber-300 text-amber-800'
+                                  : 'bg-white border-slate-200 text-slate-600'
+                              }`}
+                            >
+                              C{line.courseNo || 1}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setEditingLineId(isEditing ? null : line.lineId)}
+                            className={`px-2 py-1 rounded text-[10px] font-semibold border cursor-pointer ${
+                              isEditing || line.note || line.discountPaisa > 0
+                                ? 'bg-slate-900 border-slate-900 text-white'
+                                : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                            }`}
+                          >
+                            {isEditing ? 'Done' : 'Note / %'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setCart((prev) => prev.filter((p) => p.lineId !== line.lineId))}
+                            className="p-1.5 text-slate-400 hover:text-red-600 cursor-pointer"
+                            title="Remove line"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       </div>
+
+                      {isEditing && (
+                        <div className="pt-2 border-t border-slate-200 space-y-2">
+                          <div className="flex flex-wrap gap-1">
+                            {['Extra Crispy', 'Less Spicy', 'No Onion', 'Pack Separate'].map((preset) => (
+                              <button
+                                key={preset}
+                                type="button"
+                                onClick={() =>
+                                  setCart((prev) =>
+                                    prev.map((p) =>
+                                      p.lineId === line.lineId
+                                        ? { ...p, note: p.note === preset ? undefined : preset }
+                                        : p
+                                    )
+                                  )
+                                }
+                                className={`px-2 py-0.5 rounded text-[10px] font-semibold border cursor-pointer ${
+                                  line.note === preset
+                                    ? 'bg-amber-100 border-amber-300 text-amber-900'
+                                    : 'bg-white border-slate-200 text-slate-600'
+                                }`}
+                              >
+                                {preset}
+                              </button>
+                            ))}
+                          </div>
+                          <input
+                            type="text"
+                            value={line.note || ''}
+                            onChange={(e) =>
+                              setCart((prev) =>
+                                prev.map((p) =>
+                                  p.lineId === line.lineId ? { ...p, note: e.target.value || undefined } : p
+                                )
+                              )
+                            }
+                            placeholder="Custom kitchen instruction..."
+                            className="w-full h-8 px-2.5 bg-white border border-slate-200 rounded text-xs"
+                          />
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-[10px] font-semibold text-slate-500">Line Disc:</span>
+                            <div className="flex gap-1">
+                              {[
+                                { label: '0%', val: 0 },
+                                { label: '5%', val: Math.round(lineGross * 0.05) },
+                                { label: '10%', val: Math.round(lineGross * 0.1) },
+                                { label: '15%', val: Math.round(lineGross * 0.15) },
+                              ].map((d) => (
+                                <button
+                                  key={d.label}
+                                  type="button"
+                                  onClick={() =>
+                                    setCart((prev) =>
+                                      prev.map((p) =>
+                                        p.lineId === line.lineId ? { ...p, discountPaisa: d.val } : p
+                                      )
+                                    )
+                                  }
+                                  className={`px-2 py-0.5 rounded text-[10px] font-bold border cursor-pointer font-mono-tabular ${
+                                    line.discountPaisa === d.val
+                                      ? 'bg-emerald-600 text-white border-emerald-600'
+                                      : 'bg-white text-slate-700 border-slate-200'
+                                  }`}
+                                >
+                                  {d.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
 
-            {/* Totals & Action Footer */}
+            {/* Totals, Dual-Tax Savings & 1-Tap Fast Cash Footer */}
             <div className="p-4 border-t border-slate-200 bg-slate-50/80 space-y-3">
-              <div className="space-y-1 text-sm">
-                <div className="flex justify-between text-slate-600">
-                  <span>Subtotal</span>
-                  <span className="font-mono-tabular">{formatPKR(cartSubtotalPaisa)}</span>
-                </div>
-                {deliveryFeePaisa > 0 && (
-                  <div className="flex justify-between text-slate-600">
-                    <span>Delivery ({deliveryZone.label})</span>
-                    <span className="font-mono-tabular">{formatPKR(deliveryFeePaisa)}</span>
-                  </div>
-                )}
-                <div className="flex justify-between text-slate-600">
-                  <span>
-                    Est. Tax ({zatcaActive ? '15% ZATCA VAT' : dualTaxActive ? '16% Cash / 8% Digital' : '16% Standard'})
-                  </span>
-                  <span className="font-mono-tabular">
-                    {formatPKR(computeDualTax(netSubtotalPaisa, [], dualTaxActive, zatcaActive).taxPaisa)}
-                  </span>
-                </div>
-                {billDiscountPaisa > 0 && (
-                  <div className="flex justify-between text-emerald-700 font-medium">
-                    <span>Discount</span>
-                    <span className="font-mono-tabular">-{formatPKR(billDiscountPaisa)}</span>
-                  </div>
-                )}
-              </div>
+              {(() => {
+                const cashTaxPaisa = computeDualTax(
+                  netSubtotalPaisa,
+                  [{ method: 'CASH', amountPaisa: netSubtotalPaisa }],
+                  dualTaxActive,
+                  zatcaActive,
+                  taxExempt
+                ).taxPaisa;
+                const digitalTaxPaisa = computeDualTax(
+                  netSubtotalPaisa,
+                  [{ method: 'RAAST', amountPaisa: netSubtotalPaisa }],
+                  dualTaxActive,
+                  zatcaActive,
+                  taxExempt
+                ).taxPaisa;
+                const cashGrandPaisa = netSubtotalPaisa + cashTaxPaisa + serviceChargePaisa + deliveryFeePaisa;
+                const digitalGrandPaisa = netSubtotalPaisa + digitalTaxPaisa + serviceChargePaisa + deliveryFeePaisa;
+                const taxSavePaisa = Math.max(0, cashGrandPaisa - digitalGrandPaisa);
+                const hasHeldCourses = kdsActive && cart.some((c) => (c.courseNo || 1) > 1);
+                const fastCashNotes = Array.from(
+                  new Set([
+                    cashGrandPaisa,
+                    Math.ceil(cashGrandPaisa / 50000) * 50000,
+                    Math.ceil(cashGrandPaisa / 100000) * 100000,
+                    500000,
+                  ])
+                )
+                  .filter((n) => n >= cashGrandPaisa && n > 0)
+                  .slice(0, 3);
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={cart.length === 0}
-                  onClick={() => setBillDiscountPaisa((d) => (d > 0 ? 0 : Math.round(cartSubtotalPaisa * 0.1)))}
-                  className="px-3 h-10 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
-                >
-                  <Percent className="w-3.5 h-3.5" />
-                  <span>{billDiscountPaisa > 0 ? 'Clear 10%' : '10% Disc'}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={cart.length === 0}
-                  onClick={() => void submitOrder('HOLD')}
-                  className="px-3 h-10 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
-                >
-                  <PauseCircle className="w-3.5 h-3.5" />
-                  <span>Hold</span>
-                </button>
-                {splitActive && (
-                  <button
-                    type="button"
-                    disabled={cart.length === 0}
-                    onClick={() => {
-                      setPaidSplitShares({});
-                      setSplitGuestTenders({});
-                      setSplitOpen(true);
-                    }}
-                    className="px-3 h-10 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
-                  >
-                    <Split className="w-3.5 h-3.5" />
-                    <span>Split</span>
-                  </button>
-                )}
-              </div>
+                return (
+                  <>
+                    <div className="space-y-1 text-sm">
+                      <div className="flex justify-between text-slate-600">
+                        <span>Subtotal</span>
+                        <span className="font-mono-tabular">{formatPKR(cartSubtotalPaisa)}</span>
+                      </div>
+                      {billDiscountPaisa > 0 && (
+                        <div className="flex justify-between text-emerald-700 font-medium">
+                          <span>Bill Discount</span>
+                          <span className="font-mono-tabular">-{formatPKR(billDiscountPaisa)}</span>
+                        </div>
+                      )}
+                      {serviceChargePaisa > 0 && (
+                        <div className="flex justify-between text-slate-600">
+                          <span>Service Charge ({serviceChargePct}%)</span>
+                          <span className="font-mono-tabular">{formatPKR(serviceChargePaisa)}</span>
+                        </div>
+                      )}
+                      {deliveryFeePaisa > 0 && (
+                        <div className="flex justify-between text-slate-600">
+                          <span>Delivery ({deliveryZone.label})</span>
+                          <span className="font-mono-tabular">{formatPKR(deliveryFeePaisa)}</span>
+                        </div>
+                      )}
+                      <div className="flex justify-between text-slate-600">
+                        <span>
+                          {taxExempt ? 'Tax Exempt (0%)' : zatcaActive ? 'VAT (15% ZATCA)' : dualTaxActive ? 'Cash Tax (16%)' : 'Tax (16%)'}
+                        </span>
+                        <span className="font-mono-tabular">{formatPKR(cashTaxPaisa)}</span>
+                      </div>
+                      {dualTaxActive && !zatcaActive && !taxExempt && cart.length > 0 && (
+                        <div className="flex justify-between text-xs font-semibold text-blue-700 pt-0.5">
+                          <span>Card / Raast Total (8% Tax)</span>
+                          <span className="font-mono-tabular">
+                            {formatPKR(digitalGrandPaisa)} {taxSavePaisa > 0 ? `(Save ${formatPKR(taxSavePaisa)})` : ''}
+                          </span>
+                        </div>
+                      )}
+                      {hasHeldCourses && (
+                        <p className="text-[11px] font-semibold text-amber-800 pt-0.5">
+                          Course Hold Active: C2/C3 items hold on KDS until fired.
+                        </p>
+                      )}
+                    </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  type="button"
-                  disabled={cart.length === 0 || !kdsActive}
-                  onClick={() => void submitOrder('FIRE')}
-                  className="min-h-[56px] px-3 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white font-semibold rounded-lg text-sm flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  <ChefHat className="w-4 h-4" />
-                  <span>Send Kitchen</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={cart.length === 0}
-                  onClick={() => {
-                    setActiveHeldOrder(null);
-                    setTenderLines([]);
-                    setSelectedMethod('CASH');
-                    setApplyTillCashback(false);
-                    setCheckoutTipMode('NONE');
-                    setCheckoutOpen(true);
-                  }}
-                  className="min-h-[56px] px-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-bold rounded-lg text-sm flex items-center justify-center gap-2 font-mono-tabular cursor-pointer"
-                >
-                  <span>
-                    Pay {formatPKR(netSubtotalPaisa + computeDualTax(netSubtotalPaisa, [], dualTaxActive, zatcaActive).taxPaisa + deliveryFeePaisa)}
-                  </span>
-                </button>
-              </div>
+                    {/* Discount, Service Charge & Tax-Exempt Popover Bar */}
+                    {billDiscOpen && cart.length > 0 && (
+                      <div className="p-2.5 bg-white border border-slate-200 rounded-lg space-y-2.5">
+                        <div className="flex flex-wrap gap-1.5">
+                          {[
+                            { label: 'Off', val: 0 },
+                            { label: '5%', val: Math.round(cartSubtotalPaisa * 0.05) },
+                            { label: '10%', val: Math.round(cartSubtotalPaisa * 0.1) },
+                            { label: '15%', val: Math.round(cartSubtotalPaisa * 0.15) },
+                            { label: 'Rs 200', val: Math.min(cartSubtotalPaisa, 20000) },
+                          ].map((opt) => (
+                            <button
+                              key={opt.label}
+                              type="button"
+                              onClick={() => {
+                                setBillDiscountPaisa(opt.val);
+                              }}
+                              className={`px-2.5 py-1 rounded text-xs font-semibold border cursor-pointer ${
+                                billDiscountPaisa === opt.val
+                                  ? 'bg-emerald-600 text-white border-emerald-600'
+                                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
+                          <div className="flex items-center gap-1">
+                            <span className="text-[11px] font-semibold text-slate-500">Svc Chg:</span>
+                            {([0, 5, 10] as const).map((pct) => (
+                              <button
+                                key={pct}
+                                type="button"
+                                onClick={() => setServiceChargePct(pct)}
+                                className={`px-2 py-0.5 rounded text-[11px] font-bold border cursor-pointer font-mono-tabular ${
+                                  serviceChargePct === pct
+                                    ? 'bg-slate-900 text-white border-slate-900'
+                                    : 'bg-slate-50 text-slate-700 border-slate-200'
+                                }`}
+                              >
+                                {pct}%
+                              </button>
+                            ))}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setTaxExempt((v) => !v)}
+                            className={`px-2 py-0.5 rounded text-[11px] font-bold border cursor-pointer ${
+                              taxExempt
+                                ? 'bg-amber-100 border-amber-300 text-amber-900'
+                                : 'bg-slate-50 border-slate-200 text-slate-600'
+                            }`}
+                          >
+                            Tax Exempt
+                          </button>
+                        </div>
+                        <div className="flex gap-1.5">
+                          <input
+                            type="number"
+                            min={0}
+                            placeholder="Custom Rs off..."
+                            value={customBillDiscPkr}
+                            onChange={(e) => setCustomBillDiscPkr(e.target.value)}
+                            className="flex-1 h-8 px-2 border border-slate-200 rounded text-xs font-mono-tabular"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const p = Math.min(cartSubtotalPaisa, Math.max(0, Math.round(Number(customBillDiscPkr) * 100)));
+                              setBillDiscountPaisa(p);
+                              setCustomBillDiscPkr('');
+                              setBillDiscOpen(false);
+                            }}
+                            className="px-3 h-8 bg-slate-900 text-white text-xs font-semibold rounded cursor-pointer"
+                          >
+                            Apply
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={cart.length === 0}
+                        onClick={() => setBillDiscOpen((v) => !v)}
+                        className={`px-3 h-10 border rounded-lg text-xs font-medium disabled:opacity-40 flex items-center gap-1 cursor-pointer ${
+                          billDiscountPaisa > 0 || serviceChargePct > 0 || taxExempt
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
+                        }`}
+                      >
+                        <Percent className="w-3.5 h-3.5" />
+                        <span>
+                          {billDiscountPaisa > 0
+                            ? `Disc -${formatPKR(billDiscountPaisa)}`
+                            : serviceChargePct > 0
+                            ? `Svc ${serviceChargePct}%`
+                            : taxExempt
+                            ? 'Exempt'
+                            : 'Disc / Svc'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={cart.length === 0}
+                        onClick={() => void submitOrder('HOLD')}
+                        className="px-3 h-10 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                        title="Shortcut: F2"
+                      >
+                        <PauseCircle className="w-3.5 h-3.5" />
+                        <span>Hold</span>
+                      </button>
+                      {splitActive && (
+                        <button
+                          type="button"
+                          disabled={cart.length === 0}
+                          onClick={() => {
+                            setSplitSourceOrderId(activeHeldOrder?.id || null);
+                            setServerSplitShares(null);
+                            setSplitVerifyError(null);
+                            setPaidSplitShares({});
+                            setSplitGuestTenders({});
+                            setSplitOpen(true);
+                          }}
+                          className="px-3 h-10 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
+                        >
+                          <Split className="w-3.5 h-3.5" />
+                          <span>Split</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {/* 1-Tap Fast Cash Strip */}
+                    {cart.length > 0 && (
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[10px] font-bold uppercase tracking-wide text-slate-500 flex items-center gap-0.5 shrink-0">
+                          <Zap className="w-3 h-3 text-emerald-600" />
+                          Cash
+                        </span>
+                        <div className="flex-1 grid grid-cols-3 gap-1.5">
+                          {fastCashNotes.map((amt, idx) => (
+                            <button
+                              key={`${amt}-${idx}`}
+                              type="button"
+                              disabled={submitting}
+                              onClick={() =>
+                                void submitOrder('PAY', [
+                                  {
+                                    id: `fast-cash-${Date.now()}`,
+                                    method: 'CASH',
+                                    amountPaisa: amt,
+                                    reference: idx === 0 ? 'EXACT-CASH' : 'FAST-CASH',
+                                  },
+                                ])
+                              }
+                              className="h-9 px-2 bg-white hover:bg-emerald-50 border border-slate-200 hover:border-emerald-400 rounded-lg text-[11px] font-bold text-slate-800 font-mono-tabular cursor-pointer truncate transition-colors"
+                              title={`1-Tap Cash Settlement (${formatPKR(amt)})`}
+                            >
+                              {idx === 0 ? `Exact ${formatPKR(amt)}` : formatPKR(amt)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <button
+                        type="button"
+                        disabled={cart.length === 0 || !kdsActive}
+                        onClick={() => void submitOrder('FIRE')}
+                        title="Send to Kitchen Display (Shortcut: F4)"
+                        className="min-h-[54px] px-3 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white font-semibold rounded-lg text-sm flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <ChefHat className="w-4 h-4" />
+                        <span>Send Kitchen</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={cart.length === 0}
+                        title="Open Checkout & Multi-Tender (Shortcut: F8)"
+                        onClick={() => {
+                          setActiveHeldOrder(null);
+                          setTenderLines([]);
+                          setSelectedMethod('CASH');
+                          setApplyTillCashback(false);
+                          setCheckoutTipMode('NONE');
+                          setCheckoutOpen(true);
+                        }}
+                        className="min-h-[54px] px-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-bold rounded-lg text-sm flex items-center justify-center gap-2 font-mono-tabular cursor-pointer"
+                      >
+                        <span>Pay {formatPKR(cashGrandPaisa)}</span>
+                      </button>
+                    </div>
+                  </>
+                );
+              })()}
             </div>
           </div>
         </div>
@@ -1827,7 +3071,10 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setDrawerItem(null)}
+                onClick={() => {
+                  setEditingDrawerLineId(null);
+                  setDrawerItem(null);
+                }}
                 className="p-2 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
               >
                 <X className="w-5 h-5" />
@@ -1961,7 +3208,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 onClick={confirmDrawerAdd}
                 className="w-full min-h-[56px] bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-bold rounded-lg text-base font-mono-tabular cursor-pointer"
               >
-                Add to Cart — {formatPKR(drawerTotalPaisa)}
+                {editingDrawerLineId ? 'Update Line' : 'Add to Cart'} — {formatPKR(drawerTotalPaisa)}
               </button>
             </div>
           </div>
@@ -1985,6 +3232,11 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             </div>
 
             <div className="p-5 space-y-5 overflow-y-auto">
+              {splitVerifyError && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs font-semibold text-red-800">
+                  {splitVerifyError}
+                </div>
+              )}
               <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg">
                 {[
                   { id: 'by_item', label: 'By Item' },
@@ -2031,7 +3283,10 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                    {splitNWayPaisa(netSubtotalPaisa, nWayCount).map((share, idx) => {
+                    {(serverSplitShares && serverSplitShares.length === nWayCount
+                      ? serverSplitShares
+                      : splitNWayPaisa(netSubtotalPaisa, nWayCount)
+                    ).map((share, idx) => {
                       const method = splitGuestTenders[idx] || 'CASH';
                       const tax = computeDualTax(share, [{ method, amountPaisa: share }], dualTaxActive, zatcaActive).taxPaisa;
                       const due = share + tax;
@@ -2607,19 +3862,12 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
 
                 {qrWaiting && (
                   <div className="p-4 border border-blue-200 bg-blue-50/70 rounded-xl flex items-center gap-4">
-                    <div className="w-24 h-24 bg-white border border-blue-200 rounded-lg p-2 shrink-0 flex items-center justify-center">
-                      <svg viewBox="0 0 36 36" className="w-full h-full text-slate-900">
-                        <rect x="2" y="2" width="10" height="10" fill="currentColor" />
-                        <rect x="4" y="4" width="6" height="6" fill="white" />
-                        <rect x="5" y="5" width="4" height="4" fill="currentColor" />
-                        <rect x="24" y="2" width="10" height="10" fill="currentColor" />
-                        <rect x="26" y="4" width="6" height="6" fill="white" />
-                        <rect x="27" y="5" width="4" height="4" fill="currentColor" />
-                        <rect x="2" y="24" width="10" height="10" fill="currentColor" />
-                        <rect x="4" y="26" width="6" height="6" fill="white" />
-                        <rect x="5" y="27" width="4" height="4" fill="currentColor" />
-                        <path d="M15 4h6v4h-6zM14 14h8v8h-8zM24 16h10v4H24zM16 26h6v8h-6zM26 24h8v10h-8z" fill="currentColor" />
-                      </svg>
+                    <div className="bg-white border border-blue-200 rounded-lg p-1.5 shrink-0 flex items-center justify-center">
+                      <QrCodeCanvas
+                        value={`${selectedMethod}://REKTRS/${encodeURIComponent(ctx.branchName)}?amount=${((remainingDuePaisa > 0 ? remainingDuePaisa : checkoutTotalPaisa) / 100).toFixed(2)}&currency=${ctx.currency}`}
+                        size={84}
+                        label={`Dynamic ${selectedMethod} QR`}
+                      />
                     </div>
                     <div className="space-y-2">
                       <p className="text-sm font-bold text-slate-900">
@@ -2630,14 +3878,55 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                       </p>
                       <button
                         type="button"
-                        onClick={() => {
-                          setTenderRef(`${selectedMethod}-IPN-${Math.floor(100000 + Math.random() * 899999)}`);
-                          addTenderAmount(remainingDuePaisa > 0 ? remainingDuePaisa : checkoutTotalPaisa);
-                          setQrWaiting(false);
+                        disabled={ipnVerifying}
+                        onClick={async () => {
+                          const targetAmt = remainingDuePaisa > 0 ? remainingDuePaisa : checkoutTotalPaisa;
+                          const modId = selectedMethod === 'JAZZCASH' ? 'P-04' : selectedMethod === 'EASYPAISA' ? 'P-05' : 'P-06';
+                          setIpnVerifying(true);
+                          try {
+                            const res = await fetch('/api/v1/plugins/verify-ipn', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ moduleId: modId, amountPaisa: targetAmt }),
+                            });
+                            const data = (await res.json()) as {
+                              verified?: boolean;
+                              status?: string;
+                              orderRef?: string;
+                              signatureHex?: string;
+                              message?: string;
+                            };
+                            if (!res.ok || !data.verified) {
+                              showToast(
+                                'err',
+                                data.message ||
+                                  `${selectedMethod} live gateway is not configured. Add credentials in Live Integrations or enter a bank reference manually.`
+                              );
+                              return;
+                            }
+                            const ref = data.orderRef || `${selectedMethod}-${Date.now().toString().slice(-6)}`;
+                            setTenderLines((prev) => [
+                              ...prev,
+                              { id: `t-${Date.now()}`, method: selectedMethod, amountPaisa: targetAmt, reference: ref },
+                            ]);
+                            setTenderRef('');
+                            setQrWaiting(false);
+                            playBeep(940, 80);
+                            showToast(
+                              'ok',
+                              data.status === 'SANDBOX_TEST'
+                                ? `Sandbox Test ${selectedMethod} Applied (${ref})`
+                                : `Verified ${selectedMethod} Gateway (${ref})`
+                            );
+                          } catch {
+                            showToast('err', 'Network error contacting payment gateway');
+                          } finally {
+                            setIpnVerifying(false);
+                          }
                         }}
-                        className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-md cursor-pointer"
+                        className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-semibold rounded-md cursor-pointer"
                       >
-                        Simulate IPN Payment Received
+                        {ipnVerifying ? 'Verifying IPN...' : 'Verify Gateway IPN & Apply'}
                       </button>
                     </div>
                   </div>
@@ -2651,6 +3940,36 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                     onChange={(e) => setTenderRef(e.target.value)}
                     className="w-full h-10 px-3 border border-slate-200 rounded-lg text-xs"
                   />
+                )}
+
+                {/* Live Multi-Currency Tourist Checkout Helper (Fawaz CDN) */}
+                {fxRates && (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-slate-600">Foreign FX Due:</span>
+                      <select
+                        aria-label="Tourist Currency"
+                        value={touristCurrency}
+                        onChange={(e) => setTouristCurrency(e.target.value)}
+                        className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-xs font-bold text-slate-800"
+                      >
+                        {['USD', 'AED', 'SAR', 'GBP', 'EUR', 'KWD', 'PKR']
+                          .filter((c) => c !== ctx.currency)
+                          .map((c) => (
+                            <option key={c} value={c}>
+                              {c}
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    <span className="font-mono-tabular font-bold text-emerald-700">
+                      {touristCurrency}{' '}
+                      {(
+                        ((remainingDuePaisa > 0 ? remainingDuePaisa : checkoutTotalPaisa) / 100) *
+                        (fxRates[touristCurrency] || 0)
+                      ).toFixed(2)}
+                    </span>
+                  </div>
                 )}
 
                 {/* E-07 Loyalty Cashback Wallet Redemption & Staff Tip Selector */}
@@ -2746,8 +4065,8 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
               {/* Right Column: PKR Denomination Chips, Applied Tenders & Change Due */}
               <div className="space-y-4">
                 <p className="text-xs font-semibold text-slate-500">Quick Amount & Applied Tenders</p>
-                <div className="grid grid-cols-4 gap-2">
-                  {[50000, 100000, 500000].map((amt) => (
+                <div className="grid grid-cols-5 gap-2">
+                  {[50000, 100000, 200000, 500000].map((amt) => (
                     <button
                       key={amt}
                       type="button"
@@ -2773,6 +4092,11 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                     placeholder="Enter amount via keypad..."
                     value={tenderInputPkr}
                     onChange={(e) => setTenderInputPkr(e.target.value.replace(/[^0-9]/g, ''))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && tenderInputPkr) {
+                        addTenderAmount(Math.round(Number(tenderInputPkr) * 100));
+                      }
+                    }}
                     className="flex-1 h-11 px-3 border border-slate-300 rounded-lg text-base font-bold font-mono-tabular text-right bg-slate-50"
                   />
                   <button
@@ -2875,11 +4199,11 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
               Manager Void Approval ({voidTargetOrder.orderNumber})
             </h3>
             <p className="text-xs text-slate-600">
-              High-value voids emit an Owner Pulse alert & CCTV bookmark. Enter Manager PIN (9999):
+              High-value voids emit an Owner Pulse alert &amp; CCTV bookmark. Enter Manager PIN:
             </p>
             <input
               type="password"
-              placeholder="Manager PIN (9999)"
+              placeholder="Manager PIN"
               value={voidPin}
               onChange={(e) => setVoidPin(e.target.value)}
               className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
@@ -3069,6 +4393,12 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                       <span>-{formatPKR(receiptOrder.discountPaisa)}</span>
                     </div>
                   )}
+                  {(receiptOrder.serviceChargePaisa || 0) > 0 && (
+                    <div className="flex justify-between">
+                      <span>Service Charge</span>
+                      <span>{formatPKR(receiptOrder.serviceChargePaisa || 0)}</span>
+                    </div>
+                  )}
                   {receiptOrder.deliveryFeePaisa > 0 && (
                     <div className="flex justify-between">
                       <span>Delivery Fee</span>
@@ -3095,22 +4425,30 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                       <span>{formatPKR(receiptOrder.changeDuePaisa)}</span>
                     </div>
                   )}
+                  {receiptOrder.orderNote && (
+                    <div className="pt-1 text-[10px] text-amber-800 font-semibold">
+                      Note: {receiptOrder.orderNote}
+                    </div>
+                  )}
                 </div>
 
                 <div className="border-t border-dashed border-slate-300 pt-3 flex flex-col items-center gap-1.5 text-center">
-                  <div className="w-20 h-20 border border-slate-200 p-1.5 bg-white">
-                    <svg viewBox="0 0 36 36" className="w-full h-full text-slate-900">
-                      <rect x="2" y="2" width="10" height="10" fill="currentColor" />
-                      <rect x="4" y="4" width="6" height="6" fill="white" />
-                      <rect x="5" y="5" width="4" height="4" fill="currentColor" />
-                      <rect x="24" y="2" width="10" height="10" fill="currentColor" />
-                      <rect x="26" y="4" width="6" height="6" fill="white" />
-                      <rect x="27" y="5" width="4" height="4" fill="currentColor" />
-                      <rect x="2" y="24" width="10" height="10" fill="currentColor" />
-                      <rect x="4" y="26" width="6" height="6" fill="white" />
-                      <rect x="5" y="27" width="4" height="4" fill="currentColor" />
-                      <path d="M15 4h6v4h-6zM14 14h8v8h-8zM24 16h10v4H24zM16 26h6v8h-6zM26 24h8v10h-8z" fill="currentColor" />
-                    </svg>
+                  <div className="border border-slate-200 p-1 bg-white rounded">
+                    <QrCodeCanvas
+                      value={
+                        zatcaActive || receiptOrder.fiscalProvider?.includes('ZATCA')
+                          ? generateZatcaTlvBase64(
+                              'Rektrs Kitchen',
+                              '310982341200003',
+                              receiptOrder.paidAt || receiptOrder.createdAt,
+                              receiptOrder.totalPaisa,
+                              receiptOrder.taxPaisa
+                            )
+                          : `REKTRS-FISCAL|INV:${receiptOrder.fiscalInvoiceNo || receiptOrder.orderNumber}|TOTAL:${(receiptOrder.totalPaisa / 100).toFixed(2)} ${ctx.currency}|TAX:${(receiptOrder.taxPaisa / 100).toFixed(2)}`
+                      }
+                      size={80}
+                      label="Fiscal Verification QR"
+                    />
                   </div>
                   <p className="text-[10px] font-bold">
                     {receiptOrder.fiscalInvoiceNo || `POS-INV-${receiptOrder.orderNumber.replace('#', '')}`}
@@ -3132,7 +4470,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
               </div>
             </div>
 
-            <div className="p-4 border-t border-slate-200 bg-white flex gap-2.5">
+            <div className="p-4 border-t border-slate-200 bg-white flex flex-wrap gap-2">
               {whatsappActive && (
                 <button
                   type="button"
@@ -3153,10 +4491,10 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                     showToast('ok', `Digital receipt ${receiptOrder.orderNumber} sent via Sendqon WhatsApp`);
                     setReceiptOrder(null);
                   }}
-                  className="flex-1 min-h-[44px] bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="flex-1 min-h-[44px] px-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                 >
                   <MessageSquare className="w-4 h-4" />
-                  <span>Send WhatsApp Bill</span>
+                  <span>WhatsApp Bill</span>
                 </button>
               )}
               <button
@@ -3164,23 +4502,49 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 onClick={async () => {
                   const job = await hardwareHub.printOrderReceipt(receiptOrder, ctx.branchName, {
                     width: receiptWidth,
-                    openSimulatorPreview: false,
+                    openOsPrint: true,
+                    zatcaActive,
                   });
-                  showToast('ok', `ESC/POS ${receiptWidth} sent (${job.byteLength} bytes via ${job.transport})`);
+                  showToast('ok', `${receiptWidth} Print: ${job.statusMessage}`);
                 }}
-                className="flex-1 min-h-[44px] bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 cursor-pointer"
+                className="flex-1 min-h-[44px] px-3 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <Printer className="w-4 h-4 text-emerald-400" />
-                <span>ESC/POS Print ({receiptWidth})</span>
+                <span>Print Receipt ({receiptWidth})</span>
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  window.print();
+                onClick={async () => {
+                  await hardwareHub.printOrderReceipt(receiptOrder, ctx.branchName, {
+                    width: receiptWidth,
+                    forceOsDialog: true,
+                    zatcaActive,
+                  });
                 }}
-                className="px-3.5 min-h-[44px] bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-lg flex items-center justify-center cursor-pointer"
+                className="px-3 min-h-[44px] bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-lg flex items-center justify-center cursor-pointer whitespace-nowrap"
               >
-                PDF
+                OS / PDF
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const job = await hardwareHub.printKitchenKot(
+                    {
+                      orderNumber: receiptOrder.orderNumber,
+                      channel: receiptOrder.channel,
+                      tableName: receiptOrder.tableName,
+                      waiterOrCashier: ctx.user?.name || 'Till 01',
+                      items: receiptOrder.items,
+                      orderNote: receiptOrder.orderNote,
+                    },
+                    ctx.branchName,
+                    { forceOsDialog: true }
+                  );
+                  showToast('ok', `KOT ${receiptOrder.orderNumber}: ${job.statusMessage}`);
+                }}
+                className="px-3 min-h-[44px] border border-slate-200 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold rounded-lg flex items-center justify-center cursor-pointer whitespace-nowrap"
+              >
+                Print KOT
               </button>
             </div>
           </div>
@@ -3195,11 +4559,11 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
               Refund Settled Order ({refundTargetOrder.orderNumber})
             </h3>
             <p className="text-xs text-slate-600">
-              Posts balanced ledger reversal &amp; idempotent digital refund for {formatPKR(refundTargetOrder.totalPaisa)}. Enter Manager PIN (9999):
+              Posts balanced ledger reversal &amp; idempotent digital refund for {formatPKR(refundTargetOrder.totalPaisa)}. Enter Manager PIN:
             </p>
             <input
               type="password"
-              placeholder="Manager PIN (9999)"
+              placeholder="Manager PIN"
               value={refundPin}
               onChange={(e) => setRefundPin(e.target.value)}
               className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
@@ -3252,9 +4616,19 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 <p className="text-xs font-semibold text-emerald-400">Secondary Customer Pole Display (M-05)</p>
                 <h3 className="text-xl font-bold">{ctx.branchName} · Welcome</h3>
               </div>
-              <button type="button" onClick={() => setCustomerDisplayOpen(false)} className="p-2 hover:bg-slate-800 rounded-lg cursor-pointer">
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                <a
+                  href={`?view=pole-display&tenantId=${encodeURIComponent(ctx.tenantId || 'rektrs-flagship')}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold transition-colors"
+                >
+                  Open Live 2nd Screen
+                </a>
+                <button type="button" onClick={() => setCustomerDisplayOpen(false)} className="p-2 hover:bg-slate-800 rounded-lg cursor-pointer">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             <div className="p-6 grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -3306,13 +4680,12 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 </div>
 
                 <div className="p-3.5 bg-emerald-950/50 border border-emerald-500/40 rounded-xl flex items-center gap-3">
-                  <div className="w-16 h-16 bg-white p-1 rounded shrink-0">
-                    <svg viewBox="0 0 36 36" className="w-full h-full text-slate-900">
-                      <rect x="2" y="2" width="10" height="10" fill="currentColor" />
-                      <rect x="24" y="2" width="10" height="10" fill="currentColor" />
-                      <rect x="2" y="24" width="10" height="10" fill="currentColor" />
-                      <path d="M14 14h8v8h-8zM24 16h10v4H24zM16 26h6v8h-6z" fill="currentColor" />
-                    </svg>
+                  <div className="bg-white p-1 rounded shrink-0">
+                    <QrCodeCanvas
+                      value={`RAAST://PK36REKT0000001123456702?amount=${((netSubtotalPaisa + computeDualTax(netSubtotalPaisa, [{ method: 'RAAST', amountPaisa: netSubtotalPaisa }], dualTaxActive, zatcaActive).taxPaisa + deliveryFeePaisa) / 100).toFixed(2)}&branch=${encodeURIComponent(ctx.branchName)}`}
+                      size={64}
+                      label="Scan Raast QR"
+                    />
                   </div>
                   <div className="text-xs">
                     <p className="font-bold text-emerald-300">Scan Raast / JazzCash to Save 8% Tax</p>
@@ -3324,6 +4697,228 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
           </div>
         </div>
       )}
+      {/* Inline Quick-Add Loyalty / Khata Guest Modal */}
+      {quickGuestOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900">Quick Add Loyalty / Khata Guest</h3>
+              <button type="button" onClick={() => setQuickGuestOpen(false)} className="p-1.5 hover:bg-slate-100 rounded-lg cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-3">
+              <input
+                type="text"
+                autoFocus
+                value={quickGuestName}
+                onChange={(e) => setQuickGuestName(e.target.value)}
+                placeholder="Guest full name..."
+                className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm"
+              />
+              <input
+                type="text"
+                value={quickGuestPhone}
+                onChange={(e) => setQuickGuestPhone(e.target.value)}
+                placeholder="Phone (e.g. 0300-5551234)"
+                className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setQuickGuestOpen(false)} className="px-3.5 py-2 border border-slate-200 rounded-lg text-xs font-semibold cursor-pointer">
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={quickGuestBusy || !quickGuestName.trim() || !quickGuestPhone.trim()}
+                onClick={async () => {
+                  setQuickGuestBusy(true);
+                  try {
+                    const res = await fetch('/api/v1/customers/create', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ name: quickGuestName.trim(), phone: quickGuestPhone.trim() }),
+                    });
+                    const data = (await res.json()) as SystemContextPayload & { message?: string };
+                    if (!res.ok) {
+                      showToast('err', data.message || 'Could not add guest');
+                      return;
+                    }
+                    onRefresh(data);
+                    if (data.customers[0]?.id) {
+                      setSelectedCustomerId(data.customers[0].id);
+                    }
+                    setQuickGuestName('');
+                    setQuickGuestPhone('');
+                    setQuickGuestOpen(false);
+                    showToast('ok', `Added & attached ${data.customers[0]?.name || 'Guest'}`);
+                  } finally {
+                    setQuickGuestBusy(false);
+                  }
+                }}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                {quickGuestBusy ? 'Saving...' : 'Save & Attach Guest'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Dine-In Table Transfer & Check Merge Modal */}
+      {tableTransferOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">Dine-In Table Transfer &amp; Check Merge</h3>
+                <p className="text-xs text-slate-500">Move an occupied check to a free table or combine two open checks</p>
+              </div>
+              <button type="button" onClick={() => setTableTransferOpen(false)} className="p-1.5 hover:bg-slate-200 rounded-lg cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 overflow-y-auto">
+              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => setTransferMode('TRANSFER')}
+                  className={`py-2 rounded-md cursor-pointer flex items-center justify-center gap-1.5 ${
+                    transferMode === 'TRANSFER' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  <ArrowRightLeft className="w-3.5 h-3.5" />
+                  <span>Move Table</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTransferMode('MERGE')}
+                  className={`py-2 rounded-md cursor-pointer flex items-center justify-center gap-1.5 ${
+                    transferMode === 'MERGE' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  <Merge className="w-3.5 h-3.5" />
+                  <span>Merge Checks</span>
+                </button>
+              </div>
+
+              {(() => {
+                const activeTableObj = ctx.tables.find((t) => t.id === selectedTableId);
+                const sourceOrder = activeTableObj?.activeOrderId
+                  ? ctx.orders.find((o) => o.id === activeTableObj.activeOrderId && (o.status === 'HELD' || o.status === 'FIRED'))
+                  : heldOrFiredOrders[0];
+
+                if (!sourceOrder) {
+                  return <p className="text-xs text-slate-500 py-4 text-center">No active open Dine-In check selected to transfer or merge.</p>;
+                }
+
+                if (transferMode === 'TRANSFER') {
+                  const freeTables = ctx.tables.filter((t) => t.status === 'FREE');
+                  return (
+                    <div className="space-y-3">
+                      <p className="text-xs text-slate-600">
+                        Transferring <strong className="text-slate-900">{sourceOrder.orderNumber}</strong> ({activeTableObj?.name || sourceOrder.tableName || 'Counter'}) to:
+                      </p>
+                      {freeTables.length === 0 ? (
+                        <p className="text-xs text-amber-700">No FREE tables currently available on the floor.</p>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-2">
+                          {freeTables.map((ft) => (
+                            <button
+                              key={ft.id}
+                              type="button"
+                              disabled={transferBusy}
+                              onClick={async () => {
+                                setTransferBusy(true);
+                                try {
+                                  const res = await fetch(`/api/v1/orders/${sourceOrder.id}/transfer-table`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({ targetTableId: ft.id }),
+                                  });
+                                  const data = await res.json();
+                                  if (!res.ok) {
+                                    showToast('err', data.message || 'Table transfer failed');
+                                    return;
+                                  }
+                                  onRefresh(data.context);
+                                  setSelectedTableId(ft.id);
+                                  setTableTransferOpen(false);
+                                  showToast('ok', `Moved ${sourceOrder.orderNumber} to ${ft.name}`);
+                                } finally {
+                                  setTransferBusy(false);
+                                }
+                              }}
+                              className="p-3 bg-slate-50 hover:bg-emerald-50 border border-slate-200 hover:border-emerald-400 rounded-lg text-left cursor-pointer"
+                            >
+                              <p className="text-xs font-bold text-slate-900">{ft.name}</p>
+                              <p className="text-[11px] text-slate-500">{ft.zone} · {ft.seats} seats</p>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
+                const otherOpen = heldOrFiredOrders.filter((o) => o.id !== sourceOrder.id);
+                return (
+                  <div className="space-y-3">
+                    <p className="text-xs text-slate-600">
+                      Merge another open check into <strong className="text-slate-900">{sourceOrder.orderNumber}</strong> ({sourceOrder.tableName || sourceOrder.channel}):
+                    </p>
+                    {otherOpen.length === 0 ? (
+                      <p className="text-xs text-slate-500 py-3">Hold or fire a second check first to merge checks.</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {otherOpen.map((other) => (
+                          <button
+                            key={other.id}
+                            type="button"
+                            disabled={transferBusy}
+                            onClick={async () => {
+                              setTransferBusy(true);
+                              try {
+                                const res = await fetch('/api/v1/orders/merge', {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ sourceOrderId: other.id, targetOrderId: sourceOrder.id }),
+                                });
+                                const data = await res.json();
+                                if (!res.ok) {
+                                  showToast('err', data.message || 'Check merge failed');
+                                  return;
+                                }
+                                onRefresh(data.context);
+                                setTableTransferOpen(false);
+                                showToast('ok', `Merged ${other.orderNumber} into ${sourceOrder.orderNumber}`);
+                              } finally {
+                                setTransferBusy(false);
+                              }
+                            }}
+                            className="w-full p-3 bg-slate-50 hover:bg-emerald-50 border border-slate-200 hover:border-emerald-400 rounded-lg flex items-center justify-between text-left cursor-pointer"
+                          >
+                            <div>
+                              <p className="text-xs font-bold text-slate-900">
+                                {other.orderNumber} · {other.tableName || other.channel}
+                              </p>
+                              <p className="text-[11px] text-slate-500">{other.items.length} line(s)</p>
+                            </div>
+                            <span className="text-xs font-mono-tabular font-bold text-emerald-700">
+                              +{formatPKR(other.totalPaisa)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
+
       {zPreviewOpen && (
         <DailyZReportModal
           ctx={ctx}

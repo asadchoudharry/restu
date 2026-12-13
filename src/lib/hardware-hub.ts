@@ -1,20 +1,22 @@
 import { useEffect, useState } from 'react';
-import type { Order } from '../types/rektrs.ts';
-import { formatPKR } from '../utils/money.ts';
+import QRCode from 'qrcode';
+import type { KdsTicket, Order, OrderItem, TenderLine } from '../types/rektrs.ts';
+import { formatPKR, generateZatcaTlvBase64 } from '../utils/money.ts';
 import { playDrawerKickSound } from '../utils/sound.ts';
 
-export type PrinterTransport = 'SIMULATOR' | 'USB' | 'SERIAL';
-export type ScaleTransport = 'SIMULATOR' | 'SERIAL';
+export type PrinterTransport = 'OS_PRINT' | 'NETWORK_IP' | 'USB' | 'SERIAL';
+export type ScaleTransport = 'SERIAL' | 'MANUAL';
 
 export interface EscPosJob {
   id: string;
-  kind: 'RECEIPT' | 'KOT' | 'Z_REPORT' | 'DRAWER_KICK' | 'TEST_PAGE';
+  kind: 'RECEIPT' | 'PRE_BILL' | 'KOT' | 'STICKER' | 'Z_REPORT' | 'DRAWER_KICK' | 'TEST_PAGE';
   title: string;
-  width: '80mm' | '58mm';
+  width: '80mm' | '58mm' | 'A4';
   transport: PrinterTransport;
   textPreview: string;
   hexDump: string;
   byteLength: number;
+  statusMessage: string;
   createdAt: string;
 }
 
@@ -22,6 +24,11 @@ export interface HardwareHubState {
   printerTransport: PrinterTransport;
   printerDeviceName: string;
   printerPaperWidth: '80mm' | '58mm';
+  networkPrinterIp: string;
+  networkPrinterPort: number;
+  kotPrinterIp: string;
+  autoPrintReceipt: boolean;
+  autoPrintKot: boolean;
   drawerAutoKickOnCash: boolean;
   drawerKickCount: number;
   lastDrawerKickAt: string | null;
@@ -34,7 +41,6 @@ export interface HardwareHubState {
   lastPreviewJob: EscPosJob | null;
 }
 
-// Lightweight browser API typings for WebUSB & Web Serial (safe across non-Chromium TS lib targets)
 interface UsbDeviceLike {
   productName?: string;
   opened: boolean;
@@ -59,15 +65,30 @@ interface SerialPortLike {
   close(): Promise<void>;
 }
 
-const STORAGE_KEY = 'rektrs_hardware_hub_v1';
+const STORAGE_KEY = 'rektrs_hardware_hub_v2';
 
 const ESC = 0x1b;
 const GS = 0x1d;
-const LF = 0x0a;
 
 export const DRAWER_KICK_BYTES = new Uint8Array([ESC, 0x70, 0x00, 0x19, 0xfa]);
 
 const encoder = new TextEncoder();
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
 
 function padRow(left: string, right: string, cols: number): string {
   const cleanLeft = left.replace(/\s+/g, ' ').trim();
@@ -117,6 +138,152 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
+async function generateQrDataUrl(payload: string, size = 140): Promise<string | null> {
+  try {
+    return await QRCode.toDataURL(payload.trim() || 'REKTRS-POS', {
+      width: size,
+      margin: 1,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#0F172A', light: '#FFFFFF' },
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Prints an isolated HTML document via a hidden iframe and OS Print Spooler (`contentWindow.print()`).
+ * Avoids `window.open` completely and formats thermal 80mm/58mm/A4 @page dimensions accurately.
+ */
+export async function printHtmlViaIframe(html: string): Promise<boolean> {
+  if (typeof document === 'undefined') return false;
+  return new Promise<boolean>((resolve) => {
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    iframe.style.opacity = '0';
+    iframe.style.pointerEvents = 'none';
+    iframe.setAttribute('aria-hidden', 'true');
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      setTimeout(() => {
+        try {
+          iframe.remove();
+        } catch {
+          // ignore
+        }
+      }, 400);
+    };
+
+    document.body.appendChild(iframe);
+    const doc = iframe.contentDocument || iframe.contentWindow?.document;
+    const win = iframe.contentWindow;
+    if (!doc || !win) {
+      cleanup();
+      resolve(false);
+      return;
+    }
+
+    doc.open();
+    doc.write(html);
+    doc.close();
+
+    const triggerPrint = async () => {
+      try {
+        const imgs = Array.from(doc.images || []);
+        await Promise.all(
+          imgs.map(
+            (img) =>
+              new Promise<void>((resImg) => {
+                if (img.complete) {
+                  resImg();
+                  return;
+                }
+                img.onload = () => resImg();
+                img.onerror = () => resImg();
+                setTimeout(resImg, 600);
+              })
+          )
+        );
+        win.addEventListener('afterprint', cleanup, { once: true });
+        win.focus();
+        win.print();
+        setTimeout(cleanup, 15000);
+        resolve(true);
+      } catch {
+        cleanup();
+        resolve(false);
+      }
+    };
+
+    if (doc.readyState === 'complete') {
+      void triggerPrint();
+    } else {
+      iframe.onload = () => void triggerPrint();
+      setTimeout(() => void triggerPrint(), 350);
+    }
+  });
+}
+
+function wrapThermalDocument(opts: { width: '80mm' | '58mm' | 'A4'; title: string; bodyHtml: string }): string {
+  const pageSize =
+    opts.width === '58mm' ? '58mm auto' : opts.width === '80mm' ? '80mm auto' : 'A4 portrait';
+  const containerWidth =
+    opts.width === '58mm' ? '54mm' : opts.width === '80mm' ? '74mm' : '190mm';
+  const pagePadding = opts.width === 'A4' ? '12mm' : '3mm 2.5mm';
+
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>${escapeHtml(opts.title)}</title>
+<style>
+  @page { size: ${pageSize}; margin: 0; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #fff;
+    color: #0f172a;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, monospace;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .ticket {
+    width: ${containerWidth};
+    margin: 0 auto;
+    padding: ${pagePadding};
+    font-size: ${opts.width === 'A4' ? '12px' : opts.width === '58mm' ? '10.5px' : '11.5px'};
+    line-height: 1.4;
+  }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .center { text-align: center; }
+  .right { text-align: right; }
+  .bold { font-weight: 700; }
+  .rule { border-top: 1px dashed #94a3b8; margin: 7px 0; }
+  .solid-rule { border-top: 1.5px solid #0f172a; margin: 7px 0; }
+  .row { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
+  .sub { font-size: 10px; color: #475569; }
+  .urdu { direction: rtl; text-align: right; font-size: 12px; color: #334155; }
+  .badge { display: inline-block; padding: 2px 6px; border: 1px solid #0f172a; border-radius: 3px; font-weight: 700; font-size: 10px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 4px 2px; text-align: left; vertical-align: top; }
+  th { border-bottom: 1px solid #cbd5e1; font-size: 10px; text-transform: uppercase; color: #475569; }
+</style>
+</head>
+<body>
+  <div class="ticket">${opts.bodyHtml}</div>
+</body>
+</html>`;
+}
+
 export function buildEscPosReceipt(
   order: Order,
   branchName: string,
@@ -144,6 +311,9 @@ export function buildEscPosReceipt(
       cols
     )
   );
+  if (order.customerName) {
+    lines.push(padRow('Guest', order.customerName, cols));
+  }
   lines.push(rule);
 
   for (const item of order.items) {
@@ -151,12 +321,18 @@ export function buildEscPosReceipt(
     if (item.modifiers.length > 0) {
       lines.push(`   + ${item.modifiers.map((m) => m.label).join(', ')}`.slice(0, cols));
     }
+    if (item.note) {
+      lines.push(`   * Note: ${item.note}`.slice(0, cols));
+    }
   }
 
   lines.push(rule);
   lines.push(padRow('Subtotal', formatPKR(order.subtotalPaisa), cols));
   if (order.discountPaisa > 0) {
     lines.push(padRow('Discount', `-${formatPKR(order.discountPaisa)}`, cols));
+  }
+  if ((order.serviceChargePaisa || 0) > 0) {
+    lines.push(padRow('Service Charge', formatPKR(order.serviceChargePaisa || 0), cols));
   }
   lines.push(padRow(order.taxRateLabel || 'Tax', formatPKR(order.taxPaisa), cols));
   if (order.deliveryFeePaisa > 0) {
@@ -182,12 +358,12 @@ export function buildEscPosReceipt(
   const textPreview = lines.join('\n');
 
   const chunks: Uint8Array[] = [
-    new Uint8Array([ESC, 0x40]), // Initialize printer
-    new Uint8Array([ESC, 0x61, 0x01, ESC, 0x45, 0x01]), // Center + Bold
+    new Uint8Array([ESC, 0x40]),
+    new Uint8Array([ESC, 0x61, 0x01, ESC, 0x45, 0x01]),
     encoder.encode(`${brand}\n`),
-    new Uint8Array([ESC, 0x45, 0x00, ESC, 0x61, 0x00]), // Bold off + Left
+    new Uint8Array([ESC, 0x45, 0x00, ESC, 0x61, 0x00]),
     encoder.encode(`${lines.slice(1).join('\n')}\n\n\n`),
-    new Uint8Array([GS, 0x56, 0x42, 0x00]), // Partial paper cut
+    new Uint8Array([GS, 0x56, 0x42, 0x00]),
   ];
 
   if (includeDrawerKick) {
@@ -222,10 +398,64 @@ export function buildEscPosTestSlip(branchName: string, width: '80mm' | '58mm'):
   return { bytes, textPreview };
 }
 
+export function buildEscPosKot(
+  ticket: {
+    orderNumber: string;
+    channel: string;
+    tableName?: string;
+    waiterOrCashier: string;
+    items: OrderItem[];
+    orderNote?: string;
+  },
+  branchName: string,
+  width: '80mm' | '58mm' = '80mm'
+): { bytes: Uint8Array; textPreview: string } {
+  const cols = width === '58mm' ? 32 : 42;
+  const rule = '='.repeat(cols);
+  const lines: string[] = [
+    centerLine('KITCHEN ORDER TICKET (KOT)', cols),
+    centerLine(branchName, cols),
+    rule,
+    padRow(`ORDER ${ticket.orderNumber}`, ticket.channel, cols),
+    padRow(ticket.tableName || 'Counter', ticket.waiterOrCashier, cols),
+    padRow('Time', new Date().toLocaleTimeString(), cols),
+    rule,
+  ];
+  for (const it of ticket.items) {
+    lines.push(padRow(`${it.qty}x ${it.name}`, `[${it.station}]`, cols));
+    if ((it.courseNo || 1) > 1) {
+      lines.push(`   COURSE ${it.courseNo}${it.seatNo ? ` · SEAT ${it.seatNo}` : ''}`);
+    } else if (it.seatNo) {
+      lines.push(`   SEAT ${it.seatNo}`);
+    }
+    if (it.modifiers.length > 0) {
+      lines.push(`   ** ${it.modifiers.map((m) => m.label).join(', ')}`.slice(0, cols));
+    }
+    if (it.note) {
+      lines.push(`   NOTE: ${it.note}`.slice(0, cols));
+    }
+  }
+  if (ticket.orderNote) {
+    lines.push(rule);
+    lines.push(`CHECK NOTE: ${ticket.orderNote}`);
+  }
+  lines.push(rule);
+  const textPreview = lines.join('\n');
+  const bytes = concatBytes([
+    new Uint8Array([ESC, 0x40]),
+    new Uint8Array([ESC, 0x61, 0x01, ESC, 0x45, 0x01]),
+    encoder.encode(`KITCHEN TICKET ${ticket.orderNumber}\n`),
+    new Uint8Array([ESC, 0x45, 0x00, ESC, 0x61, 0x00]),
+    encoder.encode(`${lines.slice(1).join('\n')}\n\n\n`),
+    new Uint8Array([GS, 0x56, 0x42, 0x00]),
+  ]);
+  return { bytes, textPreview };
+}
+
 function loadPersistedSettings(): Partial<HardwareHubState> {
   if (typeof window === 'undefined') return {};
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('rektrs_hardware_hub_v1');
     if (!raw) return {};
     return JSON.parse(raw) as Partial<HardwareHubState>;
   } catch {
@@ -244,15 +474,25 @@ class HardwareHubController {
 
   constructor() {
     const saved = loadPersistedSettings();
+    const initialTransport: PrinterTransport =
+      saved.printerTransport === 'NETWORK_IP' ? 'NETWORK_IP' : 'OS_PRINT';
     this.state = {
-      printerTransport: 'SIMULATOR',
-      printerDeviceName: 'Virtual 80mm ESC/POS Thermal Tape',
+      printerTransport: initialTransport,
+      printerDeviceName:
+        initialTransport === 'NETWORK_IP' && saved.networkPrinterIp
+          ? `LAN Thermal (${saved.networkPrinterIp}:${saved.networkPrinterPort || 9100})`
+          : 'OS System Printer Spooler (80mm / 58mm / PDF)',
       printerPaperWidth: saved.printerPaperWidth === '58mm' ? '58mm' : '80mm',
+      networkPrinterIp: saved.networkPrinterIp || '192.168.1.87',
+      networkPrinterPort: typeof saved.networkPrinterPort === 'number' ? saved.networkPrinterPort : 9100,
+      kotPrinterIp: saved.kotPrinterIp || '',
+      autoPrintReceipt: saved.autoPrintReceipt === true,
+      autoPrintKot: saved.autoPrintKot === true,
       drawerAutoKickOnCash: saved.drawerAutoKickOnCash !== false,
       drawerKickCount: typeof saved.drawerKickCount === 'number' ? saved.drawerKickCount : 0,
       lastDrawerKickAt: saved.lastDrawerKickAt || null,
-      scaleTransport: 'SIMULATOR',
-      scaleDeviceName: 'Virtual RS-232 Portion Scale',
+      scaleTransport: 'MANUAL',
+      scaleDeviceName: 'Manual Calibrated Scale / RS-232 Ready',
       scaleRawGrams: 248,
       scaleTareOffsetGrams: 0,
       scaleConnected: true,
@@ -276,7 +516,16 @@ class HardwareHubController {
         localStorage.setItem(
           STORAGE_KEY,
           JSON.stringify({
+            printerTransport:
+              this.state.printerTransport === 'USB' || this.state.printerTransport === 'SERIAL'
+                ? 'OS_PRINT'
+                : this.state.printerTransport,
             printerPaperWidth: this.state.printerPaperWidth,
+            networkPrinterIp: this.state.networkPrinterIp,
+            networkPrinterPort: this.state.networkPrinterPort,
+            kotPrinterIp: this.state.kotPrinterIp,
+            autoPrintReceipt: this.state.autoPrintReceipt,
+            autoPrintKot: this.state.autoPrintKot,
             drawerAutoKickOnCash: this.state.drawerAutoKickOnCash,
             drawerKickCount: this.state.drawerKickCount,
             lastDrawerKickAt: this.state.lastDrawerKickAt,
@@ -302,8 +551,43 @@ class HardwareHubController {
     this.patch({ drawerAutoKickOnCash: enabled });
   }
 
+  public setAutoPrintReceipt(enabled: boolean) {
+    this.patch({ autoPrintReceipt: enabled });
+  }
+
+  public setAutoPrintKot(enabled: boolean) {
+    this.patch({ autoPrintKot: enabled });
+  }
+
   public setLastPreviewJob(job: EscPosJob | null) {
     this.patch({ lastPreviewJob: job });
+  }
+
+  public setNetworkPrinterConfig(ip: string, port = 9100, kotIp = '', activate = true) {
+    const cleanIp = ip.trim();
+    const cleanPort = Math.max(1, Math.min(65535, Math.round(port || 9100)));
+    this.usbPrinter = null;
+    this.serialPrinter = null;
+    this.patch({
+      networkPrinterIp: cleanIp,
+      networkPrinterPort: cleanPort,
+      kotPrinterIp: kotIp.trim(),
+      ...(activate
+        ? {
+            printerTransport: 'NETWORK_IP',
+            printerDeviceName: `LAN Thermal (${cleanIp}:${cleanPort})`,
+          }
+        : {}),
+    });
+  }
+
+  public switchPrinterToOsSpooler() {
+    this.usbPrinter = null;
+    this.serialPrinter = null;
+    this.patch({
+      printerTransport: 'OS_PRINT',
+      printerDeviceName: `OS System Printer Spooler (${this.state.printerPaperWidth})`,
+    });
   }
 
   public isWebUsbSupported(): boolean {
@@ -319,7 +603,7 @@ class HardwareHubController {
     if (!nav.usb) {
       return {
         ok: false,
-        message: 'WebUSB is unavailable in this browser. Virtual 80mm Simulator stays active.',
+        message: 'WebUSB requires Chromium over HTTPS/localhost. OS Print Spooler & LAN IP remain active.',
       };
     }
     try {
@@ -340,7 +624,7 @@ class HardwareHubController {
       return { ok: true, message: `Connected USB printer: ${this.state.printerDeviceName}` };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'USB pairing cancelled.';
-      return { ok: false, message: `${msg} (Simulator fallback remains ready)` };
+      return { ok: false, message: msg };
     }
   }
 
@@ -349,7 +633,7 @@ class HardwareHubController {
     if (!nav.serial) {
       return {
         ok: false,
-        message: 'Web Serial is unavailable in this browser. Virtual 80mm Simulator stays active.',
+        message: 'Web Serial requires Chromium. OS Print Spooler & LAN IP remain active.',
       };
     }
     try {
@@ -364,27 +648,21 @@ class HardwareHubController {
       return { ok: true, message: 'Connected Serial ESC/POS thermal printer.' };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Serial port selection cancelled.';
-      return { ok: false, message: `${msg} (Simulator fallback remains ready)` };
+      return { ok: false, message: msg };
     }
   }
 
-  public switchPrinterToSimulator() {
-    this.usbPrinter = null;
-    this.serialPrinter = null;
-    this.patch({
-      printerTransport: 'SIMULATOR',
-      printerDeviceName: `Virtual ${this.state.printerPaperWidth} ESC/POS Thermal Tape`,
-    });
-  }
-
-  private async transmitBytes(bytes: Uint8Array): Promise<PrinterTransport> {
+  private async transmitRawEscPos(
+    bytes: Uint8Array,
+    label: string,
+    overrideHost?: string
+  ): Promise<{ transport: PrinterTransport; ok: boolean; statusMessage: string }> {
     if (this.state.printerTransport === 'USB' && this.usbPrinter) {
       try {
         await this.usbPrinter.transferOut(this.usbOutEndpoint, bytes);
-        return 'USB';
+        return { transport: 'USB', ok: true, statusMessage: 'Sent raw ESC/POS over WebUSB' };
       } catch {
-        // Fallback gracefully to simulator if USB cable was unplugged
-        this.switchPrinterToSimulator();
+        this.switchPrinterToOsSpooler();
       }
     }
     if (this.state.printerTransport === 'SERIAL' && this.serialPrinter?.writable) {
@@ -392,21 +670,56 @@ class HardwareHubController {
         const writer = this.serialPrinter.writable.getWriter();
         await writer.write(bytes);
         writer.releaseLock();
-        return 'SERIAL';
+        return { transport: 'SERIAL', ok: true, statusMessage: 'Sent raw ESC/POS over Web Serial' };
       } catch {
-        this.switchPrinterToSimulator();
+        this.switchPrinterToOsSpooler();
       }
     }
-    return 'SIMULATOR';
+    const lanHost = overrideHost?.trim() || (this.state.printerTransport === 'NETWORK_IP' ? this.state.networkPrinterIp.trim() : '');
+    if (lanHost) {
+      try {
+        const res = await fetch('/api/v1/hardware/network-print', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: lanHost,
+            port: this.state.networkPrinterPort || 9100,
+            bytesBase64: uint8ToBase64(bytes),
+            label,
+          }),
+        });
+        const data = (await res.json()) as { ok?: boolean; message?: string };
+        if (res.ok && data.ok) {
+          return {
+            transport: 'NETWORK_IP',
+            ok: true,
+            statusMessage: `Printed to LAN ${lanHost}:${this.state.networkPrinterPort}`,
+          };
+        }
+        return {
+          transport: 'OS_PRINT',
+          ok: false,
+          statusMessage: data.message || `LAN ${lanHost} unreachable — opened OS Print dialog`,
+        };
+      } catch {
+        return {
+          transport: 'OS_PRINT',
+          ok: false,
+          statusMessage: `LAN ${lanHost} unreachable — opened OS Print dialog`,
+        };
+      }
+    }
+    return { transport: 'OS_PRINT', ok: true, statusMessage: 'Dispatched to OS Print Spooler' };
   }
 
   private recordJob(
     kind: EscPosJob['kind'],
     title: string,
-    width: '80mm' | '58mm',
+    width: '80mm' | '58mm' | 'A4',
     transport: PrinterTransport,
     textPreview: string,
     bytes: Uint8Array,
+    statusMessage: string,
     openPreview = false
   ): EscPosJob {
     const job: EscPosJob = {
@@ -418,6 +731,7 @@ class HardwareHubController {
       textPreview,
       hexDump: formatHexDump(bytes),
       byteLength: bytes.length,
+      statusMessage,
       createdAt: new Date().toISOString(),
     };
     const jobs = [job, ...this.state.jobs].slice(0, 25);
@@ -431,11 +745,100 @@ class HardwareHubController {
   public async printOrderReceipt(
     order: Order,
     branchName: string,
-    opts?: { width?: '80mm' | '58mm'; kickDrawer?: boolean; openSimulatorPreview?: boolean }
+    opts?: {
+      width?: '80mm' | '58mm';
+      kickDrawer?: boolean;
+      openOsPrint?: boolean;
+      forceOsDialog?: boolean;
+      zatcaActive?: boolean;
+    }
   ): Promise<EscPosJob> {
     const width = opts?.width || this.state.printerPaperWidth;
     const { bytes, textPreview } = buildEscPosReceipt(order, branchName, width, Boolean(opts?.kickDrawer));
-    const transport = await this.transmitBytes(bytes);
+
+    let tx = await this.transmitRawEscPos(bytes, `Receipt ${order.orderNumber}`);
+    const shouldOpenOs =
+      opts?.forceOsDialog ||
+      (tx.transport === 'OS_PRINT' && (opts?.openOsPrint !== false));
+
+    if (shouldOpenOs) {
+      const qrPayload =
+        opts?.zatcaActive || order.fiscalProvider?.includes('ZATCA')
+          ? generateZatcaTlvBase64(
+              'Rektrs Kitchen',
+              '310982341200003',
+              order.paidAt || order.createdAt,
+              order.totalPaisa,
+              order.taxPaisa
+            )
+          : `REKTRS-FISCAL|INV:${order.fiscalInvoiceNo || order.orderNumber}|TOTAL:${(order.totalPaisa / 100).toFixed(2)}|TAX:${(order.taxPaisa / 100).toFixed(2)}`;
+      const qrDataUrl = await generateQrDataUrl(qrPayload, 130);
+      const brand =
+        order.virtualBrand && order.virtualBrand !== 'REKTRS_MAIN'
+          ? order.virtualBrand.replace(/_/g, ' ')
+          : 'REKTRS KITCHEN';
+
+      const itemsHtml = order.items
+        .map(
+          (it) => `
+          <div style="margin-bottom:5px;">
+            <div class="row bold">
+              <span>${it.qty}x ${escapeHtml(it.name)}</span>
+              <span class="mono">${escapeHtml(formatPKR(it.unitPricePaisa * it.qty - (it.discountPaisa || 0)))}</span>
+            </div>
+            ${it.urduName ? `<div class="urdu">${escapeHtml(it.urduName)}</div>` : ''}
+            ${
+              it.modifiers.length > 0
+                ? `<div class="sub">+ ${escapeHtml(it.modifiers.map((m) => m.label).join(', '))}</div>`
+                : ''
+            }
+            ${it.note ? `<div class="sub">Note: ${escapeHtml(it.note)}</div>` : ''}
+          </div>`
+        )
+        .join('');
+
+      const html = wrapThermalDocument({
+        width,
+        title: `Receipt ${order.orderNumber}`,
+        bodyHtml: `
+          <div class="center">
+            <div class="bold" style="font-size:15px;">${escapeHtml(brand)}</div>
+            <div class="sub">${escapeHtml(branchName)}</div>
+            <div class="sub">${escapeHtml(order.fiscalProvider || 'PRA e-IMS Fiscal POS')}</div>
+          </div>
+          <div class="rule"></div>
+          <div class="row sub">
+            <span>Order: <strong class="mono">${escapeHtml(order.orderNumber)}</strong></span>
+            <span>${escapeHtml(order.channel)}${order.tableName ? ` (${escapeHtml(order.tableName)})` : ''}</span>
+          </div>
+          <div class="row sub">
+            <span>${escapeHtml(new Date(order.paidAt || order.createdAt).toLocaleString())}</span>
+            <span>${order.customerName ? escapeHtml(order.customerName) : 'Walk-In'}</span>
+          </div>
+          <div class="rule"></div>
+          ${itemsHtml}
+          <div class="rule"></div>
+          <div class="row"><span>Subtotal</span><span class="mono">${escapeHtml(formatPKR(order.subtotalPaisa))}</span></div>
+          ${order.discountPaisa > 0 ? `<div class="row"><span>Discount</span><span class="mono">-${escapeHtml(formatPKR(order.discountPaisa))}</span></div>` : ''}
+          ${(order.serviceChargePaisa || 0) > 0 ? `<div class="row"><span>Service Charge</span><span class="mono">${escapeHtml(formatPKR(order.serviceChargePaisa || 0))}</span></div>` : ''}
+          ${order.deliveryFeePaisa > 0 ? `<div class="row"><span>Delivery Fee</span><span class="mono">${escapeHtml(formatPKR(order.deliveryFeePaisa))}</span></div>` : ''}
+          ${order.tipPaisa > 0 ? `<div class="row"><span>Tip</span><span class="mono">${escapeHtml(formatPKR(order.tipPaisa))}</span></div>` : ''}
+          <div class="row"><span>Tax (${escapeHtml(order.taxRateLabel)})</span><span class="mono">${escapeHtml(formatPKR(order.taxPaisa))}</span></div>
+          <div class="solid-rule"></div>
+          <div class="row bold" style="font-size:14px;"><span>TOTAL</span><span class="mono">${escapeHtml(formatPKR(order.totalPaisa))}</span></div>
+          ${order.tenders.map((t) => `<div class="row sub"><span>Tender: ${escapeHtml(t.method)}${t.reference ? ` (${escapeHtml(t.reference)})` : ''}</span><span class="mono">${escapeHtml(formatPKR(t.amountPaisa))}</span></div>`).join('')}
+          ${order.changeDuePaisa > 0 ? `<div class="row bold"><span>Change Due</span><span class="mono">${escapeHtml(formatPKR(order.changeDuePaisa))}</span></div>` : ''}
+          <div class="rule"></div>
+          <div class="center">
+            ${qrDataUrl ? `<img src="${qrDataUrl}" alt="Fiscal QR" style="width:92px;height:92px;margin:4px auto;display:block;" />` : ''}
+            <div class="mono bold" style="font-size:10px;">${escapeHtml(order.fiscalInvoiceNo || `INV-${order.orderNumber.replace('#', '')}`)}</div>
+            <div class="sub" style="margin-top:4px;">Thank you for dining with us!</div>
+          </div>
+        `,
+      });
+      await printHtmlViaIframe(html);
+    }
+
     if (opts?.kickDrawer) {
       playDrawerKickSound();
       this.patch({
@@ -443,29 +846,363 @@ class HardwareHubController {
         lastDrawerKickAt: new Date().toISOString(),
       });
     }
+
     return this.recordJob(
       'RECEIPT',
       `Receipt ${order.orderNumber} (${width})`,
       width,
-      transport,
+      tx.transport,
       textPreview,
       bytes,
-      opts?.openSimulatorPreview ?? transport === 'SIMULATOR'
+      tx.statusMessage,
+      true
     );
   }
 
-  public async printTestSlip(branchName: string): Promise<EscPosJob> {
+  public async printGuestPreBill(params: {
+    branchName: string;
+    tableName: string;
+    guestsCount?: number;
+    items: OrderItem[];
+    subtotalPaisa: number;
+    discountPaisa: number;
+    serviceChargePaisa: number;
+    cashTaxPaisa: number;
+    digitalTaxPaisa: number;
+    cashTotalPaisa: number;
+    digitalTotalPaisa: number;
+    customerName?: string;
+    dualTaxActive?: boolean;
+  }): Promise<EscPosJob> {
+    const width = this.state.printerPaperWidth;
+    const cols = width === '58mm' ? 32 : 42;
+    const rule = '-'.repeat(cols);
+    const lines = [
+      centerLine('GUEST CHECK (PRE-BILL)', cols),
+      centerLine(params.branchName, cols),
+      rule,
+      padRow(`Table: ${params.tableName}`, params.guestsCount ? `Guests: ${params.guestsCount}` : 'Dine-In', cols),
+      padRow('Time', new Date().toLocaleTimeString(), cols),
+      rule,
+      ...params.items.map((it) => padRow(`${it.qty}x ${it.name}`, formatPKR(it.unitPricePaisa * it.qty), cols)),
+      rule,
+      padRow('Subtotal', formatPKR(params.subtotalPaisa), cols),
+      ...(params.discountPaisa > 0 ? [padRow('Discount', `-${formatPKR(params.discountPaisa)}`, cols)] : []),
+      ...(params.serviceChargePaisa > 0 ? [padRow('Service Charge', formatPKR(params.serviceChargePaisa), cols)] : []),
+      padRow('Cash Total (16%)', formatPKR(params.cashTotalPaisa), cols),
+      ...(params.dualTaxActive ? [padRow('Card/Raast (8%)', formatPKR(params.digitalTotalPaisa), cols)] : []),
+      rule,
+      centerLine('NOT A TAX RECEIPT - PRE-BILL', cols),
+    ];
+    const textPreview = lines.join('\n');
+    const bytes = concatBytes([
+      new Uint8Array([ESC, 0x40]),
+      encoder.encode(`${textPreview}\n\n\n`),
+      new Uint8Array([GS, 0x56, 0x42, 0x00]),
+    ]);
+
+    const tx = await this.transmitRawEscPos(bytes, `Pre-Bill ${params.tableName}`);
+    if (tx.transport === 'OS_PRINT') {
+      const itemsHtml = params.items
+        .map(
+          (it) => `
+          <div style="margin-bottom:4px;">
+            <div class="row bold">
+              <span>${it.qty}x ${escapeHtml(it.name)}</span>
+              <span class="mono">${escapeHtml(formatPKR(it.unitPricePaisa * it.qty - (it.discountPaisa || 0)))}</span>
+            </div>
+            ${it.modifiers.length > 0 ? `<div class="sub">+ ${escapeHtml(it.modifiers.map((m) => m.label).join(', '))}</div>` : ''}
+          </div>`
+        )
+        .join('');
+
+      const html = wrapThermalDocument({
+        width,
+        title: `Guest Check · ${params.tableName}`,
+        bodyHtml: `
+          <div class="center">
+            <div class="badge">GUEST CHECK · PRE-BILL</div>
+            <div class="bold" style="font-size:14px;margin-top:4px;">REKTRS KITCHEN</div>
+            <div class="sub">${escapeHtml(params.branchName)}</div>
+          </div>
+          <div class="rule"></div>
+          <div class="row sub">
+            <span>Table: <strong class="mono">${escapeHtml(params.tableName)}</strong></span>
+            <span>${params.guestsCount ? `Guests: ${params.guestsCount}` : 'Dine-In'}</span>
+          </div>
+          ${params.customerName ? `<div class="sub">Guest: ${escapeHtml(params.customerName)}</div>` : ''}
+          <div class="sub">Printed: ${escapeHtml(new Date().toLocaleTimeString())}</div>
+          <div class="rule"></div>
+          ${itemsHtml}
+          <div class="rule"></div>
+          <div class="row"><span>Subtotal</span><span class="mono">${escapeHtml(formatPKR(params.subtotalPaisa))}</span></div>
+          ${params.discountPaisa > 0 ? `<div class="row"><span>Discount</span><span class="mono">-${escapeHtml(formatPKR(params.discountPaisa))}</span></div>` : ''}
+          ${params.serviceChargePaisa > 0 ? `<div class="row"><span>Service Charge</span><span class="mono">${escapeHtml(formatPKR(params.serviceChargePaisa))}</span></div>` : ''}
+          <div class="row"><span>Cash Tax</span><span class="mono">${escapeHtml(formatPKR(params.cashTaxPaisa))}</span></div>
+          <div class="solid-rule"></div>
+          <div class="row bold" style="font-size:13px;"><span>CASH TOTAL</span><span class="mono">${escapeHtml(formatPKR(params.cashTotalPaisa))}</span></div>
+          ${
+            params.dualTaxActive
+              ? `<div class="row bold" style="margin-top:4px;padding:4px;border:1px solid #0f172a;">
+                   <span>CARD / RAAST (8% TAX)</span>
+                   <span class="mono">${escapeHtml(formatPKR(params.digitalTotalPaisa))}</span>
+                 </div>`
+              : ''
+          }
+          <div class="rule"></div>
+          <div class="center sub">Please review check · Ask server for Card/Raast 8% tax rate</div>
+        `,
+      });
+      await printHtmlViaIframe(html);
+    }
+
+    return this.recordJob(
+      'PRE_BILL',
+      `Pre-Bill ${params.tableName}`,
+      width,
+      tx.transport,
+      textPreview,
+      bytes,
+      tx.statusMessage,
+      true
+    );
+  }
+
+  public async printKitchenKot(
+    ticket: {
+      orderNumber: string;
+      channel: string;
+      tableName?: string;
+      waiterOrCashier: string;
+      items: OrderItem[];
+      orderNote?: string;
+    },
+    branchName: string,
+    opts?: { forceOsDialog?: boolean }
+  ): Promise<EscPosJob> {
+    const width = this.state.printerPaperWidth;
+    const { bytes, textPreview } = buildEscPosKot(ticket, branchName, width);
+    const tx = await this.transmitRawEscPos(bytes, `KOT ${ticket.orderNumber}`, this.state.kotPrinterIp);
+    if (opts?.forceOsDialog || tx.transport === 'OS_PRINT') {
+      const html = wrapThermalDocument({
+        width,
+        title: `KOT ${ticket.orderNumber}`,
+        bodyHtml: `
+          <div class="center">
+            <div class="badge">KITCHEN ORDER TICKET</div>
+            <div class="bold mono" style="font-size:18px;margin-top:4px;">${escapeHtml(ticket.orderNumber)}</div>
+            <div class="bold">${escapeHtml(ticket.channel)}${ticket.tableName ? ` · ${escapeHtml(ticket.tableName)}` : ''}</div>
+            <div class="sub">${escapeHtml(ticket.waiterOrCashier)} · ${escapeHtml(new Date().toLocaleTimeString())}</div>
+          </div>
+          <div class="solid-rule"></div>
+          ${ticket.items
+            .map(
+              (it) => `
+            <div style="margin-bottom:7px;padding-bottom:5px;border-bottom:1px dashed #cbd5e1;">
+              <div class="row bold" style="font-size:13px;">
+                <span>${it.qty}x ${escapeHtml(it.name)}</span>
+                <span class="badge">${escapeHtml(it.station)}</span>
+              </div>
+              ${it.urduName ? `<div class="urdu">${escapeHtml(it.urduName)}</div>` : ''}
+              ${(it.courseNo || 1) > 1 || it.seatNo ? `<div class="sub bold">Course ${it.courseNo || 1}${it.seatNo ? ` · Seat ${it.seatNo}` : ''}</div>` : ''}
+              ${it.modifiers.length > 0 ? `<div class="bold" style="font-size:11px;">** ${escapeHtml(it.modifiers.map((m) => m.label).join(' · '))}</div>` : ''}
+              ${it.note ? `<div class="bold" style="font-size:11px;">NOTE: ${escapeHtml(it.note)}</div>` : ''}
+            </div>`
+            )
+            .join('')}
+          ${ticket.orderNote ? `<div class="bold" style="padding:4px;border:1px solid #0f172a;">CHECK NOTE: ${escapeHtml(ticket.orderNote)}</div>` : ''}
+        `,
+      });
+      await printHtmlViaIframe(html);
+    }
+    return this.recordJob('KOT', `Kitchen KOT ${ticket.orderNumber}`, width, tx.transport, textPreview, bytes, tx.statusMessage, false);
+  }
+
+  public async printBagSticker(ticket: KdsTicket, branchName: string): Promise<EscPosJob> {
+    const width: '58mm' = '58mm';
+    const textPreview = [
+      '=== DISPATCH BAG STICKER ===',
+      `${ticket.orderNumber} (${ticket.channel})`,
+      `Outlet: ${branchName}`,
+      ...ticket.items.map((it) => `${it.qty}x ${it.name}`),
+      'Drinks, Dips & Cutlery Verified ✓',
+    ].join('\n');
+    const bytes = concatBytes([
+      new Uint8Array([ESC, 0x40]),
+      encoder.encode(`${textPreview}\n\n\n`),
+      new Uint8Array([GS, 0x56, 0x42, 0x00]),
+    ]);
+    const tx = await this.transmitRawEscPos(bytes, `Sticker ${ticket.orderNumber}`);
+    if (tx.transport === 'OS_PRINT') {
+      const html = wrapThermalDocument({
+        width,
+        title: `Bag Sticker ${ticket.orderNumber}`,
+        bodyHtml: `
+          <div class="center">
+            <div class="badge">DISPATCH BAG STICKER</div>
+            <div class="bold mono" style="font-size:22px;margin-top:4px;">${escapeHtml(ticket.orderNumber)}</div>
+            <div class="bold">${escapeHtml(ticket.channel)} · SEAL VERIFIED</div>
+            <div class="sub">${escapeHtml(branchName)}</div>
+          </div>
+          <div class="rule"></div>
+          ${ticket.items.map((it) => `<div class="bold">${it.qty}x ${escapeHtml(it.name)}</div>`).join('')}
+          <div class="rule"></div>
+          <div class="center sub">+ Drinks, Dips & Cutlery Checked</div>
+        `,
+      });
+      await printHtmlViaIframe(html);
+    }
+    return this.recordJob('STICKER', `Bag Sticker ${ticket.orderNumber}`, width, tx.transport, textPreview, bytes, tx.statusMessage, false);
+  }
+
+  public async printZReport(params: {
+    branchName: string;
+    layout: 'A4' | 'THERMAL';
+    shiftNumber: number;
+    cashierName: string;
+    isSealed: boolean;
+    fiscalAuthorityLabel: string;
+    orderCount: number;
+    grossSalesPaisa: number;
+    discountsPaisa: number;
+    taxPaisa: number;
+    netSalesPaisa: number;
+    cashSalesPaisa: number;
+    digitalSalesPaisa: number;
+    udhaarSalesPaisa: number;
+    openingFloatPaisa: number;
+    payInPaisa: number;
+    payOutPaisa: number;
+    expectedCashPaisa: number;
+    countedCashPaisa: number | null;
+    variancePaisa: number | null;
+    taxSlabs: Array<{ label: string; rateLabel: string; billCount: number; taxableBasePaisa: number; taxPaisa: number }>;
+  }): Promise<EscPosJob> {
+    const width: '80mm' | 'A4' = params.layout === 'THERMAL' ? '80mm' : 'A4';
+    const cols = 42;
+    const rule = '-'.repeat(cols);
+    const textPreview = [
+      centerLine(`DAILY Z-REPORT SHIFT #${params.shiftNumber}`, cols),
+      centerLine(params.branchName, cols),
+      rule,
+      padRow('Status', params.isSealed ? 'SEALED' : 'LIVE X-SNAPSHOT', cols),
+      padRow('Cashier', params.cashierName, cols),
+      padRow('Paid Bills', String(params.orderCount), cols),
+      rule,
+      padRow('Gross Sales', formatPKR(params.grossSalesPaisa), cols),
+      padRow('Discounts', `-${formatPKR(params.discountsPaisa)}`, cols),
+      padRow('Fiscal Tax', formatPKR(params.taxPaisa), cols),
+      padRow('Net Sales', formatPKR(params.netSalesPaisa), cols),
+      rule,
+      padRow('Cash Sales', formatPKR(params.cashSalesPaisa), cols),
+      padRow('Digital Sales', formatPKR(params.digitalSalesPaisa), cols),
+      padRow('Udhaar/Corp', formatPKR(params.udhaarSalesPaisa), cols),
+      padRow('Expected Drawer', formatPKR(params.expectedCashPaisa), cols),
+      ...(params.countedCashPaisa !== null ? [padRow('Counted Cash', formatPKR(params.countedCashPaisa), cols)] : []),
+      ...(params.variancePaisa !== null ? [padRow('Variance', formatPKR(params.variancePaisa), cols)] : []),
+      rule,
+    ].join('\n');
+
+    const bytes = concatBytes([
+      new Uint8Array([ESC, 0x40]),
+      encoder.encode(`${textPreview}\n\n\n`),
+      new Uint8Array([GS, 0x56, 0x42, 0x00]),
+    ]);
+
+    let tx: { transport: PrinterTransport; ok: boolean; statusMessage: string } = {
+      transport: 'OS_PRINT',
+      ok: true,
+      statusMessage: 'Dispatched to OS Print Spooler',
+    };
+    if (params.layout === 'THERMAL' && this.state.printerTransport !== 'OS_PRINT') {
+      tx = await this.transmitRawEscPos(bytes, `Z-Report #${params.shiftNumber}`);
+    }
+
+    if (params.layout === 'A4' || tx.transport === 'OS_PRINT') {
+      const html = wrapThermalDocument({
+        width,
+        title: `Daily Z-Report Shift #${params.shiftNumber}`,
+        bodyHtml: `
+          <div class="${params.layout === 'THERMAL' ? 'center' : 'row'}">
+            <div>
+              <div class="bold" style="font-size:${params.layout === 'A4' ? '18px' : '14px'};">DAILY FISCAL Z-REPORT</div>
+              <div class="sub">${escapeHtml(params.branchName)} · ${escapeHtml(params.fiscalAuthorityLabel)}</div>
+            </div>
+            <div class="mono bold" style="font-size:13px;">Shift #${params.shiftNumber} · ${params.isSealed ? 'SEALED' : 'LIVE'}</div>
+          </div>
+          <div class="solid-rule"></div>
+          <div class="row sub"><span>Cashier: ${escapeHtml(params.cashierName)}</span><span>Paid Bills: ${params.orderCount}</span></div>
+          <div class="sub">Printed: ${escapeHtml(new Date().toLocaleString())}</div>
+          <div class="rule"></div>
+          <div class="row"><span>Gross Sales (Incl. Tax)</span><span class="mono bold">${escapeHtml(formatPKR(params.grossSalesPaisa))}</span></div>
+          <div class="row"><span>Discounts</span><span class="mono">-${escapeHtml(formatPKR(params.discountsPaisa))}</span></div>
+          <div class="row"><span>Net Sales (Excl. Tax)</span><span class="mono bold">${escapeHtml(formatPKR(params.netSalesPaisa))}</span></div>
+          <div class="row"><span>Output Tax Liability</span><span class="mono bold">${escapeHtml(formatPKR(params.taxPaisa))}</span></div>
+          <div class="rule"></div>
+          <div class="bold" style="margin-bottom:4px;">Tax Rate Breakdown</div>
+          <table>
+            <thead><tr><th>Slab</th><th>Rate</th><th>Bills</th><th class="right">Tax</th></tr></thead>
+            <tbody>
+              ${params.taxSlabs
+                .map(
+                  (s) =>
+                    `<tr><td>${escapeHtml(s.label)}</td><td class="mono">${escapeHtml(s.rateLabel)}</td><td class="mono">${s.billCount}</td><td class="mono right">${escapeHtml(formatPKR(s.taxPaisa))}</td></tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>
+          <div class="rule"></div>
+          <div class="bold" style="margin-bottom:4px;">Cash Drawer & Tender Reconciliation</div>
+          <div class="row"><span>Opening Float</span><span class="mono">${escapeHtml(formatPKR(params.openingFloatPaisa))}</span></div>
+          <div class="row"><span>Cash Sales</span><span class="mono">${escapeHtml(formatPKR(params.cashSalesPaisa))}</span></div>
+          <div class="row"><span>Digital (Card / Raast / Wallets)</span><span class="mono">${escapeHtml(formatPKR(params.digitalSalesPaisa))}</span></div>
+          <div class="row"><span>Credit (Udhaar / Corporate)</span><span class="mono">${escapeHtml(formatPKR(params.udhaarSalesPaisa))}</span></div>
+          <div class="row"><span>Cash Pay-In</span><span class="mono">+${escapeHtml(formatPKR(params.payInPaisa))}</span></div>
+          <div class="row"><span>Cash Pay-Out / Mandi</span><span class="mono">-${escapeHtml(formatPKR(params.payOutPaisa))}</span></div>
+          <div class="solid-rule"></div>
+          <div class="row bold" style="font-size:13px;"><span>Expected Drawer Cash</span><span class="mono">${escapeHtml(formatPKR(params.expectedCashPaisa))}</span></div>
+          ${params.countedCashPaisa !== null ? `<div class="row"><span>Counted Cash Sealed</span><span class="mono bold">${escapeHtml(formatPKR(params.countedCashPaisa))}</span></div>` : ''}
+          ${params.variancePaisa !== null ? `<div class="row bold"><span>Variance</span><span class="mono">${escapeHtml(formatPKR(params.variancePaisa))}</span></div>` : ''}
+        `,
+      });
+      await printHtmlViaIframe(html);
+    }
+
+    return this.recordJob('Z_REPORT', `Z-Report Shift #${params.shiftNumber}`, width, tx.transport, textPreview, bytes, tx.statusMessage, false);
+  }
+
+  public async printTestSlip(branchName: string, openOsDialog = true): Promise<EscPosJob> {
     const width = this.state.printerPaperWidth;
     const { bytes, textPreview } = buildEscPosTestSlip(branchName, width);
-    const transport = await this.transmitBytes(bytes);
-    return this.recordJob('TEST_PAGE', `ESC/POS Self-Test (${width})`, width, transport, textPreview, bytes, true);
+    const tx = await this.transmitRawEscPos(bytes, 'ESC/POS Hardware Self-Test');
+    if (openOsDialog && tx.transport === 'OS_PRINT') {
+      const html = wrapThermalDocument({
+        width,
+        title: 'Rektrs Printer Self-Test',
+        bodyHtml: `
+          <div class="center">
+            <div class="bold" style="font-size:14px;">REKTRS HARDWARE HUB</div>
+            <div class="badge">ESC/POS ${width.toUpperCase()} SELF-TEST</div>
+          </div>
+          <div class="rule"></div>
+          <div class="row"><span>Outlet</span><span class="bold">${escapeHtml(branchName)}</span></div>
+          <div class="row"><span>Paper Width</span><span class="mono">${width}</span></div>
+          <div class="row"><span>Transport</span><span class="mono">${tx.transport}</span></div>
+          <div class="row"><span>Time</span><span class="mono">${escapeHtml(new Date().toLocaleTimeString())}</span></div>
+          <div class="rule"></div>
+          <div class="center bold">PRINTER & OS SPOOLER READY ✓</div>
+        `,
+      });
+      await printHtmlViaIframe(html);
+    }
+    return this.recordJob('TEST_PAGE', `ESC/POS Self-Test (${width})`, width, tx.transport, textPreview, bytes, tx.statusMessage, true);
   }
 
   public async kickCashDrawer(params: { reason?: string; orderNumber?: string } = {}): Promise<{
     transport: PrinterTransport;
     job: EscPosJob;
   }> {
-    const transport = await this.transmitBytes(DRAWER_KICK_BYTES);
+    const tx = await this.transmitRawEscPos(DRAWER_KICK_BYTES, params.orderNumber ? `Drawer ${params.orderNumber}` : 'Manual Drawer Kick');
     playDrawerKickSound();
     const now = new Date().toISOString();
     this.patch({
@@ -476,7 +1213,7 @@ class HardwareHubController {
       '=== RJ11 CASH DRAWER PULSE ===',
       `Command : ESC p 0 25 250 (Pin 2)`,
       `Bytes   : 1B 70 00 19 FA`,
-      `Channel : ${transport}`,
+      `Channel : ${tx.transport}`,
       `Reason  : ${params.reason || (params.orderNumber ? `Cash Sale ${params.orderNumber}` : 'Manual Drawer Kick')}`,
       `Time    : ${new Date(now).toLocaleTimeString()}`,
     ].join('\n');
@@ -484,20 +1221,20 @@ class HardwareHubController {
       'DRAWER_KICK',
       params.orderNumber ? `Drawer Kick · ${params.orderNumber}` : 'Manual Drawer Kick',
       this.state.printerPaperWidth,
-      transport,
+      tx.transport,
       textPreview,
       DRAWER_KICK_BYTES,
+      tx.statusMessage,
       false
     );
 
-    // Record server-side audit & broadcast SSE event (non-blocking)
     try {
       await fetch('/api/v1/hardware/drawer-kick', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           reason: params.reason || 'Hardware Hub Drawer Kick',
-          mode: transport,
+          mode: tx.transport,
           orderNumber: params.orderNumber,
         }),
       });
@@ -505,17 +1242,21 @@ class HardwareHubController {
       // Offline mode keeps local kick operational
     }
 
-    return { transport, job };
+    return { transport: tx.transport, job };
   }
 
-  // Portion Scale (Web Serial + Virtual Simulator)
-  public setSimulatedScaleGrams(grams: number) {
+  public setManualScaleGrams(grams: number) {
     this.patch({
-      scaleTransport: 'SIMULATOR',
-      scaleDeviceName: 'Virtual RS-232 Portion Scale',
+      scaleTransport: 'MANUAL',
+      scaleDeviceName: 'Manual Calibrated Weight Entry',
       scaleRawGrams: Math.max(0, Math.round(grams)),
       scaleConnected: true,
     });
+  }
+
+  // Backward-compatible alias
+  public setSimulatedScaleGrams(grams: number) {
+    this.setManualScaleGrams(grams);
   }
 
   public tareScale() {
@@ -531,7 +1272,7 @@ class HardwareHubController {
     if (!nav.serial) {
       return {
         ok: false,
-        message: 'Web Serial is unavailable in this browser. Virtual Portion Scale remains active.',
+        message: 'Web Serial is unavailable in this browser. Manual calibrated entry remains active.',
       };
     }
     try {
@@ -548,7 +1289,7 @@ class HardwareHubController {
       return { ok: true, message: 'Connected physical Web Serial kitchen scale.' };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Scale pairing cancelled.';
-      return { ok: false, message: `${msg} (Virtual Scale simulator active)` };
+      return { ok: false, message: msg };
     }
   }
 
@@ -567,7 +1308,6 @@ class HardwareHubController {
           const lines = buffer.split(/[\r\n]+/);
           buffer = lines.pop() || '';
           for (const line of lines) {
-            // Parse standard CAS / Toledo / Ohaus frames e.g. "ST,GS,+00245.0g"
             const match = line.match(/([-+]?\d+(?:\.\d+)?)\s*(g|kg|oz)?/i);
             if (match) {
               let num = parseFloat(match[1]);
@@ -583,8 +1323,8 @@ class HardwareHubController {
       }
     } catch {
       this.patch({
-        scaleTransport: 'SIMULATOR',
-        scaleDeviceName: 'Virtual RS-232 Portion Scale',
+        scaleTransport: 'MANUAL',
+        scaleDeviceName: 'Manual Calibrated Scale / RS-232 Ready',
       });
     } finally {
       this.scaleReaderActive = false;
@@ -596,14 +1336,14 @@ class HardwareHubController {
     }
   }
 
-  public switchScaleToSimulator() {
+  public switchScaleToManual() {
     if (this.serialScale) {
       void this.serialScale.close().catch(() => {});
       this.serialScale = null;
     }
     this.patch({
-      scaleTransport: 'SIMULATOR',
-      scaleDeviceName: 'Virtual RS-232 Portion Scale',
+      scaleTransport: 'MANUAL',
+      scaleDeviceName: 'Manual Calibrated Weight Entry',
       scaleConnected: true,
     });
   }
