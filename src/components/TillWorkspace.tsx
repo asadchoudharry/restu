@@ -2339,8 +2339,24 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             {/* Channel & Table / Customer Header */}
             <div className="p-4 border-b border-slate-200 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-baseline gap-2 min-w-0">
+                <div className="flex items-center gap-2 min-w-0 flex-wrap">
                   <h3 className="text-sm font-bold text-slate-900">Active Ticket</h3>
+                  <span
+                    title="Active Tax Regime configured in Enterprise Business Profile"
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold uppercase tracking-wider shrink-0 ${
+                      isWithoutTaxBusiness
+                        ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                        : ctx.enterpriseProfile?.taxMode === 'VAT_FLAT'
+                          ? 'bg-indigo-100 text-indigo-800 border border-indigo-200'
+                          : 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                    }`}
+                  >
+                    {isWithoutTaxBusiness
+                      ? 'WITHOUT-TAX · 0%'
+                      : ctx.enterpriseProfile?.taxMode === 'VAT_FLAT'
+                        ? 'VAT FLAT'
+                        : 'PRA DUAL-TAX'}
+                  </span>
                   <span className="text-xs text-slate-500 font-mono-tabular truncate">
                     {cart.reduce((s, c) => s + c.qty, 0)} items · Shift #{ctx.shift.shiftNumber}
                   </span>

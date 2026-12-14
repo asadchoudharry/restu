@@ -561,3 +561,34 @@ export function computeFraudAndShrinkageRadar(params: {
 
   return { riskScore: clamped, riskLevel, signals };
 }
+
+/**
+ * Closed-loop Kitchen Warehouse (wh-kitchen) stock delta helper for POS recipe depletion & pre-cook void restoration.
+ */
+export function applyKitchenWarehouseDelta(params: {
+  balances: WarehouseStockBalance[];
+  ingredientId: string;
+  deltaQty: number; // negative on POS sale, positive on void restoration
+  avgCostPaisa: number;
+  reorderPoint?: number;
+}): WarehouseStockBalance {
+  const { balances, ingredientId, deltaQty, avgCostPaisa, reorderPoint = 5 } = params;
+  const nowIso = new Date().toISOString();
+  let kitchenBal = balances.find((b) => b.warehouseId === 'wh-kitchen' && b.ingredientId === ingredientId);
+  if (!kitchenBal) {
+    kitchenBal = {
+      warehouseId: 'wh-kitchen',
+      ingredientId,
+      qtyOnHand: 0,
+      parLevel: Math.max(5, reorderPoint * 2),
+      reorderPoint,
+      avgCostPaisa,
+      updatedAt: nowIso,
+    };
+    balances.push(kitchenBal);
+  }
+  kitchenBal.qtyOnHand = Math.max(0, Number((kitchenBal.qtyOnHand + deltaQty).toFixed(3)));
+  kitchenBal.avgCostPaisa = avgCostPaisa;
+  kitchenBal.updatedAt = nowIso;
+  return kitchenBal;
+}

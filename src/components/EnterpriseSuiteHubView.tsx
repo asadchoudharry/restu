@@ -1284,6 +1284,68 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
               </div>
             )}
 
+            {/* Live Closed-Loop Main Store (wh-main) vs Kitchen Store (wh-kitchen) Stock Levels */}
+            <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900">
+                    Closed-Loop Warehouse Stock — Main Store (wh-main) vs. Kitchen Store (wh-kitchen)
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    POS orders automatically deduct recipe ingredients from Kitchen Store (wh-kitchen); pre-cook voids automatically restore kitchen stock.
+                  </p>
+                </div>
+                <span className="px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold shrink-0">
+                  Live Closed-Loop Active
+                </span>
+              </div>
+              <div className="overflow-x-auto max-h-64 overflow-y-auto border border-slate-200 rounded-xl">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 text-slate-600 font-bold uppercase text-[10px] sticky top-0">
+                    <tr>
+                      <th className="px-3 py-2">Ingredient</th>
+                      <th className="px-3 py-2 text-right">Total Branch Stock</th>
+                      <th className="px-3 py-2 text-right">Main Store (wh-main)</th>
+                      <th className="px-3 py-2 text-right">Kitchen Store (wh-kitchen)</th>
+                      <th className="px-3 py-2 text-right">Kitchen Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {ctx.ingredients.map((ing) => {
+                      const mainBal = whData?.balances.find((b) => b.warehouseId === 'wh-main' && b.ingredientId === ing.id)?.qtyOnHand ?? 0;
+                      const kitchenBal = whData?.balances.find((b) => b.warehouseId === 'wh-kitchen' && b.ingredientId === ing.id)?.qtyOnHand ?? 0;
+                      const kitchenLow = kitchenBal <= Math.max(1, ing.reorderLevel * 0.25);
+                      return (
+                        <tr key={ing.id} className="hover:bg-slate-50/70">
+                          <td className="px-3 py-2 font-semibold text-slate-900">
+                            {ing.name} <span className="text-slate-400 font-normal">({ing.unit})</span>
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono font-bold text-slate-800">
+                            {Number(ing.stockQty.toFixed(3))}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono text-slate-700">
+                            {Number(mainBal.toFixed(3))}
+                          </td>
+                          <td className="px-3 py-2 text-right font-mono font-bold text-emerald-700">
+                            {Number(kitchenBal.toFixed(3))}
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                kitchenLow ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'
+                              }`}
+                            >
+                              {kitchenLow ? 'REFILL FROM MAIN' : 'IN STOCK'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
               {/* Main -> Kitchen Transfer */}
               <form onSubmit={handleCreateTransfer} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">

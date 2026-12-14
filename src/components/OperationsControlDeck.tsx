@@ -3,6 +3,9 @@ import {
   AlertTriangle,
   CheckCircle2,
   Cpu,
+  Database,
+  Download,
+  Upload,
   FileCheck2,
   Lock,
   Package,
@@ -53,6 +56,11 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
   const [scaleRawInput, setScaleRawInput] = useState('ST,GS,+  1.250kg');
   const [scaleResult, setScaleResult] = useState<string>('');
   const [hwDiag, setHwDiag] = useState<{ status: string; spoolerFailedJobs?: number; activePrinters?: number } | null>(null);
+
+  // Disaster Recovery: 1-Click Backup & SHA-256 Verified Restore
+  const [lastBackupInfo, setLastBackupInfo] = useState<{ checksumSha256: string; exportedAt: string; orders: number; catalog: number } | null>(null);
+  const [pendingRestorePayload, setPendingRestorePayload] = useState<Record<string, unknown> | null>(null);
+  const [verifyStatus, setVerifyStatus] = useState<{ ok: boolean; message: string; checksumSha256?: string } | null>(null);
 
   const notify = (kind: 'ok' | 'err', text: string) => {
     setToast({ kind, text });
@@ -341,6 +349,94 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
     }
   };
 
+  const handleExportBackup = async () => {
+    setBusy(true);
+    try {
+      const r = await fetch('/api/v1/enterprise/backup/export');
+      const data = await r.json();
+      if (!r.ok) {
+        notify('err', data.message || data.error || 'Backup export failed.');
+        return;
+      }
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `zillbill-backup-${data.tenantId || 'branch'}-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setLastBackupInfo({
+        checksumSha256: data.checksumSha256,
+        exportedAt: data.exportedAt,
+        orders: data.counts?.orders ?? 0,
+        catalog: data.counts?.catalog ?? 0,
+      });
+      notify('ok', `Verified SHA-256 backup downloaded (${String(data.checksumSha256 || '').slice(0, 12)}…).`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSelectBackupFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBusy(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const r = await fetch('/api/v1/enterprise/backup/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(parsed),
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        setPendingRestorePayload(null);
+        setVerifyStatus({ ok: false, message: data.message || data.error || 'Checksum verification failed.' });
+        notify('err', data.message || data.error || 'Backup file failed SHA-256 verification.');
+      } else {
+        setPendingRestorePayload(parsed);
+        setVerifyStatus({
+          ok: true,
+          message: `SHA-256 Verified · ${data.branchName || 'Branch'} (${data.exportedAt || ''})`,
+          checksumSha256: data.checksumSha256,
+        });
+        notify('ok', 'Backup file passed SHA-256 integrity verification. Ready to restore.');
+      }
+    } catch {
+      setPendingRestorePayload(null);
+      setVerifyStatus({ ok: false, message: 'Invalid JSON backup file.' });
+      notify('err', 'Could not parse selected JSON backup file.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRestoreVerifiedBackup = async () => {
+    if (!pendingRestorePayload) return;
+    setBusy(true);
+    try {
+      const r = await fetch('/api/v1/enterprise/backup/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(pendingRestorePayload),
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        notify('err', data.message || data.error || 'Backup restore rejected.');
+      } else {
+        notify('ok', `Restored verified snapshot (${data.restoredKeys?.length ?? 0} modules) successfully.`);
+        setPendingRestorePayload(null);
+        await refreshContext();
+        await loadAll();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-5">
       {toast && (
@@ -530,6 +626,66 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
             <pre className="p-2.5 rounded-xl bg-slate-900 text-emerald-300 text-[11px] font-mono overflow-x-auto">{scaleResult}</pre>
           )}
         </form>
+      </div>
+
+      {/* Row 4: Disaster Recovery — 1-Click Backup & SHA-256 Verified Restore */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Database className="w-4 h-4 text-emerald-600" />
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">Disaster Recovery — 1-Click Backup &amp; SHA-256 Verified Restore</h2>
+              <p className="text-xs text-slate-500">
+                Export sanitized branch snapshots (PIN hashes automatically stripped) signed with SHA-256 tamper protection.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void handleExportBackup()}
+            className="px-4 py-2 rounded-xl bg-slate-950 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+            1-Click Download Verified Backup (.json)
+          </button>
+        </div>
+
+        {lastBackupInfo && (
+          <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Last Export: <strong>{lastBackupInfo.catalog}</strong> menu items · <strong>{lastBackupInfo.orders}</strong> orders
+            </span>
+            <span className="font-mono text-[11px] text-emerald-800">
+              SHA-256: {lastBackupInfo.checksumSha256.slice(0, 20)}…
+            </span>
+          </div>
+        )}
+
+        <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <label className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-800 cursor-pointer">
+            <Upload className="w-3.5 h-3.5 text-slate-600" />
+            <span>Select Backup JSON to Verify SHA-256</span>
+            <input type="file" accept=".json,application/json" onChange={handleSelectBackupFile} className="hidden" />
+          </label>
+
+          {verifyStatus && (
+            <div className={`flex-1 px-3 py-2 rounded-xl text-xs font-semibold border ${verifyStatus.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-rose-50 border-rose-200 text-rose-900'}`}>
+              {verifyStatus.message}
+            </div>
+          )}
+
+          {pendingRestorePayload && verifyStatus?.ok && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleRestoreVerifiedBackup()}
+              className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer shrink-0"
+            >
+              Restore Verified Snapshot
+            </button>
+          )}
+        </div>
       </div>
     </div>
   );

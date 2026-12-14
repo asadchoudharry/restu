@@ -79,6 +79,18 @@ export const OrderViewModal: React.FC<OrderViewModalProps> = ({
     [sentItems]
   );
 
+  const seatSubtotals = useMemo(() => {
+    const map = new Map<number, { qty: number; subtotalPaisa: number }>();
+    for (const item of [...sentItems, ...unsentItems]) {
+      if (!item.seatNo) continue;
+      const prev = map.get(item.seatNo) || { qty: 0, subtotalPaisa: 0 };
+      prev.qty += item.qty;
+      prev.subtotalPaisa += Math.max(0, item.unitPricePaisa * item.qty - (item.discountPaisa || 0));
+      map.set(item.seatNo, prev);
+    }
+    return Array.from(map.entries()).sort((a, b) => a[0] - b[0]);
+  }, [sentItems, unsentItems]);
+
   const combinedSubtotal = unsentSubtotal + sentSubtotal;
   const effectiveTax = isWithoutTax ? 0 : estimatedTaxPaisa;
   const grandTotal = Math.max(0, combinedSubtotal - discountPaisa) + effectiveTax;
@@ -137,6 +149,29 @@ export const OrderViewModal: React.FC<OrderViewModalProps> = ({
             <p className="text-sm font-black text-slate-900 font-mono tabular-nums">{formatMoney(grandTotal)}</p>
           </div>
         </div>
+
+        {/* Toast / Oracle Simphony Split-by-Seat Summary Strip */}
+        {seatSubtotals.length > 0 && (
+          <div className="px-4 py-2.5 bg-white border-b border-slate-200 flex items-center gap-2 overflow-x-auto">
+            <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 shrink-0">
+              Split by Seat:
+            </span>
+            {seatSubtotals.map(([seatNo, info]) => (
+              <div
+                key={seatNo}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 text-xs shrink-0"
+              >
+                <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[10px] font-black">
+                  S{seatNo}
+                </span>
+                <span className="text-[11px] text-slate-600">{info.qty}×</span>
+                <span className="font-mono font-bold text-slate-900 tabular-nums">
+                  {formatMoney(info.subtotalPaisa)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
 
         {/* Scrollable Order Lines */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-5 bg-[#F8FAFC]">

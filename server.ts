@@ -238,6 +238,7 @@ import {
   parseWeightEmbeddedBarcode,
 } from './server/services/inventory-hardware-ops.ts';
 import {
+  applyKitchenWarehouseDelta,
   buildDefaultWarehouses,
   buildRtvDebitNoteJournalLines,
   checkVendorContractRateSpike,
@@ -249,6 +250,8 @@ import {
 } from './server/services/warehouse-erp.ts';
 import {
   buildDefaultBusinessProfile,
+  buildTenantBackupEnvelope,
+  verifyTenantBackupEnvelope,
   computeFranchiseRoyaltyStatement,
   computeGiftCardLiabilityRegistry,
   createEventBookingRecord,
@@ -1653,6 +1656,7 @@ async function startServer() {
   app.use('/api/v1/enterprise/franchise', adminOnly);
   app.use('/api/v1/enterprise/events', adminOnly);
   app.use('/api/v1/enterprise/business-profile', adminOnly);
+  app.use('/api/v1/enterprise/backup', adminOnly);
   app.use('/api/v1/enterprise/receipt-preview', tillRoles);
   app.use('/api/v1/sync/lan-status', tillRoles);
   app.use('/api/v1/sync/lan-batch', tillRoles);
@@ -2884,6 +2888,14 @@ async function startServer() {
             );
           }
           ing.stockQty = Math.max(0, nextStock);
+          if (!Array.isArray(db.warehouseBalances)) db.warehouseBalances = [];
+          applyKitchenWarehouseDelta({
+            balances: db.warehouseBalances,
+            ingredientId: ing.id,
+            deltaQty: -(perServingQty * qty),
+            avgCostPaisa: ing.avgCostPaisa,
+            reorderPoint: ing.reorderLevel,
+          });
         }
       }
     };
@@ -2949,6 +2961,14 @@ async function startServer() {
         if (ing) {
           const restoreQty = Number(((rc.qtyPerUnit / yieldDivisor) * line.qty).toFixed(2));
           ing.stockQty = Number((ing.stockQty + restoreQty).toFixed(2));
+          if (!Array.isArray(db.warehouseBalances)) db.warehouseBalances = [];
+          applyKitchenWarehouseDelta({
+            balances: db.warehouseBalances,
+            ingredientId: ing.id,
+            deltaQty: restoreQty,
+            avgCostPaisa: ing.avgCostPaisa,
+            reorderPoint: ing.reorderLevel,
+          });
         }
       }
     }
@@ -6494,6 +6514,68 @@ async function startServer() {
       currency: db.currency,
     });
     res.json({ profile, rendered });
+  });
+
+
+  app.get('/api/v1/enterprise/backup/export', (_req, res) => {
+    const tid = getActiveTenantId();
+    const envelope = buildTenantBackupEnvelope({
+      tenantId: tid,
+      branchName: db.branchName,
+      snapshot: JSON.parse(JSON.stringify(db)) as Record<string, unknown>,
+    });
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'TENANT_BACKUP_EXPORTED',
+      `Exported verified SHA-256 backup (${envelope.checksumSha256.slice(0, 12)}…) with ${envelope.counts.orders} orders & ${envelope.counts.catalog} menu items.`
+    );
+    saveDb();
+    res.json(envelope);
+  });
+
+  app.post('/api/v1/enterprise/backup/verify', (req, res) => {
+    const check = verifyTenantBackupEnvelope(req.body);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error, message: check.message });
+      return;
+    }
+    res.json(check);
+  });
+
+  app.post('/api/v1/enterprise/backup/restore', async (req, res) => {
+    const check = verifyTenantBackupEnvelope(req.body);
+    if (!check.ok) {
+      res.status(400).json({ error: check.error, message: check.message });
+      return;
+    }
+    const snap = (req.body as { snapshot: Record<string, unknown> }).snapshot;
+    const restorableKeys = [
+      'catalog',
+      'tables',
+      'ingredients',
+      'customers',
+      'warehouses',
+      'warehouseBalances',
+      'franchiseBranches',
+      'eventBookings',
+      'enterpriseProfile',
+      'accountingPeriodLockDate',
+    ] as const;
+    for (const k of restorableKeys) {
+      if (snap[k] !== undefined) {
+        (db as unknown as Record<string, unknown>)[k] = snap[k];
+      }
+    }
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'TENANT_BACKUP_RESTORED',
+      `Restored verified backup snapshot (SHA-256 ${check.checksumSha256.slice(0, 12)}…).`,
+      'WARNING'
+    );
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('TENANT_BACKUP_RESTORED'));
+    res.json({ ok: true, checksumSha256: check.checksumSha256, counts: check.counts, context: getPublicContext() });
   });
 
   app.get('/api/v1/sync/lan-status', (_req, res) => {

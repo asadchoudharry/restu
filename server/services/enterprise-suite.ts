@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type {
   BusinessProfileConfig,
   EventBooking,
@@ -353,4 +354,91 @@ export function reconcileOfflineLanBatch(params: {
   }
 
   return { accepted, duplicates, rejected };
+}
+
+export interface TenantBackupEnvelope {
+  schemaVersion: 'zillbill-backup-v1';
+  tenantId: string;
+  branchName: string;
+  exportedAt: string;
+  counts: {
+    catalog: number;
+    orders: number;
+    ingredients: number;
+    warehouses: number;
+    journals: number;
+    franchiseBranches: number;
+    eventBookings: number;
+    giftCards: number;
+  };
+  checksumSha256: string;
+  snapshot: Record<string, unknown>;
+}
+
+export function buildTenantBackupEnvelope(params: {
+  tenantId: string;
+  branchName: string;
+  snapshot: Record<string, unknown>;
+}): TenantBackupEnvelope {
+  const safeSnapshot: Record<string, unknown> = { ...params.snapshot };
+  // Strip raw staff PINs / pinHashes from downloadable backup JSON for zero-trust safety
+  if (Array.isArray(safeSnapshot.staff)) {
+    safeSnapshot.staff = (safeSnapshot.staff as Record<string, unknown>[]).map((s) => ({
+      ...s,
+      pin: undefined,
+      pinHash: undefined,
+    }));
+  }
+  const canonical = JSON.stringify(safeSnapshot);
+  const checksumSha256 = crypto.createHash('sha256').update(canonical).digest('hex');
+  const arrLen = (k: string) => (Array.isArray(safeSnapshot[k]) ? (safeSnapshot[k] as unknown[]).length : 0);
+
+  return {
+    schemaVersion: 'zillbill-backup-v1',
+    tenantId: params.tenantId,
+    branchName: params.branchName,
+    exportedAt: new Date().toISOString(),
+    counts: {
+      catalog: arrLen('catalog'),
+      orders: arrLen('orders'),
+      ingredients: arrLen('ingredients'),
+      warehouses: arrLen('warehouses'),
+      journals: arrLen('journals'),
+      franchiseBranches: arrLen('franchiseBranches'),
+      eventBookings: arrLen('eventBookings'),
+      giftCards: arrLen('giftCards'),
+    },
+    checksumSha256,
+    snapshot: safeSnapshot,
+  };
+}
+
+export function verifyTenantBackupEnvelope(
+  envelope: Partial<TenantBackupEnvelope> | null | undefined
+): { ok: true; checksumSha256: string; counts: TenantBackupEnvelope['counts'] } | { ok: false; error: string; message: string } {
+  if (!envelope || envelope.schemaVersion !== 'zillbill-backup-v1' || !envelope.snapshot || typeof envelope.snapshot !== 'object') {
+    return { ok: false, error: 'INVALID_BACKUP_SCHEMA', message: 'Backup file must be a valid zillbill-backup-v1 JSON envelope.' };
+  }
+  const expected = crypto.createHash('sha256').update(JSON.stringify(envelope.snapshot)).digest('hex');
+  if (!envelope.checksumSha256 || envelope.checksumSha256 !== expected) {
+    return {
+      ok: false,
+      error: 'BACKUP_CHECKSUM_MISMATCH',
+      message: 'Backup integrity check failed: SHA-256 checksum does not match snapshot content.',
+    };
+  }
+  return {
+    ok: true,
+    checksumSha256: expected,
+    counts: envelope.counts || {
+      catalog: 0,
+      orders: 0,
+      ingredients: 0,
+      warehouses: 0,
+      journals: 0,
+      franchiseBranches: 0,
+      eventBookings: 0,
+      giftCards: 0,
+    },
+  };
 }
