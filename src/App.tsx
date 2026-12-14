@@ -58,6 +58,7 @@ import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { BranchOnboardingWizard } from './components/BranchOnboardingWizard.tsx';
 import { IntegrationsHubView } from './components/IntegrationsHubView.tsx';
 import { SendqonAutomationConsole } from './components/SendqonAutomationConsole.tsx';
+import { EnterpriseSuiteHubView } from './components/EnterpriseSuiteHubView.tsx';
 import { useRealtimeSync } from './lib/useRealtimeSync.ts';
 import {
   logOutFirebase,
@@ -83,6 +84,7 @@ type AdminRoute =
   | 'BUSINESS_PROFILE'
   | 'EXPORT_CENTER'
   | 'ENTERPRISE'
+  | 'ENTERPRISE_HUB'
   | 'INTEGRATIONS'
   | 'AUTOMATIONS'
   | 'HARDWARE_HUB'
@@ -1106,6 +1108,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                 <div className="space-y-0.5">
                   <SidebarBtn active={adminRoute === 'TEAM_PINS'} onClick={() => setAdminRoute('TEAM_PINS')} icon={CreditCard} label="Staff, PINs & Devices" />
                   <SidebarBtn active={adminRoute === 'BUSINESS_PROFILE'} onClick={() => setAdminRoute('BUSINESS_PROFILE')} icon={Building2} label="Business & Receipt Profile" />
+                  <SidebarBtn active={adminRoute === 'ENTERPRISE_HUB'} onClick={() => setAdminRoute('ENTERPRISE_HUB')} icon={Crown} label="Franchise, Events & ERP" />
                   <SidebarBtn active={adminRoute === 'EXPORT_CENTER'} onClick={() => setAdminRoute('EXPORT_CENTER')} icon={BookOpen} label="Data Export Center" />
                   {workforceActive && (
                     <SidebarBtn active={adminRoute === 'WORKFORCE'} onClick={() => setAdminRoute('WORKFORCE')} icon={Users} label="Roster & Peshgi" />
@@ -1161,6 +1164,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                 { id: 'AGGREGATORS' as const, label: 'Aggregators', show: aggActive },
                 { id: 'TEAM_PINS' as const, label: 'Staff & Devices', show: true },
                 { id: 'BUSINESS_PROFILE' as const, label: 'Business Profile', show: true },
+                { id: 'ENTERPRISE_HUB' as const, label: 'Franchise, Events & ERP', show: true },
                 { id: 'EXPORT_CENTER' as const, label: 'Export Center', show: true },
                 { id: 'WORKFORCE' as const, label: 'Payroll', show: workforceActive },
                 { id: 'ENTERPRISE' as const, label: 'Enterprise AI', show: enterpriseActive },
@@ -1205,6 +1209,8 @@ export default function App(props: LivePosEmbedProps = {}) {
                 />
               ) : adminRoute === 'CONSOLIDATED_PNL' ? (
                 <ConsolidatedPnlView />
+              ) : adminRoute === 'ENTERPRISE_HUB' ? (
+                <EnterpriseSuiteHubView ctx={ctx} onRefresh={setCtx} />
               ) : adminRoute === 'MENU_ENGINEERING' ? (
                 <MenuEngineeringView ctx={ctx} onRefresh={setCtx} />
               ) : adminRoute === 'HARDWARE_HUB' ? (

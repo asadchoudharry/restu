@@ -219,3 +219,28 @@ test('Voice Announcements, Waiter Brand UI, Migration 012 RLS & Enterprise Suite
   assert.ok(serverSrc.includes("app.post('/api/v1/enterprise/receipt-preview'"));
   assert.ok(serverSrc.includes("app.post('/api/v1/sync/lan-batch'"));
 });
+
+test('Frontend EnterpriseSuiteHubView wires all Phase 5 & 6 tabs and mounts in App.tsx', () => {
+  const hubSrc = fs.readFileSync(path.join(process.cwd(), 'src/components/EnterpriseSuiteHubView.tsx'), 'utf-8');
+  const appSrc = fs.readFileSync(path.join(process.cwd(), 'src/App.tsx'), 'utf-8');
+  for (const endpoint of [
+    '/api/v1/enterprise/branches',
+    '/api/v1/enterprise/franchise/royalty-statement',
+    '/api/v1/enterprise/events',
+    '/api/v1/enterprise/business-profile',
+    '/api/v1/enterprise/receipt-preview',
+    '/api/v1/gift-cards/registry',
+    '/api/v1/gift-cards/issue',
+    '/api/v1/sync/lan-status',
+    '/api/v1/sync/lan-batch',
+    '/api/v1/warehouses',
+    '/api/v1/warehouses/transfers',
+    '/api/v1/warehouses/production',
+    '/api/v1/warehouses/rtv',
+    '/api/v1/analytics/fraud-radar',
+  ]) {
+    assert.ok(hubSrc.includes(endpoint), `EnterpriseSuiteHubView must wire ${endpoint}`);
+  }
+  assert.ok(appSrc.includes('EnterpriseSuiteHubView'), 'App.tsx must import and render EnterpriseSuiteHubView');
+  assert.ok(appSrc.includes('ENTERPRISE_HUB'), 'App.tsx must expose ENTERPRISE_HUB navigation tab');
+});
