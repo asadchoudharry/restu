@@ -63,6 +63,12 @@ const AdminDemoRequestsPage = lazy(() =>
 const AdminPlansPage = lazy(() =>
   import('@zb/pages/admin/AdminPlansPage').then((m) => ({ default: m.AdminPlansPage }))
 );
+const AdminCommsAndEmailPage = lazy(() =>
+  import('@zb/pages/admin/AdminCommsAndEmailPage').then((m) => ({ default: m.AdminCommsAndEmailPage }))
+);
+const AdminCrmPipelinePage = lazy(() =>
+  import('@zb/pages/admin/AdminCrmPipelinePage').then((m) => ({ default: m.AdminCrmPipelinePage }))
+);
 const AdminRemindersAndBillingPage = lazy(() =>
   import('@zb/pages/admin/AdminRemindersAndBillingPage').then((m) => ({ default: m.AdminRemindersAndBillingPage }))
 );
@@ -115,7 +121,11 @@ function HostRouter() {
           <Route path="/admin/demo-requests" element={<AdminDemoRequestsPage />} />
           <Route path="/admin/health" element={<AdminPlatformHealthPage />} />
           <Route path="/admin/team" element={<AdminTeamRolesPage />} />
-          <Route path="/admin/plans" element={<AdminPlansPage />} />
+          <Route path="/admin/comms" element={<AdminCommsAndEmailPage />} />
+          <Route path="/admin/crm" element={<AdminCrmPipelinePage />} />
+          <Route path="/admin/comms" element={<AdminCommsAndEmailPage />} />
+        <Route path="/admin/crm" element={<AdminCrmPipelinePage />} />
+        <Route path="/admin/plans" element={<AdminPlansPage />} />
           <Route path="/t/:slug/*" element={<TenantHostRouter />} />
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>

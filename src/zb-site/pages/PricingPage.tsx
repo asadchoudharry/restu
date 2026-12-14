@@ -44,6 +44,29 @@ export default function PricingPage() {
     setError(null);
     try {
       const response = await getPackages();
+      try {
+        const liveRes = await fetch('/api/v1/super-admin/plans/public');
+        if (liveRes.ok) {
+          const liveData = await liveRes.json();
+          const liveMap = new Map(
+            (liveData.plans || []).map((lp: { id: string; name: string; monthlyPaisa: number; maxBranches: number; features: string[]; highlighted: boolean }) => [lp.id, lp])
+          );
+          response.plans = response.plans.map((pl) => {
+            const ov = liveMap.get(pl.id) as { name: string; monthlyPaisa: number; maxBranches: number; features: string[]; highlighted: boolean } | undefined;
+            if (!ov) return pl;
+            return {
+              ...pl,
+              name: ov.name || pl.name,
+              monthly_paisa: typeof ov.monthlyPaisa === 'number' ? ov.monthlyPaisa : pl.monthly_paisa,
+              branches: typeof ov.maxBranches === 'number' ? ov.maxBranches : pl.branches,
+              features: Array.isArray(ov.features) && ov.features.length > 0 ? ov.features : pl.features,
+              popular: typeof ov.highlighted === 'boolean' ? ov.highlighted : pl.popular,
+            };
+          });
+        }
+      } catch {
+        // Fallback silently to default packages
+      }
       setData(response);
     } catch (err) {
       setError(

@@ -1,22 +1,50 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AlertCircle, Check, ExternalLink, RefreshCw } from 'lucide-react';
+import { AlertCircle, Bell, Check, Edit3, ExternalLink, RefreshCw, Save, X } from 'lucide-react';
 import { AdminLayout } from './AdminLayout';
-import { getPackages, type PackagesResponse } from '@zb/lib/api';
 import { formatMonthlyPaisa } from '@zb/lib/money';
+import { useFeedback } from '@zb/components/ui/FeedbackProvider';
+
+interface EditablePlanRecord {
+  id: string;
+  name: string;
+  tagline: string;
+  badge?: string;
+  monthlyPaisa: number;
+  annualDiscountPct: number;
+  maxBranches: number;
+  features: string[];
+  highlighted: boolean;
+  updatedAt: string;
+}
 
 export function AdminPlansPage() {
-  const [data, setData] = useState<PackagesResponse | null>(null);
+  const { toast } = useFeedback();
+  const [plans, setPlans] = useState<EditablePlanRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editTagline, setEditTagline] = useState('');
+  const [editMonthlyPkr, setEditMonthlyPkr] = useState('');
+  const [editMaxBranches, setEditMaxBranches] = useState('1');
+  const [editFeaturesText, setEditFeaturesText] = useState('');
+  const [notifyTenants, setNotifyTenants] = useState(true);
+  const [effectiveDate, setEffectiveDate] = useState(
+    new Date(Date.now() + 15 * 86400_000).toISOString().slice(0, 10)
+  );
+  const [saving, setSaving] = useState(false);
 
   const loadPlans = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await getPackages();
-      setData(res);
+      const res = await fetch('/api/v1/super-admin/plans');
+      if (!res.ok) throw new Error('Unable to load live editable plans.');
+      const data = await res.json();
+      setPlans(data.plans || []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load plans from GET /api/v1/packages.');
+      setError(err instanceof Error ? err.message : 'Unable to load plans.');
     } finally {
       setLoading(false);
     }
@@ -26,19 +54,75 @@ export function AdminPlansPage() {
     void loadPlans();
   }, [loadPlans]);
 
+  const startEdit = (plan: EditablePlanRecord) => {
+    setEditingId(plan.id);
+    setEditName(plan.name);
+    setEditTagline(plan.tagline);
+    setEditMonthlyPkr(String(Math.round(plan.monthlyPaisa / 100)));
+    setEditMaxBranches(String(plan.maxBranches));
+    setEditFeaturesText(plan.features.join('\n'));
+    setNotifyTenants(true);
+  };
+
+  const handleSavePlan = async (planId: string) => {
+    setSaving(true);
+    try {
+      const res = await fetch(`/api/v1/super-admin/plans/${planId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: editName,
+          tagline: editTagline,
+          monthlyPkr: Number(editMonthlyPkr),
+          maxBranches: Number(editMaxBranches) || 1,
+          features: editFeaturesText
+            .split('\n')
+            .map((l) => l.trim())
+            .filter(Boolean),
+          notifyTenantsOnPriceChange: notifyTenants,
+          effectiveDate,
+        }),
+      });
+      if (!res.ok) throw new Error('Failed to update plan pricing.');
+      const d = await res.json();
+      setPlans(d.plans || []);
+      setEditingId(null);
+      if (d.priceChangeBroadcast) {
+        toast.success('Plan updated on /pricing + Automatic Price Change Notification sent to tenants!');
+      } else {
+        toast.success('Plan updated live on /pricing.');
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Save failed');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <AdminLayout
-      title="Plans"
-      subtitle="Live subscription plans fetched directly from GET /api/v1/packages (single source of truth)."
+      title="Live Frontend Pricing & Plans Editor"
+      subtitle="Edit subscription rates & features directly from Super Admin — changes go live on /pricing immediately and can auto-notify tenants."
       action={
-        <button
-          type="button"
-          onClick={() => void loadPlans()}
-          className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#101820] bg-white hover:bg-[#F7F8F3] border border-[#101820]/15 rounded-lg cursor-pointer"
-        >
-          <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-          <span>Refresh</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <a
+            href="/pricing"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] border border-[#101820]/15 rounded-lg"
+          >
+            <span>Preview Live /pricing</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </a>
+          <button
+            type="button"
+            onClick={() => void loadPlans()}
+            className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#101820] bg-white hover:bg-[#F7F8F3] border border-[#101820]/15 rounded-lg cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Refresh</span>
+          </button>
+        </div>
       }
     >
       {loading ? (
@@ -49,12 +133,12 @@ export function AdminPlansPage() {
         </div>
       ) : error ? (
         <div className="rounded-xl bg-white border border-red-200 p-8 text-center space-y-3">
-          <AlertCircle className="w-6 h-6 text-red-600 mx-auto" aria-hidden="true" />
+          <AlertCircle className="w-6 h-6 text-red-600 mx-auto" />
           <p className="text-sm text-[#475569]">{error}</p>
           <button
             type="button"
             onClick={() => void loadPlans()}
-            className="min-h-[44px] px-4 py-2 text-sm font-semibold bg-[#C8F546] text-[#101820] rounded-lg border border-[#101820]/15 cursor-pointer"
+            className="min-h-[40px] px-4 py-2 text-sm font-semibold bg-[#C8F546] text-[#101820] rounded-lg border border-[#101820]/15 cursor-pointer"
           >
             Retry
           </button>
@@ -62,65 +146,159 @@ export function AdminPlansPage() {
       ) : (
         <div className="space-y-6">
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-            {(data?.plans ?? []).map((plan) => (
-              <article
-                key={plan.id}
-                className={`rounded-2xl p-6 border flex flex-col justify-between gap-5 ${
-                  plan.popular
-                    ? 'bg-[#101820] text-white border-[#101820]'
-                    : 'bg-white text-[#101820] border-[#101820]/12'
-                }`}
-              >
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className={`font-mono-tabular ${plan.popular ? 'text-[#C8F546]' : 'text-[#64748B]'}`}>
-                      ID: {plan.id}
-                    </span>
-                    <span className={plan.popular ? 'text-slate-300' : 'text-[#64748B]'}>
-                      {plan.popular ? 'Most Popular' : `${plan.trial_days}-day trial`}
-                    </span>
-                  </div>
-                  <div>
-                    <h2 className="text-xl font-bold">{plan.name}</h2>
-                    <div className="font-mono-tabular text-2xl font-bold mt-2">
-                      {formatMonthlyPaisa(plan.monthly_paisa)}
-                    </div>
-                    <p className={`text-xs font-mono-tabular mt-1 ${plan.popular ? 'text-slate-400' : 'text-[#64748B]'}`}>
-                      {plan.monthly_paisa} paisa · {plan.branches} branch(es) · {plan.users} users
-                    </p>
-                  </div>
-                  <ul className="space-y-2 text-xs pt-2 border-t border-current/10">
-                    {plan.features.map((f) => (
-                      <li key={f} className="flex items-start gap-2">
-                        <Check
-                          className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${plan.popular ? 'text-[#C8F546]' : 'text-[#059669]'}`}
-                          aria-hidden="true"
+            {plans.map((plan) => {
+              const isEditing = editingId === plan.id;
+              return (
+                <article
+                  key={plan.id}
+                  className={`rounded-2xl p-6 border flex flex-col justify-between gap-5 ${
+                    plan.highlighted && !isEditing
+                      ? 'bg-[#101820] text-white border-[#101820]'
+                      : 'bg-white text-[#101820] border-[#101820]/12'
+                  }`}
+                >
+                  {isEditing ? (
+                    <div className="space-y-3 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-sm text-[#101820]">Editing {plan.id}</span>
+                        <button
+                          type="button"
+                          onClick={() => setEditingId(null)}
+                          className="p-1 text-[#64748B] hover:text-[#101820] cursor-pointer"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-[#475569] mb-1">Plan Name</label>
+                        <input
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                          className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg"
                         />
-                        <span className={plan.popular ? 'text-slate-200' : 'text-[#475569]'}>{f}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              </article>
-            ))}
-          </div>
-
-          <div className="rounded-xl bg-white border border-[#101820]/10 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 text-xs">
-            <div className="space-y-1">
-              <div className="font-bold text-[#101820]">Sendqon Integration Reference</div>
-              <p className="text-[#475569]">
-                Sendqon opt-in flags do not alter Zill Bill invoice totals. Sendqon plans are managed exclusively on sendqon.rektrs.com.
-              </p>
-            </div>
-            <a
-              href="https://sendqon.rektrs.com"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 font-semibold text-[#101820] bg-[#F7F8F3] hover:bg-[#EAECE3] border border-[#101820]/15 rounded-lg whitespace-nowrap shrink-0"
-            >
-              <span>sendqon.rektrs.com</span>
-              <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-            </a>
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-[#475569] mb-1">Tagline</label>
+                        <input
+                          value={editTagline}
+                          onChange={(e) => setEditTagline(e.target.value)}
+                          className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label className="block font-semibold text-[#475569] mb-1">Monthly Price (PKR)</label>
+                          <input
+                            type="number"
+                            value={editMonthlyPkr}
+                            onChange={(e) => setEditMonthlyPkr(e.target.value)}
+                            className="w-full px-3 py-2 font-mono-tabular border border-[#101820]/15 rounded-lg"
+                          />
+                        </div>
+                        <div>
+                          <label className="block font-semibold text-[#475569] mb-1">Max Branches</label>
+                          <input
+                            type="number"
+                            value={editMaxBranches}
+                            onChange={(e) => setEditMaxBranches(e.target.value)}
+                            className="w-full px-3 py-2 font-mono-tabular border border-[#101820]/15 rounded-lg"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block font-semibold text-[#475569] mb-1">Features (1 per line)</label>
+                        <textarea
+                          rows={5}
+                          value={editFeaturesText}
+                          onChange={(e) => setEditFeaturesText(e.target.value)}
+                          className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg"
+                        />
+                      </div>
+                      <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 space-y-2">
+                        <label className="flex items-start gap-2 cursor-pointer text-amber-900 font-semibold">
+                          <input
+                            type="checkbox"
+                            checked={notifyTenants}
+                            onChange={(e) => setNotifyTenants(e.target.checked)}
+                            className="mt-0.5"
+                          />
+                          <span className="inline-flex items-center gap-1">
+                            <Bell className="w-3.5 h-3.5 shrink-0" /> Auto-Notify Tenants on Price Change
+                          </span>
+                        </label>
+                        {notifyTenants && (
+                          <div>
+                            <label className="block text-[11px] text-amber-800 mb-1">Effective Date</label>
+                            <input
+                              type="date"
+                              value={effectiveDate}
+                              onChange={(e) => setEffectiveDate(e.target.value)}
+                              className="w-full px-2.5 py-1.5 text-xs border border-amber-300 rounded bg-white"
+                            />
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void handleSavePlan(plan.id)}
+                        className="w-full min-h-[40px] inline-flex items-center justify-center gap-2 px-4 py-2 font-semibold bg-[#101820] text-[#C8F546] rounded-lg cursor-pointer"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>{saving ? 'Publishing…' : 'Publish Live Pricing'}</span>
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="space-y-4">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className={`font-mono-tabular ${plan.highlighted ? 'text-[#C8F546]' : 'text-[#64748B]'}`}>
+                            ID: {plan.id}
+                          </span>
+                          <span className={plan.highlighted ? 'text-slate-300' : 'text-[#64748B]'}>
+                            {plan.badge || `Up to ${plan.maxBranches} branch(es)`}
+                          </span>
+                        </div>
+                        <div>
+                          <h2 className="text-xl font-bold">{plan.name}</h2>
+                          <p className={`text-xs mt-1 ${plan.highlighted ? 'text-slate-300' : 'text-[#475569]'}`}>
+                            {plan.tagline}
+                          </p>
+                          <div className="font-mono-tabular text-2xl font-bold mt-3">
+                            {formatMonthlyPaisa(plan.monthlyPaisa)}
+                          </div>
+                          <p className={`text-xs font-mono-tabular mt-1 ${plan.highlighted ? 'text-slate-400' : 'text-[#64748B]'}`}>
+                            {plan.monthlyPaisa} paisa · {plan.maxBranches} branch(es) · {plan.annualDiscountPct}% annual off
+                          </p>
+                        </div>
+                        <ul className="space-y-2 text-xs pt-2 border-t border-current/10">
+                          {plan.features.map((f) => (
+                            <li key={f} className="flex items-start gap-2">
+                              <Check
+                                className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${plan.highlighted ? 'text-[#C8F546]' : 'text-[#059669]'}`}
+                              />
+                              <span className={plan.highlighted ? 'text-slate-200' : 'text-[#475569]'}>{f}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => startEdit(plan)}
+                        className={`w-full min-h-[40px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border cursor-pointer ${
+                          plan.highlighted
+                            ? 'bg-[#C8F546] text-[#101820] border-[#C8F546]'
+                            : 'bg-[#F7F8F3] text-[#101820] border-[#101820]/15 hover:bg-[#EAECE3]'
+                        }`}
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span>Edit Price & Features Live</span>
+                      </button>
+                    </>
+                  )}
+                </article>
+              );
+            })}
           </div>
         </div>
       )}

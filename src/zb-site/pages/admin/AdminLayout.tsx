@@ -11,7 +11,9 @@ import {
   Layers,
   Lock,
   LogOut,
+  Mail,
   Menu,
+  Target,
   Receipt,
   Shield,
   ShieldAlert,
@@ -29,7 +31,9 @@ const ADMIN_NAV_ITEMS = [
   { to: '/admin/demo-requests', label: 'Demo CRM', icon: Inbox },
   { to: '/admin/health', label: 'Fleet Health & Audit', icon: Activity },
   { to: '/admin/team', label: 'Admin Team RBAC', icon: Shield },
-  { to: '/admin/plans', label: 'Plans', icon: Layers },
+  { to: '/admin/comms', label: 'Comms, SMTP & Email', icon: Mail },
+  { to: '/admin/crm', label: 'CRM & Facebook Ads', icon: Target },
+  { to: '/admin/plans', label: 'Live Pricing & Plans', icon: Layers },
 ] as const;
 
 interface AdminLayoutProps {
