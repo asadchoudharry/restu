@@ -623,7 +623,9 @@ export interface Rider {
   id: string;
   name: string;
   phone: string;
-  status: 'AVAILABLE' | 'ON_DELIVERY' | 'SETTLED';
+  bikePlate?: string;
+  zone?: string;
+  status: 'AVAILABLE' | 'ON_DELIVERY' | 'SETTLED' | 'OFF_DUTY';
   openingFloatPaisa: number;
   codCollectedPaisa: number;
   assignedOrderIds: string[];

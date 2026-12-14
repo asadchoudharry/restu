@@ -153,6 +153,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [selectedCorporateId, setSelectedCorporateId] = useState<string>('');
   const [selectedCorporateEmpId, setSelectedCorporateEmpId] = useState<string>('');
+  const [selectedRiderMode, setSelectedRiderMode] = useState<string>('AUTO');
   const [deliveryZone, setDeliveryZone] = useState<{ label: string; feePaisa: number }>({
     label: 'Gulberg III · 2.1 km',
     feePaisa: 10000,
@@ -766,6 +767,8 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       corporateEmployeeId: selectedCorporateEmpId || undefined,
       deliveryZone: channel === 'DELIVERY' ? deliveryZone.label : undefined,
       deliveryFeePaisa,
+      riderId: channel === 'DELIVERY' && selectedRiderMode !== 'AUTO' && selectedRiderMode !== 'MANUAL' ? selectedRiderMode : undefined,
+      autoAssignRider: channel === 'DELIVERY' ? selectedRiderMode === 'AUTO' : undefined,
       items: activeCartItems,
       discountPaisa: billDiscountPaisa,
       couponCode: appliedCoupon?.code || undefined,
@@ -2469,6 +2472,22 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                           </option>
                         );
                       })}
+                    </select>
+                    <select
+                      value={selectedRiderMode}
+                      onChange={(e) => setSelectedRiderMode(e.target.value)}
+                      className="w-full h-9 px-2.5 bg-indigo-50/70 border border-indigo-200 rounded-lg text-xs font-semibold text-indigo-900"
+                      title="Delivery Rider Dispatch Mode"
+                    >
+                      <option value="AUTO">⚡ Auto-Assign Best Available Rider</option>
+                      <option value="MANUAL">Assign Rider Later (Dispatch Queue)</option>
+                      {ctx.riders
+                        .filter((r) => r.status !== 'OFF_DUTY')
+                        .map((r) => (
+                          <option key={r.id} value={r.id}>
+                            🛵 {r.name} ({r.status === 'AVAILABLE' ? 'Available' : `On Delivery · ${r.assignedOrderIds.length}`})
+                          </option>
+                        ))}
                     </select>
                   </div>
                 )}

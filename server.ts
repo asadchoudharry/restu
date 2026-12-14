@@ -1,6 +1,9 @@
 import { createBulkImportRouter } from './server/routes/bulk-import.ts';
 import { createMediaRouter } from './server/routes/media.ts';
 import { createTaxEngineRouter } from './server/routes/tax-engine.ts';
+import { createSmartDeliveryRouter } from './server/routes/smart-delivery.ts';
+import { createWarehouseOpsRouter } from './server/routes/warehouse-ops.ts';
+import { assignRiderToOrder, pickBestAvailableRider } from './server/services/smart-delivery.ts';
 import { parseSendqonSecret, parseSendqonWebhookEnvelope, verifySendqonWebhookSignature } from './server/services/sendqon-client.ts';
 import { computeSubRecipeUnitCostPaisa, normalizeUsageUnitToBase } from './server/services/excel-template-builder.ts';
 import express, { type Request, type Response, type NextFunction } from 'express';
@@ -1650,6 +1653,7 @@ async function startServer() {
   app.use('/api/v1/analytics', financeReadRoles);
   app.use('/api/v1/inventory', adminOnly);
   app.use('/api/v1/warehouses', adminOnly);
+  app.use('/api/v1/warehouse-ops', adminOnly);
   app.use('/api/v1/analytics/fraud-radar', adminOnly);
   app.use('/api/v1/customers/create', tillRoles);
   app.use('/api/v1/customers/collect-due', tillRoles);
@@ -3039,6 +3043,8 @@ async function startServer() {
       corporateEmployeeId,
       deliveryZone,
       deliveryFeePaisa = 0,
+      riderId: requestedRiderId,
+      autoAssignRider = true,
       items,
       discountPaisa = 0,
       serviceChargePaisa = 0,
@@ -3063,6 +3069,8 @@ async function startServer() {
       corporateEmployeeId?: string;
       deliveryZone?: string;
       deliveryFeePaisa?: number;
+      riderId?: string;
+      autoAssignRider?: boolean;
       items: OrderItem[];
       discountPaisa?: number;
       serviceChargePaisa?: number;
@@ -3292,6 +3300,42 @@ async function startServer() {
     };
 
     db.orders.unshift(order);
+
+    // Phase 11: Smart Delivery Rider Assignment (explicit POS selection or automatic best-rider dispatch)
+    if (channel === 'DELIVERY' && mode !== 'HOLD' && isModuleActive('M-06') && Array.isArray(db.riders) && db.riders.length > 0) {
+      let chosenRider = requestedRiderId ? db.riders.find((r) => r.id === requestedRiderId) : undefined;
+      let wasAuto = false;
+      if (!chosenRider && autoAssignRider !== false) {
+        const picked = pickBestAvailableRider(db.riders, {
+          preferredZone: deliveryZone,
+          allowBusyFallback: true,
+        });
+        if (picked) {
+          chosenRider = picked.rider;
+          wasAuto = true;
+        }
+      }
+      if (chosenRider) {
+        assignRiderToOrder({
+          order,
+          rider: chosenRider,
+          autoAssigned: wasAuto,
+          etaMinutes: 30,
+          actorName: getCurrentUser()?.name ?? 'POS Till',
+          actorRole: getCurrentUser()?.role ?? 'CASHIER',
+          customerPhone: cust?.phone,
+          addAudit,
+          queueSendqon: (payload) =>
+            pushSendqonMessage({
+              recipientPhone: payload.recipientPhone,
+              recipientName: payload.recipientName,
+              category: payload.eventType === 'WAREHOUSE_AUTO_PO' ? 'SUPPLIER_PO' : 'RIDER_PIN',
+              messageBody: payload.messageBody,
+              status: 'SENT',
+            }),
+        });
+      }
+    }
 
     // Phase 5: Atomically redeem dynamic single-use coupon on order creation
     if (resolvedCouponCode && appliedCouponDiscountPaisa > 0) {
@@ -6565,6 +6609,48 @@ async function startServer() {
       getPublicContext,
       addBalancedJournal,
       addAudit,
+    })
+  );
+
+  // Phase 11: Smart Delivery & Auto-Rider Dispatch + Complete Warehouse ERP Operations
+  app.use(
+    '/api/v1/delivery',
+    requireModule('M-06'),
+    createSmartDeliveryRouter({
+      getDb: () => db,
+      getCurrentUser,
+      saveDb,
+      getPublicContext,
+      addAudit,
+      queueSendqon: (payload) =>
+            pushSendqonMessage({
+              recipientPhone: payload.recipientPhone,
+              recipientName: payload.recipientName,
+              category: payload.eventType === 'WAREHOUSE_AUTO_PO' ? 'SUPPLIER_PO' : 'RIDER_PIN',
+              messageBody: payload.messageBody,
+              status: 'SENT',
+            }),
+    })
+  );
+
+  app.use(
+    '/api/v1/warehouse-ops',
+    requireModule('M-04'),
+    createWarehouseOpsRouter({
+      getDb: () => db,
+      getCurrentUser,
+      saveDb,
+      getPublicContext,
+      addAudit,
+      addBalancedJournal,
+      queueSendqon: (payload) =>
+            pushSendqonMessage({
+              recipientPhone: payload.recipientPhone,
+              recipientName: payload.recipientName,
+              category: payload.eventType === 'WAREHOUSE_AUTO_PO' ? 'SUPPLIER_PO' : 'RIDER_PIN',
+              messageBody: payload.messageBody,
+              status: 'SENT',
+            }),
     })
   );
 

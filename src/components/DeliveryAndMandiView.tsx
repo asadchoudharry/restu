@@ -41,6 +41,11 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
   // Delivery Dispatch state (M-06)
   const [deliverySubTab, setDeliverySubTab] = useState<'DISPATCH' | 'RIDER_MOBILE'>('DISPATCH');
   const [selectedRiderByOrder, setSelectedRiderByOrder] = useState<Record<string, string>>({});
+  const [showAddRider, setShowAddRider] = useState(false);
+  const [newRiderName, setNewRiderName] = useState('');
+  const [newRiderPhone, setNewRiderPhone] = useState('');
+  const [newRiderPlate, setNewRiderPlate] = useState('');
+  const [newRiderZone, setNewRiderZone] = useState('Gulberg');
   const [callerCustId, setCallerCustId] = useState(ctx.customers[0]?.id || '');
   const [callerZoneIdx, setCallerZoneIdx] = useState(1);
   const [addrQuery, setAddrQuery] = useState('');
@@ -364,7 +369,28 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             {/* Left: Unassigned Delivery Orders */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-              <h3 className="text-sm font-bold text-slate-900">Unassigned & Active Delivery Orders</h3>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-slate-900">Unassigned &amp; Active Delivery Orders</h3>
+                {unassigned.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await fetch('/api/v1/delivery/auto-assign-all', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ etaMinutes: 30 }),
+                      });
+                      const data = await res.json();
+                      if (!res.ok) return notify(data.message || 'Auto-assign failed');
+                      if (data.context) onRefresh(data.context);
+                      notify(`⚡ Auto-assigned ${data.assignedCount} delivery order(s) to best available riders!`);
+                    }}
+                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  >
+                    ⚡ Auto-Assign All ({unassigned.length})
+                  </button>
+                )}
+              </div>
               {deliveryOrders.length === 0 ? (
                 <p className="text-sm text-slate-500">No delivery orders in Shift #{ctx.shift?.shiftNumber}.</p>
               ) : (
@@ -421,6 +447,24 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                             >
                               Assign & Dispatch
                             </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await fetch('/api/v1/delivery/auto-assign', {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ orderId: ord.id, etaMinutes: 30 }),
+                                });
+                                const data = await res.json();
+                                if (!res.ok) return notify(data.message || 'No available rider');
+                                if (data.context) onRefresh(data.context);
+                                notify(`⚡ Auto-assigned ${ord.orderNumber} to ${data.assignment?.riderName} (${data.reason})`);
+                              }}
+                              className="px-3 h-10 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                              title="Auto-assign best available rider"
+                            >
+                              ⚡ Auto
+                            </button>
                           </div>
                         )}
                       </div>
@@ -435,7 +479,83 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
 
             {/* Right: Active Riders Board & Cash Float Settlement */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-              <h3 className="text-sm font-bold text-slate-900">Active Riders & Shift COD Settlement</h3>
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-slate-900">Active Riders &amp; Shift COD Settlement</h3>
+                <button
+                  type="button"
+                  onClick={() => setShowAddRider((v) => !v)}
+                  className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Rider
+                </button>
+              </div>
+              {showAddRider && (
+                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2 text-xs">
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      value={newRiderName}
+                      onChange={(e) => setNewRiderName(e.target.value)}
+                      placeholder="Rider Full Name"
+                      className="h-9 px-2.5 bg-white border border-slate-300 rounded-md"
+                    />
+                    <input
+                      value={newRiderPhone}
+                      onChange={(e) => setNewRiderPhone(e.target.value)}
+                      placeholder="Phone (0300-...)"
+                      className="h-9 px-2.5 bg-white border border-slate-300 rounded-md"
+                    />
+                    <input
+                      value={newRiderPlate}
+                      onChange={(e) => setNewRiderPlate(e.target.value)}
+                      placeholder="Bike Plate (e.g. LHR-9921)"
+                      className="h-9 px-2.5 bg-white border border-slate-300 rounded-md"
+                    />
+                    <input
+                      value={newRiderZone}
+                      onChange={(e) => setNewRiderZone(e.target.value)}
+                      placeholder="Home Zone (e.g. Gulberg)"
+                      className="h-9 px-2.5 bg-white border border-slate-300 rounded-md"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowAddRider(false)}
+                      className="px-3 py-1.5 text-slate-600 hover:bg-slate-200 rounded-md cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        if (!newRiderName.trim() || !newRiderPhone.trim()) return notify('Enter rider name and phone');
+                        const res = await fetch('/api/v1/delivery/riders', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            name: newRiderName.trim(),
+                            phone: newRiderPhone.trim(),
+                            bikePlate: newRiderPlate.trim() || undefined,
+                            zone: newRiderZone.trim() || undefined,
+                          }),
+                        });
+                        const data = await res.json();
+                        if (!res.ok) return notify(data.message || 'Could not add rider');
+                        if (data.context) onRefresh(data.context);
+                        setNewRiderName('');
+                        setNewRiderPhone('');
+                        setNewRiderPlate('');
+                        setShowAddRider(false);
+                        notify(`Added rider ${data.rider?.name}!`);
+                      }}
+                      className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-md cursor-pointer"
+                    >
+                      Save Rider
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="space-y-3">
                 {ctx.riders.map((rider) => {
                   const expectedTotal = rider.openingFloatPaisa + rider.codCollectedPaisa;

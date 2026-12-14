@@ -60,6 +60,7 @@ const IntegrationsHubView = lazy(() => import('./components/IntegrationsHubView.
 const SendqonAutomationConsole = lazy(() => import('./components/SendqonAutomationConsole.tsx').then((m) => ({ default: m.SendqonAutomationConsole })));
 const RecipeCostingCalculator = lazy(() => import('./components/RecipeCostingCalculator.tsx').then((m) => ({ default: m.RecipeCostingCalculator })));
 const EnterpriseSuiteHubView = lazy(() => import('./components/EnterpriseSuiteHubView.tsx').then((m) => ({ default: m.EnterpriseSuiteHubView })));
+const WarehouseErpConsole = lazy(() => import('./components/WarehouseErpConsole.tsx').then((m) => ({ default: m.WarehouseErpConsole })));
 import { useRealtimeSync } from './lib/useRealtimeSync.ts';
 import { installAutoOfflineLanSync } from './utils/offlineQueue.ts';
 import {
@@ -1231,7 +1232,7 @@ export default function App(props: LivePosEmbedProps = {}) {
               ) : adminRoute === 'RECIPE_BOM' ? (
                 <RecipeCostingCalculator ctx={ctx} onRefresh={setCtx} notify={(msg) => { setSyncNotice(msg); setTimeout(() => setSyncNotice(null), 4500); }} />
               ) : adminRoute === 'WAREHOUSE_ERP' ? (
-                <EnterpriseSuiteHubView ctx={ctx} onRefresh={setCtx} initialTab="WAREHOUSE" />
+                <WarehouseErpConsole ctx={ctx} onRefresh={setCtx} />
               ) : adminRoute === 'ENTERPRISE_HUB' ? (
                 <EnterpriseSuiteHubView ctx={ctx} onRefresh={setCtx} />
               ) : adminRoute === 'MENU_ENGINEERING' ? (
