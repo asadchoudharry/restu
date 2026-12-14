@@ -36,6 +36,12 @@ import type {
   PriceLevel,
   InventoryBatch,
   PrintSpoolJob,
+  ProductionBatchOrder,
+  ReturnToVendorNote,
+  VendorRateContract,
+  WarehouseLocation,
+  WarehouseStockBalance,
+  WarehouseTransferOrder,
   OrderItem,
   SendqonMessage,
   SendqonVisualChart,
@@ -88,6 +94,7 @@ import {
   getAppOperatingMode,
   isStrictProductionMode,
   ProductionDatabaseRequiredError,
+  isSandboxDisabled,
 } from './server/services/runtime-mode.ts';
 import {
   assertSessionSecretReadyForProduction,
@@ -225,6 +232,16 @@ import {
   isDateInLockedPeriod,
   parseWeightEmbeddedBarcode,
 } from './server/services/inventory-hardware-ops.ts';
+import {
+  buildDefaultWarehouses,
+  buildRtvDebitNoteJournalLines,
+  checkVendorContractRateSpike,
+  computeFraudAndShrinkageRadar,
+  computeKitchenTheoreticalVsActualVariance,
+  executeCentralKitchenProduction,
+  issueWarehouseTransfer,
+  receiveWarehouseTransfer,
+} from './server/services/warehouse-erp.ts';
 import crypto from 'crypto';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -1365,6 +1382,21 @@ async function startServer() {
 
   app.use(createZillBillGateway(zillBillPosBridge));
 
+  // Strict Production No-Sandbox Guard (blocks /api/v1/sandbox* and /api/v1/onboarding/sandbox* when NODE_ENV=production or DISABLE_SANDBOX=true)
+  app.use((req, res, next) => {
+    if (
+      isSandboxDisabled() &&
+      (req.path.startsWith('/api/v1/sandbox') || req.path.startsWith('/api/v1/onboarding/sandbox'))
+    ) {
+      res.status(403).json({
+        error: 'SANDBOX_DISABLED_IN_PRODUCTION',
+        message: 'Training sandbox routes are strictly disabled in production mode.',
+      });
+      return;
+    }
+    next();
+  });
+
   // Public liveness & PostgreSQL readiness probes (/api/health, /api/ready, /api/v1/health, /api/v1/ready)
   const healthRouter = createHealthRouter();
   app.use('/api', healthRouter);
@@ -1570,6 +1602,8 @@ async function startServer() {
   app.use('/api/v1/enterprise', adminOnly);
   app.use('/api/v1/analytics', financeReadRoles);
   app.use('/api/v1/inventory', adminOnly);
+  app.use('/api/v1/warehouses', adminOnly);
+  app.use('/api/v1/analytics/fraud-radar', adminOnly);
   app.use('/api/v1/customers/create', tillRoles);
   app.use('/api/v1/customers/collect-due', tillRoles);
   app.use('/api/v1/customers/corporate-invoice', adminOnly);
@@ -1883,6 +1917,13 @@ async function startServer() {
     let resolvedUser: ScopedSessionUser;
 
     if (isSandbox) {
+      if (isSandboxDisabled()) {
+        res.status(403).json({
+          error: 'SANDBOX_DISABLED_IN_PRODUCTION',
+          message: 'Training sandbox sessions are disabled in strict production mode.',
+        });
+        return;
+      }
       // Sandbox training mode NEVER grants PLATFORM_ADMIN and is strictly pinned to rektrs-sandbox.
       if (role === 'PLATFORM_ADMIN') {
         res.status(403).json({
@@ -5367,6 +5408,20 @@ async function startServer() {
     }
     const finalQty = Number(receivedQty && receivedQty > 0 ? receivedQty : po.qty);
     const finalRate = Math.max(0, Math.round(unitRatePaisa && unitRatePaisa > 0 ? unitRatePaisa : po.unitRatePaisa));
+    const whStateForRate = ensureTenantWarehouseState(getActiveTenantId());
+    const rateCheck = checkVendorContractRateSpike({
+      contracts: whStateForRate.contracts,
+      supplierName: po.supplierName,
+      ingredientId: ing.id,
+      proposedRatePaisa: finalRate,
+    });
+    if (!rateCheck.ok && !mgr) {
+      res.status(409).json({
+        error: 'VENDOR_RATE_SPIKE_BLOCKED',
+        message: `GRN rate exceeds contracted rate by ${rateCheck.variancePct}% (max allowed ${rateCheck.maxVariancePct}%). Manager/Owner PIN override required.`,
+      });
+      return;
+    }
     const costCalc = computeWeightedAvgCostPaisa({
       currentQty: ing.stockQty,
       currentAvgCostPaisa: ing.avgCostPaisa,
@@ -5416,6 +5471,372 @@ async function startServer() {
     );
     await withTenantLock(getActiveTenantId(), () => saveDbAsync('INVENTORY_GRN_RECEIVED'));
     res.json({ grnNumber, journalId: jrn.id, po, ingredient: ing, context: getPublicContext() });
+  });
+
+  // 10B. Multi-Warehouse ERP (Main Warehouse <-> Kitchen Warehouse, Central Kitchen Production, Variance, Contracts, RTV & Fraud Radar)
+  const warehousesByTenant = new Map<string, WarehouseLocation[]>();
+  const warehouseBalancesByTenant = new Map<string, WarehouseStockBalance[]>();
+  const warehouseTransfersByTenant = new Map<string, WarehouseTransferOrder[]>();
+  const productionBatchesByTenant = new Map<string, ProductionBatchOrder[]>();
+  const vendorContractsByTenant = new Map<string, VendorRateContract[]>();
+  const rtvNotesByTenant = new Map<string, ReturnToVendorNote[]>();
+
+  const ensureTenantWarehouseState = (tid: string) => {
+    let warehouses = warehousesByTenant.get(tid);
+    if (!warehouses) {
+      warehouses = buildDefaultWarehouses();
+      warehousesByTenant.set(tid, warehouses);
+    }
+    let balances = warehouseBalancesByTenant.get(tid);
+    if (!balances) {
+      const nowIso = new Date().toISOString();
+      balances = db.ingredients.map((ing) => ({
+        warehouseId: 'wh-main',
+        ingredientId: ing.id,
+        qtyOnHand: ing.stockQty,
+        parLevel: Math.max(10, ing.reorderLevel * 2),
+        reorderPoint: ing.reorderLevel,
+        avgCostPaisa: ing.avgCostPaisa,
+        updatedAt: nowIso,
+      }));
+      warehouseBalancesByTenant.set(tid, balances);
+    }
+    let transfers = warehouseTransfersByTenant.get(tid);
+    if (!transfers) {
+      transfers = [];
+      warehouseTransfersByTenant.set(tid, transfers);
+    }
+    let production = productionBatchesByTenant.get(tid);
+    if (!production) {
+      production = [];
+      productionBatchesByTenant.set(tid, production);
+    }
+    let contracts = vendorContractsByTenant.get(tid);
+    if (!contracts) {
+      contracts = [];
+      vendorContractsByTenant.set(tid, contracts);
+    }
+    let rtvs = rtvNotesByTenant.get(tid);
+    if (!rtvs) {
+      rtvs = [];
+      rtvNotesByTenant.set(tid, rtvs);
+    }
+    return { warehouses, balances, transfers, production, contracts, rtvs };
+  };
+
+  app.get('/api/v1/warehouses', requireModule('M-04'), (_req, res) => {
+    const st = ensureTenantWarehouseState(getActiveTenantId());
+    res.json({
+      warehouses: st.warehouses,
+      balances: st.balances,
+      transfers: st.transfers.slice(0, 50),
+      productionBatches: st.production.slice(0, 50),
+      vendorContracts: st.contracts,
+      rtvNotes: st.rtvs.slice(0, 50),
+    });
+  });
+
+  app.post('/api/v1/warehouses', requireModule('M-04'), (req, res) => {
+    const { code, name, type, temperatureZone = 'AMBIENT' } = req.body as {
+      code: string;
+      name: string;
+      type: WarehouseLocation['type'];
+      temperatureZone?: WarehouseLocation['temperatureZone'];
+    };
+    const st = ensureTenantWarehouseState(getActiveTenantId());
+    const cleanCode = (code || '').trim().toUpperCase();
+    if (!cleanCode || !name?.trim()) {
+      res.status(400).json({ error: 'INVALID_WAREHOUSE', message: 'Warehouse code and name are required.' });
+      return;
+    }
+    if (st.warehouses.some((w) => w.code === cleanCode)) {
+      res.status(409).json({ error: 'WAREHOUSE_CODE_EXISTS', message: `Warehouse code ${cleanCode} already exists.` });
+      return;
+    }
+    const wh: WarehouseLocation = {
+      id: `wh-${Date.now()}`,
+      code: cleanCode,
+      name: name.trim(),
+      type: type || 'KITCHEN_STORE',
+      temperatureZone,
+      active: true,
+    };
+    st.warehouses.push(wh);
+    addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'WAREHOUSE_CREATED', `Created warehouse ${wh.code} (${wh.name}).`);
+    res.json({ warehouse: wh, warehouses: st.warehouses });
+  });
+
+  app.post('/api/v1/warehouses/transfers', requireModule('M-04'), (req, res) => {
+    const { fromWarehouseId = 'wh-main', toWarehouseId = 'wh-kitchen', kind = 'KITCHEN_REQUISITION', lines } = req.body as {
+      fromWarehouseId?: string;
+      toWarehouseId?: string;
+      kind?: WarehouseTransferOrder['kind'];
+      lines: { ingredientId: string; requestedQty: number }[];
+    };
+    const st = ensureTenantWarehouseState(getActiveTenantId());
+    if (fromWarehouseId === toWarehouseId || !Array.isArray(lines) || lines.length === 0) {
+      res.status(400).json({ error: 'INVALID_TRANSFER', message: 'Distinct source/destination warehouses and at least one item line are required.' });
+      return;
+    }
+    const mappedLines = lines
+      .map((l) => {
+        const ing = db.ingredients.find((i) => i.id === l.ingredientId);
+        if (!ing || !(l.requestedQty > 0)) return null;
+        return {
+          ingredientId: ing.id,
+          ingredientName: ing.name,
+          unit: ing.unit,
+          requestedQty: Number(l.requestedQty.toFixed(3)),
+          issuedQty: 0,
+          receivedQty: 0,
+          unitCostPaisa: ing.avgCostPaisa,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+    if (mappedLines.length === 0) {
+      res.status(400).json({ error: 'NO_VALID_TRANSFER_LINES', message: 'No valid ingredients found in transfer request.' });
+      return;
+    }
+    const transfer: WarehouseTransferOrder = {
+      id: `trf-${Date.now()}`,
+      transferNo: `SIN-${1001 + st.transfers.length}`,
+      fromWarehouseId,
+      toWarehouseId,
+      kind,
+      status: 'REQUESTED',
+      lines: mappedLines,
+      totalValuePaisa: mappedLines.reduce((s, l) => s + Math.round(l.requestedQty * l.unitCostPaisa), 0),
+      transitVariancePaisa: 0,
+      requestedBy: getCurrentUser()?.name ?? 'Kitchen Chef',
+      createdAt: new Date().toISOString(),
+    };
+    st.transfers.unshift(transfer);
+    addAudit(transfer.requestedBy, getCurrentUser()?.role ?? 'MANAGER', 'WAREHOUSE_REQUISITION_CREATED', `Created ${transfer.transferNo} (${fromWarehouseId} -> ${toWarehouseId}) for ${mappedLines.length} SKU(s).`);
+    res.json({ transfer });
+  });
+
+  app.post('/api/v1/warehouses/transfers/:id/issue', requireModule('M-04'), (req, res) => {
+    const st = ensureTenantWarehouseState(getActiveTenantId());
+    const transfer = st.transfers.find((t) => t.id === req.params.id);
+    if (!transfer) {
+      res.status(404).json({ error: 'TRANSFER_NOT_FOUND' });
+      return;
+    }
+    const { issuedLines } = (req.body || {}) as { issuedLines?: { ingredientId: string; issuedQty: number; lotNumber?: string }[] };
+    const result = issueWarehouseTransfer({
+      transfer,
+      balances: st.balances,
+      issuedLines,
+      issuedBy: getCurrentUser()?.name ?? 'Main Storekeeper',
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, message: result.message });
+      return;
+    }
+    addAudit(transfer.issuedBy || 'Storekeeper', getCurrentUser()?.role ?? 'MANAGER', 'WAREHOUSE_SIN_ISSUED', `Issued ${transfer.transferNo} (Rs ${Math.round(result.totalIssuedValuePaisa / 100)}) into transit.`);
+    res.json({ transfer, totalIssuedValuePaisa: result.totalIssuedValuePaisa });
+  });
+
+  app.post('/api/v1/warehouses/transfers/:id/receive', requireModule('M-04'), async (req, res) => {
+    const st = ensureTenantWarehouseState(getActiveTenantId());
+    const transfer = st.transfers.find((t) => t.id === req.params.id);
+    if (!transfer) {
+      res.status(404).json({ error: 'TRANSFER_NOT_FOUND' });
+      return;
+    }
+    const { receivedLines } = (req.body || {}) as { receivedLines?: { ingredientId: string; receivedQty: number }[] };
+    const result = receiveWarehouseTransfer({
+      transfer,
+      balances: st.balances,
+      receivedLines,
+      receivedBy: getCurrentUser()?.name ?? 'Kitchen Manager',
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, message: result.message });
+      return;
+    }
+    if (result.journalLines.length > 0) {
+      const jrn = addBalancedJournal(
+        transfer.transferNo,
+        'Warehouse ERP Transfer',
+        `Received ${transfer.transferNo} (${transfer.fromWarehouseId} -> ${transfer.toWarehouseId})`,
+        result.journalLines
+      );
+      transfer.journalId = jrn.id;
+    }
+    addAudit(
+      transfer.receivedBy || 'Kitchen Manager',
+      getCurrentUser()?.role ?? 'MANAGER',
+      'WAREHOUSE_TRANSFER_RECEIVED',
+      `Received ${transfer.transferNo} into ${transfer.toWarehouseId} (Transit variance: Rs ${Math.round(result.transitVariancePaisa / 100)}).`,
+      result.transitVariancePaisa !== 0 ? 'WARNING' : 'INFO'
+    );
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('WAREHOUSE_TRANSFER_RECEIVED'));
+    res.json({ transfer, receivedValuePaisa: result.receivedValuePaisa, transitVariancePaisa: result.transitVariancePaisa });
+  });
+
+  app.post('/api/v1/warehouses/production', requireModule('M-04'), async (req, res) => {
+    const st = ensureTenantWarehouseState(getActiveTenantId());
+    const { outputName, outputIngredientId, sourceWarehouseId = 'wh-main', outputWarehouseId = 'wh-kitchen', inputs, outputQty, outputUnit = 'kg', expiryDate, lotNumber } = req.body as {
+      outputName: string;
+      outputIngredientId?: string;
+      sourceWarehouseId?: string;
+      outputWarehouseId?: string;
+      inputs: { ingredientId: string; qtyUsed: number }[];
+      outputQty: number;
+      outputUnit?: string;
+      expiryDate: string;
+      lotNumber: string;
+    };
+    const resolvedInputs = (inputs || [])
+      .map((i) => {
+        const ing = db.ingredients.find((x) => x.id === i.ingredientId);
+        if (!ing) return null;
+        return { ingredientId: ing.id, ingredientName: ing.name, qtyUsed: i.qtyUsed, unit: ing.unit };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+    const prod = executeCentralKitchenProduction({
+      batchNo: `CK-PRD-${1001 + st.production.length}`,
+      outputName: outputName || '',
+      outputIngredientId,
+      sourceWarehouseId,
+      outputWarehouseId,
+      inputs: resolvedInputs,
+      outputQty,
+      outputUnit,
+      expiryDate: expiryDate || new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10),
+      lotNumber: lotNumber || `PREP-${Date.now().toString().slice(-5)}`,
+      createdBy: getCurrentUser()?.name ?? 'Head Chef',
+      balances: st.balances,
+    });
+    if (!prod.ok) {
+      res.status(prod.status).json({ error: prod.error, message: prod.message });
+      return;
+    }
+    if (prod.journalLines.length > 0) {
+      const jrn = addBalancedJournal(
+        prod.batch.batchNo,
+        'Central Kitchen Production',
+        `Manufactured ${prod.batch.outputQty}${prod.batch.outputUnit} ${prod.batch.outputName} (Lot ${prod.batch.lotNumber})`,
+        prod.journalLines
+      );
+      prod.batch.journalId = jrn.id;
+    }
+    st.production.unshift(prod.batch);
+    addAudit(prod.batch.createdBy, getCurrentUser()?.role ?? 'MANAGER', 'CENTRAL_KITCHEN_BATCH_COMPLETED', `Produced ${prod.batch.batchNo}: ${prod.batch.outputQty}${prod.batch.outputUnit} ${prod.batch.outputName}.`);
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('CENTRAL_KITCHEN_PRODUCTION'));
+    res.json({ batch: prod.batch });
+  });
+
+  app.post('/api/v1/warehouses/kitchen-variance', requireModule('M-04'), (req, res) => {
+    const { rows } = (req.body || {}) as {
+      rows: {
+        ingredientId: string;
+        openingQty: number;
+        issuedFromMainQty: number;
+        closingCountQty: number;
+        loggedWastageQty: number;
+        theoreticalPosQty: number;
+      }[];
+    };
+    if (!Array.isArray(rows) || rows.length === 0) {
+      res.status(400).json({ error: 'INVALID_ROWS', message: 'Provide kitchen variance rows.' });
+      return;
+    }
+    const enriched = rows
+      .map((r) => {
+        const ing = db.ingredients.find((i) => i.id === r.ingredientId);
+        if (!ing) return null;
+        return { ...r, ingredientName: ing.name, unit: ing.unit, avgCostPaisa: ing.avgCostPaisa };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+    const report = computeKitchenTheoreticalVsActualVariance(enriched);
+    res.json(report);
+  });
+
+  app.post('/api/v1/warehouses/vendor-contracts', requireModule('M-04'), (req, res) => {
+    const { supplierName, ingredientId, contractedRatePaisa, maxVariancePct = 5, validUntil } = req.body as {
+      supplierName: string;
+      ingredientId: string;
+      contractedRatePaisa: number;
+      maxVariancePct?: number;
+      validUntil: string;
+    };
+    if (!supplierName?.trim() || !ingredientId || !(contractedRatePaisa > 0) || !/^\d{4}-\d{2}-\d{2}$/.test(validUntil || '')) {
+      res.status(400).json({ error: 'INVALID_CONTRACT', message: 'Supplier name, ingredientId, positive contractedRatePaisa, and YYYY-MM-DD validUntil required.' });
+      return;
+    }
+    const st = ensureTenantWarehouseState(getActiveTenantId());
+    const contract: VendorRateContract = {
+      id: `vc-${Date.now()}`,
+      supplierName: supplierName.trim(),
+      ingredientId,
+      contractedRatePaisa: Math.round(contractedRatePaisa),
+      maxVariancePct: Math.max(0, Number(maxVariancePct) || 5),
+      validUntil,
+    };
+    st.contracts.unshift(contract);
+    res.json({ contract });
+  });
+
+  app.post('/api/v1/warehouses/rtv', requireModule('M-04'), async (req, res) => {
+    const { supplierName, warehouseId = 'wh-main', ingredientId, qty, unitRatePaisa, reason } = req.body as {
+      supplierName: string;
+      warehouseId?: string;
+      ingredientId: string;
+      qty: number;
+      unitRatePaisa?: number;
+      reason: string;
+    };
+    const st = ensureTenantWarehouseState(getActiveTenantId());
+    const ing = db.ingredients.find((i) => i.id === ingredientId);
+    const bal = st.balances.find((b) => b.warehouseId === warehouseId && b.ingredientId === ingredientId);
+    if (!ing || !supplierName?.trim() || !(qty > 0) || !reason?.trim()) {
+      res.status(400).json({ error: 'INVALID_RTV', message: 'Supplier, ingredient, positive qty, and reason are required.' });
+      return;
+    }
+    if (!bal || bal.qtyOnHand < qty) {
+      res.status(409).json({ error: 'INSUFFICIENT_WAREHOUSE_STOCK', message: 'Not enough stock in warehouse to return to vendor.' });
+      return;
+    }
+    const rate = Math.max(0, Math.round(unitRatePaisa ?? bal.avgCostPaisa));
+    const totalPaisa = Math.round(qty * rate);
+    bal.qtyOnHand = Number((bal.qtyOnHand - qty).toFixed(3));
+    bal.updatedAt = new Date().toISOString();
+
+    const rtvNumber = `RTV-${1001 + st.rtvs.length}`;
+    const jrn = addBalancedJournal(
+      rtvNumber,
+      'M-04 Return-to-Vendor',
+      `RTV Debit Note ${rtvNumber} to ${supplierName.trim()}: -${qty}${ing.unit} ${ing.name} (${reason.trim()})`,
+      buildRtvDebitNoteJournalLines(totalPaisa)
+    );
+    const note: ReturnToVendorNote = {
+      id: `rtv-${Date.now()}`,
+      rtvNumber,
+      supplierName: supplierName.trim(),
+      warehouseId,
+      ingredientId: ing.id,
+      ingredientName: ing.name,
+      qty,
+      unit: ing.unit,
+      unitRatePaisa: rate,
+      totalPaisa,
+      reason: reason.trim(),
+      journalId: jrn.id,
+      authorizedBy: getCurrentUser()?.name ?? 'Manager',
+      createdAt: new Date().toISOString(),
+    };
+    st.rtvs.unshift(note);
+    addAudit(note.authorizedBy, getCurrentUser()?.role ?? 'MANAGER', 'VENDOR_RTV_DEBIT_NOTE', `Posted ${rtvNumber} for Rs ${Math.round(totalPaisa / 100)} against ${note.supplierName}.`, 'WARNING');
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('VENDOR_RTV_DEBIT_NOTE'));
+    res.json({ rtvNote: note, journalId: jrn.id });
+  });
+
+  app.get('/api/v1/analytics/fraud-radar', (_req, res) => {
+    const radar = computeFraudAndShrinkageRadar({ orders: db.orders, auditLogs: db.auditLogs });
+    res.json(radar);
   });
 
   // 11. Customers & Corporate Khata (Core + M-07)

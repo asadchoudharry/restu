@@ -1052,3 +1052,114 @@ export interface InventoryBatch {
   unitCostPaisa: number;
   grnNumber?: string;
 }
+
+export type WarehouseType =
+  | 'MAIN_WAREHOUSE'
+  | 'COLD_STORAGE'
+  | 'FREEZER'
+  | 'KITCHEN_STORE'
+  | 'BAR_STORE'
+  | 'CENTRAL_COMMISSARY';
+
+export interface WarehouseLocation {
+  id: string;
+  code: string;
+  name: string;
+  type: WarehouseType;
+  temperatureZone: 'AMBIENT' | 'CHILLER_0_4C' | 'FREEZER_MINUS_18C';
+  isDefaultMain?: boolean;
+  isDefaultKitchen?: boolean;
+  active: boolean;
+}
+
+export interface WarehouseStockBalance {
+  warehouseId: string;
+  ingredientId: string;
+  qtyOnHand: number;
+  parLevel: number;
+  reorderPoint: number;
+  avgCostPaisa: number;
+  updatedAt: string;
+}
+
+export interface WarehouseTransferLine {
+  ingredientId: string;
+  ingredientName: string;
+  unit: string;
+  requestedQty: number;
+  issuedQty: number;
+  receivedQty: number;
+  unitCostPaisa: number;
+  lotNumber?: string;
+}
+
+export interface WarehouseTransferOrder {
+  id: string;
+  transferNo: string;
+  fromWarehouseId: string;
+  toWarehouseId: string;
+  kind: 'KITCHEN_REQUISITION' | 'INTER_BRANCH' | 'RETURN_TO_MAIN';
+  status: 'REQUESTED' | 'ISSUED_IN_TRANSIT' | 'RECEIVED' | 'CANCELLED';
+  lines: WarehouseTransferLine[];
+  totalValuePaisa: number;
+  transitVariancePaisa: number;
+  journalId?: string;
+  requestedBy: string;
+  issuedBy?: string;
+  receivedBy?: string;
+  createdAt: string;
+  issuedAt?: string;
+  receivedAt?: string;
+}
+
+export interface ProductionBatchOrder {
+  id: string;
+  batchNo: string;
+  outputName: string;
+  outputIngredientId?: string;
+  sourceWarehouseId: string;
+  outputWarehouseId: string;
+  inputs: {
+    ingredientId: string;
+    ingredientName: string;
+    qtyUsed: number;
+    unit: string;
+    unitCostPaisa: number;
+  }[];
+  outputQty: number;
+  outputUnit: string;
+  unitCostPaisa: number;
+  totalCostPaisa: number;
+  expiryDate: string;
+  lotNumber: string;
+  status: 'COMPLETED';
+  createdBy: string;
+  createdAt: string;
+  journalId?: string;
+}
+
+export interface VendorRateContract {
+  id: string;
+  supplierName: string;
+  ingredientId: string;
+  contractedRatePaisa: number;
+  maxVariancePct: number;
+  validUntil: string;
+}
+
+export interface ReturnToVendorNote {
+  id: string;
+  rtvNumber: string;
+  supplierName: string;
+  warehouseId: string;
+  ingredientId: string;
+  ingredientName: string;
+  qty: number;
+  unit: string;
+  unitRatePaisa: number;
+  totalPaisa: number;
+  reason: string;
+  journalId?: string;
+  authorizedBy: string;
+  createdAt: string;
+}

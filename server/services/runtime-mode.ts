@@ -15,8 +15,8 @@ export class ProductionDatabaseRequiredError extends Error {
  *
  * Security invariant:
  * - Whenever NODE_ENV=production, the runtime ALWAYS operates in strict 'production' mode
- *   (fail-closed on DB errors, zero local JSON fallback, zero demo seed creation).
- * - Outside NODE_ENV=production, APP_MODE may explicitly select 'production' (for staging/CI
+ *   (fail-closed on DB errors, zero local JSON fallback, zero demo seed creation, zero sandbox).
+ * - Outside NODE_ENV=production, APP_MODE may explicitly select 'production' (for CI
  *   failure testing), 'demo', or 'development' (default).
  */
 export function getAppOperatingMode(): AppOperatingMode {
@@ -46,4 +46,40 @@ export function isDemoFixtureSeedingAllowed(): boolean {
     process.env['ALLOW_DEMO_SEEDS'] === 'true' ||
     getAppOperatingMode() === 'development'
   );
+}
+
+/**
+ * Strict Production No-Sandbox Guard:
+ * In strict production mode (or when DISABLE_SANDBOX=true), all training/demo/sandbox
+ * endpoints and rektrs-sandbox tenant sessions are hard-blocked with 403.
+ */
+export function isSandboxDisabled(): boolean {
+  if (process.env['DISABLE_SANDBOX'] === 'true') return true;
+  if (isStrictProductionMode() && process.env['ALLOW_PRODUCTION_SANDBOX'] !== 'true') {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Validates mandatory production environment variables at startup so misconfigured
+ * production deployments fail closed immediately.
+ */
+export function validateStrictProductionBootConfig(
+  env: Record<string, string | undefined> = process.env
+): { ok: true } | { ok: false; missing: string[] } {
+  const missing: string[] = [];
+  const hasDb = Boolean((env['DATABASE_URL'] || env['CLOUD_SQL_HOST'] || '').trim());
+  if (!hasDb) missing.push('DATABASE_URL (or CLOUD_SQL_HOST)');
+
+  const sessionSecret = (env['SESSION_SIGNING_SECRET'] || '').trim();
+  if (sessionSecret.length < 32) missing.push('SESSION_SIGNING_SECRET (>= 32 chars)');
+
+  const vaultKey = (env['BYOC_ENCRYPTION_KEY'] || env['BYOC_ENCRYPTION_KEYS'] || '').trim();
+  if (vaultKey.length < 32) missing.push('BYOC_ENCRYPTION_KEY (>= 32 chars)');
+
+  if (missing.length > 0) {
+    return { ok: false, missing };
+  }
+  return { ok: true };
 }

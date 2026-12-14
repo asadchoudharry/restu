@@ -47,3 +47,14 @@ All changes below were built and verified against baseline `main @ f39f0f43e5f01
   - `npm test`: 80/80 passed, 0 failed
   - `npm run build`: clean Vite + PWA production bundle
   - `npm audit --omit=dev --audit-level=high`: 0 high/critical production vulnerabilities
+
+## Phase 5 — Main Warehouse ↔ Kitchen Warehouse ERP, Fraud Radar & Strict Production Lock
+- **Strict Production-Only Lock (`server/services/runtime-mode.ts`, `server.ts`)**: Added `isSandboxDisabled()` and `validateStrictProductionBootConfig()`, hard-blocking `/api/v1/sandbox*`, `/api/v1/onboarding/sandbox*`, and `rektrs-sandbox` sessions with `403 SANDBOX_DISABLED_IN_PRODUCTION` in production mode or when `DISABLE_SANDBOX=true`.
+- **Main Warehouse ↔ Kitchen Warehouse ERP (`server/services/warehouse-erp.ts`, `server.ts`)**:
+  - `GET/POST /api/v1/warehouses`: Multi-warehouse locations (`MAIN_WAREHOUSE`, `COLD_STORAGE`, `FREEZER`, `KITCHEN_STORE`, `BAR_STORE`, `CENTRAL_COMMISSARY`) with SKU-level balances.
+  - `POST /api/v1/warehouses/transfers`, `.../issue`, `.../receive`: Kitchen Requisition → Store Issue Note (SIN) → Kitchen Receive with negative-stock prevention (`409 INSUFFICIENT_WAREHOUSE_STOCK`), transit shrinkage/surplus variance, and balanced double-entry journals (`Dr 1302 / Cr 1301` + `5203`/`4902`).
+  - `POST /api/v1/warehouses/production`: Central Kitchen semi-finished batch manufacturing with raw-material deduction, exact batch unit costing, and `Dr 1303 / Cr 1301` journal posting.
+  - `POST /api/v1/warehouses/kitchen-variance`: Theoretical POS consumption vs. actual Kitchen stock usage reconciliation.
+  - `POST /api/v1/warehouses/vendor-contracts` & `POST /api/v1/warehouses/rtv`: Vendor rate-spike blocking on GRN (`409 VENDOR_RATE_SPIKE_BLOCKED`) and Return-to-Vendor Debit Notes (`Dr 2001 / Cr 1301`).
+- **Real-Time Fraud & Shrinkage Radar (`GET /api/v1/analytics/fraud-radar`)**: Live operational risk scoring (0–100) from voids, no-sale drawer opens, receipt reprints, and journal reversals.
+- **PostgreSQL Migration `011_warehouse_fefo_spooler_locks.sql`**: Adds all 9 production tables (`warehouses`, `warehouse_stock_balances`, `warehouse_transfers`, `inventory_batches`, `production_batches`, `vendor_rate_contracts`, `rtv_debit_notes`, `hardware_print_spooler`, `accounting_period_locks`) with `ENABLE` + `FORCE ROW LEVEL SECURITY`.
