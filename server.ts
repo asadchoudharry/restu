@@ -1,18 +1,4 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
-
-// Express 4 does not catch async handler rejections; Node's default then
-// kills the whole POS process (till shows "Network error communicating
-// with server" and every terminal disconnects). Log and stay up instead.
-process.on('unhandledRejection', (reason) => {
-  console.error(
-    JSON.stringify({
-      ts: new Date().toISOString(),
-      level: 'ERROR',
-      event: 'unhandled_rejection',
-      error: reason instanceof Error ? reason.message : String(reason),
-    })
-  );
-});
 import http from 'http';
 import net from 'net';
 import path from 'path';

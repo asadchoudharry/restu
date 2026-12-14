@@ -1,4 +1,3 @@
-import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import * as schema from './schema.ts';
@@ -216,39 +215,3 @@ export async function closePool(): Promise<void> {
 
 const pool = createPool();
 export const sqlDb = drizzle(pool, { schema });
-
-export type SqlTransaction = Parameters<Parameters<typeof sqlDb.transaction>[0]>[0];
-
-/**
- * Drizzle transaction with the transaction-local RLS tenant context set.
- * Migration 010 policies only match rows when app.current_tenant_id equals
- * the row tenant (or the platform bypass is set); without this, every
- * tenant-scoped insert violates RLS (42501) and selects see zero rows.
- */
-export async function withTenantSqlTransaction<T>(
-  tenantId: string,
-  fn: (tx: SqlTransaction) => Promise<T>
-): Promise<T> {
-  const cleanTenantId = (tenantId || '').trim();
-  if (!cleanTenantId) {
-    throw new Error('withTenantSqlTransaction requires a non-empty tenantId.');
-  }
-  return sqlDb.transaction(async (tx) => {
-    await tx.execute(
-      sql`SELECT set_config('app.current_tenant_id', ${cleanTenantId}, true), set_config('app.bypass_tenant_rls', '', true)`
-    );
-    return fn(tx);
-  });
-}
-
-/** Platform-admin transaction (tenant directory / seeding across tenants). */
-export async function withPlatformSqlTransaction<T>(
-  fn: (tx: SqlTransaction) => Promise<T>
-): Promise<T> {
-  return sqlDb.transaction(async (tx) => {
-    await tx.execute(
-      sql`SELECT set_config('app.current_tenant_id', '', true), set_config('app.bypass_tenant_rls', 'platform_admin', true)`
-    );
-    return fn(tx);
-  });
-}

@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { isSqlConfigured, sqlDb, withTenantSqlTransaction } from '../../src/db/index.ts';
+import { isSqlConfigured, sqlDb } from '../../src/db/index.ts';
 import {
   loadLocalControlState,
   saveLocalControlState,
@@ -573,7 +573,7 @@ export async function upsertTenantWithExactSlugInSql(params: {
 
   try {
     await withTransientSqlRetry(() =>
-      withTenantSqlTransaction(params.slug, async (tx) => {
+      sqlDb.transaction(async (tx) => {
         await tx
           .insert(tenants)
           .values({
