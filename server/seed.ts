@@ -27,6 +27,17 @@ import type {
   TenantTaxConfig,
   WaitlistEntry,
   ZReportSnapshot,
+  InventoryBatch,
+  WarehouseLocation,
+  WarehouseStockBalance,
+  WarehouseTransferOrder,
+  ProductionBatchOrder,
+  VendorRateContract,
+  ReturnToVendorNote,
+  FranchiseBranchConfig,
+  EventBooking,
+  BusinessProfileConfig,
+  PrintSpoolJob,
 } from '../src/types/rektrs.ts';
 
 export interface RektrsDatabase {
@@ -64,6 +75,19 @@ export interface RektrsDatabase {
   taxConfig?: TenantTaxConfig;
   khataEvents?: KhataCollectionEvent[];
   offlineCreditBufferCapPaisa?: number;
+  inventoryBatches?: InventoryBatch[];
+  warehouses?: WarehouseLocation[];
+  warehouseBalances?: WarehouseStockBalance[];
+  warehouseTransfers?: WarehouseTransferOrder[];
+  productionBatches?: ProductionBatchOrder[];
+  vendorContracts?: VendorRateContract[];
+  rtvNotes?: ReturnToVendorNote[];
+  accountingPeriodLockDate?: string;
+  franchiseBranches?: FranchiseBranchConfig[];
+  eventBookings?: EventBooking[];
+  enterpriseProfile?: BusinessProfileConfig;
+  offlineLanSyncedKeys?: string[];
+  printSpoolQueue?: PrintSpoolJob[];
 }
 
 export function createInitialDatabase(): RektrsDatabase {

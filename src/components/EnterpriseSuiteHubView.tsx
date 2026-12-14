@@ -24,8 +24,10 @@ import type {
   SystemContextPayload,
 } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
+import { OperationsControlDeck } from './OperationsControlDeck.tsx';
+import { flushOfflineLanQueue, getOfflineLanQueue } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
@@ -655,6 +657,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     { id: 'GIFT_CARDS', label: 'Gift Cards & Liability', icon: Gift },
     { id: 'LAN_SYNC', label: 'Offline LAN Sync', icon: Wifi },
     { id: 'WAREHOUSE', label: 'Warehouse ERP & Fraud', icon: Factory },
+    { id: 'OPS_CONTROLS', label: 'Ops Controls: Lock, FEFO & Hardware', icon: ShieldAlert },
   ];
 
   return (
@@ -1212,8 +1215,16 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
                 </div>
               </div>
               <p className="text-xs text-slate-500">
-                Server Clock: <span className="font-mono">{lanStatus?.serverTime || '-'}</span>
+                Server Clock: <span className="font-mono">{lanStatus?.serverTime || '-'}</span> · Browser Offline Queue: <strong>{getOfflineLanQueue().length}</strong>
               </p>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void flushOfflineLanQueue().then((res) => notify('ok', `Flushed ${res.flushed} offline item(s), ${res.duplicates} duplicate(s), ${res.remaining} remaining.`))}
+                className="px-3.5 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold cursor-pointer"
+              >
+                Flush Browser Offline Queue Now
+              </button>
             </div>
 
             <form onSubmit={handlePushLanBatch} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3.5">
@@ -1430,6 +1441,10 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
               </form>
             </div>
           </div>
+        )}
+        {/* TAB 7: OPS CONTROLS (ACCOUNTING LOCK/REVERSAL, FEFO, GRN, VARIANCE, HARDWARE SPOOLER/SCALE, REPRINT) */}
+        {activeTab === 'OPS_CONTROLS' && (
+          <OperationsControlDeck ctx={ctx} onRefresh={onRefresh} />
         )}
       </div>
     </div>

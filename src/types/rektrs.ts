@@ -1009,6 +1009,8 @@ export interface SystemContextPayload {
   khataEvents?: KhataCollectionEvent[];
   offlineCreditBufferCapPaisa?: number;
   businessProfile?: BusinessBrandingProfile;
+  enterpriseProfile?: BusinessProfileConfig;
+  accountingPeriodLockDate?: string;
   activeDeviceSessionsCount?: number;
   isSupportReadOnly?: boolean;
   supportImpersonationNotice?: {

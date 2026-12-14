@@ -945,7 +945,9 @@ function getPublicContext() {
       fiscalOutbox: [],
       branchIntegrations: [],
       webhookEvents: [],
-      aggregatorItemMappings: [],
+      enterpriseProfile: db.enterpriseProfile || buildDefaultBusinessProfile(db.branchName),
+    accountingPeriodLockDate: db.accountingPeriodLockDate,
+    aggregatorItemMappings: [],
       aggregatorPayoutBatches: [],
     };
   }
@@ -3086,11 +3088,20 @@ async function startServer() {
     const zatcaEnabled = isModuleActive('P-09');
     const dualTaxEnabled = isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03');
     const taxCfg = db.taxConfig || { cashTaxBps: 1600, digitalTaxBps: 800, dualTaxEnabled, taxAuthority: zatcaEnabled ? 'ZATCA' : 'PRA' };
-    const dualTaxResult = computeDualTax(netSubtotal, tenders, dualTaxEnabled, zatcaEnabled, Boolean(taxExempt), {
-      cashTaxBps: taxCfg.cashTaxBps,
-      digitalTaxBps: taxCfg.digitalTaxBps,
+    const activeProfile = db.enterpriseProfile || buildDefaultBusinessProfile(db.branchName);
+    const effectiveTaxExempt = Boolean(taxExempt) || !activeProfile.taxRegistered || activeProfile.taxMode === 'NONE';
+    const flatVatBps = activeProfile.taxMode === 'VAT_FLAT'
+      ? Math.round(Math.max(0, Math.min(30, Number(activeProfile.flatTaxRatePct ?? 15))) * 100)
+      : null;
+    const dualTaxResult = computeDualTax(netSubtotal, tenders, dualTaxEnabled, zatcaEnabled, effectiveTaxExempt, {
+      cashTaxBps: flatVatBps !== null ? flatVatBps : taxCfg.cashTaxBps,
+      digitalTaxBps: flatVatBps !== null ? flatVatBps : taxCfg.digitalTaxBps,
     });
-    const { taxPaisa, cashTaxPaisa, digitalTaxPaisa, taxRateLabel, allocations: tenderTaxAllocations } = dualTaxResult;
+    const { taxPaisa, cashTaxPaisa, digitalTaxPaisa, allocations: tenderTaxAllocations } = dualTaxResult;
+    const taxRateLabel =
+      !activeProfile.taxRegistered || activeProfile.taxMode === 'NONE'
+        ? 'Without-Tax Business (0%)'
+        : dualTaxResult.taxRateLabel;
     const totalPaisa = netSubtotal + taxPaisa + cleanServiceChargePaisa + cleanDeliveryFeePaisa + cleanTipPaisa;
     const syncConflicts: string[] = [];
 
@@ -5325,14 +5336,11 @@ async function startServer() {
     });
   });
 
-  const inventoryBatchesByTenant = new Map<string, InventoryBatch[]>();
-  const getTenantBatches = (tid: string): InventoryBatch[] => {
-    let list = inventoryBatchesByTenant.get(tid);
-    if (!list) {
-      list = [];
-      inventoryBatchesByTenant.set(tid, list);
+  const getTenantBatches = (_tid: string): InventoryBatch[] => {
+    if (!Array.isArray(db.inventoryBatches)) {
+      db.inventoryBatches = [];
     }
-    return list;
+    return db.inventoryBatches;
   };
 
   app.post('/api/v1/inventory/batches', requireModule('M-04'), (req, res) => {
@@ -5497,23 +5505,13 @@ async function startServer() {
   });
 
   // 10B. Multi-Warehouse ERP (Main Warehouse <-> Kitchen Warehouse, Central Kitchen Production, Variance, Contracts, RTV & Fraud Radar)
-  const warehousesByTenant = new Map<string, WarehouseLocation[]>();
-  const warehouseBalancesByTenant = new Map<string, WarehouseStockBalance[]>();
-  const warehouseTransfersByTenant = new Map<string, WarehouseTransferOrder[]>();
-  const productionBatchesByTenant = new Map<string, ProductionBatchOrder[]>();
-  const vendorContractsByTenant = new Map<string, VendorRateContract[]>();
-  const rtvNotesByTenant = new Map<string, ReturnToVendorNote[]>();
-
-  const ensureTenantWarehouseState = (tid: string) => {
-    let warehouses = warehousesByTenant.get(tid);
-    if (!warehouses) {
-      warehouses = buildDefaultWarehouses();
-      warehousesByTenant.set(tid, warehouses);
+  const ensureTenantWarehouseState = (_tid: string) => {
+    if (!Array.isArray(db.warehouses) || db.warehouses.length === 0) {
+      db.warehouses = buildDefaultWarehouses();
     }
-    let balances = warehouseBalancesByTenant.get(tid);
-    if (!balances) {
+    if (!Array.isArray(db.warehouseBalances) || db.warehouseBalances.length === 0) {
       const nowIso = new Date().toISOString();
-      balances = db.ingredients.map((ing) => ({
+      db.warehouseBalances = db.ingredients.map((ing) => ({
         warehouseId: 'wh-main',
         ingredientId: ing.id,
         qtyOnHand: ing.stockQty,
@@ -5522,29 +5520,19 @@ async function startServer() {
         avgCostPaisa: ing.avgCostPaisa,
         updatedAt: nowIso,
       }));
-      warehouseBalancesByTenant.set(tid, balances);
     }
-    let transfers = warehouseTransfersByTenant.get(tid);
-    if (!transfers) {
-      transfers = [];
-      warehouseTransfersByTenant.set(tid, transfers);
-    }
-    let production = productionBatchesByTenant.get(tid);
-    if (!production) {
-      production = [];
-      productionBatchesByTenant.set(tid, production);
-    }
-    let contracts = vendorContractsByTenant.get(tid);
-    if (!contracts) {
-      contracts = [];
-      vendorContractsByTenant.set(tid, contracts);
-    }
-    let rtvs = rtvNotesByTenant.get(tid);
-    if (!rtvs) {
-      rtvs = [];
-      rtvNotesByTenant.set(tid, rtvs);
-    }
-    return { warehouses, balances, transfers, production, contracts, rtvs };
+    if (!Array.isArray(db.warehouseTransfers)) db.warehouseTransfers = [];
+    if (!Array.isArray(db.productionBatches)) db.productionBatches = [];
+    if (!Array.isArray(db.vendorContracts)) db.vendorContracts = [];
+    if (!Array.isArray(db.rtvNotes)) db.rtvNotes = [];
+    return {
+      warehouses: db.warehouses,
+      balances: db.warehouseBalances,
+      transfers: db.warehouseTransfers,
+      production: db.productionBatches,
+      contracts: db.vendorContracts,
+      rtvs: db.rtvNotes,
+    };
   };
 
   app.get('/api/v1/warehouses', requireModule('M-04'), (_req, res) => {
@@ -5585,6 +5573,7 @@ async function startServer() {
       active: true,
     };
     st.warehouses.push(wh);
+    saveDb();
     addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'WAREHOUSE_CREATED', `Created warehouse ${wh.code} (${wh.name}).`);
     res.json({ warehouse: wh, warehouses: st.warehouses });
   });
@@ -5634,6 +5623,7 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     };
     st.transfers.unshift(transfer);
+    saveDb();
     addAudit(transfer.requestedBy, getCurrentUser()?.role ?? 'MANAGER', 'WAREHOUSE_REQUISITION_CREATED', `Created ${transfer.transferNo} (${fromWarehouseId} -> ${toWarehouseId}) for ${mappedLines.length} SKU(s).`);
     res.json({ transfer });
   });
@@ -5657,6 +5647,7 @@ async function startServer() {
       return;
     }
     addAudit(transfer.issuedBy || 'Storekeeper', getCurrentUser()?.role ?? 'MANAGER', 'WAREHOUSE_SIN_ISSUED', `Issued ${transfer.transferNo} (Rs ${Math.round(result.totalIssuedValuePaisa / 100)}) into transit.`);
+    saveDb();
     res.json({ transfer, totalIssuedValuePaisa: result.totalIssuedValuePaisa });
   });
 
@@ -5800,6 +5791,7 @@ async function startServer() {
       validUntil,
     };
     st.contracts.unshift(contract);
+    saveDb();
     res.json({ contract });
   });
 
@@ -5992,7 +5984,9 @@ async function startServer() {
   });
 
   // CORE-06: Chart of Accounts & Strict Balanced Manual Journal Entry Endpoint
-  const accountingPeriodLockByTenant = new Map<string, string>();
+  app.get('/api/v1/accounting/period-lock', (_req, res) => {
+    res.json({ lockedThroughDate: db.accountingPeriodLockDate || null });
+  });
 
   app.post('/api/v1/accounting/period-lock', (req, res) => {
     const { lockedThroughDate } = req.body as { lockedThroughDate: string };
@@ -6000,7 +5994,7 @@ async function startServer() {
       res.status(400).json({ error: 'INVALID_LOCK_DATE', message: 'Provide lockedThroughDate in YYYY-MM-DD format.' });
       return;
     }
-    accountingPeriodLockByTenant.set(getActiveTenantId(), lockedThroughDate);
+    db.accountingPeriodLockDate = lockedThroughDate;
     addAudit(
       getCurrentUser()?.name ?? 'Owner',
       getCurrentUser()?.role ?? 'OWNER',
@@ -6025,7 +6019,7 @@ async function startServer() {
       });
       return;
     }
-    const lockDate = accountingPeriodLockByTenant.get(getActiveTenantId());
+    const lockDate = db.accountingPeriodLockDate;
     if (isDateInLockedPeriod(original.createdAt, lockDate)) {
       res.status(423).json({
         error: 'ACCOUNTING_PERIOD_LOCKED',
@@ -6259,23 +6253,28 @@ async function startServer() {
   });
 
   // Enterprise Suite: Franchise & Multi-Branch, Event Management, Business Profile / Without-Tax Mode / Receipt Templates, Offline LAN Sync
-  const franchiseBranchesByTenant = new Map<string, FranchiseBranchConfig[]>();
-  const eventBookingsByTenant = new Map<string, EventBooking[]>();
-  const businessProfileByTenant = new Map<string, BusinessProfileConfig>();
-  const offlineLanKeysByTenant = new Map<string, Set<string>>();
-
-  const getTenantProfile = (tid: string): BusinessProfileConfig => {
-    let prof = businessProfileByTenant.get(tid);
-    if (!prof) {
-      prof = buildDefaultBusinessProfile(db.branchName);
-      businessProfileByTenant.set(tid, prof);
+  const getTenantBranches = (): FranchiseBranchConfig[] => {
+    if (!Array.isArray(db.franchiseBranches)) db.franchiseBranches = [];
+    return db.franchiseBranches;
+  };
+  const getTenantEvents = (): EventBooking[] => {
+    if (!Array.isArray(db.eventBookings)) db.eventBookings = [];
+    return db.eventBookings;
+  };
+  const getTenantProfile = (_tid: string): BusinessProfileConfig => {
+    if (!db.enterpriseProfile) {
+      db.enterpriseProfile = buildDefaultBusinessProfile(db.branchName);
     }
-    return prof;
+    return db.enterpriseProfile;
+  };
+  const getTenantLanKeys = (): Set<string> => {
+    if (!Array.isArray(db.offlineLanSyncedKeys)) db.offlineLanSyncedKeys = [];
+    return new Set(db.offlineLanSyncedKeys);
   };
 
   app.get('/api/v1/enterprise/branches', (_req, res) => {
     const tid = getActiveTenantId();
-    const list = franchiseBranchesByTenant.get(tid) || [];
+    const list = getTenantBranches();
     res.json({ branches: list, totalCount: list.length });
   });
 
@@ -6287,7 +6286,7 @@ async function startServer() {
       res.status(400).json({ error: 'INVALID_BRANCH', message: 'branchCode, branchName, and city are required.' });
       return;
     }
-    const list = franchiseBranchesByTenant.get(tid) || [];
+    const list = getTenantBranches();
     if (list.some((b) => b.branchCode === code)) {
       res.status(409).json({ error: 'BRANCH_CODE_EXISTS' });
       return;
@@ -6306,7 +6305,8 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     };
     list.push(branch);
-    franchiseBranchesByTenant.set(tid, list);
+    db.franchiseBranches = list;
+    saveDb();
     addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'FRANCHISE_BRANCH_CREATED', `Registered ${branch.isFranchise ? 'Franchise' : 'Company'} branch ${branch.branchCode} (${branch.branchName}, ${branch.city}).`);
     res.json({ branch, branches: list });
   });
@@ -6320,7 +6320,7 @@ async function startServer() {
       discountsPaisa?: number;
       postJournal?: boolean;
     };
-    const branch = (franchiseBranchesByTenant.get(tid) || []).find((b) => b.id === branchId);
+    const branch = getTenantBranches().find((b) => b.id === branchId);
     if (!branch) {
       res.status(404).json({ error: 'BRANCH_NOT_FOUND' });
       return;
@@ -6346,13 +6346,13 @@ async function startServer() {
   });
 
   app.get('/api/v1/enterprise/events', (_req, res) => {
-    const list = eventBookingsByTenant.get(getActiveTenantId()) || [];
+    const list = getTenantEvents();
     res.json({ events: list, totalCount: list.length });
   });
 
   app.post('/api/v1/enterprise/events', async (req, res) => {
     const tid = getActiveTenantId();
-    const list = eventBookingsByTenant.get(tid) || [];
+    const list = getTenantEvents();
     const created = createEventBookingRecord({
       ...(req.body as Omit<Parameters<typeof createEventBookingRecord>[0], 'existing'>),
       existing: list,
@@ -6371,7 +6371,7 @@ async function startServer() {
       created.booking.journalIds.push(jrn.id);
     }
     list.unshift(created.booking);
-    eventBookingsByTenant.set(tid, list);
+    db.eventBookings = list;
     addAudit(getCurrentUser()?.name ?? 'Manager', getCurrentUser()?.role ?? 'MANAGER', 'EVENT_BOOKING_CREATED', `Booked ${created.booking.eventNumber} for ${created.booking.clientName} (${created.booking.guestCount} guests at ${created.booking.venueHall}).`);
     await withTenantLock(tid, () => saveDbAsync('EVENT_BOOKING_CREATED'));
     res.json({ booking: created.booking });
@@ -6379,7 +6379,7 @@ async function startServer() {
 
   app.post('/api/v1/enterprise/events/:id/payment', async (req, res) => {
     const tid = getActiveTenantId();
-    const list = eventBookingsByTenant.get(tid) || [];
+    const list = getTenantEvents();
     const booking = list.find((e) => e.id === req.params.id);
     if (!booking) {
       res.status(404).json({ error: 'EVENT_NOT_FOUND' });
@@ -6437,7 +6437,8 @@ async function startServer() {
       updated.taxAuthority = 'NONE';
       updated.showTaxBreakdown = false;
     }
-    businessProfileByTenant.set(tid, updated);
+    db.enterpriseProfile = updated;
+    saveDb();
     addAudit(
       getCurrentUser()?.name ?? 'Owner',
       getCurrentUser()?.role ?? 'OWNER',
@@ -6476,7 +6477,7 @@ async function startServer() {
 
   app.get('/api/v1/sync/lan-status', (_req, res) => {
     const tid = getActiveTenantId();
-    const keys = offlineLanKeysByTenant.get(tid);
+    const keys = getTenantLanKeys();
     res.json({
       online: true,
       tenantId: tid,
@@ -6492,12 +6493,10 @@ async function startServer() {
       res.status(400).json({ error: 'EMPTY_SYNC_BATCH', message: 'Provide offline LAN sync items.' });
       return;
     }
-    let processed = offlineLanKeysByTenant.get(tid);
-    if (!processed) {
-      processed = new Set<string>();
-      offlineLanKeysByTenant.set(tid, processed);
-    }
+    const processed = getTenantLanKeys();
     const outcome = reconcileOfflineLanBatch({ items, processedKeys: processed });
+    db.offlineLanSyncedKeys = Array.from(processed);
+    saveDb();
     addAudit(
       getCurrentUser()?.name ?? 'POS Terminal',
       getCurrentUser()?.role ?? 'CASHIER',
@@ -8222,14 +8221,11 @@ async function startServer() {
   });
 
   // 17C-2. Resilient ESC/POS Print Spooler, Scale/Weight-Barcode Parser & Hardware Diagnostics
-  const printSpoolQueuesByTenant = new Map<string, PrintSpoolJob[]>();
-  const getTenantPrintQueue = (tid: string): PrintSpoolJob[] => {
-    let q = printSpoolQueuesByTenant.get(tid);
-    if (!q) {
-      q = [];
-      printSpoolQueuesByTenant.set(tid, q);
+  const getTenantPrintQueue = (_tid: string): PrintSpoolJob[] => {
+    if (!Array.isArray(db.printSpoolQueue)) {
+      db.printSpoolQueue = [];
     }
-    return q;
+    return db.printSpoolQueue;
   };
 
   app.get('/api/v1/hardware/print-queue', (_req, res) => {

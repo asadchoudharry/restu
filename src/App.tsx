@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -48,18 +48,19 @@ import { DeliveryAndMandiView } from './components/DeliveryAndMandiView.tsx';
 import { GuestAndDisplayViews } from './components/GuestAndDisplayViews.tsx';
 import { AdminOperqonAndEnterprise } from './components/AdminOperqonAndEnterprise.tsx';
 import { WaiterHandheldWorkspace } from './components/WaiterHandheldWorkspace.tsx';
-import { MenuEngineeringView } from './components/MenuEngineeringView.tsx';
-import { HardwareHubView } from './components/HardwareHubView.tsx';
+const MenuEngineeringView = lazy(() => import('./components/MenuEngineeringView.tsx').then((m) => ({ default: m.MenuEngineeringView })));
+const HardwareHubView = lazy(() => import('./components/HardwareHubView.tsx').then((m) => ({ default: m.HardwareHubView })));
 import { CustomerPoleDisplayView } from './components/CustomerPoleDisplayView.tsx';
 import { SelfServiceKioskView } from './components/SelfServiceKioskView.tsx';
-import { ConsolidatedPnlView } from './components/ConsolidatedPnlView.tsx';
-import { OpenApisHubView } from './components/OpenApisHubView.tsx';
+const ConsolidatedPnlView = lazy(() => import('./components/ConsolidatedPnlView.tsx').then((m) => ({ default: m.ConsolidatedPnlView })));
+const OpenApisHubView = lazy(() => import('./components/OpenApisHubView.tsx').then((m) => ({ default: m.OpenApisHubView })));
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { BranchOnboardingWizard } from './components/BranchOnboardingWizard.tsx';
-import { IntegrationsHubView } from './components/IntegrationsHubView.tsx';
-import { SendqonAutomationConsole } from './components/SendqonAutomationConsole.tsx';
-import { EnterpriseSuiteHubView } from './components/EnterpriseSuiteHubView.tsx';
+const IntegrationsHubView = lazy(() => import('./components/IntegrationsHubView.tsx').then((m) => ({ default: m.IntegrationsHubView })));
+const SendqonAutomationConsole = lazy(() => import('./components/SendqonAutomationConsole.tsx').then((m) => ({ default: m.SendqonAutomationConsole })));
+const EnterpriseSuiteHubView = lazy(() => import('./components/EnterpriseSuiteHubView.tsx').then((m) => ({ default: m.EnterpriseSuiteHubView })));
 import { useRealtimeSync } from './lib/useRealtimeSync.ts';
+import { installAutoOfflineLanSync } from './utils/offlineQueue.ts';
 import {
   logOutFirebase,
   setActiveTenantHeader,
@@ -190,7 +191,14 @@ export default function App(props: LivePosEmbedProps = {}) {
     void fetchContext();
   }, [embeddedTenantSlug, fetchContext]);
 
-  const { sseStatus, presence } = useRealtimeSync({
+  useEffect(() => {
+    return installAutoOfflineLanSync(({ flushed }) => {
+      setSyncNotice(`Auto-synced ${flushed} offline LAN transaction(s) after reconnect.`);
+      window.setTimeout(() => setSyncNotice(null), 4500);
+    });
+  }, []);
+
+    const { sseStatus, presence } = useRealtimeSync({
     enabled: Boolean(ctx?.user),
     tenantId: ctx?.tenantId,
     surface,
@@ -1187,6 +1195,7 @@ export default function App(props: LivePosEmbedProps = {}) {
             </div>
 
             <main className="flex-1 overflow-hidden">
+              <Suspense fallback={<div className="p-8 text-sm font-semibold text-slate-500">Loading module...</div>}>
               {adminRoute === 'INTEGRATIONS' ? (
                 <div className="h-full overflow-y-auto p-6">
                   <IntegrationsHubView
@@ -1245,6 +1254,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                   onRefresh={setCtx}
                 />
               )}
+              </Suspense>
             </main>
           </div>
         </div>

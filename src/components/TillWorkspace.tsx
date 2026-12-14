@@ -632,7 +632,8 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const serviceChargePaisa = activeHeldOrder
     ? activeHeldOrder.serviceChargePaisa || 0
     : Math.round((netSubtotalPaisa * serviceChargePct) / 100);
-  const effectiveTaxExempt = activeHeldOrder ? Boolean(activeHeldOrder.taxExempt) : taxExempt;
+  const isWithoutTaxBusiness = ctx.enterpriseProfile?.taxMode === 'NONE' || ctx.enterpriseProfile?.taxRegistered === false;
+  const effectiveTaxExempt = isWithoutTaxBusiness || (activeHeldOrder ? Boolean(activeHeldOrder.taxExempt) : taxExempt);
   const deliveryFeePaisa = channel === 'DELIVERY' && deliveryActive && !activeHeldOrder ? deliveryZone.feePaisa : 0;
   const checkoutTipPaisa =
     checkoutTipMode === '5PCT'
