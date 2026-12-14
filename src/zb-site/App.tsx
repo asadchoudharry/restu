@@ -18,6 +18,7 @@ const InsightsProductPage = lazy(() => import('@zb/pages/products/InsightsProduc
 const HowItWorksPage = lazy(() => import('@zb/pages/HowItWorksPage'));
 const ModulesPage = lazy(() => import('@zb/pages/ModulesPage'));
 const PricingPage = lazy(() => import('@zb/pages/PricingPage'));
+const SystemStatusPage = lazy(() => import('@zb/pages/SystemStatusPage').then((m) => ({ default: m.SystemStatusPage })));
 const IntegrationsPage = lazy(() => import('@zb/pages/IntegrationsPage'));
 const HardwarePage = lazy(() => import('@zb/pages/HardwarePage'));
 const EnterprisePage = lazy(() => import('@zb/pages/EnterprisePage'));
@@ -126,11 +127,12 @@ function HostRouter() {
           <Route path="/admin/team" element={<AdminTeamRolesPage />} />
           <Route path="/admin/comms" element={<AdminCommsAndEmailPage />} />
           <Route path="/admin/crm" element={<AdminCrmPipelinePage />} />
-        <Route path="/admin/sla-reports" element={<AdminSlaAndWhatsappPage />} />
           <Route path="/admin/sla-reports" element={<AdminSlaAndWhatsappPage />} />
           <Route path="/admin/comms" element={<AdminCommsAndEmailPage />} />
         <Route path="/admin/crm" element={<AdminCrmPipelinePage />} />
+        <Route path="/admin/sla-reports" element={<AdminSlaAndWhatsappPage />} />
         <Route path="/admin/plans" element={<AdminPlansPage />} />
+          <Route path="/status" element={<SystemStatusPage />} />
           <Route path="/t/:slug/*" element={<TenantHostRouter />} />
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>
@@ -182,6 +184,7 @@ function HostRouter() {
         <Route path="/how-it-works" element={<MarketingShell><HowItWorksPage /></MarketingShell>} />
         <Route path="/modules" element={<MarketingShell><ModulesPage /></MarketingShell>} />
         <Route path="/pricing" element={<MarketingShell><PricingPage /></MarketingShell>} />
+        <Route path="/status" element={<MarketingShell><SystemStatusPage /></MarketingShell>} />
         <Route path="/integrations" element={<MarketingShell><IntegrationsPage /></MarketingShell>} />
         <Route path="/hardware" element={<MarketingShell><HardwarePage /></MarketingShell>} />
         <Route path="/enterprise" element={<MarketingShell><EnterprisePage /></MarketingShell>} />

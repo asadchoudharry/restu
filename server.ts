@@ -9,6 +9,8 @@ import { createTenantPortalRouter } from './server/routes/tenant-portal.ts';
 import { createSuperAdminSuiteRouter } from './server/routes/super-admin-suite.ts';
 import { createSecurityAndPushRouter } from './server/routes/auth-security-and-push.ts';
 import { createSlaAndWhatsappRouter } from './server/routes/sla-and-whatsapp-reports.ts';
+import { createLoyaltyAndOrderingRouter } from './server/routes/loyalty-and-ordering.ts';
+import { createAiBiRouter } from './server/routes/ai-bi.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -1542,6 +1544,8 @@ async function startServer() {
           req.path === '/security-push/2fa/status' ||
           req.path === '/security-push/2fa/verify' ||
           req.path === '/super-admin/pricing/public' ||
+          req.path === '/sla-ops/public-status' ||
+          req.path.startsWith('/loyalty-ordering/public/') ||
           req.path.startsWith('/super-admin/crm/webhooks/');
 
         if (!isPublicApiPath && !req.sessionUser) {
@@ -6735,6 +6739,18 @@ async function startServer() {
       status: 'SENT',
     });
   });
+  // Phase 20: Loyalty, Membership Tiers, Digital Wallet, Direct Online Ordering & NPS
+  app.use(
+    '/api/v1/loyalty-ordering',
+    createLoyaltyAndOrderingRouter({ adminOnly, tillRoles })
+  );
+
+  // Phase 21: Real-Data AI Business Intelligence & Profit Copilot
+  app.use(
+    '/api/v1/ai-bi',
+    createAiBiRouter({ financeReadRoles })
+  );
+
   app.use(
     '/api/v1/sla-ops',
     createSlaAndWhatsappRouter({

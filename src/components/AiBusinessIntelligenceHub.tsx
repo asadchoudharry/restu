@@ -1,0 +1,324 @@
+import React, { useEffect, useState } from 'react';
+import { AlertTriangle, BrainCircuit, RefreshCw, Send, Sparkles, TrendingUp } from 'lucide-react';
+import { formatPKR } from '../utils/money.ts';
+
+interface BiReport {
+  generatedAt: string;
+  currency: string;
+  kpis: {
+    totalOrders: number;
+    completedOrders: number;
+    voidedOrders: number;
+    voidRatePct: number;
+    grossSalesPaisa: number;
+    totalDiscountPaisa: number;
+    discountRatePct: number;
+    avgTicketPaisa: number;
+    cashSalesPaisa: number;
+    digitalSalesPaisa: number;
+  };
+  topItems: Array<{ menuItemId: string; name: string; qtySold: number; revenuePaisa: number }>;
+  marginLeaks: Array<{
+    menuItemId: string;
+    name: string;
+    category: string;
+    sellingPricePaisa: number;
+    recipeCostPaisa: number;
+    foodCostPct: number;
+    recommendedPricePaisa: number;
+    severity: 'CRITICAL' | 'WARNING' | 'HEALTHY';
+  }>;
+  forecast7Days: Array<{
+    dayLabel: string;
+    dateIso: string;
+    projectedOrders: number;
+    projectedRevenuePaisa: number;
+    recommendedStaffCount: number;
+    demandLevel: 'PEAK' | 'HIGH' | 'NORMAL';
+  }>;
+  anomalies: Array<{
+    id: string;
+    category: string;
+    severity: 'HIGH' | 'MEDIUM' | 'LOW';
+    title: string;
+    detail: string;
+    impactPaisa?: number;
+  }>;
+}
+
+export const AiBusinessIntelligenceHub: React.FC = () => {
+  const [report, setReport] = useState<BiReport | null>(null);
+  const [targetFoodCostPct, setTargetFoodCostPct] = useState(35);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Copilot Q&A state
+  const [question, setQuestion] = useState('');
+  const [asking, setAsking] = useState(false);
+  const [answer, setAnswer] = useState<{
+    intent: string;
+    answer: string;
+    highlights: Array<{ label: string; value: string }>;
+  } | null>(null);
+
+  async function loadInsights(pct = targetFoodCostPct) {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/v1/ai-bi/insights?targetFoodCostPct=${pct}`, { credentials: 'include' });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.message || 'Failed to load AI BI insights');
+      setReport(json.report);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Error loading AI BI');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void loadInsights(targetFoodCostPct);
+  }, []);
+
+  async function askCopilot(promptText?: string) {
+    const q = (promptText ?? question).trim();
+    if (!q) return;
+    setAsking(true);
+    setQuestion(q);
+    try {
+      const res = await fetch('/api/v1/ai-bi/ask', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ question: q }),
+      });
+      const json = await res.json();
+      if (res.ok) {
+        setAnswer({ intent: json.intent, answer: json.answer, highlights: json.highlights || [] });
+      }
+    } finally {
+      setAsking(false);
+    }
+  }
+
+  if (loading && !report) {
+    return <div className="p-6 text-sm text-slate-500">Computing real-time AI Business Intelligence…</div>;
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4">
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 text-white">
+            <BrainCircuit className="h-5 w-5" />
+          </div>
+          <div>
+            <h2 className="text-lg font-bold text-slate-900">AI Business Intelligence & Profit Copilot</h2>
+            <p className="text-xs text-slate-500">
+              100% live tenant-database forecasting, recipe margin leak detection, anomaly radar, and bilingual Q&A.
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <label className="text-xs font-semibold text-slate-600">
+            Target Food Cost %:
+            <input
+              type="number"
+              min={15}
+              max={70}
+              value={targetFoodCostPct}
+              onChange={(e) => {
+                const v = Number(e.target.value) || 35;
+                setTargetFoodCostPct(v);
+                void loadInsights(v);
+              }}
+              className="ml-1.5 w-16 rounded-lg border border-slate-300 px-2 py-1 text-xs"
+            />
+          </label>
+          <button
+            onClick={() => void loadInsights(targetFoodCostPct)}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Refresh
+          </button>
+        </div>
+      </div>
+
+      {error && <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">{error}</div>}
+
+      {/* Bilingual Copilot Query Box */}
+      <div className="rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50/70 to-white p-4 space-y-3">
+        <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-900">
+          <Sparkles className="h-4 w-4 text-indigo-600" /> Ask Your Restaurant Data (English / Roman Urdu)
+        </div>
+        <div className="flex gap-2">
+          <input
+            value={question}
+            onChange={(e) => setQuestion(e.target.value)}
+            onKeyDown={(e) => e.key === 'Enter' && void askCopilot()}
+            placeholder="e.g. Aaj ki sales kitni hain? / Food cost margin leaks? / 7-day forecast?"
+            className="flex-1 rounded-xl border border-indigo-200 bg-white px-3.5 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+          />
+          <button
+            onClick={() => void askCopilot()}
+            disabled={asking}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+          >
+            <Send className="h-3.5 w-3.5" /> Ask
+          </button>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {[
+            'Aaj ki sales summary',
+            'Top selling items',
+            'Food cost & margin leaks',
+            'Void aur discount leakage',
+            'Low stock inventory',
+            '7-day demand forecast',
+          ].map((chip) => (
+            <button
+              key={chip}
+              onClick={() => void askCopilot(chip)}
+              className="rounded-full border border-indigo-200 bg-white px-2.5 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50"
+            >
+              {chip}
+            </button>
+          ))}
+        </div>
+        {answer && (
+          <div className="rounded-xl border border-indigo-100 bg-white p-3.5 space-y-2">
+            <div className="text-xs font-medium text-slate-800">{answer.answer}</div>
+            {answer.highlights.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {answer.highlights.map((h, i) => (
+                  <div key={i} className="rounded-lg bg-slate-50 px-2.5 py-1 text-[11px]">
+                    <span className="text-slate-500">{h.label}: </span>
+                    <span className="font-bold text-slate-900">{h.value}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {report && (
+        <>
+          {/* KPIs */}
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+            <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+              <div className="text-xs text-slate-500">Gross Sales</div>
+              <div className="mt-1 text-lg font-bold text-slate-900">{formatPKR(report.kpis.grossSalesPaisa)}</div>
+              <div className="text-[11px] text-slate-500">{report.kpis.completedOrders} orders</div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+              <div className="text-xs text-slate-500">Average Ticket</div>
+              <div className="mt-1 text-lg font-bold text-slate-900">{formatPKR(report.kpis.avgTicketPaisa)}</div>
+              <div className="text-[11px] text-emerald-600">
+                Digital {formatPKR(report.kpis.digitalSalesPaisa)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+              <div className="text-xs text-slate-500">Void Rate</div>
+              <div className="mt-1 text-lg font-bold text-slate-900">{report.kpis.voidRatePct}%</div>
+              <div className="text-[11px] text-slate-500">{report.kpis.voidedOrders} voided</div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+              <div className="text-xs text-slate-500">Discount Leakage</div>
+              <div className="mt-1 text-lg font-bold text-slate-900">{report.kpis.discountRatePct}%</div>
+              <div className="text-[11px] text-slate-500">{formatPKR(report.kpis.totalDiscountPaisa)}</div>
+            </div>
+          </div>
+
+          {/* 7-Day Demand Forecast */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+              <TrendingUp className="h-4 w-4 text-emerald-600" /> 7-Day Demand & Staffing Forecast
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-7">
+              {report.forecast7Days.map((d) => (
+                <div key={d.dateIso} className="rounded-xl border border-slate-200 p-2.5 text-xs space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold text-slate-900">{d.dayLabel}</span>
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                        d.demandLevel === 'PEAK'
+                          ? 'bg-rose-100 text-rose-700'
+                          : d.demandLevel === 'HIGH'
+                          ? 'bg-amber-100 text-amber-700'
+                          : 'bg-slate-100 text-slate-600'
+                      }`}
+                    >
+                      {d.demandLevel}
+                    </span>
+                  </div>
+                  <div className="font-bold text-indigo-700">{formatPKR(d.projectedRevenuePaisa)}</div>
+                  <div className="text-[11px] text-slate-500">{d.projectedOrders} orders · {d.recommendedStaffCount} staff</div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Anomalies + Margin Leaks */}
+          <div className="grid gap-4 lg:grid-cols-2">
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2.5">
+              <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                <AlertTriangle className="h-4 w-4 text-amber-600" /> Operational Anomaly Radar
+              </div>
+              {report.anomalies.length === 0 ? (
+                <p className="text-xs text-emerald-700">No active revenue, void, or stock anomalies detected.</p>
+              ) : (
+                <div className="space-y-2">
+                  {report.anomalies.map((a) => (
+                    <div key={a.id} className="rounded-xl border border-amber-200 bg-amber-50/50 p-3 text-xs">
+                      <div className="font-bold text-slate-900">[{a.severity}] {a.title}</div>
+                      <div className="mt-0.5 text-slate-600">{a.detail}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2.5">
+              <h3 className="text-sm font-bold text-slate-900">Recipe Food-Cost & Margin Leak Detector</h3>
+              <div className="max-h-64 overflow-y-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-200 text-slate-500">
+                    <tr>
+                      <th className="py-1.5">Dish</th>
+                      <th className="py-1.5">Cost %</th>
+                      <th className="py-1.5">Price</th>
+                      <th className="py-1.5">Suggested</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {report.marginLeaks.slice(0, 12).map((m) => (
+                      <tr key={m.menuItemId}>
+                        <td className="py-1.5 font-medium text-slate-900">{m.name}</td>
+                        <td className="py-1.5">
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                              m.severity === 'CRITICAL'
+                                ? 'bg-rose-100 text-rose-700'
+                                : m.severity === 'WARNING'
+                                ? 'bg-amber-100 text-amber-700'
+                                : 'bg-emerald-100 text-emerald-700'
+                            }`}
+                          >
+                            {m.foodCostPct}%
+                          </span>
+                        </td>
+                        <td className="py-1.5">{formatPKR(m.sellingPricePaisa)}</td>
+                        <td className="py-1.5 font-semibold text-indigo-700">{formatPKR(m.recommendedPricePaisa)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+};

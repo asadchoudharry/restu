@@ -10,6 +10,7 @@ import {
   Layers,
   Printer,
   RefreshCw,
+  Activity,
   ShieldAlert,
   Store,
   Truck,
@@ -25,9 +26,10 @@ import type {
 } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
 import { OperationsControlDeck } from './OperationsControlDeck.tsx';
+import { AiBusinessIntelligenceHub } from './AiBusinessIntelligenceHub.tsx';
 import { flushOfflineLanQueue, getOfflineLanQueue } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
@@ -658,6 +660,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     { id: 'LAN_SYNC', label: 'Offline LAN Sync', icon: Wifi },
     { id: 'WAREHOUSE', label: 'Warehouse ERP & Fraud', icon: Factory },
     { id: 'OPS_CONTROLS', label: 'Ops Controls: Lock, FEFO & Hardware', icon: ShieldAlert },
+    { id: 'AI_BI', label: 'AI Business Intelligence & Copilot', icon: Activity },
   ];
 
   return (
@@ -1508,6 +1511,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         {activeTab === 'OPS_CONTROLS' && (
           <OperationsControlDeck ctx={ctx} onRefresh={onRefresh} />
         )}
+        {activeTab === 'AI_BI' && <AiBusinessIntelligenceHub />}
       </div>
     </div>
   );
