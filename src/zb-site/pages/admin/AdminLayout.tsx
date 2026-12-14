@@ -34,6 +34,7 @@ const ADMIN_NAV_ITEMS = [
   { to: '/admin/team', label: 'Admin Team RBAC', icon: Shield },
   { to: '/admin/comms', label: 'Comms, SMTP & Email', icon: Mail },
   { to: '/admin/crm', label: 'CRM & Facebook Ads', icon: Target },
+  { to: '/admin/sla-reports', label: 'SLA & WhatsApp Reports', icon: Activity },
   { to: '/admin/plans', label: 'Live Pricing & Plans', icon: Layers },
 ] as const;
 

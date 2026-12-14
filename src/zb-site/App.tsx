@@ -69,6 +69,9 @@ const AdminCommsAndEmailPage = lazy(() =>
 const AdminCrmPipelinePage = lazy(() =>
   import('@zb/pages/admin/AdminCrmPipelinePage').then((m) => ({ default: m.AdminCrmPipelinePage }))
 );
+const AdminSlaAndWhatsappPage = lazy(() =>
+  import('@zb/pages/admin/AdminSlaAndWhatsappPage').then((m) => ({ default: m.AdminSlaAndWhatsappPage }))
+);
 const AdminRemindersAndBillingPage = lazy(() =>
   import('@zb/pages/admin/AdminRemindersAndBillingPage').then((m) => ({ default: m.AdminRemindersAndBillingPage }))
 );
@@ -123,6 +126,8 @@ function HostRouter() {
           <Route path="/admin/team" element={<AdminTeamRolesPage />} />
           <Route path="/admin/comms" element={<AdminCommsAndEmailPage />} />
           <Route path="/admin/crm" element={<AdminCrmPipelinePage />} />
+        <Route path="/admin/sla-reports" element={<AdminSlaAndWhatsappPage />} />
+          <Route path="/admin/sla-reports" element={<AdminSlaAndWhatsappPage />} />
           <Route path="/admin/comms" element={<AdminCommsAndEmailPage />} />
         <Route path="/admin/crm" element={<AdminCrmPipelinePage />} />
         <Route path="/admin/plans" element={<AdminPlansPage />} />

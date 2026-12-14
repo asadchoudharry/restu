@@ -7,6 +7,8 @@ import { createCorporateB2BRouter } from './server/routes/corporate-b2b.ts';
 import { createTenantPortalRouter } from './server/routes/tenant-portal.ts';
 import { createSuperAdminSuiteRouter } from './server/routes/super-admin-suite.ts';
 import { createSecurityAndPushRouter } from './server/routes/auth-security-and-push.ts';
+import { createSlaAndWhatsappRouter } from './server/routes/sla-and-whatsapp-reports.ts';
+import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
 import { assignRiderToOrder, pickBestAvailableRider } from './server/services/smart-delivery.ts';
@@ -6702,6 +6704,53 @@ async function startServer() {
           messageBody,
           status: 'SENT',
         });
+      },
+    })
+  );
+
+  // Phase 16: Live SLA Telemetry, Auto-Error Detection & Automated Daily WhatsApp Reports (Sendqon)
+  app.use(slaTelemetryMiddleware());
+  setSlaWhatsappDispatcher((phone, messageBody) => {
+    pushSendqonMessage({
+      recipientPhone: phone,
+      recipientName: 'Executive Alerts',
+      category: 'RECEIPT',
+      messageBody,
+      status: 'SENT',
+    });
+  });
+  app.use(
+    '/api/v1/sla-ops',
+    createSlaAndWhatsappRouter({
+      buildLiveSnapshot: () => {
+        const orders = db.orders || [];
+        const activeOrders = orders.filter((o) => o.status !== 'VOIDED' && o.status !== 'REFUNDED');
+        const grossSalesPaisa = activeOrders.reduce((s, o) => s + (o.totalPaisa || 0), 0);
+        const cashSalesPaisa = activeOrders.reduce(
+          (s, o) =>
+            s +
+            (o.tenders || [])
+              .filter((t) => t.method === 'CASH')
+              .reduce((ts, t) => ts + (t.amountPaisa || 0), 0),
+          0
+        );
+        const digitalSalesPaisa = Math.max(0, grossSalesPaisa - cashSalesPaisa);
+        const lowStockItems = (db.ingredients || [])
+          .filter((ing) => ing.stockQty <= ing.reorderLevel)
+          .map((ing) => ing.name);
+        const metrics = computeSlaMetrics();
+        return {
+          restaurantName: db.enterpriseProfile?.legalName || 'Zill Bill Restaurant',
+          dateLabel: new Date().toISOString().slice(0, 10),
+          totalOrders: activeOrders.length,
+          grossSalesPaisa,
+          cashSalesPaisa,
+          digitalSalesPaisa,
+          lowStockItems,
+          closeZVariancePaisa: 0,
+          uptimePct: metrics.uptimePct,
+          openIncidentsCount: listIncidents().filter((i) => i.status === 'OPEN').length,
+        };
       },
     })
   );
