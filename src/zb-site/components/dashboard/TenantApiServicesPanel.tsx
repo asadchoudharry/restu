@@ -35,8 +35,8 @@ export function TenantApiServicesPanel() {
 
   const loadData = useCallback(async () => {
     const [svcRes, keyRes] = await Promise.all([
-      fetch('/api/v1/tenant-portal/service-catalog'),
-      fetch('/api/v1/tenant-portal/api-keys'),
+      fetch('/api/v1/tenant-portal/service-catalog', { credentials: 'include' }),
+      fetch('/api/v1/tenant-portal/api-keys', { credentials: 'include' }),
     ]);
     if (svcRes.ok) {
       const d = await svcRes.json();
@@ -58,7 +58,7 @@ export function TenantApiServicesPanel() {
     setBusy(true);
     try {
       const res = await fetch('/api/v1/tenant-portal/api-keys', {
-        method: 'POST',
+        credentials: 'include', method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: keyName.trim(), scopes: selectedScopes }),
       });
@@ -77,7 +77,7 @@ export function TenantApiServicesPanel() {
   };
 
   const handleRevoke = async (id: string, name: string) => {
-    const res = await fetch(`/api/v1/tenant-portal/api-keys/${id}`, { method: 'DELETE' });
+    const res = await fetch(`/api/v1/tenant-portal/api-keys/${id}`, { credentials: 'include', method: 'DELETE' });
     if (res.ok) {
       toast.success(`Revoked API key "${name}".`);
       await loadData();

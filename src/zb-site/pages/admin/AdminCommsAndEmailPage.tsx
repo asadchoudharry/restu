@@ -144,10 +144,10 @@ export function AdminCommsAndEmailPage() {
     setLoading(true);
     try {
       const [smtpRes, tplRes, sqRes, bcRes] = await Promise.all([
-        fetch('/api/v1/super-admin/smtp'),
-        fetch('/api/v1/super-admin/email-templates'),
-        fetch('/api/v1/super-admin/sendqon'),
-        fetch('/api/v1/super-admin/broadcasts'),
+        fetch('/api/v1/super-admin/smtp', {credentials: 'include' }),
+        fetch('/api/v1/super-admin/email-templates', {credentials: 'include' }),
+        fetch('/api/v1/super-admin/sendqon', {credentials: 'include' }),
+        fetch('/api/v1/super-admin/broadcasts', {credentials: 'include' }),
       ]);
       if (smtpRes.ok) {
         const d = await smtpRes.json();
@@ -195,7 +195,7 @@ export function AdminCommsAndEmailPage() {
   const handleSaveSmtp = async () => {
     setSaving(true);
     try {
-      const res = await fetch('/api/v1/super-admin/smtp', {
+      const res = await fetch('/api/v1/super-admin/smtp', {credentials: 'include', 
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(smtp),
@@ -214,7 +214,7 @@ export function AdminCommsAndEmailPage() {
   const handleTestSmtp = async () => {
     setSaving(true);
     try {
-      const res = await fetch('/api/v1/super-admin/smtp/test', {
+      const res = await fetch('/api/v1/super-admin/smtp/test', {credentials: 'include', 
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ to: testEmailTo }),
@@ -240,7 +240,7 @@ export function AdminCommsAndEmailPage() {
         ? '/api/v1/super-admin/email-templates'
         : `/api/v1/super-admin/email-templates/${selectedTplId}`;
       const method = creatingNewTpl ? 'POST' : 'PUT';
-      const res = await fetch(url, {
+      const res = await fetch(url, {credentials: 'include', 
         method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -272,7 +272,7 @@ export function AdminCommsAndEmailPage() {
     }
     setSaving(true);
     try {
-      const res = await fetch(`/api/v1/super-admin/email-templates/${selectedTplId}/send`, {
+      const res = await fetch(`/api/v1/super-admin/email-templates/${selectedTplId}/send`, {credentials: 'include', 
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ to: sendTplTo.trim(), variables: SAMPLE_PREVIEW_VARS }),
@@ -290,7 +290,7 @@ export function AdminCommsAndEmailPage() {
   const handleSaveSendqon = async () => {
     setSaving(true);
     try {
-      const res = await fetch('/api/v1/super-admin/sendqon', {
+      const res = await fetch('/api/v1/super-admin/sendqon', {credentials: 'include', 
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(sendqon),
@@ -313,7 +313,7 @@ export function AdminCommsAndEmailPage() {
     }
     setSaving(true);
     try {
-      const res = await fetch('/api/v1/super-admin/broadcasts', {
+      const res = await fetch('/api/v1/super-admin/broadcasts', {credentials: 'include', 
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

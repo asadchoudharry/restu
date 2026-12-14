@@ -33,7 +33,7 @@ export function RealtimeNotificationBell({
 
   const fetchInitial = useCallback(async () => {
     try {
-      const res = await fetch(`/api/v1/security-push/notifications?audience=${encodeURIComponent(audience)}`);
+      const res = await fetch(`/api/v1/security-push/notifications?audience=${encodeURIComponent(audience)}`, { credentials: 'include' });
       if (res.ok) {
         const data = await res.json();
         setItems(data.notifications || []);
@@ -83,7 +83,7 @@ export function RealtimeNotificationBell({
 
   const handleMarkRead = async (id: string) => {
     setItems((prev) => prev.map((i) => (i.id === id ? { ...i, read: true } : i)));
-    await fetch(`/api/v1/security-push/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' }).catch(
+    await fetch(`/api/v1/security-push/notifications/${encodeURIComponent(id)}/read`, { credentials: 'include', method: 'POST' }).catch(
       () => undefined
     );
   };
@@ -91,7 +91,7 @@ export function RealtimeNotificationBell({
   const handleMarkAllRead = async () => {
     setItems((prev) => prev.map((i) => ({ ...i, read: true })));
     await fetch('/api/v1/security-push/notifications/read-all', {
-      method: 'POST',
+      credentials: 'include', method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ audience }),
     }).catch(() => undefined);

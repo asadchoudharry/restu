@@ -77,7 +77,7 @@ export function AdminSlaAndWhatsappPage() {
   const loadSummary = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/v1/sla-ops/summary');
+      const res = await fetch('/api/v1/sla-ops/summary', {credentials: 'include' });
       if (res.ok) {
         const d = await res.json();
         setMetrics(d.metrics);
@@ -99,7 +99,7 @@ export function AdminSlaAndWhatsappPage() {
     if (!config) return;
     setSaving(true);
     try {
-      const res = await fetch('/api/v1/sla-ops/config', {
+      const res = await fetch('/api/v1/sla-ops/config', {credentials: 'include', 
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(config),
@@ -117,7 +117,7 @@ export function AdminSlaAndWhatsappPage() {
   const handleSendDailyNow = async () => {
     setSaving(true);
     try {
-      const res = await fetch('/api/v1/sla-ops/reports/send-daily-now', {
+      const res = await fetch('/api/v1/sla-ops/reports/send-daily-now', {credentials: 'include', 
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone: config?.ownerWhatsappPhone }),
@@ -135,7 +135,7 @@ export function AdminSlaAndWhatsappPage() {
   const handleSimulateError = async (source: 'HTTP_5XX' | 'VOID_SPIKE' | 'CLOSE_Z_VARIANCE') => {
     setSaving(true);
     try {
-      const res = await fetch('/api/v1/sla-ops/incidents/simulate-error', {
+      const res = await fetch('/api/v1/sla-ops/incidents/simulate-error', {credentials: 'include', 
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ source }),
@@ -149,7 +149,7 @@ export function AdminSlaAndWhatsappPage() {
   };
 
   const handleResolveIncident = async (id: string) => {
-    const res = await fetch(`/api/v1/sla-ops/incidents/${id}/resolve`, { method: 'POST' });
+    const res = await fetch(`/api/v1/sla-ops/incidents/${id}/resolve`, {credentials: 'include',  method: 'POST' });
     if (res.ok) {
       toast.success('Incident marked resolved.');
       await loadSummary();

@@ -45,7 +45,7 @@ export default function PricingPage() {
     try {
       const response = await getPackages();
       try {
-        const liveRes = await fetch('/api/v1/super-admin/plans/public');
+        const liveRes = await fetch('/api/v1/super-admin/plans/public', {credentials: 'include' });
         if (liveRes.ok) {
           const liveData = await liveRes.json();
           const liveMap = new Map(

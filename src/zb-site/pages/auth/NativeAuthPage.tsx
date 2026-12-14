@@ -84,9 +84,7 @@ export function NativeAuthPage({ mode }: NativeAuthPageProps) {
         : await loginWithEmail(email.trim(), password);
 
       if (!isSignup) {
-        const twoFaRes = await fetch(
-          `/api/v1/security-push/2fa/status?email=${encodeURIComponent(email.trim().toLowerCase())}`
-        );
+        const twoFaRes = await fetch(`/api/v1/security-push/2fa/status?email=${encodeURIComponent(email.trim().toLowerCase())}`, { credentials: 'include' });
         if (twoFaRes.ok) {
           const twoFaData = await twoFaRes.json();
           if (twoFaData.enabled) {
@@ -115,7 +113,7 @@ export function NativeAuthPage({ mode }: NativeAuthPageProps) {
     setSubmitting(true);
     try {
       const res = await fetch('/api/v1/security-push/2fa/verify', {
-        method: 'POST',
+        credentials: 'include', method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: pending2FA.email, code: totpCode.trim() }),
       });
@@ -136,7 +134,7 @@ export function NativeAuthPage({ mode }: NativeAuthPageProps) {
     setSubmitting(true);
     try {
       const res = await fetch('/api/v1/security-push/forgot-password/request', {
-        method: 'POST',
+        credentials: 'include', method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: email.trim(),
@@ -162,7 +160,7 @@ export function NativeAuthPage({ mode }: NativeAuthPageProps) {
     setSubmitting(true);
     try {
       const res = await fetch('/api/v1/security-push/forgot-password/reset', {
-        method: 'POST',
+        credentials: 'include', method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: email.trim(),

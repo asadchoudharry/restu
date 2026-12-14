@@ -314,7 +314,7 @@ export function csrfOriginGuard(req: Request, res: Response, next: NextFunction)
     return;
   }
 
-  if (req.path.startsWith('/api/v1/webhooks/') || req.path.startsWith('/webhooks/')) {
+  if (req.path.startsWith('/api/v1/webhooks/') || req.path.startsWith('/webhooks/') || req.path.includes('/webhooks/')) {
     next();
     return;
   }

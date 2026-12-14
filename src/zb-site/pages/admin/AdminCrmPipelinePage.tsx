@@ -70,7 +70,7 @@ export function AdminCrmPipelinePage() {
   const loadCrm = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/v1/super-admin/crm/leads');
+      const res = await fetch('/api/v1/super-admin/crm/leads', {credentials: 'include' });
       if (res.ok) {
         const d = await res.json();
         setLeads(d.leads || []);
@@ -92,7 +92,7 @@ export function AdminCrmPipelinePage() {
       toast.error('Restaurant name and contact name are required.');
       return;
     }
-    const res = await fetch('/api/v1/super-admin/crm/leads', {
+    const res = await fetch('/api/v1/super-admin/crm/leads', {credentials: 'include', 
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -120,7 +120,7 @@ export function AdminCrmPipelinePage() {
   };
 
   const handleStageChange = async (leadId: string, stage: CrmStage) => {
-    const res = await fetch(`/api/v1/super-admin/crm/leads/${leadId}`, {
+    const res = await fetch(`/api/v1/super-admin/crm/leads/${leadId}`, {credentials: 'include', 
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ stage }),
@@ -132,7 +132,7 @@ export function AdminCrmPipelinePage() {
   };
 
   const handleDeleteLead = async (leadId: string) => {
-    const res = await fetch(`/api/v1/super-admin/crm/leads/${leadId}`, { method: 'DELETE' });
+    const res = await fetch(`/api/v1/super-admin/crm/leads/${leadId}`, {credentials: 'include',  method: 'DELETE' });
     if (res.ok) {
       toast.info('Lead removed.');
       await loadCrm();
@@ -140,7 +140,7 @@ export function AdminCrmPipelinePage() {
   };
 
   const handleSimulateFacebookLead = async () => {
-    const res = await fetch('/api/v1/super-admin/crm/webhooks/facebook', {
+    const res = await fetch('/api/v1/super-admin/crm/webhooks/facebook', {credentials: 'include', 
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -159,7 +159,7 @@ export function AdminCrmPipelinePage() {
   };
 
   const handleSaveConnector = async (conn: ExternalCrmConnector) => {
-    const res = await fetch(`/api/v1/super-admin/crm/connectors/${conn.id}`, {
+    const res = await fetch(`/api/v1/super-admin/crm/connectors/${conn.id}`, {credentials: 'include', 
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({

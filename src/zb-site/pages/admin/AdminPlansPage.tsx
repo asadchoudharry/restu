@@ -39,7 +39,7 @@ export function AdminPlansPage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/v1/super-admin/plans');
+      const res = await fetch('/api/v1/super-admin/plans', {credentials: 'include' });
       if (!res.ok) throw new Error('Unable to load live editable plans.');
       const data = await res.json();
       setPlans(data.plans || []);
@@ -67,7 +67,7 @@ export function AdminPlansPage() {
   const handleSavePlan = async (planId: string) => {
     setSaving(true);
     try {
-      const res = await fetch(`/api/v1/super-admin/plans/${planId}`, {
+      const res = await fetch(`/api/v1/super-admin/plans/${planId}`, {credentials: 'include', 
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

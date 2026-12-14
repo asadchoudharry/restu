@@ -164,6 +164,37 @@ export function verifySignedSessionToken(token: string | undefined): SessionPayl
 
 export const verifySessionToken = verifySignedSessionToken;
 
+export interface ZillBillPortalCookiePayload {
+  email: string;
+  name: string;
+  master_admin: boolean;
+  exp: number;
+}
+
+/**
+ * Verifies the Zill Bill Portal control-plane cookie (`zillbill_session`) signed with the same
+ * unified HMAC-SHA256 secret so Super Admins and Tenant Owners logged into /admin or /dashboard
+ * authenticate seamlessly on /api/v1/* endpoints.
+ */
+export function verifyZillBillSessionCookie(raw: string | undefined): ZillBillPortalCookiePayload | null {
+  if (!raw || !raw.includes('.')) return null;
+  const parts = raw.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  if (!body || !sig) return null;
+  const expected = crypto.createHmac('sha256', getUnifiedSessionSecret()).update(body).digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as ZillBillPortalCookiePayload;
+    if (!parsed?.email || !parsed?.exp || parsed.exp < Math.floor(Date.now() / 1000)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveAuthorizedTenantId(
   session: Pick<SessionPayload, 'tenantId' | 'role' | 'isSandboxSession'> | null | undefined,
   requestedTenantId: string | undefined,
@@ -308,6 +339,25 @@ export async function attachSessionUser(req: AuthedRequest, res: Response, next:
 
   // Resolve active tenant with strict cross-tenant isolation
   const cookies = parseCookieHeader(req.headers.cookie);
+
+  // Bridge Zill Bill Portal cookie (zillbill_session) when no POS rektrs_session token is present
+  if (!req.sessionUser && cookies['zillbill_session']) {
+    const zb = verifyZillBillSessionCookie(cookies['zillbill_session']);
+    if (zb) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      req.sessionUser = {
+        id: `${zb.master_admin ? 'zb-admin' : 'zb-owner'}-${zb.email.toLowerCase()}`,
+        name: zb.name || zb.email,
+        email: zb.email,
+        role: zb.master_admin ? 'PLATFORM_ADMIN' : 'OWNER',
+        authMode: 'OIDC',
+        tenantId: cookies['rektrs_tenant'] || 'rektrs-flagship',
+        surface: zb.master_admin ? 'SUPER_ADMIN' : 'TENANT_PORTAL',
+        iat: nowSec,
+        exp: zb.exp,
+      };
+    }
+  }
   const headerTenant =
     typeof req.headers['x-rektrs-tenant'] === 'string'
       ? req.headers['x-rektrs-tenant'].trim()

@@ -1456,6 +1456,9 @@ async function startServer() {
     next();
   });
 
+  // Live SLA Telemetry Middleware (captures uptime %, P95 latency & 5xx across ALL routes)
+  app.use(slaTelemetryMiddleware());
+
   // Public liveness & PostgreSQL readiness probes (/api/health, /api/ready, /api/v1/health, /api/v1/ready)
   const healthRouter = createHealthRouter();
   app.use('/api', healthRouter);
@@ -1534,7 +1537,12 @@ async function startServer() {
           req.path.startsWith('/guest/') ||
           req.path === '/feedback/submit' ||
           req.path.startsWith('/open-apis/') ||
-          req.path.startsWith('/webhooks/aggregators/');
+          req.path.startsWith('/webhooks/') ||
+          req.path.startsWith('/security-push/forgot-password/') ||
+          req.path === '/security-push/2fa/status' ||
+          req.path === '/security-push/2fa/verify' ||
+          req.path === '/super-admin/pricing/public' ||
+          req.path.startsWith('/super-admin/crm/webhooks/');
 
         if (!isPublicApiPath && !req.sessionUser) {
           res.status(401).json({
@@ -6718,7 +6726,6 @@ async function startServer() {
   );
 
   // Phase 16: Live SLA Telemetry, Auto-Error Detection & Automated Daily WhatsApp Reports (Sendqon)
-  app.use(slaTelemetryMiddleware());
   setSlaWhatsappDispatcher((phone, messageBody) => {
     pushSendqonMessage({
       recipientPhone: phone,

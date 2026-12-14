@@ -40,7 +40,7 @@ export function TenantDomainDnsPanel({ tenantSlug }: { tenantSlug: string }) {
   const loadDomains = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetch('/api/v1/tenant-portal/domains');
+      const res = await fetch('/api/v1/tenant-portal/domains', { credentials: 'include' });
       if (res.ok) {
         const data = await res.json();
         setDefaultSubdomain(data.defaultSubdomain || `${tenantSlug}.zillbill.com`);
@@ -72,7 +72,7 @@ export function TenantDomainDnsPanel({ tenantSlug }: { tenantSlug: string }) {
     setBusyId('add');
     try {
       const res = await fetch('/api/v1/tenant-portal/domains', {
-        method: 'POST',
+        credentials: 'include', method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ domain: newDomain.trim() }),
       });
@@ -92,7 +92,7 @@ export function TenantDomainDnsPanel({ tenantSlug }: { tenantSlug: string }) {
   const handleVerify = async (id: string) => {
     setBusyId(id);
     try {
-      const res = await fetch(`/api/v1/tenant-portal/domains/${id}/verify`, { method: 'POST' });
+      const res = await fetch(`/api/v1/tenant-portal/domains/${id}/verify`, { credentials: 'include', method: 'POST' });
       const data = await res.json();
       if (!res.ok) {
         toast.error(data.message || 'DNS verification failed');
@@ -112,7 +112,7 @@ export function TenantDomainDnsPanel({ tenantSlug }: { tenantSlug: string }) {
   const handleDelete = async (id: string, domainName: string) => {
     setBusyId(id);
     try {
-      const res = await fetch(`/api/v1/tenant-portal/domains/${id}`, { method: 'DELETE' });
+      const res = await fetch(`/api/v1/tenant-portal/domains/${id}`, { credentials: 'include', method: 'DELETE' });
       const data = await res.json();
       if (res.ok) {
         setDomains(data.customDomains || []);

@@ -293,9 +293,10 @@ export function dispatchDailyWhatsappDigest(snap: DailyReportSnapshot, overrideP
 export function slaTelemetryMiddleware() {
   return (req: Request, res: Response, next: NextFunction) => {
     const start = Date.now();
+    const fullPath = (req.originalUrl || req.url || req.path || '').split('?')[0];
     res.on('finish', () => {
-      if (req.path.startsWith('/api/')) {
-        recordApiSample(res.statusCode, Date.now() - start, req.path);
+      if (fullPath.startsWith('/api/')) {
+        recordApiSample(res.statusCode, Date.now() - start, fullPath);
       }
     });
     next();

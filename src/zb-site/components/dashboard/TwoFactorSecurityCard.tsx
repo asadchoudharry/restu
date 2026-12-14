@@ -14,7 +14,7 @@ export function TwoFactorSecurityCard({ email }: { email: string }) {
 
   const loadStatus = useCallback(async () => {
     if (!email) return;
-    const res = await fetch(`/api/v1/security-push/2fa/status?email=${encodeURIComponent(email)}`);
+    const res = await fetch(`/api/v1/security-push/2fa/status?email=${encodeURIComponent(email)}`, { credentials: 'include' });
     if (res.ok) {
       const d = await res.json();
       setEnabled(Boolean(d.enabled));
@@ -30,7 +30,7 @@ export function TwoFactorSecurityCard({ email }: { email: string }) {
     setBusy(true);
     try {
       const res = await fetch('/api/v1/security-push/2fa/setup', {
-        method: 'POST',
+        credentials: 'include', method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email }),
       });
@@ -51,7 +51,7 @@ export function TwoFactorSecurityCard({ email }: { email: string }) {
     setBusy(true);
     try {
       const res = await fetch('/api/v1/security-push/2fa/verify', {
-        method: 'POST',
+        credentials: 'include', method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, code: verifyCode.trim() }),
       });
@@ -74,7 +74,7 @@ export function TwoFactorSecurityCard({ email }: { email: string }) {
     setBusy(true);
     try {
       await fetch('/api/v1/security-push/2fa/disable', {
-        method: 'POST',
+        credentials: 'include', method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email }),
       });
