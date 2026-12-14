@@ -1,4 +1,6 @@
 import { createBulkImportRouter } from './server/routes/bulk-import.ts';
+import { createMediaRouter } from './server/routes/media.ts';
+import { createTaxEngineRouter } from './server/routes/tax-engine.ts';
 import { parseSendqonSecret, parseSendqonWebhookEnvelope, verifySendqonWebhookSignature } from './server/services/sendqon-client.ts';
 import { computeSubRecipeUnitCostPaisa, normalizeUsageUnitToBase } from './server/services/excel-template-builder.ts';
 import express, { type Request, type Response, type NextFunction } from 'express';
@@ -6555,6 +6557,27 @@ async function startServer() {
 
 
   // Bulk Excel Template Generator, Live Exporter & 2-Step Safe Import Engine (All 15 PRD Sheets)
+  app.use(
+    '/api/v1/tax-engine',
+    createTaxEngineRouter({
+      getDb: () => db,
+      saveDbAsync,
+      getPublicContext,
+      addBalancedJournal,
+      addAudit,
+    })
+  );
+
+  app.use(
+    '/api/v1/media',
+    createMediaRouter({
+      getDb: () => db,
+      saveDbAsync,
+      getPublicContext,
+      addAudit,
+    })
+  );
+
   app.use(
     '/api/v1/import',
     requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN'),

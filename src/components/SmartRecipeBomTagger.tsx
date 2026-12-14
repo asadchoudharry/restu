@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   ChefHat,
+  Camera,
   Download,
   FlaskConical,
   Plus,
@@ -54,6 +55,31 @@ export const SmartRecipeBomTagger: React.FC<SmartRecipeBomTaggerProps> = ({ ctx,
   const notify = (kind: 'ok' | 'err', text: string) => {
     setToast({ kind, text });
     window.setTimeout(() => setToast(null), 5000);
+  };
+
+  const handleUploadRecipeImage = async (targetType: 'MENU_ITEM' | 'SUB_RECIPE', targetId: string, file: File | null) => {
+    if (!file) return;
+    if (file.size > 2.5 * 1024 * 1024) {
+      notify('err', 'Photo must be under 2.5 MB (PNG/JPEG/WEBP).');
+      return;
+    }
+    setBusy(true);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      form.append('targetType', targetType);
+      form.append('targetId', targetId);
+      const res = await fetch('/api/v1/media/upload', { method: 'POST', body: form });
+      const data = await res.json();
+      if (!res.ok) {
+        notify('err', data.message || data.error || 'Image upload failed.');
+        return;
+      }
+      if (data.context) onRefresh(data.context);
+      notify('ok', targetType === 'MENU_ITEM' ? 'Dish photo uploaded & live across POS/Waiter/Recipes.' : 'Sub-recipe photo uploaded.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const selectedDish = useMemo(
@@ -405,11 +431,42 @@ export const SmartRecipeBomTagger: React.FC<SmartRecipeBomTaggerProps> = ({ ctx,
             {selectedDish && (
               <>
                 <div className="p-4 rounded-xl bg-[#F8F9FB] border border-[#E5E7EB] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <h3 className="text-sm font-extrabold text-slate-900">{selectedDish.name}</h3>
-                    <p className="text-xs text-slate-500">
-                      Selling Price: <strong className="text-slate-900">{formatPKR(selectedDish.pricePaisa)}</strong> · Tagged Lines: <strong>{draftLines.length}</strong>
-                    </p>
+                  <div className="flex items-center gap-3">
+                    <div className="relative group shrink-0">
+                      {selectedDish.imageUrl ? (
+                        <img
+                          src={selectedDish.imageUrl}
+                          alt={selectedDish.name}
+                          className="w-14 h-14 rounded-xl object-cover border border-slate-200 bg-white"
+                        />
+                      ) : (
+                        <div className="w-14 h-14 rounded-xl bg-white border border-dashed border-slate-300 flex items-center justify-center text-slate-400">
+                          <Camera className="w-5 h-5" />
+                        </div>
+                      )}
+                    </div>
+                    <div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <h3 className="text-sm font-extrabold text-slate-900">{selectedDish.name}</h3>
+                        <label className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-slate-300 hover:bg-slate-100 text-[10px] font-bold text-slate-700 cursor-pointer">
+                          <Camera className="w-3 h-3 text-emerald-600" />
+                          <span>Upload Dish Photo</span>
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            className="hidden"
+                            disabled={busy}
+                            onChange={(e) => {
+                              void handleUploadRecipeImage('MENU_ITEM', selectedDish.id, e.target.files?.[0] || null);
+                              e.target.value = '';
+                            }}
+                          />
+                        </label>
+                      </div>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Selling Price: <strong className="text-slate-900">{formatPKR(selectedDish.pricePaisa)}</strong> · Tagged Lines: <strong>{draftLines.length}</strong>
+                      </p>
+                    </div>
                   </div>
                   <div className="flex items-center gap-3 text-xs font-mono tabular-nums">
                     <div className="px-3 py-1.5 rounded-lg bg-white border border-slate-200">

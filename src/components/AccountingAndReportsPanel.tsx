@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   CheckCircle2,
@@ -18,6 +18,7 @@ import type {
   ZReportSnapshot,
 } from '../types/rektrs.ts';
 import { formatMoney } from '../utils/money.ts';
+import { printElementInIsolation } from '../utils/printDocument.ts';
 
 export type A4ReportSpec =
   | { kind: 'TAX_FILING' }
@@ -78,6 +79,7 @@ export const PrintableA4ReportModal: React.FC<{
   };
   onClose: () => void;
 }> = ({ ctx, report, trialBalance, taxMetrics, onClose }) => {
+  const sheetRef = useRef<HTMLDivElement>(null);
   const generatedAt = new Date().toLocaleString('en-PK', {
     dateStyle: 'medium',
     timeStyle: 'short',
@@ -102,7 +104,7 @@ export const PrintableA4ReportModal: React.FC<{
           </div>
           <div className="flex items-center gap-2">
             <button
-              onClick={() => window.print()}
+              onClick={() => printElementInIsolation(sheetRef.current, { title: titleMap[report.kind], pageSize: 'A4' })}
               className="flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800"
             >
               <Printer className="h-4 w-4" />
@@ -118,15 +120,24 @@ export const PrintableA4ReportModal: React.FC<{
         </div>
 
         {/* Printable A4 Sheet */}
-        <div className="print-a4-content flex-1 overflow-y-auto bg-white p-6 text-slate-900 sm:p-10">
+        <div ref={sheetRef} className="print-a4-content flex-1 overflow-y-auto bg-white p-6 text-slate-900 sm:p-10">
           {/* Letterhead */}
           <div className="flex items-start justify-between border-b-2 border-slate-900 pb-4">
-            <div>
+            <div className="flex items-center gap-3">
+              {ctx.businessProfile?.logoDataUrl && (
+                <img
+                  src={ctx.businessProfile.logoDataUrl}
+                  alt="Restaurant Logo"
+                  className="h-12 w-12 rounded-lg object-contain border border-slate-200 bg-white p-0.5"
+                />
+              )}
+              <div>
               <div className="font-display text-xl font-extrabold tracking-tight text-slate-900">
-                {ctx.tenantName || 'Rektrs Restaurant System'}
+                {ctx.businessProfile?.businessName || ctx.tenantName || 'Zill Bill Restaurant System'}
               </div>
               <div className="mt-0.5 text-xs font-semibold text-slate-600">
-                Branch: {ctx.branchName} · Currency: {ctx.currency} · NTN: 7194820-6
+                Branch: {ctx.branchName} · Currency: {ctx.currency}{ctx.businessProfile?.ntn ? ` · NTN: ${ctx.businessProfile.ntn}` : ''}
+              </div>
               </div>
             </div>
             <div className="text-right">

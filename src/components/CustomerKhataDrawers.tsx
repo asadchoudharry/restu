@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Banknote, Download, MessageSquare, Printer, X } from 'lucide-react';
 import type { Customer, KhataStatementPayload, SystemContextPayload } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
+import { printElementInIsolation } from '../utils/printDocument.ts';
 
 interface DueCollectionModalProps {
   ctx: SystemContextPayload;
@@ -242,6 +243,7 @@ export const CustomerKhataLedgerDrawer: React.FC<CustomerKhataLedgerDrawerProps>
   const [statement, setStatement] = useState<KhataStatementPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [sendingReminder, setSendingReminder] = useState(false);
+  const statementSheetRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open || !customer) return;
@@ -377,7 +379,7 @@ export const CustomerKhataLedgerDrawer: React.FC<CustomerKhataLedgerDrawerProps>
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => window.print()}
+              onClick={() => printElementInIsolation(statementSheetRef.current, { title: `Khata Statement - ${customer.name}`, pageSize: 'A4' })}
               className="px-3.5 min-h-[42px] bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bike,
@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { CorporateAccount, SystemContextPayload } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
+import { printElementInIsolation } from '../utils/printDocument.ts';
 import { BarcodeScannerModal } from './BarcodeScannerModal.tsx';
 import { DeliveryDispatchMap } from './DeliveryDispatchMap.tsx';
 import { RiderHandheldView } from './RiderHandheldView.tsx';
@@ -84,6 +85,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
   const [gcAmountPkr, setGcAmountPkr] = useState('2000');
   const [gcMethod, setGcMethod] = useState<'CASH' | 'CARD' | 'RAAST'>('CASH');
   const [statementCorp, setStatementCorp] = useState<CorporateAccount | null>(null);
+  const corpSheetRef = useRef<HTMLDivElement>(null);
   const [corpEmpDraft, setCorpEmpDraft] = useState<Record<string, { name: string; department: string; capPkr: string }>>({});
 
   // Mandi & Inventory Tab + Physical Stock Count + Mandi Impact state (M-04)
@@ -1468,7 +1470,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => window.print()}
+                  onClick={() => printElementInIsolation(corpSheetRef.current, { title: `Corporate Statement - ${statementCorp.companyName}`, pageSize: 'A4' })}
                   className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   <FileText className="w-3.5 h-3.5" />

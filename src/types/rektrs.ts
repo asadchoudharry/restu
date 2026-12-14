@@ -314,6 +314,7 @@ export interface SubRecipeBatch {
   batchUnit: 'kg' | 'ltr' | 'pcs';
   components: SubRecipeComponent[];
   computedUnitCostPaisa: number;
+  imageUrl?: string;
   updatedAt: string;
 }
 
@@ -709,6 +710,7 @@ export interface GiftCard {
 export interface CorporateAccount {
   id: string;
   companyName: string;
+  logoUrl?: string;
   ntn: string;
   creditLimitPaisa: number;
   unbilledBalancePaisa: number;

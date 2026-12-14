@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   CheckCircle2,
@@ -23,6 +23,7 @@ import {
   type PlanId,
 } from '@zb/lib/api';
 import { formatDateShort, formatMonthlyPaisa, formatPaisa } from '@zb/lib/money';
+import { printElementInIsolation } from '../../../utils/printDocument';
 
 interface BillingAndSlipsPanelProps {
   dashboard: DashboardResponse;
@@ -35,6 +36,7 @@ export function BillingAndSlipsPanel({ dashboard, onRefresh }: BillingAndSlipsPa
   const [plans, setPlans] = useState<PackagePlan[]>([]);
   const [slipModalInvoice, setSlipModalInvoice] = useState<DashboardInvoice | null>(null);
   const [receiptData, setReceiptData] = useState<Awaited<ReturnType<typeof getInvoiceReceipt>>['receipt'] | null>(null);
+  const invoiceSheetRef = useRef<HTMLDivElement>(null);
   const [upgradeOpen, setUpgradeOpen] = useState(false);
 
   // Slip form
@@ -445,7 +447,7 @@ export function BillingAndSlipsPanel({ dashboard, onRefresh }: BillingAndSlipsPa
               </button>
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={() => printElementInIsolation(invoiceSheetRef.current, { title: `Zill Bill Invoice ${receiptData.receipt_number}`, pageSize: 'A4' })}
                 className="min-h-[42px] inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] border border-[#101820]/15 rounded-lg cursor-pointer"
               >
                 <Printer className="w-4 h-4" aria-hidden="true" />

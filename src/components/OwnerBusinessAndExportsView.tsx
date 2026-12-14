@@ -1,6 +1,10 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Building2,
+  Image as ImageIcon,
+  Printer,
+  Trash2,
+  Upload,
   Cpu,
   Download,
   FileSpreadsheet,
@@ -10,6 +14,8 @@ import {
   WifiOff,
 } from 'lucide-react';
 import type { BusinessBrandingProfile, SystemContextPayload } from '../types/rektrs.ts';
+import { printElementInIsolation } from '../utils/printDocument.ts';
+import { OdooTaxEnginePanel } from './OdooTaxEnginePanel.tsx';
 
 interface OwnerBusinessAndExportsViewProps {
   mode: 'BUSINESS_PROFILE' | 'EXPORT_CENTER';
@@ -74,11 +80,38 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
 
   const [profile, setProfile] = useState<BusinessBrandingProfile>(initial);
   const [saving, setSaving] = useState(false);
+  const [uploadingLogo, setUploadingLogo] = useState(false);
+  const receiptPreviewRef = useRef<HTMLDivElement>(null);
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
 
   const isReadOnly = ctx.user?.role === 'ACCOUNTANT' || Boolean(ctx.isSupportReadOnly);
+
+  const handleLogoUpload = async (file: File | null) => {
+    if (!file || isReadOnly) return;
+    if (file.size > 2.5 * 1024 * 1024) {
+      notify('Logo image must be under 2.5 MB (PNG/JPEG/WEBP).');
+      return;
+    }
+    setUploadingLogo(true);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      form.append('targetType', 'BUSINESS_LOGO');
+      const res = await fetch('/api/v1/media/upload', { method: 'POST', body: form });
+      const data = await res.json();
+      if (!res.ok) {
+        notify(data.message || data.error || 'Logo upload failed.');
+        return;
+      }
+      setProfile((prev) => ({ ...prev, logoDataUrl: data.imageUrl }));
+      if (data.context) onRefresh(data.context);
+      notify('Receipt & A4 Report logo uploaded and saved.');
+    } finally {
+      setUploadingLogo(false);
+    }
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -259,6 +292,54 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           <form onSubmit={handleSaveProfile} className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-6 space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="sm:col-span-2 p-3.5 rounded-xl border border-slate-200 bg-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  {profile.logoDataUrl ? (
+                    <img
+                      src={profile.logoDataUrl}
+                      alt="Business Logo"
+                      className="w-14 h-14 rounded-lg object-contain bg-white border border-slate-200 p-1"
+                    />
+                  ) : (
+                    <div className="w-14 h-14 rounded-lg bg-white border border-dashed border-slate-300 flex items-center justify-center text-slate-400">
+                      <ImageIcon className="w-6 h-6" />
+                    </div>
+                  )}
+                  <div>
+                    <div className="text-xs font-bold text-slate-800">Restaurant Receipt &amp; A4 Report Logo</div>
+                    <div className="text-[11px] text-slate-500">PNG / JPEG / WebP (max 2.5 MB). Prints cleanly on 80mm thermal receipts &amp; A4 PDFs.</div>
+                  </div>
+                </div>
+                {!isReadOnly && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>{uploadingLogo ? 'Uploading...' : 'Upload Logo'}</span>
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        className="hidden"
+                        disabled={uploadingLogo}
+                        onChange={(e) => {
+                          void handleLogoUpload(e.target.files?.[0] || null);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                    {profile.logoDataUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setProfile({ ...profile, logoDataUrl: '' })}
+                        className="p-1.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 cursor-pointer"
+                        title="Remove Logo"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+
               <div className="sm:col-span-2">
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Legal / Receipt Business Name</label>
                 <input
@@ -386,12 +467,29 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
 
           {/* Live 80mm Thermal Receipt Preview */}
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3 h-fit">
-            <div className="flex items-center gap-2 text-xs font-bold text-slate-700 uppercase tracking-wider">
-              <Receipt className="w-4 h-4 text-emerald-700" />
-              <span>80mm Thermal Receipt Preview</span>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-700 uppercase tracking-wider">
+                <Receipt className="w-4 h-4 text-emerald-700" />
+                <span>80mm Thermal Receipt Preview</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => printElementInIsolation(receiptPreviewRef.current, { title: `${profile.businessName} - 80mm Receipt`, pageSize: '80mm' })}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold cursor-pointer"
+              >
+                <Printer className="w-3 h-3" />
+                <span>Test Print 80mm</span>
+              </button>
             </div>
-            <div className="bg-slate-50 border border-dashed border-slate-300 rounded-lg p-4 font-mono-tabular text-[11px] text-slate-800 space-y-2">
+            <div ref={receiptPreviewRef} className="bg-slate-50 border border-dashed border-slate-300 rounded-lg p-4 font-mono-tabular text-[11px] text-slate-800 space-y-2">
               <div className="text-center space-y-0.5">
+                {profile.logoDataUrl && (
+                  <img
+                    src={profile.logoDataUrl}
+                    alt="Receipt Logo"
+                    className="h-12 max-w-[140px] object-contain mx-auto mb-1"
+                  />
+                )}
                 <div className="font-bold text-sm">{profile.businessName}</div>
                 {profile.bilingualUrdu && <div className="text-xs">خوش آمدید — ذائقہ اور معیار</div>}
                 <div>NTN: {profile.ntn || '—'} · STRN: {profile.strn || '—'}</div>
@@ -428,6 +526,14 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
             </div>
           </div>
         </div>
+
+        {/* Odoo-Style Buy & Sell Tax Engine */}
+        <OdooTaxEnginePanel
+          tenantId={ctx.tenantId}
+          isReadOnly={isReadOnly}
+          onRefresh={onRefresh}
+          notify={notify}
+        />
       </div>
     </div>
   );
