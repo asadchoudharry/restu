@@ -1,5 +1,10 @@
 import { and, desc, eq, sql } from 'drizzle-orm';
-import { isSqlConfigured, sqlDb } from './index.ts';
+import {
+  isSqlConfigured,
+  sqlDb,
+  withPlatformSqlTransaction,
+  withTenantSqlTransaction,
+} from './index.ts';
 import { getLocalPosStore, markLocalPosStoreDirty } from './local-fallback-store.ts';
 import { isStrictProductionMode } from '../../server/services/runtime-mode.ts';
 import {
@@ -234,13 +239,13 @@ export async function ensureTenantsSeeded(
 
   try {
     const existing = await withTransientSqlRetry(() =>
-      sqlDb.select({ id: tenants.id }).from(tenants).limit(1)
-    );
+      withPlatformSqlTransaction((tx) => tx.select({ id: tenants.id }).from(tenants).limit(1)
+    ));
     if (existing.length > 0) {
       // Ensure dedicated Sandbox / Training tenant exists alongside production branches
       const sandboxExists = await withTransientSqlRetry(() =>
-        sqlDb.select({ id: tenants.id }).from(tenants).where(eq(tenants.id, 'rektrs-sandbox')).limit(1)
-      );
+        withPlatformSqlTransaction((tx) => tx.select({ id: tenants.id }).from(tenants).where(eq(tenants.id, 'rektrs-sandbox')).limit(1)
+      ));
       if (sandboxExists.length === 0) {
         const sandboxState = createSeedForTenant({
           tenantId: 'rektrs-sandbox',
@@ -251,7 +256,7 @@ export async function ensureTenantsSeeded(
           isSandbox: true,
         });
         await withTransientSqlRetry(() =>
-          sqlDb.transaction(async (tx) => {
+          withPlatformSqlTransaction(async (tx) => {
             await tx
               .insert(tenants)
               .values({
@@ -345,7 +350,7 @@ export async function ensureTenantsSeeded(
       });
 
       await withTransientSqlRetry(() =>
-        sqlDb.transaction(async (tx) => {
+        withPlatformSqlTransaction(async (tx) => {
           await tx
             .insert(tenants)
             .values({
@@ -388,8 +393,8 @@ export async function listTenantsFromSql(): Promise<TenantSummary[]> {
   }
   try {
     const rows = await withTransientSqlRetry(() =>
-      sqlDb.select().from(tenants).orderBy(tenants.createdAt)
-    );
+      withPlatformSqlTransaction((tx) => tx.select().from(tenants).orderBy(tenants.createdAt)
+    ));
     return rows.map((r) => ({
       id: r.id,
       slug: r.slug,
@@ -418,12 +423,12 @@ export async function loadTenantSnapshotFromSql(
   }
   try {
     const rows = await withTransientSqlRetry(() =>
-      sqlDb
+      withTenantSqlTransaction(tenantId, (tx) => tx
         .select({ stateJson: tenantSnapshots.stateJson, version: tenantSnapshots.version })
         .from(tenantSnapshots)
         .where(eq(tenantSnapshots.tenantId, tenantId))
         .limit(1)
-    );
+    ));
     if (rows.length === 0) return null;
     return {
       state: rows[0].stateJson as RektrsDatabase,
@@ -454,7 +459,7 @@ async function persistTenantSnapshotOnce(tenantId: string, state: RektrsDatabase
   const netMrr = activePaid.length > 0 ? Math.max(0, grossMrr - Math.min(2000, activePaid[0].pricePkr)) : 0;
 
   return withTransientSqlRetry(() =>
-    sqlDb.transaction(async (tx) => {
+    withTenantSqlTransaction(tenantId, async (tx) => {
       const [upserted] = await tx
         .insert(tenantSnapshots)
         .values({
@@ -681,7 +686,7 @@ export async function createTenantInSql(params: {
 
   try {
     const inserted = await withTransientSqlRetry(() =>
-      sqlDb.transaction(async (tx) => {
+      withTenantSqlTransaction(id, async (tx) => {
         const [row] = await tx
           .insert(tenants)
           .values({
@@ -742,8 +747,8 @@ export async function setTenantStatusInSql(tenantId: string, status: 'ACTIVE' | 
   }
   try {
     await withTransientSqlRetry(() =>
-      sqlDb.update(tenants).set({ status }).where(eq(tenants.id, tenantId))
-    );
+      withTenantSqlTransaction(tenantId, (tx) => tx.update(tenants).set({ status }).where(eq(tenants.id, tenantId))
+    ));
   } catch (error) {
     console.error('Failed updating tenant status:', error);
     throw new Error('Could not update tenant status.', { cause: error });
@@ -772,7 +777,7 @@ export async function upsertFirebaseUserInSql(params: {
   }
   try {
     await withTransientSqlRetry(() =>
-      sqlDb
+      withTenantSqlTransaction(params.tenantId, (tx) => tx
         .insert(appUsers)
         .values({
           uid: params.uid,
@@ -789,7 +794,7 @@ export async function upsertFirebaseUserInSql(params: {
             tenantId: params.tenantId,
           },
         })
-    );
+    ));
   } catch (error) {
     console.error('Failed upserting Firebase user:', error);
     throw new Error('User synchronization failed.', { cause: error });
@@ -808,8 +813,8 @@ export async function getAppUserByUid(uid: string): Promise<{
   }
   try {
     const rows = await withTransientSqlRetry(() =>
-      sqlDb.select().from(appUsers).where(eq(appUsers.uid, uid)).limit(1)
-    );
+      withPlatformSqlTransaction((tx) => tx.select().from(appUsers).where(eq(appUsers.uid, uid)).limit(1)
+    ));
     if (rows.length === 0 || !rows[0].uid) return null;
     return {
       uid: rows[0].uid,
@@ -829,8 +834,8 @@ export async function countAppUsersForTenant(tenantId: string): Promise<number> 
   }
   try {
     const rows = await withTransientSqlRetry(() =>
-      sqlDb.select({ uid: appUsers.uid }).from(appUsers).where(eq(appUsers.tenantId, tenantId))
-    );
+      withTenantSqlTransaction(tenantId, (tx) => tx.select({ uid: appUsers.uid }).from(appUsers).where(eq(appUsers.tenantId, tenantId))
+    ));
     return rows.length;
   } catch {
     return 1; // Fail-closed: never auto-claim on DB read errors
@@ -843,13 +848,13 @@ export async function listSendqonOutboxFromSql(tenantId: string): Promise<Sendqo
   }
   try {
     const rows = await withTransientSqlRetry(() =>
-      sqlDb
+      withTenantSqlTransaction(tenantId, (tx) => tx
         .select()
         .from(sendqonOutbox)
         .where(eq(sendqonOutbox.tenantId, tenantId))
         .orderBy(desc(sendqonOutbox.createdAt))
         .limit(80)
-    );
+    ));
     return rows.map((r) => ({
       id: r.id,
       recipientPhone: r.recipientPhone,
@@ -885,7 +890,7 @@ export async function logSendqonMessageToSql(
   }
   try {
     await withTransientSqlRetry(() =>
-      sqlDb.insert(sendqonOutbox).values({
+      withTenantSqlTransaction(tenantId, (tx) => tx.insert(sendqonOutbox).values({
         id,
         tenantId,
         recipientPhone: msg.recipientPhone,
@@ -895,7 +900,7 @@ export async function logSendqonMessageToSql(
         status: msg.status,
         createdAt: now,
       })
-    );
+    ));
   } catch (error) {
     console.error('Failed logging Sendqon message:', error);
   }
@@ -913,12 +918,12 @@ export async function getIdempotencyRecordFromSql(
   }
   try {
     const rows = await withTransientSqlRetry(() =>
-      sqlDb
+      withTenantSqlTransaction(tenantId, (tx) => tx
         .select({ statusCode: idempotencyKeys.statusCode, responseJson: idempotencyKeys.responseJson })
         .from(idempotencyKeys)
         .where(eq(idempotencyKeys.id, rowId))
         .limit(1)
-    );
+    ));
     return rows[0] ?? null;
   } catch {
     return null;
@@ -946,7 +951,7 @@ export async function saveIdempotencyRecordToSql(params: {
   }
   try {
     await withTransientSqlRetry(() =>
-      sqlDb
+      withTenantSqlTransaction(params.tenantId, (tx) => tx
         .insert(idempotencyKeys)
         .values({
           id: rowId,
@@ -957,7 +962,7 @@ export async function saveIdempotencyRecordToSql(params: {
           createdAt: new Date(),
         })
         .onConflictDoNothing()
-    );
+    ));
   } catch (error) {
     console.error('Failed saving idempotency record:', error);
   }
@@ -975,7 +980,7 @@ export async function hasWebhookEventInSql(
   }
   try {
     const rows = await withTransientSqlRetry(() =>
-      sqlDb
+      withTenantSqlTransaction(tenantId, (tx) => tx
         .select({ id: webhookEvents.id })
         .from(webhookEvents)
         .where(
@@ -986,7 +991,7 @@ export async function hasWebhookEventInSql(
           )
         )
         .limit(1)
-    );
+    ));
     return rows.length > 0;
   } catch {
     return false;
@@ -1022,7 +1027,7 @@ export async function recordWebhookEventToSql(params: {
   }
   try {
     await withTransientSqlRetry(() =>
-      sqlDb.insert(webhookEvents).values({
+      withTenantSqlTransaction(params.tenantId, (tx) => tx.insert(webhookEvents).values({
         id,
         tenantId: params.tenantId,
         provider: params.provider,
@@ -1032,7 +1037,7 @@ export async function recordWebhookEventToSql(params: {
         status: params.status,
         errorMessage: params.errorMessage ?? null,
         receivedAt: now,
-      })
+      }))
     );
   } catch (error) {
     console.error('Failed recording webhook event:', error);
@@ -1046,13 +1051,13 @@ export async function listWebhookEventsFromSql(tenantId: string): Promise<Webhoo
   }
   try {
     const rows = await withTransientSqlRetry(() =>
-      sqlDb
+      withTenantSqlTransaction(tenantId, (tx) => tx
         .select()
         .from(webhookEvents)
         .where(eq(webhookEvents.tenantId, tenantId))
         .orderBy(desc(webhookEvents.receivedAt))
         .limit(30)
-    );
+    ));
     return rows.map((r) => ({
       id: r.id,
       provider: r.provider,
@@ -1081,12 +1086,12 @@ export async function listBranchIntegrationsFromSql(
   }
   try {
     const rows = await withTransientSqlRetry(() =>
-      sqlDb
+      withTenantSqlTransaction(tenantId, (tx) => tx
         .select()
         .from(branchIntegrations)
         .where(eq(branchIntegrations.tenantId, tenantId))
         .orderBy(branchIntegrations.providerId)
-    );
+    ));
     return rows.map((r) => ({
       id: r.id,
       providerId: r.providerId,
@@ -1145,7 +1150,7 @@ export async function upsertBranchIntegrationToSql(params: {
     return;
   }
   await withTransientSqlRetry(() =>
-    sqlDb
+    withTenantSqlTransaction(params.tenantId, (tx) => tx
       .insert(branchIntegrations)
       .values({
         id,
@@ -1178,7 +1183,7 @@ export async function upsertBranchIntegrationToSql(params: {
           updatedAt: now,
         },
       })
-  );
+  ));
 }
 
 // =============================================================================
@@ -1195,7 +1200,7 @@ export async function upsertAggregatorOrderToSql(params: {
   const now = new Date();
   try {
     await withTransientSqlRetry(() =>
-      sqlDb
+      withTenantSqlTransaction(params.tenantId, (tx) => tx
         .insert(aggregatorOrders)
         .values({
           id: rowId,
@@ -1243,7 +1248,7 @@ export async function upsertAggregatorOrderToSql(params: {
             updatedAt: now,
           },
         })
-    );
+    ));
   } catch (error) {
     console.error('Failed upserting aggregator order to Cloud SQL:', error);
   }
@@ -1257,7 +1262,7 @@ export async function upsertAggregatorItemMappingToSql(
   const rowId = `${tenantId}:${mapping.platform}:${mapping.externalSku}`;
   try {
     await withTransientSqlRetry(() =>
-      sqlDb
+      withTenantSqlTransaction(tenantId, (tx) => tx
         .insert(aggregatorItemMappings)
         .values({
           id: rowId,
@@ -1282,7 +1287,7 @@ export async function upsertAggregatorItemMappingToSql(
             updatedAt: new Date(),
           },
         })
-    );
+    ));
   } catch (error) {
     console.error('Failed upserting aggregator item mapping:', error);
   }
@@ -1295,7 +1300,7 @@ export async function saveAggregatorPayoutBatchToSql(
   if (!isSqlConfigured()) return;
   try {
     await withTransientSqlRetry(() =>
-      sqlDb.transaction(async (tx) => {
+      withTenantSqlTransaction(tenantId, async (tx) => {
         await tx
           .insert(aggregatorPayoutBatches)
           .values({
@@ -1364,7 +1369,7 @@ export async function upsertAggregatorConnectionToSql(params: {
   const rowId = `${params.tenantId}:${params.platform}`;
   try {
     await withTransientSqlRetry(() =>
-      sqlDb
+      withTenantSqlTransaction(params.tenantId, (tx) => tx
         .insert(aggregatorConnections)
         .values({
           id: rowId,
@@ -1388,7 +1393,7 @@ export async function upsertAggregatorConnectionToSql(params: {
             updatedAt: new Date(),
           },
         })
-    );
+    ));
   } catch (error) {
     console.error('Failed upserting aggregator connection:', error);
   }
