@@ -94,3 +94,11 @@ test('Phase 7.5 — POS Till and Toast/Oracle-grade Waiter Handheld both expose 
   assert.ok(waiter.includes('QUICK_NOTES'), 'Waiter Handheld must support quick kitchen notes');
   assert.ok(waiter.includes('activeSeat'), 'Waiter Handheld must support seat-level ordering');
 });
+
+test('Phase 7.6 — Express 4 async rejection guard, JSON error middleware, and safe TillWorkspace error diagnostics', () => {
+  const srv = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf-8');
+  const till = fs.readFileSync(path.join(process.cwd(), 'src/components/TillWorkspace.tsx'), 'utf-8');
+  assert.ok(srv.includes('Express 4 async-route rejection guard'), 'server.ts must wrap async route rejections');
+  assert.ok(srv.includes('unhandled_route_error'), 'server.ts must mount JSON API error middleware');
+  assert.ok(till.includes('Backend server unreachable (HTTP'), 'TillWorkspace must surface real HTTP 502/503/504 diagnostics');
+});

@@ -843,9 +843,21 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             : payload
         ),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        showToast('err', data.message || 'Order failed');
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok || !data) {
+        const errMsg =
+          data?.message ||
+          data?.error ||
+          (res.status === 502 || res.status === 503 || res.status === 504
+            ? `Backend server unreachable (HTTP ${res.status}). Check VPS/Docker service.`
+            : `Order request failed (HTTP ${res.status || 'ERR'}).`);
+        showToast('err', errMsg);
         setSubmitting(false);
         return;
       }
@@ -904,8 +916,9 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
           ? `Order ${data.order.orderNumber} fired to Kitchen`
           : `Paid ${data.order.orderNumber} · ${data.order.fiscalInvoiceNo || 'Receipt Ready'}`
       );
-    } catch {
-      showToast('err', 'Network error communicating with server');
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? err.message : 'Server unreachable';
+      showToast('err', `Connection error: ${detail} (check server status or switch to Offline Mode)`);
     } finally {
       setSubmitting(false);
     }

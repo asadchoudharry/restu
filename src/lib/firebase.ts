@@ -116,7 +116,7 @@ export function installApiFetchInterceptor() {
           }
         }
       }
-      return nativeFetch(input, { ...init, headers });
+      return nativeFetch(input, { ...init, credentials: init?.credentials ?? 'same-origin', headers });
     }
     return nativeFetch(input, init);
   };

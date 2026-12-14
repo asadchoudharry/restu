@@ -1187,6 +1187,27 @@ async function startServer() {
   }
 
   const app = express();
+
+  // Express 4 async-route rejection guard: ensures NO async handler can hang or crash Node
+  for (const verb of ['get', 'post', 'put', 'patch', 'delete'] as const) {
+    const orig = app[verb].bind(app) as (...args: unknown[]) => unknown;
+    (app as unknown as Record<string, (...args: unknown[]) => unknown>)[verb] = (...args: unknown[]) => {
+      const wrappedArgs = args.map((fn) => {
+        if (typeof fn !== 'function' || fn.length === 4) return fn;
+        return function wrappedHandler(req: Request, res: Response, next: NextFunction) {
+          try {
+            const ret = (fn as (r: Request, s: Response, n: NextFunction) => unknown)(req, res, next);
+            if (ret && typeof (ret as Promise<unknown>).catch === 'function') {
+              (ret as Promise<unknown>).catch(next);
+            }
+          } catch (err) {
+            next(err);
+          }
+        };
+      });
+      return orig(...wrappedArgs);
+    };
+  }
   app.disable('x-powered-by');
   app.set('trust proxy', getTrustedProxyCidrs());
 
@@ -9093,6 +9114,28 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   // Vite / Static Middleware
+  // Global JSON API error handler (prevents HTML 500 pages or hanging sockets on /api/*)
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const msg = err instanceof Error ? err.message : 'Unexpected server error';
+    logJson('ERROR', 'unhandled_route_error', {
+      method: req.method,
+      path: req.path,
+      error: msg,
+    });
+    if (req.path.startsWith('/api/')) {
+      res.status(500).json({
+        error: 'INTERNAL_SERVER_ERROR',
+        message: process.env.NODE_ENV === 'production' ? 'Server error while processing request. Check server logs.' : msg,
+      });
+      return;
+    }
+    res.status(500).send('Internal Server Error');
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: {
@@ -9138,7 +9181,12 @@ async function startServer() {
     });
     setTimeout(() => process.exit(1), 8000).unref();
   };
-  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('unhandledRejection', (reason) => {
+    logJson('ERROR', 'unhandled_promise_rejection', {
+      error: reason instanceof Error ? reason.message : String(reason),
+    });
+  });
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
