@@ -207,33 +207,3 @@ export interface BillingRunResult {
   reminders_queued: number;
   tenants_suspended: number;
 }
-
-export interface RuntimeConfig {
-  engineMode: 'proxy' | 'preview-fallback';
-  publicContactEmail: string;
-  appUrl: string;
-  marketingUrl: string;
-}
-
-export interface InquirySubmission {
-  inquiryType: 'demo' | 'contact' | 'enterprise' | 'partners' | 'support';
-  fullName: string;
-  workEmail: string;
-  phone: string;
-  businessName: string;
-  cityCountry: string;
-  businessType: string;
-  branchCount: number;
-  selectedPlan?: string;
-  selectedModules?: string[];
-  message?: string;
-  sourcePath: string;
-}
-
-export interface InquiryResponse {
-  ok: boolean;
-  deliveryMode?: 'webhook' | 'preview-local';
-  referenceId?: string;
-  error?: string;
-  fieldErrors?: Record<string, string>;
-}

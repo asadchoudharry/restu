@@ -18,7 +18,7 @@ import type {
   PlanId,
   SubscriptionRecord,
   TenantRecord,
-} from '../../src/zillbill/types.ts';
+} from '../types/zillbill.ts';
 import type { UserRole } from '../../src/types/rektrs.ts';
 import {
   loadZillBillControlState,

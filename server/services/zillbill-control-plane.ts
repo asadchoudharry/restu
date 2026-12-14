@@ -12,7 +12,7 @@ import type {
   StaffMember,
   TenantSummary,
 } from '../../src/types/rektrs.ts';
-import type { MenuItemDraft, PlanId } from '../../src/zillbill/types.ts';
+import type { MenuItemDraft, PlanId } from '../types/zillbill.ts';
 
 export const STARTER_MODULE_IDS: ModuleId[] = ['P-01'];
 
