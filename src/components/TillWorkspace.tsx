@@ -903,7 +903,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         if (hwState.autoPrintReceipt) {
           void hardwareHub.printOrderReceipt(data.order, ctx.branchName, {
                     logoUrl: ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl || '',
-                    businessName: ctx.businessProfile?.businessName || ctx.enterpriseProfile?.displayName || ctx.branchName,
+                    businessName: ctx.businessProfile?.businessName || ctx.enterpriseProfile?.legalName || ctx.branchName,
                     receiptFooter: ctx.businessProfile?.receiptFooter || ctx.enterpriseProfile?.receiptFooter || '',
                     isTaxFree: ctx.enterpriseProfile?.taxMode === 'NONE' || ctx.businessProfile?.taxAuthority === 'NONE',
                     ntn: ctx.businessProfile?.ntn || ctx.enterpriseProfile?.ntnNumber || '',
@@ -4770,7 +4770,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   <p className="font-sans text-base font-extrabold tracking-tight">
                     {receiptOrder.virtualBrand && receiptOrder.virtualBrand !== 'REKTRS_MAIN'
                       ? receiptOrder.virtualBrand.replace('_', ' ')
-                      : (ctx.businessProfile?.businessName || ctx.enterpriseProfile?.displayName || ctx.branchName || 'REKTRS KITCHEN')}
+                      : (ctx.businessProfile?.businessName || ctx.enterpriseProfile?.legalName || ctx.branchName || 'REKTRS KITCHEN')}
                   </p>
                   <p className="text-[11px] text-slate-500">{ctx.branchName}</p>
                   {!(ctx.enterpriseProfile?.taxMode === 'NONE' || ctx.businessProfile?.taxAuthority === 'NONE') && (
@@ -4933,7 +4933,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                     openOsPrint: true,
                     zatcaActive,
                     logoUrl: ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl || '',
-                    businessName: ctx.businessProfile?.businessName || ctx.enterpriseProfile?.displayName || ctx.branchName,
+                    businessName: ctx.businessProfile?.businessName || ctx.enterpriseProfile?.legalName || ctx.branchName,
                     receiptFooter: ctx.businessProfile?.receiptFooter || ctx.enterpriseProfile?.receiptFooter || '',
                     isTaxFree: ctx.enterpriseProfile?.taxMode === 'NONE' || ctx.businessProfile?.taxAuthority === 'NONE',
                     ntn: ctx.businessProfile?.ntn || ctx.enterpriseProfile?.ntnNumber || '',
@@ -4954,7 +4954,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                     forceOsDialog: true,
                     zatcaActive,
                     logoUrl: ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl || '',
-                    businessName: ctx.businessProfile?.businessName || ctx.enterpriseProfile?.displayName || ctx.branchName,
+                    businessName: ctx.businessProfile?.businessName || ctx.enterpriseProfile?.legalName || ctx.branchName,
                     receiptFooter: ctx.businessProfile?.receiptFooter || ctx.enterpriseProfile?.receiptFooter || '',
                     isTaxFree: ctx.enterpriseProfile?.taxMode === 'NONE' || ctx.businessProfile?.taxAuthority === 'NONE',
                     ntn: ctx.businessProfile?.ntn || ctx.enterpriseProfile?.ntnNumber || '',

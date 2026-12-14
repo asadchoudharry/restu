@@ -11,6 +11,7 @@ import { createSecurityAndPushRouter } from './server/routes/auth-security-and-p
 import { createSlaAndWhatsappRouter } from './server/routes/sla-and-whatsapp-reports.ts';
 import { createLoyaltyAndOrderingRouter } from './server/routes/loyalty-and-ordering.ts';
 import { createAiBiRouter } from './server/routes/ai-bi.ts';
+import { createTableQrAndExpoRouter } from './server/routes/table-qr-and-expo.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -1548,6 +1549,7 @@ async function startServer() {
           req.path === '/super-admin/broadcasts/public' ||
           req.path === '/sla-ops/public-status' ||
           req.path.startsWith('/loyalty-ordering/public/') ||
+          req.path.startsWith('/table-qr-expo/public/') ||
           req.path.startsWith('/super-admin/crm/webhooks/');
 
         if (!isPublicApiPath && !req.sessionUser) {
@@ -6745,6 +6747,12 @@ async function startServer() {
   app.use(
     '/api/v1/loyalty-ordering',
     createLoyaltyAndOrderingRouter({ adminOnly, tillRoles })
+  );
+
+  // Phase 22: Table QR Self-Ordering, Expo Handover & Multi-Branch Franchise Rollup
+  app.use(
+    '/api/v1/table-qr-expo',
+    createTableQrAndExpoRouter({ tillRoles, financeReadRoles })
   );
 
   // Phase 21: Real-Data AI Business Intelligence & Profit Copilot
