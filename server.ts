@@ -1,3 +1,5 @@
+import { createBulkImportRouter } from './server/routes/bulk-import.ts';
+import { computeSubRecipeUnitCostPaisa, normalizeUsageUnitToBase } from './server/services/excel-template-builder.ts';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import http from 'http';
 import net from 'net';
@@ -949,6 +951,8 @@ function getPublicContext() {
       branchIntegrations: [],
       webhookEvents: [],
       enterpriseProfile: db.enterpriseProfile || buildDefaultBusinessProfile(db.branchName),
+      subRecipes: db.subRecipes || [],
+      importBatches: db.importBatches || [],
     accountingPeriodLockDate: db.accountingPeriodLockDate,
     aggregatorItemMappings: [],
       aggregatorPayoutBatches: [],
@@ -2868,35 +2872,67 @@ async function startServer() {
     const conflicts: string[] = [];
     if (!isModuleActive('M-04')) return conflicts;
 
+    const isDeliveryLike =
+      channel === 'DELIVERY' ||
+      channel === 'FOODPANDA' ||
+      channel === 'YANGO_FOOD' ||
+      channel === 'KRAVE_MART' ||
+      channel === 'WEBSTORE';
+    const isTakeawayOrDelivery = isDeliveryLike || channel === 'TAKEAWAY';
+    const isDineIn = channel === 'DINE_IN' || channel === 'QR_GUEST';
+
+    const matchesChannelScope = (scope?: string): boolean => {
+      if (!scope || scope === 'ALL') return true;
+      if (scope === 'DINE_IN_ONLY') return isDineIn;
+      if (scope === 'TAKEAWAY_DELIVERY') return isTakeawayOrDelivery;
+      if (scope === 'DELIVERY_ONLY') return isDeliveryLike;
+      return true;
+    };
+
+    const deductRawIngredient = (ingredientId: string, deductQty: number) => {
+      const ing = db.ingredients.find((i) => i.id === ingredientId);
+      if (!ing || deductQty <= 0) return;
+      const nextStock = Number((ing.stockQty - deductQty).toFixed(4));
+      if (isOfflineReplay && nextStock < 0) {
+        conflicts.push(`${ing.name} went negative (${nextStock} ${ing.unit}) on offline sync`);
+        addAudit(
+          'Offline Edge Sync',
+          'SYSTEM',
+          'OFFLINE_NEGATIVE_STOCK',
+          `Offline replay for ${orderNumber} drove ${ing.name} below zero (${nextStock} ${ing.unit}). Verify stock variance.`,
+          'CRITICAL'
+        );
+      }
+      ing.stockQty = Math.max(0, Number(nextStock.toFixed(3)));
+      if (!Array.isArray(db.warehouseBalances)) db.warehouseBalances = [];
+      applyKitchenWarehouseDelta({
+        balances: db.warehouseBalances,
+        ingredientId: ing.id,
+        deltaQty: -deductQty,
+        avgCostPaisa: ing.avgCostPaisa,
+        reorderPoint: ing.reorderLevel,
+      });
+    };
+
     const depleteCatalogItem = (catalogId: string, qty: number) => {
       const cat = db.catalog.find((c) => c.id === catalogId);
       if (!cat) return;
       const yieldDivisor = normalizeRecipeYieldQty(cat.recipeYieldQty);
       for (const rc of cat.recipe) {
-        const ing = db.ingredients.find((i) => i.id === rc.ingredientId);
-        if (ing) {
-          const perServingQty = rc.qtyPerUnit / yieldDivisor;
-          const nextStock = Number((ing.stockQty - perServingQty * qty).toFixed(2));
-          if (isOfflineReplay && nextStock < 0) {
-            conflicts.push(`${ing.name} went negative (${nextStock} ${ing.unit}) on offline sync`);
-            addAudit(
-              'Offline Edge Sync',
-              'SYSTEM',
-              'OFFLINE_NEGATIVE_STOCK',
-              `Offline replay for ${orderNumber} drove ${ing.name} below zero (${nextStock} ${ing.unit}). Verify stock variance.`,
-              'CRITICAL'
-            );
+        if (!matchesChannelScope(rc.channelScope)) continue;
+        const perServingQty = rc.qtyPerUnit / yieldDivisor;
+        const totalNeeded = perServingQty * qty;
+        if (rc.sourceType === 'SUB_RECIPE' || rc.subRecipeId) {
+          const sub = (db.subRecipes || []).find((s) => s.id === (rc.subRecipeId || rc.ingredientId));
+          if (sub && sub.batchOutputQty > 0) {
+            const ratio = totalNeeded / sub.batchOutputQty;
+            for (const comp of sub.components) {
+              deductRawIngredient(comp.ingredientId, comp.qtyInBaseUnit * ratio);
+            }
+            continue;
           }
-          ing.stockQty = Math.max(0, nextStock);
-          if (!Array.isArray(db.warehouseBalances)) db.warehouseBalances = [];
-          applyKitchenWarehouseDelta({
-            balances: db.warehouseBalances,
-            ingredientId: ing.id,
-            deltaQty: -(perServingQty * qty),
-            avgCostPaisa: ing.avgCostPaisa,
-            reorderPoint: ing.reorderLevel,
-          });
         }
+        deductRawIngredient(rc.ingredientId, totalNeeded);
       }
     };
 
@@ -6517,6 +6553,117 @@ async function startServer() {
   });
 
 
+  // Bulk Excel Template Generator, Live Exporter & 2-Step Safe Import Engine (All 15 PRD Sheets)
+  app.use(
+    '/api/v1/import',
+    requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN'),
+    createBulkImportRouter({
+      getDb: () => db,
+      getTenantId: () => getActiveTenantId(),
+      getActor: () => ({ name: getCurrentUser()?.name ?? 'Owner', role: getCurrentUser()?.role ?? 'OWNER' }),
+      saveDbAsync: (reason) => saveDbAsync(reason),
+      addBalancedJournal,
+      addAudit,
+    })
+  );
+
+  // In-App Sub-Recipe / Prep Batch CRUD & Fast Multi-Ingredient BOM Save
+  app.post('/api/v1/recipes/sub-recipes', adminOnly, async (req, res) => {
+    const body = req.body as {
+      id?: string;
+      code?: string;
+      name?: string;
+      urduName?: string;
+      batchOutputQty?: number;
+      batchUnit?: 'kg' | 'ltr' | 'pcs';
+      components?: Array<{ ingredientId: string; usageUnit?: 'g' | 'kg' | 'ml' | 'ltr' | 'pcs'; displayQty?: number; qtyInBaseUnit?: number; trimLossPct?: number }>;
+    };
+    const name = String(body.name || '').trim();
+    if (!name) {
+      res.status(400).json({ error: 'NAME_REQUIRED', message: 'Sub-recipe batch name is required.' });
+      return;
+    }
+    if (!Array.isArray(db.subRecipes)) db.subRecipes = [];
+    const code = String(body.code || `SUB-${String(db.subRecipes.length + 1).padStart(3, '0')}`).trim().toUpperCase();
+    const batchUnit = (body.batchUnit === 'ltr' || body.batchUnit === 'pcs' ? body.batchUnit : 'kg') as 'kg' | 'ltr' | 'pcs';
+    const batchOutputQty = Math.max(0.01, Number(body.batchOutputQty || 1));
+    const components = (body.components || [])
+      .filter((c) => c.ingredientId && Number(c.displayQty ?? c.qtyInBaseUnit ?? 0) > 0)
+      .map((c) => {
+        const u = c.usageUnit || 'kg';
+        const dQty = Number(c.displayQty ?? c.qtyInBaseUnit ?? 0);
+        return {
+          ingredientId: c.ingredientId,
+          usageUnit: u,
+          displayQty: dQty,
+          qtyInBaseUnit: c.qtyInBaseUnit !== undefined ? Number(c.qtyInBaseUnit) : normalizeUsageUnitToBase(dQty, u),
+          trimLossPct: Math.min(60, Math.max(0, Number(c.trimLossPct ?? 0))),
+        };
+      });
+
+    const existing = db.subRecipes.find((s) => (body.id && s.id === body.id) || s.code.toUpperCase() === code);
+    const nextBatch = {
+      id: existing?.id || `sub-${code.toLowerCase()}-${Date.now().toString(36).slice(-3)}`,
+      code,
+      name,
+      urduName: String(body.urduName || '').trim(),
+      batchOutputQty,
+      batchUnit,
+      components,
+      computedUnitCostPaisa: 0,
+      updatedAt: new Date().toISOString(),
+    };
+    nextBatch.computedUnitCostPaisa = computeSubRecipeUnitCostPaisa(nextBatch, db.ingredients);
+    if (existing) Object.assign(existing, nextBatch);
+    else db.subRecipes.push(nextBatch);
+
+    await saveDbAsync('SUB_RECIPE_SAVED');
+    res.json({ subRecipe: nextBatch, context: getPublicContext() });
+  });
+
+  app.post('/api/v1/recipes/bom-save', adminOnly, async (req, res) => {
+    const body = req.body as {
+      itemId?: string;
+      recipe?: Array<{
+        ingredientId: string;
+        sourceType?: 'RAW' | 'SUB_RECIPE';
+        subRecipeId?: string;
+        usageUnit?: 'g' | 'kg' | 'ml' | 'ltr' | 'pcs';
+        displayQty?: number;
+        qtyPerUnit?: number;
+        trimLossPct?: number;
+        channelScope?: 'ALL' | 'DINE_IN_ONLY' | 'TAKEAWAY_DELIVERY' | 'DELIVERY_ONLY';
+        prepNote?: string;
+      }>;
+    };
+    const item = db.catalog.find((m) => m.id === body.itemId);
+    if (!item) {
+      res.status(404).json({ error: 'ITEM_NOT_FOUND', message: 'Menu item not found.' });
+      return;
+    }
+    item.recipe = (body.recipe || [])
+      .filter((r) => (r.ingredientId || r.subRecipeId) && Number(r.displayQty ?? r.qtyPerUnit ?? 0) > 0)
+      .map((r) => {
+        const u = r.usageUnit || 'g';
+        const dQty = Number(r.displayQty ?? r.qtyPerUnit ?? 0);
+        const trim = Math.min(60, Math.max(0, Number(r.trimLossPct ?? 0)));
+        return {
+          ingredientId: r.sourceType === 'SUB_RECIPE' ? (r.subRecipeId || r.ingredientId) : r.ingredientId,
+          subRecipeId: r.sourceType === 'SUB_RECIPE' ? (r.subRecipeId || r.ingredientId) : undefined,
+          sourceType: r.sourceType === 'SUB_RECIPE' ? 'SUB_RECIPE' : 'RAW',
+          usageUnit: u,
+          displayQty: dQty,
+          qtyPerUnit: r.qtyPerUnit !== undefined ? Number(r.qtyPerUnit) : normalizeUsageUnitToBase(dQty, u),
+          trimLossPct: trim,
+          yieldPct: Math.max(40, 100 - trim),
+          channelScope: r.channelScope || 'ALL',
+          prepNote: r.prepNote ? String(r.prepNote).trim() : undefined,
+        };
+      });
+    await saveDbAsync('RECIPE_BOM_SAVED');
+    res.json({ item, context: getPublicContext() });
+  });
+
   app.get('/api/v1/enterprise/backup/export', (_req, res) => {
     const tid = getActiveTenantId();
     const envelope = buildTenantBackupEnvelope({
@@ -9211,7 +9358,7 @@ async function startServer() {
     if (req.path.startsWith('/api/')) {
       res.status(500).json({
         error: 'INTERNAL_SERVER_ERROR',
-        message: process.env.NODE_ENV === 'production' ? 'Server error while processing request. Check server logs.' : msg,
+        message: msg && msg.length <= 160 && !/postgres|password|secret|sql/i.test(msg) ? msg : 'Server error while processing request. Check server logs.',
       });
       return;
     }

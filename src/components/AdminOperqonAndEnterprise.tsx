@@ -51,6 +51,7 @@ import { PlatformAdminConsole, SendqonOutboxPanel } from './PlatformAdminConsole
 import { AggregatorPayoutReconciliationView } from './AggregatorPayoutReconciliationView.tsx';
 import { StaffAndDevicesPanel } from './StaffAndDevicesPanel.tsx';
 import { OwnerBusinessAndExportsView } from './OwnerBusinessAndExportsView.tsx';
+import { DataImportHubView } from './DataImportHubView.tsx';
 
 interface AdminOperqonAndEnterpriseProps {
   mode:
@@ -63,6 +64,7 @@ interface AdminOperqonAndEnterpriseProps {
     | 'TEAM_PINS'
     | 'BUSINESS_PROFILE'
     | 'EXPORT_CENTER'
+    | 'DATA_IMPORT'
     | 'ENTERPRISE'
     | 'PLATFORM_ADMIN'
     | 'SENDQON_OUTBOX';

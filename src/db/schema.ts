@@ -389,3 +389,34 @@ export const providerOauthTokens = pgTable('provider_oauth_tokens', {
   expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
+
+/* ── Bulk Excel Import History & Sub-Recipe Prep Batches (Additive) ── */
+
+export const subRecipeBatches = pgTable('sub_recipe_batches', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull(),
+  code: text('code').notNull(),
+  name: text('name').notNull(),
+  urduName: text('urdu_name').notNull().default(''),
+  batchOutputQtyMilli: integer('batch_output_qty_milli').notNull().default(1000),
+  batchUnit: text('batch_unit').notNull().default('kg'),
+  componentsJson: jsonb('components_json').notNull().default([]),
+  computedUnitCostPaisa: integer('computed_unit_cost_paisa').notNull().default(0),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const importBatches = pgTable('import_batches', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id').notNull(),
+  actorName: text('actor_name').notNull(),
+  actorRole: text('actor_role').notNull(),
+  fileName: text('file_name').notNull(),
+  mode: text('mode').notNull().default('FULL_WORKBOOK'),
+  sheetsProcessedJson: jsonb('sheets_processed_json').notNull().default([]),
+  rowsInserted: integer('rows_inserted').notNull().default(0),
+  rowsUpdated: integer('rows_updated').notNull().default(0),
+  rowsSkipped: integer('rows_skipped').notNull().default(0),
+  status: text('status').notNull().default('COMMITTED'),
+  summaryJson: jsonb('summary_json').notNull().default({}),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});

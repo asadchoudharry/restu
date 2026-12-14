@@ -23,6 +23,7 @@ import type {
   SystemContextPayload,
 } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
+import { SmartRecipeBomTagger } from './SmartRecipeBomTagger.tsx';
 import {
   clampTrimLossPct,
   clampWastageBufferPct,
@@ -613,6 +614,9 @@ export const RecipeCostingCalculator: React.FC<RecipeCostingCalculatorProps> = (
 
   return (
     <div className="space-y-6">
+      {/* 0. Smart Multi-Ingredient Recipe BOM & Sub-Recipe Tagger + Excel Shortcuts */}
+      <SmartRecipeBomTagger ctx={ctx} onRefresh={onRefresh} />
+
       {/* 1. Top 4-Column KPI Summary Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-4">

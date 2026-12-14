@@ -37,6 +37,8 @@ import type {
   FranchiseBranchConfig,
   EventBooking,
   BusinessProfileConfig,
+  SubRecipeBatch,
+  ImportBatchRecord,
   PrintSpoolJob,
 } from '../src/types/rektrs.ts';
 
@@ -88,6 +90,9 @@ export interface RektrsDatabase {
   enterpriseProfile?: BusinessProfileConfig;
   offlineLanSyncedKeys?: string[];
   printSpoolQueue?: PrintSpoolJob[];
+  subRecipes?: SubRecipeBatch[];
+  importBatches?: ImportBatchRecord[];
+  chartOfAccounts?: Array<{ code: string; name: string; type: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'REVENUE' | 'EXPENSE'; balancePaisa: number }>;
 }
 
 export function createInitialDatabase(): RektrsDatabase {

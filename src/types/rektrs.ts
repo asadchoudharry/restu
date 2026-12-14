@@ -294,6 +294,29 @@ export interface ComboSlot {
   options: { itemId: string; name: string; upchargePaisa: number }[];
 }
 
+export type RecipeUsageUnit = 'g' | 'kg' | 'ml' | 'ltr' | 'pcs';
+export type RecipeChannelScope = 'ALL' | 'DINE_IN_ONLY' | 'TAKEAWAY_DELIVERY' | 'DELIVERY_ONLY';
+
+export interface SubRecipeComponent {
+  ingredientId: string;
+  qtyInBaseUnit: number;
+  usageUnit?: RecipeUsageUnit;
+  displayQty?: number;
+  trimLossPct?: number;
+}
+
+export interface SubRecipeBatch {
+  id: string;
+  code: string; // e.g. SUB-001
+  name: string;
+  urduName?: string;
+  batchOutputQty: number;
+  batchUnit: 'kg' | 'ltr' | 'pcs';
+  components: SubRecipeComponent[];
+  computedUnitCostPaisa: number;
+  updatedAt: string;
+}
+
 export interface RecipeComponent {
   ingredientId: string;
   qtyPerUnit: number;
@@ -301,10 +324,33 @@ export interface RecipeComponent {
   /** Optional per-ingredient trimming / peeling / cooking loss % (0–60). Syncs with yieldPct = 100 - trimLossPct. */
   trimLossPct?: number;
   prepNote?: string;
+  sourceType?: 'RAW' | 'SUB_RECIPE';
+  subRecipeId?: string;
+  usageUnit?: RecipeUsageUnit;
+  displayQty?: number;
+  channelScope?: RecipeChannelScope;
+}
+
+export interface ImportBatchRecord {
+  id: string;
+  tenantId: string;
+  actorName: string;
+  actorRole: string;
+  fileName: string;
+  mode: 'FULL_WORKBOOK' | 'SINGLE_SHEET';
+  sheetsProcessed: string[];
+  rowsInserted: number;
+  rowsUpdated: number;
+  rowsSkipped: number;
+  status: 'VALIDATED' | 'COMMITTED' | 'FAILED';
+  summaryJson?: Record<string, unknown>;
+  createdAt: string;
 }
 
 export interface MenuItem {
   id: string;
+  code?: string;
+  deliveryPackagingIngredientId?: string;
   name: string;
   urduName?: string;
   category: 'Burgers' | 'BBQ' | 'Karahi' | 'Deals' | 'Sides' | 'Drinks';
@@ -544,6 +590,10 @@ export interface IngredientPricePoint {
 
 export interface Ingredient {
   id: string;
+  code?: string;
+  urduName?: string;
+  category?: string;
+  defaultTrimLossPct?: number;
   name: string;
   unit: 'kg' | 'ltr' | 'pcs';
   stockQty: number;
@@ -1010,6 +1060,8 @@ export interface SystemContextPayload {
   offlineCreditBufferCapPaisa?: number;
   businessProfile?: BusinessBrandingProfile;
   enterpriseProfile?: BusinessProfileConfig;
+  subRecipes?: SubRecipeBatch[];
+  importBatches?: ImportBatchRecord[];
   accountingPeriodLockDate?: string;
   activeDeviceSessionsCount?: number;
   isSupportReadOnly?: boolean;

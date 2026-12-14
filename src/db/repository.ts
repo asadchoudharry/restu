@@ -455,6 +455,23 @@ async function persistTenantSnapshotOnce(tenantId: string, state: RektrsDatabase
 
   return withTransientSqlRetry(() =>
     sqlDb.transaction(async (tx) => {
+      // Ensure PostgreSQL RLS tenant context is bound inside this transaction
+      await tx.execute(sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`);
+
+      // Ensure parent tenant row exists before snapshot upsert (prevents FK 23503 on fresh VPS DBs)
+      await tx
+        .insert(tenants)
+        .values({
+          id: tenantId,
+          slug: tenantId,
+          name: state.branchName || tenantId,
+          branchName: state.branchName || tenantId,
+          currency: state.currency || 'PKR',
+          monthlyMrrPkr: netMrr,
+          packageTier: 'ENTERPRISE',
+        })
+        .onConflictDoNothing();
+
       const [upserted] = await tx
         .insert(tenantSnapshots)
         .values({
@@ -482,7 +499,16 @@ async function persistTenantSnapshotOnce(tenantId: string, state: RektrsDatabase
         })
         .where(eq(tenants.id, tenantId));
 
-      await syncNormalizedLedgerTables(tx, tenantId, state);
+      // Guard normalized reporting table sync behind a SAVEPOINT so primary POS snapshot commits never 500
+      try {
+        await tx.execute(sql`SAVEPOINT sync_normalized_ledger`);
+        await syncNormalizedLedgerTables(tx, tenantId, state);
+        await tx.execute(sql`RELEASE SAVEPOINT sync_normalized_ledger`);
+      } catch (normErr) {
+        await tx.execute(sql`ROLLBACK TO SAVEPOINT sync_normalized_ledger`);
+        console.error('Non-fatal normalized ledger sync warning (primary snapshot committed):', normErr);
+      }
+
       const nextVersion = upserted?.version ?? (tenantSnapshotVersions.get(tenantId) || 1) + 1;
       tenantSnapshotVersions.set(tenantId, nextVersion);
       return nextVersion;

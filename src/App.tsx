@@ -58,6 +58,7 @@ import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { BranchOnboardingWizard } from './components/BranchOnboardingWizard.tsx';
 const IntegrationsHubView = lazy(() => import('./components/IntegrationsHubView.tsx').then((m) => ({ default: m.IntegrationsHubView })));
 const SendqonAutomationConsole = lazy(() => import('./components/SendqonAutomationConsole.tsx').then((m) => ({ default: m.SendqonAutomationConsole })));
+const RecipeCostingCalculator = lazy(() => import('./components/RecipeCostingCalculator.tsx').then((m) => ({ default: m.RecipeCostingCalculator })));
 const EnterpriseSuiteHubView = lazy(() => import('./components/EnterpriseSuiteHubView.tsx').then((m) => ({ default: m.EnterpriseSuiteHubView })));
 import { useRealtimeSync } from './lib/useRealtimeSync.ts';
 import { installAutoOfflineLanSync } from './utils/offlineQueue.ts';
@@ -75,6 +76,9 @@ type AdminRoute =
   | 'CONSOLIDATED_PNL'
   | 'ACCOUNTING'
   | 'MENU_STUDIO'
+  | 'RECIPE_BOM'
+  | 'WAREHOUSE_ERP'
+  | 'DATA_IMPORT'
   | 'MENU_ENGINEERING'
   | 'INVENTORY'
   | 'DELIVERY'
@@ -1095,6 +1099,9 @@ export default function App(props: LivePosEmbedProps = {}) {
                 </p>
                 <div className="space-y-0.5">
                   <SidebarBtn active={adminRoute === 'MENU_STUDIO'} onClick={() => setAdminRoute('MENU_STUDIO')} icon={Utensils} label="Menu & Pricing" />
+                  <SidebarBtn active={adminRoute === 'RECIPE_BOM'} onClick={() => setAdminRoute('RECIPE_BOM')} icon={ChefHat} label="Recipes & BOM Tagger" />
+                  <SidebarBtn active={adminRoute === 'WAREHOUSE_ERP'} onClick={() => setAdminRoute('WAREHOUSE_ERP')} icon={Building2} label="Warehouse ERP & Stock" />
+                  <SidebarBtn active={adminRoute === 'DATA_IMPORT'} onClick={() => setAdminRoute('DATA_IMPORT')} icon={BookOpen} label="Excel Import & Export" />
                   <SidebarBtn active={adminRoute === 'MENU_ENGINEERING'} onClick={() => setAdminRoute('MENU_ENGINEERING')} icon={TrendingUp} label="Menu Engineering AI" />
                   {mandiActive && (
                     <SidebarBtn active={adminRoute === 'INVENTORY'} onClick={() => setAdminRoute('INVENTORY')} icon={ShoppingBasket} label="Stock, Mandi & Waste" />
@@ -1165,6 +1172,9 @@ export default function App(props: LivePosEmbedProps = {}) {
                 { id: 'HARDWARE_HUB' as const, label: 'Hardware Hub', show: true },
                 { id: 'ACCOUNTING' as const, label: 'COA & Tax PDF', show: true },
                 { id: 'MENU_STUDIO' as const, label: 'Menu Studio', show: true },
+                { id: 'RECIPE_BOM' as const, label: 'Recipes & BOM', show: true },
+                { id: 'WAREHOUSE_ERP' as const, label: 'Warehouse ERP', show: true },
+                { id: 'DATA_IMPORT' as const, label: 'Excel Import/Export', show: true },
                 { id: 'MENU_ENGINEERING' as const, label: 'Menu Engineering', show: true },
                 { id: 'INVENTORY' as const, label: 'Mandi Stock', show: mandiActive },
                 { id: 'DELIVERY' as const, label: 'Riders', show: deliveryActive },
@@ -1218,6 +1228,10 @@ export default function App(props: LivePosEmbedProps = {}) {
                 />
               ) : adminRoute === 'CONSOLIDATED_PNL' ? (
                 <ConsolidatedPnlView />
+              ) : adminRoute === 'RECIPE_BOM' ? (
+                <RecipeCostingCalculator ctx={ctx} onRefresh={setCtx} notify={(msg) => { setSyncNotice(msg); setTimeout(() => setSyncNotice(null), 4500); }} />
+              ) : adminRoute === 'WAREHOUSE_ERP' ? (
+                <EnterpriseSuiteHubView ctx={ctx} onRefresh={setCtx} initialTab="WAREHOUSE" />
               ) : adminRoute === 'ENTERPRISE_HUB' ? (
                 <EnterpriseSuiteHubView ctx={ctx} onRefresh={setCtx} />
               ) : adminRoute === 'MENU_ENGINEERING' ? (
@@ -1244,6 +1258,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                     adminRoute === 'TEAM_PINS' ||
                     adminRoute === 'BUSINESS_PROFILE' ||
                     adminRoute === 'EXPORT_CENTER' ||
+                    adminRoute === 'DATA_IMPORT' ||
                     adminRoute === 'ENTERPRISE' ||
                     adminRoute === 'SENDQON_OUTBOX' ||
                     (adminRoute === 'PLATFORM_ADMIN' && canUsePlatform)
