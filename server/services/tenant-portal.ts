@@ -1,0 +1,139 @@
+import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+
+export interface TenantCustomDomain {
+  id: string;
+  domain: string;
+  cnameHost: string;
+  cnameTarget: string;
+  txtHost: string;
+  txtValue: string;
+  cnameVerified: boolean;
+  txtVerified: boolean;
+  status: 'PENDING_DNS' | 'VERIFIED';
+  sslStatus: 'PENDING_DNS' | 'PROVISIONING' | 'ACTIVE_AUTO_TLS';
+  lastCheckedAt?: string;
+  lastError?: string;
+  createdAt: string;
+}
+
+export interface TenantApiKeyRecord {
+  id: string;
+  name: string;
+  prefix: string;
+  keyHash: string;
+  scopes: string[];
+  createdAt: string;
+  lastUsedAt?: string;
+  active: boolean;
+}
+
+const HOSTNAME_REGEX = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+
+export function normalizeAndValidateDomain(raw: string): { ok: true; domain: string } | { ok: false; message: string } {
+  const cleaned = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\/.*$/, '')
+    .replace(/\.$/, '');
+
+  if (!cleaned || !HOSTNAME_REGEX.test(cleaned)) {
+    return {
+      ok: false,
+      message: 'Enter a valid domain name (e.g. order.myrestaurant.pk or pos.brand.com) without http:// or paths.',
+    };
+  }
+  if (cleaned === 'localhost' || cleaned.endsWith('.local') || cleaned.endsWith('.internal')) {
+    return { ok: false, message: 'Local or internal hostnames cannot be registered as custom domains.' };
+  }
+  return { ok: true, domain: cleaned };
+}
+
+export function buildDomainRecord(domain: string, tenantSlug: string): TenantCustomDomain {
+  const token = crypto
+    .createHash('sha256')
+    .update(`zillbill-dns:${tenantSlug}:${domain}`)
+    .digest('hex')
+    .slice(0, 20);
+
+  return {
+    id: `dom-${Date.now().toString(36)}-${Math.floor(Math.random() * 900 + 100)}`,
+    domain,
+    cnameHost: domain,
+    cnameTarget: `${tenantSlug}.zillbill.com`,
+    txtHost: `_zillbill-verify.${domain}`,
+    txtValue: `zillbill-site-verification=${token}`,
+    cnameVerified: false,
+    txtVerified: false,
+    status: 'PENDING_DNS',
+    sslStatus: 'PENDING_DNS',
+    createdAt: new Date().toISOString(),
+  };
+}
+
+export async function verifyDomainDnsLive(record: TenantCustomDomain): Promise<{
+  cnameVerified: boolean;
+  txtVerified: boolean;
+  overallVerified: boolean;
+  observedCnames: string[];
+  observedTxt: string[];
+  errorNote?: string;
+}> {
+  let observedCnames: string[] = [];
+  let observedTxt: string[] = [];
+  const errors: string[] = [];
+
+  try {
+    const cnames = await dns.resolveCname(record.cnameHost);
+    observedCnames = cnames.map((c) => c.toLowerCase().replace(/\.$/, ''));
+  } catch (err) {
+    errors.push(`CNAME: ${(err as { code?: string })?.code || 'NOT_FOUND'}`);
+  }
+
+  try {
+    const txtRows = await dns.resolveTxt(record.txtHost);
+    observedTxt = txtRows.map((chunks) => chunks.join('').trim());
+  } catch (err) {
+    errors.push(`TXT: ${(err as { code?: string })?.code || 'NOT_FOUND'}`);
+  }
+
+  const expectedCname = record.cnameTarget.toLowerCase().replace(/\.$/, '');
+  const cnameVerified = observedCnames.some(
+    (c) => c === expectedCname || c === 'edge.zillbill.com' || c.endsWith('.zillbill.com')
+  );
+  const txtVerified = observedTxt.some((t) => t === record.txtValue);
+  const overallVerified = cnameVerified && txtVerified;
+
+  return {
+    cnameVerified,
+    txtVerified,
+    overallVerified,
+    observedCnames,
+    observedTxt,
+    errorNote: overallVerified ? undefined : errors.join(' · ') || 'DNS records do not match expected values yet.',
+  };
+}
+
+export function createScopedApiKey(name: string, scopes: string[]): {
+  record: TenantApiKeyRecord;
+  plaintextKey: string;
+} {
+  const randomSecret = crypto.randomBytes(24).toString('hex');
+  const plaintextKey = `zb_live_${randomSecret}`;
+  const prefix = plaintextKey.slice(0, 14) + '••••';
+  const keyHash = crypto.createHash('sha256').update(plaintextKey).digest('hex');
+
+  return {
+    plaintextKey,
+    record: {
+      id: `key-${Date.now().toString(36)}-${Math.floor(Math.random() * 900 + 100)}`,
+      name: name.trim(),
+      prefix,
+      keyHash,
+      scopes: scopes.length > 0 ? scopes : ['orders:read', 'menu:read'],
+      createdAt: new Date().toISOString(),
+      active: true,
+    },
+  };
+}

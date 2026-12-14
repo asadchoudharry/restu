@@ -4,6 +4,7 @@ import { createTaxEngineRouter } from './server/routes/tax-engine.ts';
 import { createSmartDeliveryRouter } from './server/routes/smart-delivery.ts';
 import { createWarehouseOpsRouter } from './server/routes/warehouse-ops.ts';
 import { createCorporateB2BRouter } from './server/routes/corporate-b2b.ts';
+import { createTenantPortalRouter } from './server/routes/tenant-portal.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
 import { assignRiderToOrder, pickBestAvailableRider } from './server/services/smart-delivery.ts';
 import { parseSendqonSecret, parseSendqonWebhookEnvelope, verifySendqonWebhookSignature } from './server/services/sendqon-client.ts';
@@ -6657,6 +6658,18 @@ async function startServer() {
   );
 
   // Phase 12: Complete Corporate B2B Clients, Agreements, Tax Invoices & WHT Challan Settlement
+  // Phase 13: Tenant Dashboard Portal (Custom Domains, Live DNS Verification, Scoped API Keys & Service Catalog)
+  app.use(
+    '/api/v1/tenant-portal',
+    createTenantPortalRouter({
+      getDb: () => db,
+      getActiveTenantSlug: () => getActiveTenantId(),
+      getCurrentUser,
+      saveDb,
+      addAudit,
+    })
+  );
+
   app.use(
     '/api/v1/corporate-b2b',
     requireModule('M-07'),

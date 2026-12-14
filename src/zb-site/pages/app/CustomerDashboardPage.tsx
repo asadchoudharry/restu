@@ -4,18 +4,26 @@ import {
   AlertCircle,
   ArrowRight,
   BarChart3,
+  Bell,
   Check,
   ChefHat,
   Copy,
   CreditCard,
   ExternalLink,
+  Globe,
+  KeyRound,
+  LayoutDashboard,
   Monitor,
+  Receipt,
   RefreshCw,
+  Settings,
   Smartphone,
 } from 'lucide-react';
 import { AppShell } from './AppShell';
 import { BillingAndSlipsPanel } from '@zb/components/dashboard/BillingAndSlipsPanel';
 import { SetupQrAndChecklistCard } from '@zb/components/dashboard/SetupQrAndChecklistCard';
+import { TenantDomainDnsPanel } from '@zb/components/dashboard/TenantDomainDnsPanel';
+import { TenantApiServicesPanel } from '@zb/components/dashboard/TenantApiServicesPanel';
 import { useFeedback } from '@zb/components/ui/FeedbackProvider';
 import {
   ApiError,
@@ -27,6 +35,8 @@ import {
 } from '@zb/lib/api';
 import { getTenantHref } from '@zb/lib/host';
 import { formatDateShort, formatMonthlyPaisa, formatPaisa } from '@zb/lib/money';
+
+type TenantPortalTab = 'OVERVIEW' | 'APPS' | 'DOMAINS' | 'BILLING' | 'API_SERVICES' | 'NOTIFICATIONS' | 'ACCOUNT';
 
 function getSurfaceIcon(id: string) {
   switch (id) {
@@ -77,6 +87,7 @@ export function CustomerDashboardPage() {
   const navigate = useNavigate();
   const { toast } = useFeedback();
 
+  const [activeTab, setActiveTab] = useState<TenantPortalTab>('OVERVIEW');
   const [data, setData] = useState<DashboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [authRequired, setAuthRequired] = useState(false);
@@ -155,6 +166,16 @@ export function CustomerDashboardPage() {
     );
   }
 
+  const navItems: Array<{ id: TenantPortalTab; label: string; icon: typeof LayoutDashboard; badge?: number }> = [
+    { id: 'OVERVIEW', label: 'Overview', icon: LayoutDashboard },
+    { id: 'APPS', label: 'POS & Apps Hub', icon: Monitor },
+    { id: 'DOMAINS', label: 'Domain & DNS', icon: Globe },
+    { id: 'BILLING', label: 'Billing & PDF Invoices', icon: Receipt },
+    { id: 'API_SERVICES', label: 'API Keys & Services', icon: KeyRound },
+    { id: 'NOTIFICATIONS', label: 'Notifications', icon: Bell, badge: announcements.length || undefined },
+    { id: 'ACCOUNT', label: 'Account & Support', icon: Settings },
+  ];
+
   return (
     <AppShell
       title={data?.account?.restaurant_name || 'Restaurant Dashboard'}
@@ -168,11 +189,6 @@ export function CustomerDashboardPage() {
             ))}
           </div>
           <div className="h-24 rounded-xl bg-white border border-[#101820]/10 animate-pulse" />
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {[0, 1, 2, 3, 4].map((i) => (
-              <div key={i} className="h-44 rounded-xl bg-white border border-[#101820]/10 animate-pulse" />
-            ))}
-          </div>
         </div>
       ) : error ? (
         <div className="rounded-2xl bg-white border border-red-200 p-8 max-w-xl mx-auto text-center space-y-4">
@@ -191,206 +207,297 @@ export function CustomerDashboardPage() {
           </button>
         </div>
       ) : data ? (
-        <div className="space-y-8">
-          {/* Active Province / Tax Advisories */}
-          {announcements.length > 0 && (
-            <div className="space-y-2">
-              {announcements.map((ann) => (
-                <div
-                  key={ann.id}
-                  className={`rounded-xl px-4 py-3 text-xs sm:text-sm border flex items-start gap-2.5 ${
-                    ann.severity === 'CRITICAL'
-                      ? 'bg-red-50 border-red-200 text-red-950'
-                      : ann.severity === 'WARNING'
-                        ? 'bg-amber-50 border-amber-200 text-amber-950'
-                        : 'bg-[#101820]/5 border-[#101820]/15 text-[#101820]'
-                  }`}
-                >
-                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                  <div>
-                    <span className="font-bold">{ann.title}: </span>
-                    <span>{ann.body}</span>
+        <div className="flex flex-col lg:flex-row gap-6 items-start">
+          {/* Left Sidebar Portal Navigation */}
+          <aside className="w-full lg:w-64 shrink-0 rounded-2xl bg-white border border-[#101820]/12 p-3 space-y-1 lg:sticky lg:top-6">
+            <div className="px-3 py-2 border-b border-[#101820]/8 mb-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">Tenant Portal</p>
+              <p className="text-xs font-bold text-[#101820] truncate mt-0.5">{data.tenant?.branch_name}</p>
+            </div>
+            <div className="flex lg:flex-col gap-1 overflow-x-auto pb-1 lg:pb-0">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveTab(item.id)}
+                    className={`flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors shrink-0 cursor-pointer ${
+                      active
+                        ? 'bg-[#101820] text-white'
+                        : 'text-[#475569] hover:bg-[#F7F8F3] hover:text-[#101820]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Icon className={`w-4 h-4 ${active ? 'text-[#C8F546]' : 'text-[#64748B]'}`} />
+                      <span>{item.label}</span>
+                    </span>
+                    {item.badge ? (
+                      <span
+                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
+                          active ? 'bg-[#C8F546] text-[#101820]' : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        {item.badge}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          </aside>
+
+          {/* Main Content Area */}
+          <div className="flex-1 min-w-0 space-y-6 w-full">
+            {/* TAB: OVERVIEW */}
+            {activeTab === 'OVERVIEW' && (
+              <>
+                {announcements.length > 0 && (
+                  <div className="space-y-2">
+                    {announcements.slice(0, 2).map((ann) => (
+                      <div
+                        key={ann.id}
+                        className={`rounded-xl px-4 py-3 text-xs sm:text-sm border flex items-start gap-2.5 ${
+                          ann.severity === 'CRITICAL'
+                            ? 'bg-red-50 border-red-200 text-red-950'
+                            : ann.severity === 'WARNING'
+                              ? 'bg-amber-50 border-amber-200 text-amber-950'
+                              : 'bg-[#101820]/5 border-[#101820]/15 text-[#101820]'
+                        }`}
+                      >
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                        <div>
+                          <span className="font-bold">{ann.title}: </span>
+                          <span>{ann.body}</span>
+                        </div>
+                      </div>
+                    ))}
                   </div>
-                </div>
-              ))}
-            </div>
-          )}
+                )}
 
-          {/* Top KPI Summary Grid */}
-          <section aria-label="Account and billing summary" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="rounded-xl bg-white border border-[#101820]/10 p-5 space-y-1.5">
-              <div className="text-xs font-medium text-[#64748B]">Current Plan</div>
-              <div className="text-xl font-bold text-[#101820]">{data.plan?.name || data.subscription?.plan_id}</div>
-              <div className="text-xs font-mono-tabular text-[#475569]">
-                {formatMonthlyPaisa(data.subscription?.monthly_paisa ?? data.plan?.monthly_paisa)}
-              </div>
-            </div>
+                <section aria-label="Account and billing summary" className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                  <div className="rounded-xl bg-white border border-[#101820]/10 p-5 space-y-1.5">
+                    <div className="text-xs font-medium text-[#64748B]">Current Plan</div>
+                    <div className="text-xl font-bold text-[#101820]">{data.plan?.name || data.subscription?.plan_id}</div>
+                    <div className="text-xs font-mono-tabular text-[#475569]">
+                      {formatMonthlyPaisa(data.subscription?.monthly_paisa ?? data.plan?.monthly_paisa)}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-white border border-[#101820]/10 p-5 space-y-1.5">
+                    <div className="text-xs font-medium text-[#64748B]">Subscription Status</div>
+                    <div className={`text-xl font-bold ${getSubscriptionStatusTone(data.subscription?.status).colorClass}`}>
+                      {getSubscriptionStatusTone(data.subscription?.status).label}
+                    </div>
+                    <div className="text-xs font-mono-tabular text-[#475569]">
+                      {data.subscription?.status === 'trial'
+                        ? `${data.trial_days_left ?? 0} day${data.trial_days_left === 1 ? '' : 's'} left · Ends ${formatDateShort(data.subscription.trial_ends_at)}`
+                        : `Period ends ${formatDateShort(data.subscription?.current_period_end)}`}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-white border border-[#101820]/10 p-5 space-y-1.5">
+                    <div className="text-xs font-medium text-[#64748B]">Latest Invoice</div>
+                    <div className={`text-base font-bold ${getInvoiceStatusTone(data.invoice?.status).colorClass}`}>
+                      {getInvoiceStatusTone(data.invoice?.status).label}
+                    </div>
+                    <div className="text-xs font-mono-tabular text-[#475569]">
+                      {data.invoice ? `${formatPaisa(data.invoice.amount_paisa)} · ${data.invoice.kind}` : 'No invoice yet'}
+                    </div>
+                  </div>
+                  <div className="rounded-xl bg-white border border-[#101820]/10 p-5 space-y-1.5">
+                    <div className="text-xs font-medium text-[#64748B]">Branch Configuration</div>
+                    <div className="text-base font-bold text-[#101820] truncate">{data.tenant?.branch_name}</div>
+                    <div className="text-xs font-mono-tabular text-[#475569]">
+                      {data.tenant?.tables_count ?? 0} tables · {data.tenant?.menu_items?.length ?? 0} items · PIN{' '}
+                      {data.tenant?.staff_pin_set ? 'Set' : 'Not set'}
+                    </div>
+                  </div>
+                </section>
 
-            <div className="rounded-xl bg-white border border-[#101820]/10 p-5 space-y-1.5">
-              <div className="text-xs font-medium text-[#64748B]">Subscription Status</div>
-              <div className={`text-xl font-bold ${getSubscriptionStatusTone(data.subscription?.status).colorClass}`}>
-                {getSubscriptionStatusTone(data.subscription?.status).label}
-              </div>
-              <div className="text-xs font-mono-tabular text-[#475569]">
-                {data.subscription?.status === 'trial'
-                  ? `${data.trial_days_left ?? 0} day${data.trial_days_left === 1 ? '' : 's'} left · Ends ${formatDateShort(data.subscription.trial_ends_at)}`
-                  : `Period ends ${formatDateShort(data.subscription?.current_period_end)}`}
-              </div>
-            </div>
+                <section className="rounded-2xl bg-[#101820] text-white p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+                  <div className="space-y-1.5 min-w-0">
+                    <p className="text-xs font-medium text-[#C8F546]">Your Restaurant Subdomain</p>
+                    <div className="font-mono-tabular text-lg sm:text-xl font-bold break-all">{data.tenant_url}</div>
+                    <p className="text-xs text-slate-300 leading-relaxed max-w-2xl">
+                      Bookmark this address on counter terminals, kitchen screens, and waiter tablets — or attach your own custom domain under Domain &amp; DNS.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                    {data.tenant_url && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy('tenant-root', data.tenant_url!, 'Workspace URL')}
+                          className="min-h-[42px] inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-white/10 hover:bg-white/15 border border-white/15 rounded-lg cursor-pointer"
+                        >
+                          {copiedKey === 'tenant-root' ? <Check className="w-4 h-4 text-[#C8F546]" /> : <Copy className="w-4 h-4" />}
+                          <span>{copiedKey === 'tenant-root' ? 'Copied' : 'Copy Link'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openTenantRoute()}
+                          className="min-h-[42px] inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] rounded-lg cursor-pointer"
+                        >
+                          <span>Open Tenant Hub</span>
+                          <ExternalLink className="w-4 h-4" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </section>
 
-            <div className="rounded-xl bg-white border border-[#101820]/10 p-5 space-y-1.5">
-              <div className="text-xs font-medium text-[#64748B]">Latest Invoice</div>
-              <div className={`text-base font-bold ${getInvoiceStatusTone(data.invoice?.status).colorClass}`}>
-                {getInvoiceStatusTone(data.invoice?.status).label}
-              </div>
-              <div className="text-xs font-mono-tabular text-[#475569]">
-                {data.invoice ? `${formatPaisa(data.invoice.amount_paisa)} · ${data.invoice.kind}` : 'No invoice yet'}
-              </div>
-            </div>
+                <SetupQrAndChecklistCard dashboard={data} />
+              </>
+            )}
 
-            <div className="rounded-xl bg-white border border-[#101820]/10 p-5 space-y-1.5">
-              <div className="text-xs font-medium text-[#64748B]">Branch Configuration</div>
-              <div className="text-base font-bold text-[#101820] truncate">{data.tenant?.branch_name}</div>
-              <div className="text-xs font-mono-tabular text-[#475569]">
-                {data.tenant?.tables_count ?? 0} tables · {data.tenant?.menu_items?.length ?? 0} menu items · Staff PIN{' '}
-                {data.tenant?.staff_pin_set ? 'Set' : 'Not set'}
-              </div>
-            </div>
-          </section>
-
-          {/* Subdomain URL & Billing Notice */}
-          <section className="rounded-2xl bg-[#101820] text-white p-6 sm:p-7 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-            <div className="space-y-1.5 min-w-0">
-              <p className="text-xs font-medium text-[#C8F546]">Your Restaurant Subdomain</p>
-              <div className="font-mono-tabular text-lg sm:text-xl font-bold break-all">
-                {data.tenant_url}
-              </div>
-              <p className="text-xs text-slate-300 leading-relaxed max-w-2xl">
-                Bookmark this address on counter terminals, kitchen screens, and waiter tablets. Staff authenticate with your branch PIN.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-              {data.tenant_url && (
-                <>
+            {/* TAB: POS & APPS HUB */}
+            {activeTab === 'APPS' && (
+              <section aria-label="Restaurant App Launcher" className="space-y-4">
+                <div className="flex flex-wrap items-end justify-between gap-3">
+                  <div>
+                    <h2 className="text-lg font-bold text-[#101820]">Live POS, Kitchen, Waiter &amp; Owner Surfaces</h2>
+                    <p className="text-xs text-[#475569]">
+                      Launch or share each operating surface on your dedicated subdomain.
+                    </p>
+                  </div>
                   <button
                     type="button"
-                    onClick={() => void handleCopy('tenant-root', data.tenant_url!, 'Workspace URL')}
-                    className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-white/10 hover:bg-white/15 border border-white/15 rounded-lg transition-colors cursor-pointer"
+                    onClick={() => void loadDashboard()}
+                    className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#475569] bg-white border border-[#101820]/12 rounded-lg cursor-pointer"
                   >
-                    {copiedKey === 'tenant-root' ? (
-                      <Check className="w-4 h-4 text-[#C8F546]" aria-hidden="true" />
-                    ) : (
-                      <Copy className="w-4 h-4" aria-hidden="true" />
-                    )}
-                    <span>{copiedKey === 'tenant-root' ? 'Copied' : 'Copy Link'}</span>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Refresh</span>
                   </button>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                  {(data.surfaces || []).map((surface) => {
+                    const Icon = getSurfaceIcon(surface.id);
+                    const isCopied = copiedKey === surface.id;
+                    return (
+                      <article
+                        key={surface.id}
+                        className="rounded-xl bg-white border border-[#101820]/12 p-5 flex flex-col justify-between gap-5"
+                      >
+                        <div className="space-y-3">
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="w-10 h-10 rounded-lg bg-[#101820] text-[#C8F546] flex items-center justify-center shrink-0">
+                              <Icon className="w-5 h-5" />
+                            </div>
+                            <span className="text-xs font-medium text-[#64748B]">{surface.product}</span>
+                          </div>
+                          <div className="space-y-1">
+                            <h3 className="text-base font-bold text-[#101820]">{surface.role}</h3>
+                            <p className="text-xs text-[#475569] leading-relaxed">{surface.description}</p>
+                          </div>
+                          <div className="font-mono-tabular text-[11px] text-[#64748B] truncate">{surface.url}</div>
+                        </div>
+                        <div className="flex items-center gap-2 pt-3 border-t border-[#101820]/8">
+                          <button
+                            type="button"
+                            onClick={() => openTenantRoute(surface)}
+                            className="flex-1 min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] rounded-lg border border-[#101820]/15 cursor-pointer"
+                          >
+                            <span>Launch Live</span>
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopy(surface.id, surface.url, `${surface.product} link`)}
+                            className="min-h-[42px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#101820] bg-[#F7F8F3] hover:bg-[#EAECE3] rounded-lg border border-[#101820]/12 cursor-pointer"
+                          >
+                            {isCopied ? <Check className="w-3.5 h-3.5 text-[#059669]" /> : <Copy className="w-3.5 h-3.5" />}
+                            <span>{isCopied ? 'Copied' : 'Copy'}</span>
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
+            {/* TAB: CUSTOM DOMAIN & DNS */}
+            {activeTab === 'DOMAINS' && (
+              <TenantDomainDnsPanel tenantSlug={data.tenant?.slug || 'rektrs'} />
+            )}
+
+            {/* TAB: BILLING & PDF INVOICES */}
+            {activeTab === 'BILLING' && (
+              <BillingAndSlipsPanel dashboard={data} onRefresh={loadDashboard} />
+            )}
+
+            {/* TAB: API KEYS & SERVICES */}
+            {activeTab === 'API_SERVICES' && <TenantApiServicesPanel />}
+
+            {/* TAB: NOTIFICATIONS */}
+            {activeTab === 'NOTIFICATIONS' && (
+              <div className="rounded-2xl bg-white border border-[#101820]/12 p-5 space-y-4">
+                <div>
+                  <h2 className="text-base font-bold text-[#101820]">Platform Notifications, Price Updates &amp; Advisories</h2>
+                  <p className="text-xs text-[#64748B]">
+                    Important announcements, pricing updates, and tax/compliance notices pushed from Zill Bill.
+                  </p>
+                </div>
+                {announcements.length === 0 ? (
+                  <p className="text-xs text-[#64748B] py-6 text-center">No active notifications right now.</p>
+                ) : (
+                  <div className="space-y-3">
+                    {announcements.map((ann) => (
+                      <div key={ann.id} className="p-4 rounded-xl border border-[#101820]/10 bg-[#F7F8F3]/70 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-bold text-[#101820]">{ann.title}</span>
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700">
+                            {ann.severity}
+                          </span>
+                        </div>
+                        <p className="text-xs text-[#475569] leading-relaxed">{ann.body}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* TAB: ACCOUNT & SUPPORT */}
+            {activeTab === 'ACCOUNT' && (
+              <div className="rounded-2xl bg-white border border-[#101820]/12 p-5 space-y-4 text-xs">
+                <h2 className="text-base font-bold text-[#101820]">Workspace Account &amp; Support</h2>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="p-3.5 rounded-xl bg-[#F7F8F3] border border-[#101820]/10">
+                    <span className="text-[#64748B] block">Restaurant Name</span>
+                    <span className="font-bold text-sm text-[#101820]">{data.account?.restaurant_name}</span>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-[#F7F8F3] border border-[#101820]/10">
+                    <span className="text-[#64748B] block">Owner Email</span>
+                    <span className="font-bold text-sm text-[#101820]">{data.account?.email}</span>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-[#F7F8F3] border border-[#101820]/10">
+                    <span className="text-[#64748B] block">Tenant Slug</span>
+                    <span className="font-mono font-bold text-sm text-[#101820]">{data.tenant?.slug}</span>
+                  </div>
+                  <div className="p-3.5 rounded-xl bg-[#F7F8F3] border border-[#101820]/10">
+                    <span className="text-[#64748B] block">Active Plan</span>
+                    <span className="font-bold text-sm text-[#101820]">{data.plan?.name || data.subscription?.plan_id}</span>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2 pt-2">
                   <button
                     type="button"
                     onClick={() => openTenantRoute()}
-                    className="min-h-[44px] inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] rounded-lg transition-colors cursor-pointer"
+                    className="px-4 py-2 rounded-lg bg-[#101820] text-white font-semibold cursor-pointer"
                   >
-                    <span>Open Tenant Hub</span>
-                    <ExternalLink className="w-4 h-4" aria-hidden="true" />
+                    Open Owner Admin &amp; Settings
                   </button>
-                </>
-              )}
-            </div>
-          </section>
-
-          {/* Unpaid Invoice Honest Verification Guidance */}
-          {data.invoice && data.invoice.status === 'unpaid' && (
-            <div className="rounded-xl bg-amber-50 border border-amber-200 px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs sm:text-sm text-amber-950">
-              <div>
-                <span className="font-semibold">Initial invoice {data.invoice.id} ({formatPaisa(data.invoice.amount_paisa)}) is unpaid.</span>{' '}
-                Your workspace launches first for the 3-day trial. Payments are verified offline via bank transfer—once settled, Zill Bill marks your invoice paid and activates your monthly period.
-              </div>
-              <span className="font-mono-tabular text-xs font-semibold shrink-0">
-                Trial ends {formatDateShort(data.subscription?.trial_ends_at)}
-              </span>
-            </div>
-          )}
-
-          {/* Dynamic 5-Surface App Launcher */}
-          <section aria-label="Restaurant App Launcher" className="space-y-4">
-            <div className="flex flex-wrap items-end justify-between gap-3">
-              <div>
-                <h2 className="text-lg font-bold text-[#101820]">App Launcher</h2>
-                <p className="text-xs sm:text-sm text-[#475569]">
-                  Launch or share each operating surface on your dedicated subdomain. Each link opens that surface’s entry launcher page.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => void loadDashboard()}
-                className="min-h-[40px] inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#475569] hover:text-[#101820] bg-white border border-[#101820]/12 rounded-lg cursor-pointer"
-              >
-                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Refresh</span>
-              </button>
-            </div>
-
-            {!data.surfaces || data.surfaces.length === 0 ? (
-              <div className="rounded-xl bg-white border border-[#101820]/10 p-8 text-center text-sm text-[#64748B]">
-                No surfaces are assigned to this tenant yet.
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                {data.surfaces.map((surface) => {
-                  const Icon = getSurfaceIcon(surface.id);
-                  const isCopied = copiedKey === surface.id;
-                  return (
-                    <article
-                      key={surface.id}
-                      className="rounded-xl bg-white border border-[#101820]/12 p-5 flex flex-col justify-between gap-5"
-                    >
-                      <div className="space-y-3">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="w-10 h-10 rounded-lg bg-[#101820] text-[#C8F546] flex items-center justify-center shrink-0">
-                            <Icon className="w-5 h-5" aria-hidden="true" />
-                          </div>
-                          <span className="text-xs font-medium text-[#64748B]">{surface.product}</span>
-                        </div>
-                        <div className="space-y-1">
-                          <h3 className="text-base font-bold text-[#101820]">{surface.role}</h3>
-                          <p className="text-xs text-[#475569] leading-relaxed">{surface.description}</p>
-                        </div>
-                        <div className="font-mono-tabular text-[11px] text-[#64748B] truncate">{surface.url}</div>
-                      </div>
-
-                      <div className="flex items-center gap-2 pt-3 border-t border-[#101820]/8">
-                        <button
-                          type="button"
-                          onClick={() => openTenantRoute(surface)}
-                          className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] rounded-lg border border-[#101820]/15 transition-colors cursor-pointer"
-                        >
-                          <span>Launch Live</span>
-                          <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopy(surface.id, surface.url, `${surface.product} link`)}
-                          className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#101820] bg-[#F7F8F3] hover:bg-[#EAECE3] rounded-lg border border-[#101820]/12 transition-colors cursor-pointer"
-                        >
-                          {isCopied ? (
-                            <Check className="w-3.5 h-3.5 text-[#059669]" aria-hidden="true" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                          )}
-                          <span>{isCopied ? 'Copied' : 'Copy'}</span>
-                        </button>
-                      </div>
-                    </article>
-                  );
-                })}
+                  <Link
+                    to="/pricing"
+                    className="px-4 py-2 rounded-lg bg-[#C8F546] text-[#101820] font-semibold border border-[#101820]/15"
+                  >
+                    Compare Plans &amp; Upgrade
+                  </Link>
+                </div>
               </div>
             )}
-          </section>
-
-          {/* Phase 2: Trial Activation Checklist, Setup QR Codes, Multi-Branch Manager & WhatsApp Support */}
-          <SetupQrAndChecklistCard dashboard={data} />
-
-          {/* Phase 2: Invoice History, IBFT/Raast Slip Uploader, Printable A4 Receipt & Self-Serve Plan Upgrade */}
-          <BillingAndSlipsPanel dashboard={data} onRefresh={loadDashboard} />
+          </div>
         </div>
       ) : null}
     </AppShell>
