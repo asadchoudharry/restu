@@ -53,27 +53,18 @@ import {
   searchDeliveryAddress,
 } from './src/lib/open-apis.ts';
 import {
-  checkDeviceSessionActiveInSql,
-  clearPinLockout,
   countAppUsersForTenant,
-  createDeviceSessionInSql,
   createTenantInSql,
   ensureTenantsSeeded,
   getAppUserByUid,
   getCachedSnapshotVersion,
   getIdempotencyRecordFromSql,
-  getPinLockoutState,
   listBranchIntegrationsFromSql,
-  listDeviceSessionsFromSql,
   listSendqonOutboxFromSql,
   listTenantsFromSql,
   listWebhookEventsFromSql,
   loadTenantSnapshotFromSql,
   logSendqonMessageToSql,
-  recordFailedPinAttempt,
-  revokeAllStaffDeviceSessionsInSql,
-  revokeDeviceSessionInSql,
-  revokeDeviceSessionsForStaffInSql,
   saveIdempotencyRecordToSql,
   saveTenantSnapshotToSql,
   setCachedSnapshotVersion,
@@ -86,11 +77,9 @@ import { createAggregatorHubRouter } from './server/routes/aggregator-hub.ts';
 import { buildDefaultAggregatorMappings, dispatchAggregatorCallback } from './server/services/aggregator-hub.ts';
 import { createPool } from './src/db/index.ts';
 import {
-  assertProductionSessionSecretReady,
   attachSessionUser,
   clearSessionCookies,
   hashStaffPin,
-  registerDeviceSessionChecker,
   requireRoles,
   setSessionCookies,
   signSessionToken,
@@ -111,10 +100,8 @@ import {
 } from './src/lib/realtime-broker.ts';
 import { computeMenuEngineeringReport } from './src/lib/menu-engineering.ts';
 import {
-  assertProductionVaultReady,
   decryptByocSecret,
   encryptByocSecret,
-  getVaultHealthStatus,
   isVaultPersistentKeyConfigured,
   maskSecret,
 } from './src/lib/crypto-vault.ts';
@@ -148,11 +135,9 @@ import { createIntegrationsRouter } from './server/routes/integrations.ts';
 import { createZillBillGateway, type ZillBillPosBridge } from './server/routes/zillbill-gateway.ts';
 import {
   buildProvisionedPosDatabase,
-  getModuleIdsForZillBillPlan,
   mapPlanIdToPackageTier,
   upsertTenantWithExactSlugInSql,
 } from './server/services/zillbill-control-plane.ts';
-import { buildCsvDocument } from './server/services/owner-hub.ts';
 import {
   recomputeOrderItemsServerSide,
   validateAndPlanTenderMutations,
@@ -160,7 +145,7 @@ import {
 } from './server/services/order-validation.ts';
 import crypto from 'crypto';
 
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = 3000;
 const DEFAULT_TENANT_ID = 'rektrs-flagship';
 
 function createSeedForTenant(opts: {
@@ -220,44 +205,16 @@ function isSandboxActive(): boolean {
   return false;
 }
 
-function isStaffActive(staffMember: StaffMember): boolean {
-  return staffMember.status !== 'DISABLED';
-}
-
 function matchesStaffPin(staffMember: StaffMember, pin: string): boolean {
-  if (!pin || !isStaffActive(staffMember)) return false;
+  if (!pin) return false;
   if (staffMember.pinHash) {
     return verifyStaffPin(pin, staffMember.pinHash);
   }
   return staffMember.pin === pin;
 }
 
-function extractRequestIp(req: Request): string {
-  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
-  return fwd || req.socket?.remoteAddress || 'unknown';
-}
-
-function extractDeviceLabel(req: Request, fallback = 'POS Terminal'): string {
-  const custom = String(req.headers['x-rektrs-device-label'] || '').trim();
-  if (custom) return custom.slice(0, 64);
-  const ua = String(req.headers['user-agent'] || '');
-  if (/iPad|Tablet/i.test(ua)) return 'Tablet Terminal';
-  if (/Android/i.test(ua)) return 'Android Handheld';
-  if (/iPhone/i.test(ua)) return 'iOS Mobile';
-  if (/Chrome/i.test(ua)) return `${fallback} (Chrome)`;
-  if (/Safari/i.test(ua)) return `${fallback} (Safari)`;
-  return fallback;
-}
-
-function isRoleAllowedOnSurface(role: UserRole, surface: 'pos' | 'kitchen' | 'waiter' | 'pay'): boolean {
-  if (surface === 'kitchen') return role === 'KITCHEN';
-  if (surface === 'waiter') return role === 'WAITER';
-  if (surface === 'pos' || surface === 'pay') return role === 'CASHIER';
-  return false;
-}
-
 /**
- * Verifies a Manager or Owner override PIN strictly against active live salted scrypt hashes
+ * Verifies a Manager or Owner override PIN strictly against live salted scrypt hashes
  * in the current branch's staff directory (zero hardcoded fallback PIN literals).
  */
 function verifyManagerOrOwnerPin(pin?: string): StaffMember | null {
@@ -265,16 +222,13 @@ function verifyManagerOrOwnerPin(pin?: string): StaffMember | null {
   if (!clean) return null;
   return (
     db.staff.find(
-      (s) =>
-        isStaffActive(s) &&
-        matchesStaffPin(s, clean) &&
-        (s.role === 'MANAGER' || s.role === 'OWNER')
+      (s) => matchesStaffPin(s, clean) && (s.role === 'MANAGER' || s.role === 'OWNER')
     ) || null
   );
 }
 
 /**
- * Verifies a Head Chef, Manager, or Owner override PIN strictly against active live staff records.
+ * Verifies a Head Chef, Manager, or Owner override PIN strictly against live staff records.
  */
 function verifyChefOrManagerPin(pin?: string): StaffMember | null {
   const clean = (pin || '').trim();
@@ -282,7 +236,6 @@ function verifyChefOrManagerPin(pin?: string): StaffMember | null {
   return (
     db.staff.find(
       (s) =>
-        isStaffActive(s) &&
         matchesStaffPin(s, clean) &&
         (s.role === 'KITCHEN' || s.role === 'MANAGER' || s.role === 'OWNER')
     ) || null
@@ -609,13 +562,7 @@ function addAudit(
   action: string,
   detail: string,
   severity: AuditLogEntry['severity'] = 'INFO',
-  cctvBookmarkId?: string,
-  meta?: {
-    requestedBy?: string;
-    approvedBy?: string;
-    reasonCode?: string;
-    amountPaisa?: number;
-  }
+  cctvBookmarkId?: string
 ) {
   const entry: AuditLogEntry = {
     id: `aud-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
@@ -625,10 +572,6 @@ function addAudit(
     action,
     detail,
     severity,
-    requestedBy: meta?.requestedBy,
-    approvedBy: meta?.approvedBy,
-    reasonCode: meta?.reasonCode,
-    amountPaisa: meta?.amountPaisa,
     cctvBookmarkId,
   };
   db.auditLogs.unshift(entry);
@@ -877,7 +820,6 @@ function getPublicContext() {
     onboarded: activeMeta?.onboarded ?? true,
     snapshotVersion: getCachedSnapshotVersion(tid),
     vaultPersistentKeyConfigured: isVaultPersistentKeyConfigured(),
-    vaultStatus: getVaultHealthStatus(),
     tenants: visibleTenants,
     branchName: db.branchName,
     currency: db.currency,
@@ -947,7 +889,6 @@ function getPublicContext() {
       taxAuthority: isModuleActive('P-09') ? 'ZATCA' : 'PRA',
     },
     coaAccounts: V31_COA_SEED,
-    receiptBranding: db.receiptBranding,
     khataEvents: db.khataEvents || [],
     offlineCreditBufferCapPaisa: db.offlineCreditBufferCapPaisa ?? 500000,
   };
@@ -1153,560 +1094,28 @@ async function startServer() {
     },
 
     async issuePosSessionForTenant(req, res, params) {
-      const loaded = await ensureTenantLoadedForRequest(params.slug);
-      const deviceSessionId = `ds-${params.slug}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-      const staffId = params.staffId || `zb-${params.authMode.toLowerCase()}-${params.slug}`;
-      const deviceId = String(req.headers['x-rektrs-client-id'] || `web-${Date.now().toString(36)}`).slice(0, 64);
-      await createDeviceSessionInSql({
-        id: deviceSessionId,
-        tenantId: params.slug,
-        branchId: loaded.db.branchName || 'main',
-        deviceId,
-        deviceLabel: extractDeviceLabel(req, params.surface === 'owner' ? 'Owner Console' : 'POS Terminal'),
-        surface: params.surface || 'owner',
-        staffId,
-        staffName: params.name,
-        role: params.role,
-        ip: extractRequestIp(req),
-      });
+      await ensureTenantLoadedForRequest(params.slug);
       const sessionToken = signSessionToken({
-        id: staffId,
+        id: `zb-${params.authMode.toLowerCase()}-${params.slug}-${Date.now().toString(36)}`,
         name: params.name,
         role: params.role,
         authMode: params.authMode,
         tenantId: params.slug,
         email: params.email,
-        deviceSessionId,
-        assignedBranchIds: params.assignedBranchIds || [loaded.db.branchName || 'main'],
         isSandboxSession: false,
       });
       setSessionCookies(req, res, sessionToken, params.slug);
-      return { sessionToken, deviceSessionId };
-    },
-
-    async authenticateStaffPinForTenant(req, res, params) {
-      const loaded = await ensureTenantLoadedForRequest(params.slug);
-      const tenantDb = loaded.db;
-      const ip = extractRequestIp(req);
-      const terminalScope = `term:${ip}:${params.surface}`;
-
-      // Check per-terminal/IP lockout first
-      const termLock = await getPinLockoutState(params.slug, terminalScope);
-      if (termLock.isLocked) {
-        return {
-          ok: false,
-          status: 429,
-          error: 'PIN_LOCKED',
-          remainingAttempts: 0,
-          message: 'Too many failed PIN attempts on this terminal. Locked for 15 minutes.',
-        };
-      }
-
-      const activeStaff = tenantDb.staff.filter((s) => isStaffActive(s));
-
-      // Reject Manager/Owner PINs on operational staff surfaces (R-16)
-      const managerMatch = tenantDb.staff.find(
-        (s) =>
-          matchesStaffPin(s, params.pin) &&
-          (s.role === 'MANAGER' || s.role === 'OWNER' || s.role === 'PLATFORM_ADMIN')
-      );
-      if (managerMatch) {
-        tenantDb.auditLogs.unshift({
-          id: `aud-${Date.now()}-r16`,
-          timestamp: new Date().toISOString(),
-          actor: managerMatch.name,
-          role: managerMatch.role,
-          action: 'MANAGER_PIN_REJECTED_ON_TILL',
-          detail: `R-16 policy: Manager/Owner PIN blocked on /${params.surface} PIN pad.`,
-          severity: 'WARNING',
-        });
-        await saveTenantSnapshotToSql(params.slug, tenantDb);
-        return {
-          ok: false,
-          status: 403,
-          error: 'MANAGER_PIN_FORBIDDEN',
-          message: 'Manager/Owner PINs cannot unlock staff surfaces (R-16). Sign in through your Owner/Manager account.',
-        };
-      }
-
-      // Check if PIN belongs to a DISABLED employee
-      const disabledMatch = tenantDb.staff.find(
-        (s) =>
-          s.status === 'DISABLED' &&
-          (s.pinHash ? verifyStaffPin(params.pin, s.pinHash) : s.pin === params.pin)
-      );
-      if (disabledMatch) {
-        return {
-          ok: false,
-          status: 403,
-          error: 'STAFF_DISABLED',
-          message: `${disabledMatch.name}'s terminal access has been disabled by an Owner or Manager.`,
-        };
-      }
-
-      // 1. Validate against individual scrypt-hashed db.staff records first
-      const matchedStaff = activeStaff.find(
-        (s) =>
-          matchesStaffPin(s, params.pin) &&
-          (s.role === 'CASHIER' || s.role === 'WAITER' || s.role === 'KITCHEN')
-      );
-
-      if (matchedStaff) {
-        const staffScope = `staff:${matchedStaff.id}`;
-        const staffLock = await getPinLockoutState(params.slug, staffScope);
-        if (staffLock.isLocked || (matchedStaff.lockedUntil && new Date(matchedStaff.lockedUntil).getTime() > Date.now())) {
-          return {
-            ok: false,
-            status: 429,
-            error: 'PIN_LOCKED',
-            remainingAttempts: 0,
-            message: `${matchedStaff.name}'s PIN is locked for 15 minutes. Ask an Owner or Manager to unlock it.`,
-          };
-        }
-
-        // Enforce strict Surface-to-Role Authorization
-        if (!isRoleAllowedOnSurface(matchedStaff.role, params.surface)) {
-          tenantDb.auditLogs.unshift({
-            id: `aud-${Date.now()}-surf`,
-            timestamp: new Date().toISOString(),
-            actor: matchedStaff.name,
-            role: matchedStaff.role,
-            action: 'SURFACE_ROLE_DENIED',
-            detail: `Blocked ${matchedStaff.role} (${matchedStaff.name}) from unlocking /${params.surface}.`,
-            severity: 'WARNING',
-          });
-          await saveTenantSnapshotToSql(params.slug, tenantDb);
-          return {
-            ok: false,
-            status: 403,
-            error: 'SURFACE_ROLE_FORBIDDEN',
-            message: `${matchedStaff.role} PINs are not authorized for the /${params.surface} terminal.`,
-          };
-        }
-
-        await clearPinLockout(params.slug, terminalScope);
-        await clearPinLockout(params.slug, staffScope);
-        matchedStaff.pinAttempts = 0;
-        matchedStaff.lockedUntil = null;
-
-        const assignedBranchIds =
-          matchedStaff.assignedBranchIds && matchedStaff.assignedBranchIds.length > 0
-            ? matchedStaff.assignedBranchIds
-            : [matchedStaff.branch || params.branchName || 'main'];
-
-        const issued = await this.issuePosSessionForTenant(req, res, {
-          slug: params.slug,
-          role: matchedStaff.role,
-          name: matchedStaff.name,
-          staffId: matchedStaff.id,
-          assignedBranchIds,
-          surface: params.surface,
-          authMode: 'PIN',
-        });
-
-        tenantDb.auditLogs.unshift({
-          id: `aud-${Date.now()}-pinok`,
-          timestamp: new Date().toISOString(),
-          actor: matchedStaff.name,
-          role: matchedStaff.role,
-          action: 'STAFF_PIN_LOGIN',
-          detail: `Unlocked /${params.surface} on ${params.branchName} via individual staff PIN.`,
-          severity: 'INFO',
-        });
-        await saveTenantSnapshotToSql(params.slug, tenantDb);
-
-        return {
-          ok: true,
-          staffId: matchedStaff.id,
-          name: matchedStaff.name,
-          role: matchedStaff.role,
-          assignedBranchIds,
-          sessionToken: issued.sessionToken,
-          deviceSessionId: issued.deviceSessionId,
-        };
-      }
-
-      // 2. Fallback to bootstrap onboarding PIN ONLY when tenant has zero individual operational staff records
-      const operationalStaffCount = tenantDb.staff.filter(
-        (s) => s.role === 'CASHIER' || s.role === 'WAITER' || s.role === 'KITCHEN'
-      ).length;
-
-      if (operationalStaffCount === 0 && params.bootstrapPinHash && verifyStaffPin(params.pin, params.bootstrapPinHash)) {
-        await clearPinLockout(params.slug, terminalScope);
-        const roleMap: Record<'pos' | 'kitchen' | 'waiter' | 'pay', UserRole> = {
-          pos: 'CASHIER',
-          kitchen: 'KITCHEN',
-          waiter: 'WAITER',
-          pay: 'CASHIER',
-        };
-        const role = roleMap[params.surface];
-        const staffId = `bootstrap-${params.slug}-${role.toLowerCase()}`;
-        const issued = await this.issuePosSessionForTenant(req, res, {
-          slug: params.slug,
-          role,
-          name: `${params.branchName} ${role}`,
-          staffId,
-          assignedBranchIds: [params.branchName || 'main'],
-          surface: params.surface,
-          authMode: 'PIN',
-        });
-        return {
-          ok: true,
-          staffId,
-          name: `${params.branchName} ${role}`,
-          role,
-          assignedBranchIds: [params.branchName || 'main'],
-          sessionToken: issued.sessionToken,
-          deviceSessionId: issued.deviceSessionId,
-        };
-      }
-
-      // Record failed attempt against this terminal/IP (and surface)
-      const failState = await recordFailedPinAttempt(params.slug, terminalScope, 5, 15);
-      if (failState.isLocked) {
-        tenantDb.auditLogs.unshift({
-          id: `aud-${Date.now()}-lock`,
-          timestamp: new Date().toISOString(),
-          actor: `Terminal (${ip})`,
-          role: 'SYSTEM',
-          action: 'PIN_LOCKOUT_15M',
-          detail: `5 failed PIN attempts on /${params.surface} locked terminal for 15 minutes.`,
-          severity: 'CRITICAL',
-        });
-        await saveTenantSnapshotToSql(params.slug, tenantDb);
-        return {
-          ok: false,
-          status: 429,
-          error: 'PIN_LOCKED',
-          remainingAttempts: 0,
-          message: 'Too many failed PIN attempts. Terminal locked for 15 minutes.',
-        };
-      }
-      return {
-        ok: false,
-        status: 401,
-        error: 'INVALID_PIN',
-        remainingAttempts: failState.remainingAttempts,
-        message: `Incorrect staff PIN. ${failState.remainingAttempts} of 5 attempts remaining.`,
-      };
-    },
-    async syncTenantPlanModules(slug, plan, sendqonAddon) {
-      const targetId = slug === 'rektrs' ? DEFAULT_TENANT_ID : slug;
-      const targetDb = await loadTenantState(targetId);
-      const activeIds = new Set<ModuleId>(getModuleIdsForZillBillPlan(plan));
-      if (sendqonAddon) activeIds.add('P-07');
-      targetDb.modules = targetDb.modules.map((m) => ({
-        ...m,
-        active: activeIds.has(m.id),
-      }));
-      tenantCache.set(targetId, targetDb);
-      await saveTenantSnapshotToSql(targetId, targetDb, `PLAN_UPGRADE:${plan}`).catch(() => {});
-    },
-    async syncTenantReceiptBranding(slug, branding) {
-      const targetId = slug === 'rektrs' ? DEFAULT_TENANT_ID : slug;
-      const targetDb = await loadTenantState(targetId);
-      targetDb.receiptBranding = {
-        ...(targetDb.receiptBranding || {}),
-        ...branding,
-      };
-      tenantCache.set(targetId, targetDb);
-      await saveTenantSnapshotToSql(targetId, targetDb, 'RECEIPT_BRANDING_UPDATE').catch(() => {});
-    },
-    async getTenantLiveOverview(slug) {
-      const targetId = slug === 'rektrs' ? DEFAULT_TENANT_ID : slug;
-      const targetDb = await loadTenantState(targetId);
-      const devices = await listDeviceSessionsFromSql(targetId).catch(() => []);
-      const activeDevicesCount = devices.filter((d) => !d.revokedAt).length;
-      const validOrders = targetDb.orders.filter((o) => o.status !== 'VOIDED');
-      const todaySalesPaisa = validOrders.reduce((acc, o) => acc + (o.totalPaisa || 0), 0);
-      const pendingFiscalCount = (targetDb.fiscalOutbox || []).filter(
-        (f) => f.status !== 'SYNCED'
-      ).length;
-      return {
-        ordersCount: validOrders.length,
-        todaySalesPaisa,
-        openShiftNumber: targetDb.currentShift?.status === 'OPEN' ? targetDb.currentShift.shiftNumber : null,
-        staffCount: targetDb.staff.length,
-        activeDevicesCount,
-        edgeBridgeStatus: pendingFiscalCount > 0 ? 'LOCAL_QUEUE' : 'ONLINE',
-        pendingFiscalCount,
-        branchSalesBreakdown: [
-          {
-            branchName: targetDb.branchName,
-            ordersCount: validOrders.length,
-            salesPaisa: todaySalesPaisa,
-          },
-        ],
-      };
-    },
-    async getTenantExportData(slug, dataset) {
-      const targetId = slug === 'rektrs' ? DEFAULT_TENANT_ID : slug;
-      const targetDb = await loadTenantState(targetId);
-      if (dataset === 'orders') {
-        return {
-          headers: ['Order #', 'Created At', 'Channel', 'Status', 'Subtotal (Paisa)', 'Tax (Paisa)', 'Discount (Paisa)', 'Total (Paisa)', 'Cashier'],
-          rows: targetDb.orders.map((o) => [
-            o.orderNumber,
-            o.createdAt,
-            o.channel,
-            o.status,
-            o.subtotalPaisa,
-            o.taxPaisa,
-            o.discountPaisa,
-            o.totalPaisa,
-            o.cashierName || '',
-          ]),
-          records: targetDb.orders,
-        };
-      }
-      if (dataset === 'shifts') {
-        return {
-          headers: ['Shift #', 'Opened At', 'Closed At', 'Opened By', 'Gross Sales (Paisa)', 'Tax (Paisa)', 'Cash Variance (Paisa)'],
-          rows: targetDb.zReports.map((z) => [
-            z.shiftNumber,
-            z.openedAt,
-            z.closedAt,
-            z.cashierName || '',
-            z.grossSalesPaisa,
-            z.totalTaxPaisa,
-            z.variancePaisa,
-          ]),
-          records: targetDb.zReports,
-        };
-      }
-      if (dataset === 'ledger') {
-        return {
-          headers: ['Journal ID', 'Ref', 'Created At', 'Source Module', 'Description', 'Balanced', 'Total Debit (Paisa)'],
-          rows: targetDb.journals.map((j) => [
-            j.id,
-            j.ref,
-            j.createdAt,
-            j.sourceModule,
-            j.description,
-            j.balanced ? 'YES' : 'NO',
-            j.lines.reduce((s, l) => s + (l.debitPaisa || 0), 0),
-          ]),
-          records: targetDb.journals,
-        };
-      }
-      if (dataset === 'inventory') {
-        return {
-          headers: ['Ingredient ID', 'Name', 'Unit', 'On Hand', 'Low Threshold', 'Cost / Unit (Paisa)'],
-          rows: targetDb.ingredients.map((ing) => [
-            ing.id,
-            ing.name,
-            ing.unit,
-            ing.stockQty,
-            ing.lowThreshold,
-            ing.costPerUnitPaisa,
-          ]),
-          records: targetDb.ingredients,
-        };
-      }
-      // payroll (never leak pin/pinHash)
-      const safeStaff = targetDb.staff.map((s) => ({ ...s, pin: undefined, pinHash: undefined }));
-      return {
-        headers: ['Staff ID', 'Name', 'Role', 'Branch', 'Status', 'Base Salary (Paisa)', 'Overtime (Paisa)', 'Tips (Paisa)', 'Late Fines (Paisa)', 'Peshgi (Paisa)'],
-        rows: safeStaff.map((s) => [
-          s.id,
-          s.name,
-          s.role,
-          s.branch,
-          s.status || 'ACTIVE',
-          s.baseSalaryPaisa,
-          s.overtimePaisa,
-          s.tipPoolPaisa,
-          s.lateFinesPaisa,
-          s.peshgiPaisa,
-        ]),
-        records: safeStaff,
-      };
-    },
-    async listTenantStaffAndDevices(slug) {
-      const targetId = slug === 'rektrs' ? DEFAULT_TENANT_ID : slug;
-      const targetDb = await loadTenantState(targetId);
-      const sessions = await listDeviceSessionsFromSql(targetId).catch(() => []);
-      return {
-        staff: targetDb.staff.map((s) => ({
-          id: s.id,
-          name: s.name,
-          role: s.role,
-          branch: s.branch,
-          status: s.status || 'ACTIVE',
-          pinAttempts: s.pinAttempts || 0,
-          lockedUntil: s.lockedUntil || null,
-          assignedBranchIds: s.assignedBranchIds || [s.branch],
-        })),
-        devices: sessions.map((d) => ({
-          id: d.id,
-          deviceLabel: d.deviceLabel,
-          surface: d.surface,
-          staffId: d.staffId,
-          staffName: d.staffName,
-          role: d.role,
-          ip: d.ip,
-          geoCity: d.geoCity || null,
-          lastSeenAt: d.lastSeenAt,
-          revokedAt: d.revokedAt || null,
-          active: !d.revokedAt,
-        })),
-      };
-    },
-    async saveTenantStaffMember(slug, actorName, payload) {
-      const targetId = slug === 'rektrs' ? DEFAULT_TENANT_ID : slug;
-      const targetDb = await loadTenantState(targetId);
-      const name = payload.name.trim();
-      if (name.length < 2) {
-        return { ok: false, status: 400, error: 'INVALID_NAME', message: 'Staff name must be at least 2 characters.' };
-      }
-      if (payload.pin && !/^\d{4,6}$/.test(payload.pin.trim())) {
-        return { ok: false, status: 400, error: 'INVALID_PIN_FORMAT', message: 'Staff PIN must be 4 to 6 numeric digits.' };
-      }
-      let target = payload.id ? targetDb.staff.find((s) => s.id === payload.id) : undefined;
-      if (!target) {
-        if (!payload.pin || !/^\d{4,6}$/.test(payload.pin.trim())) {
-          return { ok: false, status: 400, error: 'PIN_REQUIRED', message: 'A 4–6 digit PIN is required for new staff.' };
-        }
-        target = {
-          id: `staff-${Date.now().toString(36)}`,
-          name,
-          role: payload.role,
-          pinHash: hashStaffPin(payload.pin.trim()),
-          pinAttempts: 0,
-          lockedUntil: null,
-          status: 'ACTIVE',
-          branch: payload.branch || targetDb.branchName,
-          assignedBranchIds: payload.assignedBranchIds?.length ? payload.assignedBranchIds : [payload.branch || targetDb.branchName],
-          baseSalaryPaisa: 4500000,
-          overtimePaisa: 0,
-          tipPoolPaisa: 0,
-          lateFinesPaisa: 0,
-          peshgiPaisa: 0,
-          shiftBlock: 'Standard',
-        };
-        targetDb.staff.push(target);
-      } else {
-        target.name = name;
-        target.role = payload.role;
-        target.branch = payload.branch || target.branch;
-        if (payload.assignedBranchIds?.length) target.assignedBranchIds = payload.assignedBranchIds;
-        if (payload.pin) {
-          target.pin = undefined;
-          target.pinHash = hashStaffPin(payload.pin.trim());
-        }
-      }
-      targetDb.auditLogs.unshift({
-        id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: new Date().toISOString(),
-        actor: actorName,
-        role: 'OWNER',
-        action: 'OWNER_HUB_STAFF_SAVED',
-        detail: `Saved staff ${target.name} (${target.role}) from Owner Dashboard.`,
-        severity: 'INFO',
-      });
-      tenantCache.set(targetId, targetDb);
-      await saveTenantSnapshotToSql(targetId, targetDb, 'OWNER_HUB_STAFF_SAVED').catch(() => {});
-      return { ok: true, staffId: target.id };
-    },
-    async runTenantStaffAction(slug, actorName, staffId, action, payload) {
-      const targetId = slug === 'rektrs' ? DEFAULT_TENANT_ID : slug;
-      const targetDb = await loadTenantState(targetId);
-      const member = targetDb.staff.find((s) => s.id === staffId);
-      if (!member) {
-        return { ok: false, status: 404, error: 'STAFF_NOT_FOUND', message: 'Staff member not found.' };
-      }
-      let revokedSessions = 0;
-      if (action === 'status') {
-        const nextStatus = payload.status === 'DISABLED' ? 'DISABLED' : 'ACTIVE';
-        if (member.role === 'OWNER' && nextStatus === 'DISABLED') {
-          return { ok: false, status: 400, error: 'CANNOT_DISABLE_OWNER', message: 'Cannot disable the primary Owner profile.' };
-        }
-        member.status = nextStatus;
-        if (nextStatus === 'DISABLED') {
-          revokedSessions = await revokeDeviceSessionsForStaffInSql(targetId, member.id);
-        }
-      } else if (action === 'unlock-pin') {
-        member.pinAttempts = 0;
-        member.lockedUntil = null;
-        await clearPinLockout(targetId, `staff:${member.id}`);
-      } else if (action === 'reset-pin') {
-        const nextPin = String(payload.newPin || '').trim();
-        if (!/^\d{4,6}$/.test(nextPin)) {
-          return { ok: false, status: 400, error: 'INVALID_PIN_FORMAT', message: 'New PIN must be 4 to 6 numeric digits.' };
-        }
-        member.pin = undefined;
-        member.pinHash = hashStaffPin(nextPin);
-        member.pinAttempts = 0;
-        member.lockedUntil = null;
-        await clearPinLockout(targetId, `staff:${member.id}`);
-        revokedSessions = await revokeDeviceSessionsForStaffInSql(targetId, member.id);
-      }
-      targetDb.auditLogs.unshift({
-        id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: new Date().toISOString(),
-        actor: actorName,
-        role: 'OWNER',
-        action: `OWNER_HUB_STAFF_${action.toUpperCase().replace(/-/g, '_')}`,
-        detail: `Action ${action} applied to ${member.name} (${member.role}).`,
-        severity: action === 'status' ? 'WARNING' : 'INFO',
-      });
-      tenantCache.set(targetId, targetDb);
-      await saveTenantSnapshotToSql(targetId, targetDb, `OWNER_HUB_STAFF_${action}`).catch(() => {});
-      return { ok: true, revokedSessions };
-    },
-    async revokeTenantDeviceSession(slug, actorName, sessionIdOrAll) {
-      const targetId = slug === 'rektrs' ? DEFAULT_TENANT_ID : slug;
-      let revokedCount = 0;
-      if (sessionIdOrAll === 'all-staff') {
-        revokedCount = await revokeAllStaffDeviceSessionsInSql(targetId);
-      } else {
-        const ok = await revokeDeviceSessionInSql(targetId, sessionIdOrAll);
-        revokedCount = ok ? 1 : 0;
-      }
-      const targetDb = await loadTenantState(targetId);
-      targetDb.auditLogs.unshift({
-        id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        timestamp: new Date().toISOString(),
-        actor: actorName,
-        role: 'OWNER',
-        action: 'OWNER_HUB_DEVICE_REVOKED',
-        detail: `Revoked ${revokedCount} active terminal session(s) (${sessionIdOrAll}).`,
-        severity: 'WARNING',
-      });
-      tenantCache.set(targetId, targetDb);
-      await saveTenantSnapshotToSql(targetId, targetDb, 'OWNER_HUB_DEVICE_REVOKED').catch(() => {});
-      return { ok: true, revokedCount };
+      return { sessionToken };
     },
   };
 
-  // Verify production secrets without crashing container boot before httpServer.listen (Cloud Run health-check safe).
-  // encryptByocSecret() & signSessionToken() remain strictly fail-closed in NODE_ENV=production until secrets are set.
-  try {
-    assertProductionVaultReady();
-  } catch (err) {
-    logJson('ERROR', 'security_vault_degraded_in_production', {
-      message: err instanceof Error ? err.message : String(err),
-    });
-  }
-  try {
-    assertProductionSessionSecretReady();
-  } catch (err) {
-    logJson('ERROR', 'session_secret_missing_in_production', {
-      message: err instanceof Error ? err.message : String(err),
-    });
-  }
-
-  // Register live device-session revocation check on every authenticated request
-  registerDeviceSessionChecker(checkDeviceSessionActiveInSql);
+  app.use(createZillBillGateway(zillBillPosBridge));
 
   // Public liveness & Cloud SQL readiness probes (/api/health, /api/ready)
   app.use('/api', createHealthRouter());
 
-  // Hoist CSRF origin guard ABOVE Zill Bill Gateway & POS API routers so all cookie-authed mutations are protected
+  // CSRF origin guard & per-IP sliding-window rate limiter on auth endpoints
   app.use('/api/v1', csrfOriginGuard);
-
-  app.use(createZillBillGateway(zillBillPosBridge));
-
   const authRateLimiter = createRateLimiter({
     windowMs: 5 * 60 * 1000,
     maxRequests: 25,
@@ -1883,74 +1292,26 @@ async function startServer() {
     })
   );
 
-  // Strict Server-Side RBAC Guard across ALL POS / KDS / Floor / Inventory / Admin / Hardware / Device Endpoints
+  // Strict Server-Side RBAC Guard on Privileged Admin / Operqon / Accounting / Workforce / Platform / Till Endpoints
   const adminOnly = requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN');
   const tillRoles = requireRoles('CASHIER', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
-  const floorOrTillRoles = requireRoles('WAITER', 'CASHIER', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
-  const kitchenOrOpsRoles = requireRoles('KITCHEN', 'CASHIER', 'WAITER', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
-  const inventoryOpsRoles = requireRoles('KITCHEN', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
-
-  // Admin & Configuration routes
   app.use('/api/v1/operqon', adminOnly);
   app.use('/api/v1/staff', adminOnly);
-  app.use('/api/v1/devices', adminOnly);
   app.use('/api/v1/workforce', adminOnly);
   app.use('/api/v1/platform', requireRoles('OWNER', 'PLATFORM_ADMIN'));
   app.use('/api/v1/system/currency', adminOnly);
-  app.use('/api/v1/system/branch', adminOnly);
   app.use('/api/v1/catalog/save-item', adminOnly);
   app.use('/api/v1/catalog/happy-hour', adminOnly);
-  app.use('/api/v1/catalog/toggle-86', kitchenOrOpsRoles);
   app.use('/api/v1/enterprise', adminOnly);
   app.use('/api/v1/analytics', adminOnly);
-  app.use('/api/v1/accounting/manual-journal', adminOnly);
-  app.use('/api/v1/accounting/coa', tillRoles);
-  app.use('/api/v1/aggregators/toggle-pause', adminOnly);
-  app.use('/api/v1/aggregators/simulate-order', adminOnly);
-  app.use('/api/v1/aggregators/bulk-price', adminOnly);
-  app.use('/api/v1/fiscal', adminOnly);
-  app.use('/api/v1/plugins', tillRoles);
-
-  // Shifts & Hardware
   app.use('/api/v1/shifts/open', tillRoles);
   app.use('/api/v1/shifts/cash-event', tillRoles);
   app.use('/api/v1/shifts/no-sale', tillRoles);
   app.use('/api/v1/shifts/x-report', tillRoles);
   app.use('/api/v1/shifts/close-z', tillRoles);
-  app.use('/api/v1/shifts/hygiene-signoff', kitchenOrOpsRoles);
   app.use('/api/v1/hardware/drawer-kick', tillRoles);
   app.use('/api/v1/hardware/network-print', tillRoles);
-
-  // Operations: KDS, Floor, Waiter, Delivery, Inventory, Customers, Gift Cards, Comms
-  app.use('/api/v1/kds', kitchenOrOpsRoles);
-  app.use('/api/v1/waiter', floorOrTillRoles);
-  app.use('/api/v1/floor', floorOrTillRoles);
-  app.use('/api/v1/delivery', tillRoles);
-  app.use('/api/v1/inventory/wastage', inventoryOpsRoles);
-  app.use('/api/v1/inventory/stock-count', inventoryOpsRoles);
-  app.use('/api/v1/inventory/mandi-buy', adminOnly);
-  app.use('/api/v1/inventory/mandi-rates', adminOnly);
-  app.use('/api/v1/inventory/recipe', adminOnly);
-  app.use('/api/v1/inventory/auto-po', adminOnly);
-  app.use('/api/v1/customers', tillRoles);
-  app.use('/api/v1/gift-cards', tillRoles);
-  app.use('/api/v1/comms', tillRoles);
-  app.use('/api/v1/sendqon', tillRoles);
-  app.use('/api/v1/orders/merge', floorOrTillRoles);
-  app.use('/api/v1/orders/:id/amend', floorOrTillRoles);
-  app.use('/api/v1/orders/:id/split', floorOrTillRoles);
-  app.use('/api/v1/orders/:id/transfer-table', floorOrTillRoles);
-  app.use('/api/v1/orders', (req: AuthedRequest, res: Response, next: NextFunction) => {
-    // Allow public QR_GUEST and WEBSTORE order creation on POST /api/v1/orders without staff session
-    if (req.method === 'POST' && (req.path === '/' || req.path === '')) {
-      const ch = String((req.body as { channel?: string } | undefined)?.channel || '').toUpperCase();
-      if (ch === 'QR_GUEST' || ch === 'WEBSTORE') {
-        next();
-        return;
-      }
-    }
-    floorOrTillRoles(req, res, next);
-  });
+  app.use('/api/v1/accounting/manual-journal', adminOnly);
 
   // 0. Real-Time Multi-Device SSE Stream & Terminal Presence
   app.get('/api/v1/events/stream', (req: AuthedRequest, res: Response) => {
@@ -1995,37 +1356,14 @@ async function startServer() {
     res.json(getPublicContext());
   });
 
-  // 2. Dual-Mode Auth (R-16 + Unified 4-6 Digit Individual PINs + Per-Staff/IP Lockout + Device Sessions)
-  app.post('/api/v1/auth/pin-login', async (req: AuthedRequest, res) => {
-    const { pin, surface } = req.body as { pin?: string; surface?: string };
+  // 2. Dual-Mode Auth (R-16 + Firebase Google Sign-In)
+  app.post('/api/v1/auth/pin-login', async (req, res) => {
+    const { pin } = req.body as { pin?: string };
     if (!pin || !/^\d{4,6}$/.test(pin.trim())) {
-      res.status(400).json({ error: 'INVALID_PIN_FORMAT', message: 'Enter a 4 to 6 digit staff PIN.' });
+      res.status(400).json({ error: 'Enter a 4 to 6 digit staff PIN.' });
       return;
     }
     const cleanPin = pin.trim();
-    const requestedSurface = (surface || '').trim().toLowerCase();
-    const tid = getActiveTenantId();
-    const ip = extractRequestIp(req);
-    const terminalScope = `term:${ip}:pos-pin`;
-
-    if (requestedSurface === 'owner') {
-      res.status(403).json({
-        error: 'OWNER_LOGIN_REQUIRED',
-        message: 'Owner Console cannot be unlocked via the Staff PIN pad.',
-      });
-      return;
-    }
-
-    // Check per-terminal/IP lockout first
-    const termLock = await getPinLockoutState(tid, terminalScope);
-    if (termLock.isLocked) {
-      res.status(429).json({
-        error: 'PIN_LOCKED',
-        remainingAttempts: 0,
-        message: 'Too many failed attempts on this terminal. PIN pad locked for 15 minutes.',
-      });
-      return;
-    }
 
     // Check if PIN belongs to a Manager/Owner (strictly refused on Till PIN pad per R-16)
     const managerMatch = db.staff.find(
@@ -2049,16 +1387,13 @@ async function startServer() {
       return;
     }
 
-    // Check if PIN belongs to a DISABLED employee
-    const disabledMatch = db.staff.find(
-      (s) =>
-        s.status === 'DISABLED' &&
-        (s.pinHash ? verifyStaffPin(cleanPin, s.pinHash) : s.pin === cleanPin)
-    );
-    if (disabledMatch) {
-      res.status(403).json({
-        error: 'STAFF_DISABLED',
-        message: `${disabledMatch.name}'s access is disabled. Contact your restaurant Owner or Manager.`,
+    // R-35: Check if cashier keypad is currently in 15-minute lockout
+    const lockSlot = db.staff.find((s) => s.role === 'CASHIER');
+    if (lockSlot?.lockedUntil && new Date(lockSlot.lockedUntil).getTime() > Date.now()) {
+      res.status(429).json({
+        error: 'PIN_LOCKED',
+        remainingAttempts: 0,
+        message: 'Too many failed attempts. Terminal PIN locked for 15 minutes.',
       });
       return;
     }
@@ -2070,84 +1405,39 @@ async function startServer() {
     );
 
     if (!staffMember) {
-      const failState = await recordFailedPinAttempt(tid, terminalScope, 5, 15);
-      if (failState.isLocked) {
-        addAudit(`Terminal (${ip})`, 'SYSTEM', 'PIN_LOCKOUT_15M', '5 consecutive failed PIN attempts triggered 15m terminal lock.', 'CRITICAL');
+      if (lockSlot) {
+        lockSlot.pinAttempts = (lockSlot.pinAttempts || 0) + 1;
+        if (lockSlot.pinAttempts >= 5) {
+          lockSlot.lockedUntil = new Date(Date.now() + 15 * 60000).toISOString();
+          addAudit('PIN Pad', 'SYSTEM', 'PIN_LOCKOUT_15M', '5 consecutive failed PIN attempts triggered 15m lock.', 'CRITICAL');
+          saveDb();
+          res.status(429).json({
+            error: 'PIN_LOCKED',
+            remainingAttempts: 0,
+            message: 'Too many failed attempts. Terminal PIN locked for 15 minutes.',
+          });
+          return;
+        }
         saveDb();
-        res.status(429).json({
-          error: 'PIN_LOCKED',
-          remainingAttempts: 0,
-          message: 'Too many failed attempts. Terminal PIN locked for 15 minutes.',
+        res.status(401).json({
+          error: 'INVALID_PIN',
+          remainingAttempts: 5 - lockSlot.pinAttempts,
+          message: `Invalid PIN. ${5 - lockSlot.pinAttempts} of 5 attempts left before 15m lock.`,
         });
         return;
       }
-      saveDb();
-      res.status(401).json({
-        error: 'INVALID_PIN',
-        remainingAttempts: failState.remainingAttempts,
-        message: `Invalid PIN. ${failState.remainingAttempts} of 5 attempts left before 15m lock.`,
-      });
+      res.status(401).json({ error: 'INVALID_PIN', message: 'Invalid staff PIN.' });
       return;
     }
 
-    // Check per-staff lockout
-    const staffScope = `staff:${staffMember.id}`;
-    const staffLock = await getPinLockoutState(tid, staffScope);
-    if (staffLock.isLocked || (staffMember.lockedUntil && new Date(staffMember.lockedUntil).getTime() > Date.now())) {
-      res.status(429).json({
-        error: 'PIN_LOCKED',
-        remainingAttempts: 0,
-        message: `${staffMember.name}'s PIN is locked for 15 minutes. Ask an Owner or Manager to unlock it.`,
-      });
-      return;
+    if (lockSlot) {
+      lockSlot.pinAttempts = 0;
+      lockSlot.lockedUntil = null;
     }
-
-    // Enforce optional explicit surface-to-role matching
-    if (
-      (requestedSurface === 'pos' || requestedSurface === 'kitchen' || requestedSurface === 'waiter' || requestedSurface === 'pay') &&
-      !isRoleAllowedOnSurface(staffMember.role, requestedSurface)
-    ) {
-      addAudit(
-        staffMember.name,
-        staffMember.role,
-        'SURFACE_ROLE_DENIED',
-        `Blocked ${staffMember.role} PIN from unlocking /${requestedSurface}.`,
-        'WARNING'
-      );
-      saveDb();
-      res.status(403).json({
-        error: 'SURFACE_ROLE_FORBIDDEN',
-        message: `${staffMember.role} PINs cannot access /${requestedSurface}.`,
-      });
-      return;
-    }
-
-    await clearPinLockout(tid, terminalScope);
-    await clearPinLockout(tid, staffScope);
     staffMember.pinAttempts = 0;
     staffMember.lockedUntil = null;
-
+    const tid = getActiveTenantId();
     const isSandboxTid = Boolean(tenantsDirectory.find((t) => t.id === tid)?.isSandbox || tid === 'rektrs-sandbox');
-    const assignedBranchIds =
-      staffMember.assignedBranchIds && staffMember.assignedBranchIds.length > 0
-        ? staffMember.assignedBranchIds
-        : [staffMember.branch || db.branchName];
-    const deviceSessionId = `ds-${tid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-    const deviceId = String(req.headers['x-rektrs-client-id'] || `term-${Date.now().toString(36)}`).slice(0, 64);
-
-    await createDeviceSessionInSql({
-      id: deviceSessionId,
-      tenantId: tid,
-      branchId: db.branchName || 'main',
-      deviceId,
-      deviceLabel: extractDeviceLabel(req, 'Counter Terminal'),
-      surface: requestedSurface || (staffMember.role === 'KITCHEN' ? 'kitchen' : staffMember.role === 'WAITER' ? 'waiter' : 'pos'),
-      staffId: staffMember.id,
-      staffName: staffMember.name,
-      role: staffMember.role,
-      ip,
-    });
-
     const loggedInUser = { id: staffMember.id, name: staffMember.name, role: staffMember.role, authMode: 'PIN' as const };
     setCurrentUser(loggedInUser);
     const sessionToken = signSessionToken({
@@ -2156,72 +1446,12 @@ async function startServer() {
       role: staffMember.role,
       authMode: 'PIN',
       tenantId: tid,
-      deviceSessionId,
-      assignedBranchIds,
       isSandboxSession: isSandboxTid,
     });
     addAudit(staffMember.name, staffMember.role, 'PIN_LOGIN', `Logged in to ${db.branchName} via Staff PIN.`);
     await saveDbAsync('PIN_LOGIN');
     setSessionCookies(req, res, sessionToken, tid);
-    res.json({ user: loggedInUser, sessionToken, deviceSessionId, assignedBranchIds, context: getPublicContext() });
-  });
-
-  // Dedicated rate-limited Dual-Actor Manager Override PIN Verification endpoint
-  app.post('/api/v1/auth/verify-override', kitchenOrOpsRoles, async (req: AuthedRequest, res) => {
-    const { managerPin, actionType = 'PRIVILEGED_ACTION', reasonCode = 'MANAGER_OVERRIDE', amountPaisa } = (req.body || {}) as {
-      managerPin?: string;
-      actionType?: string;
-      reasonCode?: string;
-      amountPaisa?: number;
-    };
-    const tid = getActiveTenantId();
-    const ip = extractRequestIp(req);
-    const overrideScope = `override:${ip}`;
-    const lockState = await getPinLockoutState(tid, overrideScope);
-    if (lockState.isLocked) {
-      res.status(429).json({
-        error: 'OVERRIDE_PIN_LOCKED',
-        message: 'Too many failed Manager Override PIN attempts. Locked for 15 minutes.',
-      });
-      return;
-    }
-
-    const mgr = verifyManagerOrOwnerPin(managerPin);
-    if (!mgr) {
-      const fail = await recordFailedPinAttempt(tid, overrideScope, 5, 15);
-      res.status(fail.isLocked ? 429 : 403).json({
-        error: fail.isLocked ? 'OVERRIDE_PIN_LOCKED' : 'INVALID_MANAGER_PIN',
-        remainingAttempts: fail.remainingAttempts,
-        message: fail.isLocked
-          ? 'Too many failed Manager Override PIN attempts. Locked for 15 minutes.'
-          : `Invalid Manager/Owner Override PIN (${fail.remainingAttempts} attempts remaining).`,
-      });
-      return;
-    }
-
-    await clearPinLockout(tid, overrideScope);
-    const requester = getCurrentUser()?.name || 'Staff';
-    addAudit(
-      mgr.name,
-      mgr.role,
-      'MANAGER_OVERRIDE_VERIFIED',
-      `${mgr.name} approved ${actionType} requested by ${requester} [${reasonCode}]`,
-      'WARNING',
-      undefined,
-      {
-        requestedBy: requester,
-        approvedBy: mgr.name,
-        reasonCode,
-        amountPaisa: typeof amountPaisa === 'number' ? Math.round(amountPaisa) : undefined,
-      }
-    );
-    saveDb();
-    res.json({
-      verified: true,
-      approvedBy: { id: mgr.id, name: mgr.name, role: mgr.role },
-      requestedBy: requester,
-      reasonCode,
-    });
+    res.json({ user: loggedInUser, sessionToken, context: getPublicContext() });
   });
 
   app.post('/api/v1/auth/oidc-login', async (req, res) => {
@@ -2630,13 +1860,7 @@ async function startServer() {
       'NO_SALE_DRAWER_OPEN',
       `Cash drawer kicked without sale [${check.reasonCode}]: ${check.reasonLabel}${mgr ? ` (Approved by ${mgr.name})` : ''}`,
       'WARNING',
-      bookmarkId,
-      {
-        requestedBy: getCurrentUser()?.name ?? 'Cashier',
-        approvedBy: mgr?.name ?? getCurrentUser()?.name ?? 'Manager',
-        reasonCode: check.reasonCode,
-        amountPaisa: 0,
-      }
+      bookmarkId
     );
     broadcastTenantEvent(getActiveTenantId(), 'drawer.opened_no_sale', {
       shiftId: db.currentShift?.id || null,
@@ -3791,13 +3015,7 @@ async function startServer() {
       'ORDER_VOIDED',
       `Order ${order.orderNumber} (Rs ${Math.round(order.totalPaisa / 100)}) voided via ${authResult.authMode} [${authResult.reasonCode}]: ${order.voidReason}`,
       order.totalPaisa >= 150000 ? 'CRITICAL' : 'WARNING',
-      `CAM-01-${new Date().toTimeString().slice(0, 8)}`,
-      {
-        requestedBy: getCurrentUser()?.name ?? 'Cashier',
-        approvedBy: authResult.authorizedByName,
-        reasonCode: authResult.reasonCode,
-        amountPaisa: order.totalPaisa,
-      }
+      `CAM-01-${new Date().toTimeString().slice(0, 8)}`
     );
     await withTenantLock(getActiveTenantId(), () => saveDbAsync('ORDER_VOIDED'));
     res.json(getPublicContext());
@@ -4013,13 +3231,7 @@ async function startServer() {
       allLinesExhausted ? 'ORDER_REFUNDED' : 'ORDER_PARTIAL_REFUND',
       `Refunded ${order.orderNumber} (Rs ${(cappedRefundTotal / 100).toFixed(2)} incl. Cash Tax Rs ${(revTaxCash / 100).toFixed(2)} / Digital Tax Rs ${(revTaxDigital / 100).toFixed(2)}): ${refundReason}`,
       'CRITICAL',
-      `CAM-01-${new Date().toTimeString().slice(0, 8)}`,
-      {
-        requestedBy: currentActor?.name ?? 'Cashier',
-        approvedBy: approverName,
-        reasonCode: allLinesExhausted ? 'FULL_REFUND' : 'PARTIAL_REFUND',
-        amountPaisa: cappedRefundTotal,
-      }
+      `CAM-01-${new Date().toTimeString().slice(0, 8)}`
     );
     await withTenantLock(getActiveTenantId(), () => saveDbAsync('ORDER_REFUNDED'));
     res.json({
@@ -4912,21 +4124,6 @@ async function startServer() {
         },
         { accountCode: '1301', accountName: 'Raw Kitchen Inventory', debitPaisa: 0, creditPaisa: costPaisa },
       ]
-    );
-
-    addAudit(
-      mgr.name,
-      mgr.role,
-      type === 'WASTAGE' ? 'KITCHEN_WASTAGE_LOGGED' : 'STAFF_MEAL_LOGGED',
-      `${type}: ${qty}${ing.unit} ${ing.name} (Rs ${Math.round(costPaisa / 100)}) — ${reason || type}`,
-      'WARNING',
-      undefined,
-      {
-        requestedBy: getCurrentUser()?.name ?? 'Kitchen',
-        approvedBy: mgr.name,
-        reasonCode: type,
-        amountPaisa: costPaisa,
-      }
     );
 
     saveDb();
@@ -6329,46 +5526,15 @@ async function startServer() {
   });
 
   app.post('/api/v1/workforce/peshgi', requireModule('M-12'), (req, res) => {
-    const { staffId, amountPaisa, managerPin, reasonCode = 'PESHGI_ADVANCE' } = req.body as {
-      staffId: string;
-      amountPaisa: number;
-      managerPin?: string;
-      reasonCode?: string;
-    };
-    const actor = getCurrentUser();
-    const mgr = verifyManagerOrOwnerPin(managerPin);
-    const isAdminActor = actor?.role === 'OWNER' || actor?.role === 'MANAGER' || actor?.role === 'PLATFORM_ADMIN';
-    if (!mgr && !isAdminActor) {
-      res.status(403).json({
-        error: 'MANAGER_OVERRIDE_REQUIRED',
-        message: 'Manager/Owner session or Override PIN required to issue a Peshgi salary advance.',
-      });
-      return;
-    }
-    const approverName = mgr?.name ?? actor?.name ?? 'Manager';
-    const approverRole = mgr?.role ?? actor?.role ?? 'MANAGER';
+    const { staffId, amountPaisa } = req.body as { staffId: string; amountPaisa: number };
     const st = db.staff.find((s) => s.id === staffId);
     if (st && amountPaisa > 0) {
-      const cleanAmt = Math.round(amountPaisa);
-      st.peshgiPaisa += cleanAmt;
+      st.peshgiPaisa += Math.round(amountPaisa);
       addBalancedJournal(`PSH-${Date.now().toString().slice(-4)}`, 'M-12 Peshgi Payroll', `Salary advance (Peshgi) to ${st.name}`, [
-        { accountCode: '1205', accountName: 'Staff Peshgi Advances Receivable', debitPaisa: cleanAmt, creditPaisa: 0 },
-        { accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: 0, creditPaisa: cleanAmt },
+        { accountCode: '1205', accountName: 'Staff Peshgi Advances Receivable', debitPaisa: Math.round(amountPaisa), creditPaisa: 0 },
+        { accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: 0, creditPaisa: Math.round(amountPaisa) },
       ]);
-      addAudit(
-        approverName,
-        approverRole,
-        'PESHGI_ISSUED',
-        `Issued Rs ${Math.round(cleanAmt / 100)} Peshgi advance to ${st.name} (Approved by ${approverName}).`,
-        'WARNING',
-        undefined,
-        {
-          requestedBy: actor?.name ?? 'Manager',
-          approvedBy: approverName,
-          reasonCode,
-          amountPaisa: cleanAmt,
-        }
-      );
+      addAudit(getCurrentUser()?.name ?? 'Manager', 'MANAGER', 'PESHGI_ISSUED', `Issued Rs ${Math.round(amountPaisa / 100)} Peshgi advance to ${st.name}.`);
       saveDb();
     }
     res.json(getPublicContext());
@@ -6463,52 +5629,41 @@ async function startServer() {
     res.json(getPublicContext());
   });
 
-  // Core Staff, Roles & 4-6 Digit PINs CRUD + Lifecycle Endpoints
-  app.post('/api/v1/staff/save', async (req, res) => {
-    const { id, name, role, pin, baseSalaryPaisa, shiftBlock, assignedBranchIds } = req.body as {
+  // Core Staff, Roles & PINs CRUD
+  app.post('/api/v1/staff/save', (req, res) => {
+    const { id, name, role, pin, baseSalaryPaisa, shiftBlock } = req.body as {
       id?: string;
       name: string;
       role: UserRole;
       pin?: string;
       baseSalaryPaisa: number;
       shiftBlock?: string;
-      assignedBranchIds?: string[];
     };
-    const cleanPin = typeof pin === 'string' ? pin.trim() : '';
-    if (!name?.trim() || (cleanPin && !/^\d{4,6}$/.test(cleanPin))) {
-      res.status(400).json({ error: 'INVALID_STAFF', message: 'Staff name and optional 4 to 6 digit numeric PIN required.' });
+    if (!name?.trim() || (pin && !/^\d{4}$/.test(pin))) {
+      res.status(400).json({ error: 'INVALID_STAFF', message: 'Staff name and optional 4-digit numeric PIN required.' });
       return;
     }
-    if (cleanPin && db.staff.some((s) => matchesStaffPin(s, cleanPin) && s.id !== id)) {
-      res.status(409).json({ error: 'DUPLICATE_PIN', message: 'Another active staff member already uses this PIN.' });
+    if (pin && db.staff.some((s) => matchesStaffPin(s, pin) && s.id !== id)) {
+      res.status(409).json({ error: 'DUPLICATE_PIN', message: 'Another staff member already uses this 4-digit PIN.' });
       return;
     }
     const existing = id ? db.staff.find((s) => s.id === id) : undefined;
     if (existing) {
       existing.name = name.trim();
       existing.role = role;
-      if (cleanPin) {
-        existing.pinHash = hashStaffPin(cleanPin);
+      if (pin) {
+        existing.pinHash = hashStaffPin(pin);
         delete existing.pin;
-        await revokeDeviceSessionsForStaffInSql(getActiveTenantId(), existing.id);
       }
       existing.baseSalaryPaisa = Math.max(0, Math.round(baseSalaryPaisa || 0));
       if (shiftBlock) existing.shiftBlock = shiftBlock;
-      if (Array.isArray(assignedBranchIds)) existing.assignedBranchIds = assignedBranchIds;
-      addAudit(
-        getCurrentUser()?.name ?? 'Owner',
-        getCurrentUser()?.role ?? 'OWNER',
-        'STAFF_UPDATED',
-        `Updated staff profile for ${existing.name} (${existing.role})${cleanPin ? ' · PIN rotated (scrypt) & active sessions revoked' : ''}.`
-      );
+      addAudit(getCurrentUser()?.name ?? 'Owner', 'OWNER', 'STAFF_UPDATED', `Updated staff profile for ${existing.name} (${existing.role})${pin ? ' · PIN hashed (scrypt)' : ''}.`);
     } else {
-      const assignedPin = cleanPin || String(Math.floor(4000 + Math.random() * 5000));
+      const assignedPin = pin || String(Math.floor(4000 + Math.random() * 5000));
       db.staff.push({
         id: `staff-${Date.now()}`,
         name: name.trim(),
         role: role || 'CASHIER',
-        status: 'ACTIVE',
-        assignedBranchIds: Array.isArray(assignedBranchIds) && assignedBranchIds.length > 0 ? assignedBranchIds : [db.branchName],
         pinHash: hashStaffPin(assignedPin),
         pinAttempts: 0,
         branch: db.branchName,
@@ -6521,177 +5676,10 @@ async function startServer() {
         geoVerified: false,
         weeklyRoster: { Mon: 'Evening 6-2', Tue: 'Evening 6-2', Wed: 'Evening 6-2', Thu: 'Evening 6-2', Fri: 'Evening 6-2', Sat: 'Evening 6-2', Sun: 'OFF' },
       });
-      addAudit(
-        getCurrentUser()?.name ?? 'Owner',
-        getCurrentUser()?.role ?? 'OWNER',
-        'STAFF_CREATED',
-        `Added new ${role} member: ${name.trim()} (4–6 digit scrypt PIN hash stored).`
-      );
+      addAudit(getCurrentUser()?.name ?? 'Owner', 'OWNER', 'STAFF_CREATED', `Added new ${role} member: ${name.trim()} (scrypt PIN hash stored).`);
     }
-    await saveDbAsync('STAFF_SAVED');
+    saveDb();
     res.json(getPublicContext());
-  });
-
-  app.post('/api/v1/staff/:id/status', async (req, res) => {
-    const { status, reason } = (req.body || {}) as { status?: 'ACTIVE' | 'DISABLED'; reason?: string };
-    if (status !== 'ACTIVE' && status !== 'DISABLED') {
-      res.status(400).json({ error: 'INVALID_STATUS', message: 'Status must be ACTIVE or DISABLED.' });
-      return;
-    }
-    const st = db.staff.find((s) => s.id === req.params.id);
-    if (!st) {
-      res.status(404).json({ error: 'STAFF_NOT_FOUND', message: 'Staff member not found.' });
-      return;
-    }
-    if (st.role === 'OWNER' && status === 'DISABLED') {
-      res.status(409).json({ error: 'CANNOT_DISABLE_OWNER', message: 'Primary branch Owner cannot be disabled here.' });
-      return;
-    }
-    st.status = status;
-    let revokedCount = 0;
-    if (status === 'DISABLED') {
-      revokedCount = await revokeDeviceSessionsForStaffInSql(getActiveTenantId(), st.id);
-    }
-    addAudit(
-      getCurrentUser()?.name ?? 'Owner',
-      getCurrentUser()?.role ?? 'OWNER',
-      status === 'DISABLED' ? 'STAFF_DISABLED' : 'STAFF_REACTIVATED',
-      `${status === 'DISABLED' ? 'Disabled' : 'Re-enabled'} ${st.name} (${st.role})${revokedCount > 0 ? ` · ${revokedCount} active session(s) revoked` : ''}${reason ? ` — ${reason}` : ''}.`,
-      status === 'DISABLED' ? 'WARNING' : 'INFO',
-      undefined,
-      {
-        requestedBy: getCurrentUser()?.name ?? 'Owner',
-        approvedBy: getCurrentUser()?.name ?? 'Owner',
-        reasonCode: status === 'DISABLED' ? 'STAFF_DISABLED' : 'STAFF_REACTIVATED',
-      }
-    );
-    await saveDbAsync('STAFF_STATUS_CHANGED');
-    res.json({ staffId: st.id, status: st.status, revokedSessions: revokedCount, context: getPublicContext() });
-  });
-
-  app.post('/api/v1/staff/:id/unlock-pin', async (req, res) => {
-    const st = db.staff.find((s) => s.id === req.params.id);
-    if (!st) {
-      res.status(404).json({ error: 'STAFF_NOT_FOUND', message: 'Staff member not found.' });
-      return;
-    }
-    const tid = getActiveTenantId();
-    st.pinAttempts = 0;
-    st.lockedUntil = null;
-    await clearPinLockout(tid, `staff:${st.id}`);
-    // Also clear requesting terminal lockout if Owner unlocks from same terminal
-    const ip = extractRequestIp(req);
-    await clearPinLockout(tid, `term:${ip}:pos-pin`);
-    await clearPinLockout(tid, `term:${ip}:pos`);
-    await clearPinLockout(tid, `term:${ip}:kitchen`);
-    await clearPinLockout(tid, `term:${ip}:waiter`);
-    await clearPinLockout(tid, `term:${ip}:pay`);
-
-    addAudit(
-      getCurrentUser()?.name ?? 'Owner',
-      getCurrentUser()?.role ?? 'OWNER',
-      'STAFF_PIN_UNLOCKED',
-      `Manually cleared PIN lockout for ${st.name} (${st.role}).`,
-      'INFO',
-      undefined,
-      {
-        requestedBy: st.name,
-        approvedBy: getCurrentUser()?.name ?? 'Owner',
-        reasonCode: 'MANUAL_LOCKOUT_RESET',
-      }
-    );
-    await saveDbAsync('STAFF_PIN_UNLOCKED');
-    res.json({ unlocked: true, staffId: st.id, context: getPublicContext() });
-  });
-
-  app.post('/api/v1/staff/:id/reset-pin', async (req, res) => {
-    const { newPin } = (req.body || {}) as { newPin?: string };
-    const cleanPin = String(newPin || '').trim();
-    if (!/^\d{4,6}$/.test(cleanPin)) {
-      res.status(400).json({ error: 'INVALID_PIN_FORMAT', message: 'New PIN must be 4 to 6 numeric digits.' });
-      return;
-    }
-    const st = db.staff.find((s) => s.id === req.params.id);
-    if (!st) {
-      res.status(404).json({ error: 'STAFF_NOT_FOUND', message: 'Staff member not found.' });
-      return;
-    }
-    if (db.staff.some((s) => s.id !== st.id && matchesStaffPin(s, cleanPin))) {
-      res.status(409).json({ error: 'DUPLICATE_PIN', message: 'Another active staff member already uses this PIN.' });
-      return;
-    }
-    st.pinHash = hashStaffPin(cleanPin);
-    delete st.pin;
-    st.pinAttempts = 0;
-    st.lockedUntil = null;
-    const tid = getActiveTenantId();
-    await clearPinLockout(tid, `staff:${st.id}`);
-    const revokedSessions = await revokeDeviceSessionsForStaffInSql(tid, st.id);
-
-    addAudit(
-      getCurrentUser()?.name ?? 'Owner',
-      getCurrentUser()?.role ?? 'OWNER',
-      'STAFF_PIN_RESET',
-      `Rotated terminal PIN for ${st.name} (${st.role}) and invalidated ${revokedSessions} active session(s).`,
-      'WARNING',
-      undefined,
-      {
-        requestedBy: getCurrentUser()?.name ?? 'Owner',
-        approvedBy: getCurrentUser()?.name ?? 'Owner',
-        reasonCode: 'PIN_ROTATION',
-      }
-    );
-    await saveDbAsync('STAFF_PIN_RESET');
-    res.json({ reset: true, staffId: st.id, revokedSessions, context: getPublicContext() });
-  });
-
-  // Active Device Sessions & Remote Force Logout
-  app.get('/api/v1/devices/sessions', async (_req, res) => {
-    const sessions = await listDeviceSessionsFromSql(getActiveTenantId());
-    res.json({ sessions });
-  });
-
-  app.post('/api/v1/devices/sessions/:id/revoke', async (req, res) => {
-    const tid = getActiveTenantId();
-    const sessionId = req.params.id;
-    await revokeDeviceSessionInSql(tid, sessionId);
-    addAudit(
-      getCurrentUser()?.name ?? 'Owner',
-      getCurrentUser()?.role ?? 'OWNER',
-      'DEVICE_SESSION_REVOKED',
-      `Remotely force-logged out device session ${sessionId}.`,
-      'WARNING',
-      undefined,
-      {
-        requestedBy: getCurrentUser()?.name ?? 'Owner',
-        approvedBy: getCurrentUser()?.name ?? 'Owner',
-        reasonCode: 'REMOTE_FORCE_LOGOUT',
-      }
-    );
-    await saveDbAsync('DEVICE_SESSION_REVOKED');
-    const sessions = await listDeviceSessionsFromSql(tid);
-    res.json({ revoked: true, sessionId, sessions });
-  });
-
-  app.post('/api/v1/devices/sessions/revoke-all-staff', async (req: AuthedRequest, res) => {
-    const tid = getActiveTenantId();
-    const revokedCount = await revokeAllStaffDeviceSessionsInSql(tid, req.sessionUser?.deviceSessionId);
-    addAudit(
-      getCurrentUser()?.name ?? 'Owner',
-      getCurrentUser()?.role ?? 'OWNER',
-      'ALL_STAFF_SESSIONS_REVOKED',
-      `Force-logged out ${revokedCount} active staff device session(s).`,
-      'CRITICAL',
-      undefined,
-      {
-        requestedBy: getCurrentUser()?.name ?? 'Owner',
-        approvedBy: getCurrentUser()?.name ?? 'Owner',
-        reasonCode: 'REMOTE_FORCE_LOGOUT_ALL',
-      }
-    );
-    await saveDbAsync('ALL_STAFF_SESSIONS_REVOKED');
-    const sessions = await listDeviceSessionsFromSql(tid);
-    res.json({ revokedCount, sessions });
   });
 
   // 15. Feedback & Review Interceptor (M-14)
@@ -7966,38 +6954,6 @@ async function startServer() {
     res.json(getPublicContext());
   });
 
-  // POS-Token Authenticated Export Endpoint (Allows OWNER, MANAGER, ACCOUNTANT, PLATFORM_ADMIN; blocks CASHIER/WAITER/KITCHEN)
-  app.get(
-    '/api/v1/exports/:dataset',
-    requireRoles('PLATFORM_ADMIN', 'OWNER', 'MANAGER', 'ACCOUNTANT'),
-    async (req: AuthedRequest, res: Response) => {
-      const dataset = String(req.params.dataset || '').toLowerCase();
-      if (
-        dataset !== 'orders' &&
-        dataset !== 'shifts' &&
-        dataset !== 'ledger' &&
-        dataset !== 'inventory' &&
-        dataset !== 'payroll'
-      ) {
-        res.status(400).json({ error: 'INVALID_EXPORT_DATASET', message: 'Unsupported dataset.' });
-        return;
-      }
-      const slug = getActiveTenantId();
-      const exported = await zillBillPosBridge.getTenantExportData!(slug, dataset);
-      const format = String(req.query.format || 'csv').toLowerCase() === 'json' ? 'json' : 'csv';
-      const stamp = new Date().toISOString().slice(0, 10);
-      if (format === 'json') {
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.setHeader('Content-Disposition', `attachment; filename="${slug}-${dataset}-${stamp}.json"`);
-        res.json({ tenant_slug: slug, dataset, count: exported.records.length, records: exported.records });
-        return;
-      }
-      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="${slug}-${dataset}-${stamp}.csv"`);
-      res.send(buildCsvDocument(exported.headers, exported.rows));
-    }
-  );
-
   const httpServer = http.createServer(app);
 
   // Vite / Static Middleware
@@ -8049,9 +7005,4 @@ async function startServer() {
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-startServer().catch((err) => {
-  logJson('ERROR', 'server_boot_failed', {
-    error: err instanceof Error ? err.message : String(err),
-  });
-  process.exit(1);
-});
+startServer();

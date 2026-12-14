@@ -86,12 +86,7 @@ export function csrfOriginGuard(req: Request, res: Response, next: NextFunction)
     return;
   }
   // If no session cookie is sent, no ambient cookie credentials can be abused
-  const cookieHeader = req.headers.cookie || '';
-  const hasSessionCookie =
-    cookieHeader.includes('rektrs_session=') ||
-    cookieHeader.includes('zillbill_session=') ||
-    cookieHeader.includes('zillbill_staff=');
-  if (!hasSessionCookie) {
+  if (!req.headers.cookie?.includes('rektrs_session=')) {
     next();
     return;
   }

@@ -19,7 +19,6 @@ import type {
   ModuleManifest,
   NvrWebhookConfig,
   Order,
-  ReceiptBranding,
   Rider,
   ShiftState,
   StaffMember,
@@ -65,7 +64,6 @@ export interface RektrsDatabase {
   taxConfig?: TenantTaxConfig;
   khataEvents?: KhataCollectionEvent[];
   offlineCreditBufferCapPaisa?: number;
-  receiptBranding?: ReceiptBranding;
 }
 
 export function createInitialDatabase(): RektrsDatabase {

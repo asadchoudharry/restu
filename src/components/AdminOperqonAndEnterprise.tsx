@@ -42,16 +42,7 @@ import {
   QrCode,
   Monitor,
 } from 'lucide-react';
-import type {
-  DeviceSessionSummary,
-  MenuItem,
-  ModifierGroup,
-  ModuleId,
-  ModuleManifest,
-  StaffMember,
-  SystemContextPayload,
-  UserRole,
-} from '../types/rektrs.ts';
+import type { MenuItem, ModifierGroup, ModuleId, ModuleManifest, StaffMember, SystemContextPayload, UserRole } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
 import { OrionAnalyticsCharts } from './OrionAnalyticsCharts.tsx';
 import { ChannelRevenueTrendChart } from './ChannelRevenueTrendChart.tsx';
@@ -202,37 +193,6 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
     deliveryBufferMinutes: number;
     prepSuggestions: string[];
   } | null>(null);
-
-  const [deviceSessions, setDeviceSessions] = useState<DeviceSessionSummary[]>([]);
-  const [sessionsLoading, setSessionsLoading] = useState(false);
-  const [resetPinTarget, setResetPinTarget] = useState<StaffMember | null>(null);
-  const [resetPinValue, setResetPinValue] = useState('');
-  const [confirmSecurityAction, setConfirmSecurityAction] = useState<{
-    title: string;
-    message: string;
-    confirmLabel: string;
-    onConfirm: () => Promise<void>;
-  } | null>(null);
-  const [securityActionBusy, setSecurityActionBusy] = useState(false);
-
-  const loadDeviceSessions = async () => {
-    setSessionsLoading(true);
-    try {
-      const res = await fetch('/api/v1/devices/sessions');
-      if (res.ok) {
-        const data = (await res.json()) as { sessions?: DeviceSessionSummary[] };
-        setDeviceSessions(data.sessions || []);
-      }
-    } finally {
-      setSessionsLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (mode === 'TEAM_PINS') {
-      void loadDeviceSessions();
-    }
-  }, [mode, ctx.tenantId]);
 
   useEffect(() => {
     if (mode !== 'WORKFORCE') return;
@@ -2358,9 +2318,8 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
     );
   }
 
-  // Core Staff, Roles, 4-6 Digit PINs & Active Device Sessions (Always Available)
+  // Core Staff, Roles & PINs Management (Always Available)
   if (mode === 'TEAM_PINS') {
-    const activeSessions = deviceSessions.filter((s) => !s.revokedAt);
     return (
       <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
         {toast && (
@@ -2368,125 +2327,14 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             {toast}
           </div>
         )}
-
-        {/* Destructive Action Confirmation Modal */}
-        {confirmSecurityAction && (
-          <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
-            <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-xl">
-              <div className="flex items-start gap-3">
-                <ShieldAlert className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
-                <div>
-                  <h3 className="text-base font-bold text-slate-900">{confirmSecurityAction.title}</h3>
-                  <p className="text-xs text-slate-600 mt-1 leading-relaxed">{confirmSecurityAction.message}</p>
-                </div>
-              </div>
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  disabled={securityActionBusy}
-                  onClick={() => setConfirmSecurityAction(null)}
-                  className="px-4 min-h-[40px] rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={securityActionBusy}
-                  onClick={async () => {
-                    setSecurityActionBusy(true);
-                    try {
-                      await confirmSecurityAction.onConfirm();
-                      setConfirmSecurityAction(null);
-                    } finally {
-                      setSecurityActionBusy(false);
-                    }
-                  }}
-                  className="px-4 min-h-[40px] rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
-                >
-                  {securityActionBusy ? 'Working…' : confirmSecurityAction.confirmLabel}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {/* Rotate Staff PIN Modal */}
-        {resetPinTarget && (
-          <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
-            <div className="w-full max-w-sm bg-white border border-slate-200 rounded-xl p-6 space-y-4 shadow-xl">
-              <div>
-                <h3 className="text-base font-bold text-slate-900">Rotate Terminal PIN</h3>
-                <p className="text-xs text-slate-600 mt-1">
-                  Assign a new 4–6 digit numeric PIN for <span className="font-semibold">{resetPinTarget.name}</span>. All active sessions for this employee will be revoked immediately.
-                </p>
-              </div>
-              <input
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                placeholder="4–6 digit new PIN"
-                value={resetPinValue}
-                onChange={(e) => setResetPinValue(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular tracking-[0.25em]"
-              />
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setResetPinTarget(null);
-                    setResetPinValue('');
-                  }}
-                  className="px-4 min-h-[40px] rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={resetPinValue.length < 4}
-                  onClick={async () => {
-                    const res = await fetch(`/api/v1/staff/${resetPinTarget.id}/reset-pin`, {
-                      method: 'POST',
-                      headers: { 'Content-Type': 'application/json' },
-                      body: JSON.stringify({ newPin: resetPinValue }),
-                    });
-                    const data = await res.json();
-                    if (!res.ok) return notify(data.message || 'Could not rotate PIN');
-                    if (data.context) onRefresh(data.context);
-                    void loadDeviceSessions();
-                    notify(`Rotated PIN for ${resetPinTarget.name} & revoked ${data.revokedSessions || 0} active session(s).`);
-                    setResetPinTarget(null);
-                    setResetPinValue('');
-                  }}
-                  className="px-4 min-h-[40px] rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-semibold cursor-pointer"
-                >
-                  Save New PIN
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
         <div className="max-w-6xl mx-auto space-y-6">
-          {ctx.vaultStatus?.ephemeralWarning && (
-            <div className="px-4 py-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs flex items-start gap-2.5">
-              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-              <div>
-                <p className="font-semibold">Preview Encryption Warning</p>
-                <p className="mt-0.5 text-amber-900">
-                  {ctx.vaultStatus.message ||
-                    'Set BYOC_ENCRYPTION_KEY or REKTRS_VAULT_KEY so encrypted integration credentials persist across restarts.'}
-                </p>
-              </div>
-            </div>
-          )}
-
           <div>
             <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
               <ShieldCheck className="w-5 h-5 text-emerald-700" />
-              <span>Staff, Roles, 4–6 Digit PINs &amp; Active Devices</span>
+              <span>Staff, Roles &amp; POS Terminal PINs</span>
             </h2>
             <p className="text-sm text-slate-500">
-              Manage individual employee PINs (scrypt-hashed, masked on read), lockout resets, instant deactivation, and remote device session revocation.
+              Manage branch employees, RBAC roles, and 4-digit fast-switch terminal PINs (PIN values are hashed/masked on read).
             </p>
           </div>
 
@@ -2522,23 +2370,22 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                 onChange={(e) => setStaffRole(e.target.value as UserRole)}
                 className="w-full h-10 px-3 border border-slate-300 rounded-lg text-xs font-semibold"
               >
-                <option value="CASHIER">Cashier (Till &amp; Pay Only)</option>
-                <option value="WAITER">Waiter (Floor &amp; Tables Only)</option>
+                <option value="CASHIER">Cashier (Till &amp; Hold)</option>
+                <option value="WAITER">Waiter (Floor &amp; Tables)</option>
                 <option value="KITCHEN">Kitchen Chef (KDS Only)</option>
-                <option value="MANAGER">Shift Manager (Voids, Refunds &amp; Overrides)</option>
+                <option value="MANAGER">Shift Manager (Voids, X-Report &amp; Waste)</option>
               </select>
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-[11px] font-medium text-slate-500 mb-1">
-                    4–6 Digit PIN {staffEditId ? '(Optional)' : ''}
+                    4-Digit PIN {staffEditId ? '(Optional)' : ''}
                   </label>
                   <input
                     type="password"
-                    inputMode="numeric"
-                    maxLength={6}
-                    placeholder="4–6 digits"
+                    maxLength={4}
+                    placeholder="e.g. 4444"
                     value={staffPin}
-                    onChange={(e) => setStaffPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    onChange={(e) => setStaffPin(e.target.value.replace(/\D/g, ''))}
                     className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
                   />
                 </div>
@@ -2595,255 +2442,49 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                   <thead className="bg-slate-50 text-xs text-slate-500 border-b border-slate-200">
                     <tr>
                       <th className="text-left px-4 py-3 font-semibold">Team Member</th>
-                      <th className="text-left px-4 py-3 font-semibold">Role &amp; Security</th>
+                      <th className="text-left px-4 py-3 font-semibold">Role &amp; PIN Status</th>
+                      <th className="text-left px-4 py-3 font-semibold">Shift Block</th>
                       <th className="text-right px-4 py-3 font-semibold">Base Salary</th>
-                      <th className="text-right px-4 py-3 font-semibold">Actions</th>
+                      <th className="text-right px-4 py-3 font-semibold">Edit</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {ctx.staff.map((st) => {
-                      const isDisabled = st.status === 'DISABLED';
-                      const isLocked = Boolean(st.lockedUntil && new Date(st.lockedUntil).getTime() > Date.now());
-                      return (
-                        <tr key={st.id} className={isDisabled ? 'bg-slate-50/70 opacity-75' : ''}>
-                          <td className="px-4 py-3">
-                            <p className="font-semibold text-slate-900">{st.name}</p>
-                            <p className="text-xs text-slate-500">
-                              {st.branch} · {st.shiftBlock}
-                            </p>
-                          </td>
-                          <td className="px-4 py-3 text-xs space-y-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="font-semibold text-slate-800">{st.role}</span>
-                              <span
-                                className={`px-1.5 py-0.5 rounded font-semibold text-[10px] ${
-                                  isDisabled
-                                    ? 'bg-red-50 text-red-700 border border-red-200'
-                                    : isLocked
-                                      ? 'bg-amber-50 text-amber-800 border border-amber-200'
-                                      : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                }`}
-                              >
-                                {isDisabled ? 'DISABLED' : isLocked ? 'PIN LOCKED' : 'ACTIVE · PIN ••••'}
-                              </span>
-                            </div>
-                          </td>
-                          <td className="px-4 py-3 text-right font-mono-tabular text-xs font-semibold">
-                            {st.baseSalaryPaisa > 0 ? formatPKR(st.baseSalaryPaisa) : 'Owner Equity'}
-                          </td>
-                          <td className="px-4 py-3 text-right">
-                            <div className="inline-flex flex-wrap justify-end gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setStaffEditId(st.id);
-                                  setStaffName(st.name);
-                                  setStaffRole(st.role);
-                                  setStaffPin('');
-                                  setStaffSalaryPkr(String(Math.round(st.baseSalaryPaisa / 100)));
-                                  setStaffShiftBlock(st.shiftBlock);
-                                }}
-                                className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded cursor-pointer"
-                              >
-                                Edit
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setResetPinTarget(st);
-                                  setResetPinValue('');
-                                }}
-                                className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded cursor-pointer"
-                              >
-                                Reset PIN
-                              </button>
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  const res = await fetch(`/api/v1/staff/${st.id}/unlock-pin`, { method: 'POST' });
-                                  const data = await res.json();
-                                  if (!res.ok) return notify(data.message || 'Unlock failed');
-                                  if (data.context) onRefresh(data.context);
-                                  notify(`Cleared PIN lockout for ${st.name}.`);
-                                }}
-                                className="px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-xs font-semibold rounded cursor-pointer"
-                              >
-                                Unlock
-                              </button>
-                              {st.role !== 'OWNER' && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setConfirmSecurityAction({
-                                      title: isDisabled ? `Re-enable ${st.name}?` : `Disable ${st.name}?`,
-                                      message: isDisabled
-                                        ? `${st.name} will be able to sign in on authorized terminals again.`
-                                        : `Disabling ${st.name} immediately blocks their PIN and force-logs out all of their active devices.`,
-                                      confirmLabel: isDisabled ? 'Re-enable Staff' : 'Disable & Revoke',
-                                      onConfirm: async () => {
-                                        const res = await fetch(`/api/v1/staff/${st.id}/status`, {
-                                          method: 'POST',
-                                          headers: { 'Content-Type': 'application/json' },
-                                          body: JSON.stringify({ status: isDisabled ? 'ACTIVE' : 'DISABLED' }),
-                                        });
-                                        const data = await res.json();
-                                        if (!res.ok) {
-                                          notify(data.message || 'Could not update staff status');
-                                          return;
-                                        }
-                                        if (data.context) onRefresh(data.context);
-                                        void loadDeviceSessions();
-                                        notify(
-                                          isDisabled
-                                            ? `Re-enabled ${st.name}.`
-                                            : `Disabled ${st.name} and revoked ${data.revokedSessions || 0} session(s).`
-                                        );
-                                      },
-                                    })
-                                  }
-                                  className={`px-2 py-1 text-xs font-semibold rounded cursor-pointer ${
-                                    isDisabled
-                                      ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200'
-                                      : 'bg-red-50 hover:bg-red-100 text-red-700 border border-red-200'
-                                  }`}
-                                >
-                                  {isDisabled ? 'Enable' : 'Disable'}
-                                </button>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
+                    {ctx.staff.map((st) => (
+                      <tr key={st.id}>
+                        <td className="px-4 py-3">
+                          <p className="font-semibold text-slate-900">{st.name}</p>
+                          <p className="text-xs text-slate-500">{st.branch}</p>
+                        </td>
+                        <td className="px-4 py-3 text-xs">
+                          <span className="font-semibold text-slate-800">{st.role}</span>
+                          <span className="ml-2 text-emerald-700 font-mono-tabular">PIN ••••</span>
+                        </td>
+                        <td className="px-4 py-3 text-xs text-slate-600">{st.shiftBlock}</td>
+                        <td className="px-4 py-3 text-right font-mono-tabular text-xs font-semibold">
+                          {st.baseSalaryPaisa > 0 ? formatPKR(st.baseSalaryPaisa) : 'Owner Equity'}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setStaffEditId(st.id);
+                              setStaffName(st.name);
+                              setStaffRole(st.role);
+                              setStaffPin('');
+                              setStaffSalaryPkr(String(Math.round(st.baseSalaryPaisa / 100)));
+                              setStaffShiftBlock(st.shiftBlock);
+                            }}
+                            className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
                   </tbody>
                 </table>
               </div>
             </div>
-          </div>
-
-          {/* Active Devices & Remote Force Logout */}
-          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
-                  <Monitor className="w-4 h-4 text-emerald-700" />
-                  <span>Active Devices &amp; Remote Force Logout</span>
-                  <span className="text-xs font-mono-tabular text-slate-500">({activeSessions.length} active)</span>
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Every signed-in terminal and browser session on this branch. Revoking a session terminates access immediately.
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void loadDeviceSessions()}
-                  className="px-3 min-h-[36px] rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${sessionsLoading ? 'animate-spin' : ''}`} />
-                  <span>Refresh</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={activeSessions.length === 0}
-                  onClick={() =>
-                    setConfirmSecurityAction({
-                      title: 'Force logout all staff devices?',
-                      message:
-                        'Every active Cashier, Waiter, Kitchen, and Manager terminal session will be logged out immediately. Your current Owner session will stay active.',
-                      confirmLabel: 'Revoke All Staff Sessions',
-                      onConfirm: async () => {
-                        const res = await fetch('/api/v1/devices/sessions/revoke-all-staff', { method: 'POST' });
-                        const data = await res.json();
-                        if (res.ok) {
-                          setDeviceSessions(data.sessions || []);
-                          notify(`Force-logged out ${data.revokedCount || 0} staff session(s).`);
-                        }
-                      },
-                    })
-                  }
-                  className="px-3 min-h-[36px] rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-40 text-white text-xs font-semibold cursor-pointer"
-                >
-                  Force Logout All Staff
-                </button>
-              </div>
-            </div>
-
-            {sessionsLoading && deviceSessions.length === 0 ? (
-              <div className="p-6 text-xs text-slate-500">Loading active device sessions…</div>
-            ) : deviceSessions.length === 0 ? (
-              <div className="p-6 text-xs text-slate-500">
-                No tracked device sessions yet. Sessions appear automatically as staff unlock POS, Kitchen, or Waiter terminals.
-              </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
-                    <tr>
-                      <th className="text-left px-4 py-2.5 font-semibold">Device &amp; Surface</th>
-                      <th className="text-left px-4 py-2.5 font-semibold">Staff &amp; Role</th>
-                      <th className="text-left px-4 py-2.5 font-semibold">IP / Location</th>
-                      <th className="text-left px-4 py-2.5 font-semibold">Last Seen</th>
-                      <th className="text-right px-4 py-2.5 font-semibold">Control</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {deviceSessions.slice(0, 20).map((sess) => {
-                      const revoked = Boolean(sess.revokedAt);
-                      return (
-                        <tr key={sess.id} className={revoked ? 'bg-slate-50/70 opacity-60' : ''}>
-                          <td className="px-4 py-2.5">
-                            <p className="font-semibold text-slate-900">{sess.deviceLabel}</p>
-                            <p className="font-mono-tabular text-[11px] text-slate-500">/{sess.surface}</p>
-                          </td>
-                          <td className="px-4 py-2.5">
-                            <p className="font-semibold text-slate-800">{sess.staffName}</p>
-                            <p className="text-[11px] text-slate-500">{sess.role}</p>
-                          </td>
-                          <td className="px-4 py-2.5 font-mono-tabular text-slate-600">
-                            {sess.ip || 'local'} {sess.geoCity ? `· ${sess.geoCity}` : ''}
-                          </td>
-                          <td className="px-4 py-2.5 font-mono-tabular text-slate-600">
-                            {new Date(sess.lastSeenAt).toLocaleString()}
-                          </td>
-                          <td className="px-4 py-2.5 text-right">
-                            {revoked ? (
-                              <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-600 font-semibold">
-                                Revoked
-                              </span>
-                            ) : (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setConfirmSecurityAction({
-                                    title: `Revoke ${sess.deviceLabel}?`,
-                                    message: `This will immediately force-logout ${sess.staffName} (${sess.role}) on /${sess.surface}.`,
-                                    confirmLabel: 'Revoke Session',
-                                    onConfirm: async () => {
-                                      const res = await fetch(`/api/v1/devices/sessions/${sess.id}/revoke`, {
-                                        method: 'POST',
-                                      });
-                                      const data = await res.json();
-                                      if (res.ok) {
-                                        setDeviceSessions(data.sessions || []);
-                                        notify(`Revoked session for ${sess.staffName}.`);
-                                      }
-                                    },
-                                  })
-                                }
-                                className="px-2.5 py-1 rounded bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-semibold cursor-pointer"
-                              >
-                                Revoke
-                              </button>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
           </div>
         </div>
       </div>

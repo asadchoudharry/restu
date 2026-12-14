@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { checkDatabaseHealth } from '../../src/db/repository.ts';
-import { getVaultHealthStatus, isVaultPersistentKeyConfigured } from '../../src/lib/crypto-vault.ts';
+import { isVaultPersistentKeyConfigured } from '../../src/lib/crypto-vault.ts';
 import { isPersistentSessionSecretConfigured } from '../../src/middleware/auth.ts';
 
 const SERVER_STARTED_AT = Date.now();
@@ -8,19 +8,16 @@ const SERVER_STARTED_AT = Date.now();
 export function createHealthRouter(): Router {
   const router = Router();
 
-  // Liveness probe (fast, zero external I/O — always HTTP 200 so Cloud Run container health checks pass)
+  // Liveness probe (fast, zero external I/O)
   router.get('/health', (_req, res) => {
-    const vaultStatus = getVaultHealthStatus();
-    const degraded = vaultStatus.productionBlocked || (process.env.NODE_ENV === 'production' && !isPersistentSessionSecretConfigured());
-    res.status(200).json({
-      status: degraded ? 'degraded' : 'ok',
+    res.json({
+      status: 'ok',
       service: 'rektrs-pos-enterprise',
       version: '4.0.0-production',
       uptimeSeconds: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
       security: {
         persistentSessionSecret: isPersistentSessionSecretConfigured(),
         persistentVaultKey: isVaultPersistentKeyConfigured(),
-        vaultStatus,
       },
       timestamp: new Date().toISOString(),
     });
