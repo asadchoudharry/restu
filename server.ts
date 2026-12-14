@@ -1,6 +1,7 @@
 import { createBulkImportRouter } from './server/routes/bulk-import.ts';
 import { createMediaRouter } from './server/routes/media.ts';
 import { createTaxEngineRouter } from './server/routes/tax-engine.ts';
+import { createFiscalComplianceRouter } from './server/routes/fiscal-compliance.ts';
 import { createSmartDeliveryRouter } from './server/routes/smart-delivery.ts';
 import { createWarehouseOpsRouter } from './server/routes/warehouse-ops.ts';
 import { createCorporateB2BRouter } from './server/routes/corporate-b2b.ts';
@@ -6638,6 +6639,14 @@ async function startServer() {
       getPublicContext,
       addBalancedJournal,
       addAudit,
+    })
+  );
+
+  // Phase 18: Real Fiscal & Separate ZATCA Phase 1 / Phase 2 + Pakistan Non-Filer Engine
+  app.use(
+    '/api/v1/fiscal-compliance',
+    createFiscalComplianceRouter({
+      getPublicContext,
     })
   );
 

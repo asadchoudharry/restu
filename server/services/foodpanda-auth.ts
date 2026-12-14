@@ -439,3 +439,252 @@ export function recordAggregatorCatalogSync(
 export function listAggregatorCatalogSyncLogs(tenantId: string): AggregatorCatalogSyncRecord[] {
   return catalogSyncLogsByTenant.get(tenantId) || [];
 }
+
+// ============================================================================
+// Phase 19: Delivery Hero / Foodpanda POS Middleware v2 Callbacks,
+// Sponsorships Financial Split & Vendor Reachability (P-08)
+// ============================================================================
+
+export type FoodpandaRejectionReason =
+  | 'ITEM_UNAVAILABLE'
+  | 'TOO_BUSY'
+  | 'CLOSED'
+  | 'TECHNICAL_PROBLEM'
+  | 'MENU_ACCOUNT_SETTINGS';
+
+export type FoodpandaVendorAvailabilityState = 'OPEN' | 'CLOSED_UNTIL' | 'CLOSED_TODAY' | 'INACTIVE';
+
+export interface ParsedDeliveryHeroDispatch {
+  orderToken: string;
+  orderCode: string;
+  expeditionType: 'delivery' | 'pickup';
+  grossTotalPaisa: number;
+  platformSponsoredDiscountPaisa: number;
+  vendorSponsoredDiscountPaisa: number;
+  thirdPartySponsoredDiscountPaisa: number;
+  netRestaurantSubtotalPaisa: number;
+  callbackUrls: {
+    orderAcceptedUrl?: string;
+    orderRejectedUrl?: string;
+    orderPickedUpUrl?: string;
+    orderPreparedUrl?: string;
+  };
+}
+
+function toPaisaSafe(v: unknown): number {
+  const num = Number(v);
+  if (!Number.isFinite(num)) return 0;
+  return Math.round(num * 100);
+}
+
+/**
+ * Parses official Delivery Hero POS Plugin v2 dispatch payload:
+ * - expeditionType: 'pickup' vs 'delivery'
+ * - callbackUrls: orderAcceptedUrl, orderRejectedUrl, orderPreparedUrl, orderPickedUpUrl
+ * - discounts[].sponsorships[]: PLATFORM vs VENDOR vs THIRD_PARTY financial split
+ */
+export function parseDeliveryHeroOrderDispatch(payload: Record<string, any>): ParsedDeliveryHeroDispatch {
+  const expeditionRaw = String(payload?.expeditionType || payload?.expedition_type || 'delivery').toLowerCase();
+  const expeditionType: 'delivery' | 'pickup' = expeditionRaw === 'pickup' ? 'pickup' : 'delivery';
+  const grossTotalPaisa = toPaisaSafe(payload?.price?.grandTotal ?? payload?.price?.totalNet ?? payload?.grandTotal ?? 0);
+
+  let platformSponsoredDiscountPaisa = 0;
+  let vendorSponsoredDiscountPaisa = 0;
+  let thirdPartySponsoredDiscountPaisa = 0;
+
+  const discounts = Array.isArray(payload?.discounts) ? payload.discounts : [];
+  for (const d of discounts) {
+    const sponsorships = Array.isArray(d?.sponsorships) ? d.sponsorships : [];
+    if (sponsorships.length > 0) {
+      for (const sp of sponsorships) {
+        const sponsor = String(sp?.sponsor || '').toUpperCase();
+        const amt = toPaisaSafe(sp?.amount ?? 0);
+        if (sponsor === 'PLATFORM') platformSponsoredDiscountPaisa += amt;
+        else if (sponsor === 'VENDOR') vendorSponsoredDiscountPaisa += amt;
+        else if (sponsor === 'THIRD_PARTY') thirdPartySponsoredDiscountPaisa += amt;
+      }
+    } else if (d?.amount) {
+      vendorSponsoredDiscountPaisa += toPaisaSafe(d.amount);
+    }
+  }
+
+  // Only VENDOR-sponsored discounts reduce the restaurant's net revenue; PLATFORM & THIRD_PARTY are reimbursed
+  const netRestaurantSubtotalPaisa = Math.max(0, grossTotalPaisa - vendorSponsoredDiscountPaisa);
+
+  const cb = payload?.callbackUrls || {};
+  return {
+    orderToken: String(payload?.token || payload?.orderToken || ''),
+    orderCode: String(payload?.code || payload?.shortCode || ''),
+    expeditionType,
+    grossTotalPaisa,
+    platformSponsoredDiscountPaisa,
+    vendorSponsoredDiscountPaisa,
+    thirdPartySponsoredDiscountPaisa,
+    netRestaurantSubtotalPaisa,
+    callbackUrls: {
+      orderAcceptedUrl: cb.orderAcceptedUrl ? String(cb.orderAcceptedUrl) : undefined,
+      orderRejectedUrl: cb.orderRejectedUrl ? String(cb.orderRejectedUrl) : undefined,
+      orderPickedUpUrl: cb.orderPickedUpUrl ? String(cb.orderPickedUpUrl) : undefined,
+      orderPreparedUrl: cb.orderPreparedUrl ? String(cb.orderPreparedUrl) : undefined,
+    },
+  };
+}
+
+/**
+ * Executes Delivery Hero / Foodpanda v2 outbound callback:
+ * - order_accepted -> POST callbackUrls.orderAcceptedUrl
+ * - order_rejected -> POST callbackUrls.orderRejectedUrl
+ * - order_prepared -> POST callbackUrls.orderPreparedUrl
+ */
+export async function sendFoodpandaOrderCallback(params: {
+  action: 'order_accepted' | 'order_rejected' | 'order_prepared';
+  callbackUrl: string;
+  accessToken: string;
+  remoteOrderId: string;
+  rejectionReason?: FoodpandaRejectionReason;
+  rejectionMessage?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{
+  ok: boolean;
+  httpStatus: number | null;
+  action: string;
+  message: string;
+}> {
+  if (!params.callbackUrl) {
+    return { ok: false, httpStatus: null, action: params.action, message: 'Callback URL is required.' };
+  }
+  const urlCheck = await validateOutboundHttpUrl(params.callbackUrl);
+  if (!urlCheck.ok) {
+    return {
+      ok: false,
+      httpStatus: null,
+      action: params.action,
+      message: `Blocked Foodpanda callback URL: ${urlCheck.reason}`,
+    };
+  }
+
+  const body: Record<string, unknown> =
+    params.action === 'order_accepted'
+      ? {
+          status: 'order_accepted',
+          remoteOrderId: params.remoteOrderId,
+          acceptanceTime: new Date().toISOString(),
+        }
+      : params.action === 'order_rejected'
+        ? {
+            status: 'order_rejected',
+            reason: params.rejectionReason || 'TOO_BUSY',
+            message: params.rejectionMessage || 'Order rejected by POS operator',
+          }
+        : {
+            status: 'order_prepared',
+            remoteOrderId: params.remoteOrderId,
+            preparedAt: new Date().toISOString(),
+          };
+
+  try {
+    const doFetch = params.fetchImpl || safeOutboundFetch;
+    const resp = await doFetch(params.callbackUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${params.accessToken}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10000),
+    });
+    return {
+      ok: resp.ok,
+      httpStatus: resp.status,
+      action: params.action,
+      message: resp.ok
+        ? `Foodpanda ${params.action} acknowledged (HTTP ${resp.status}).`
+        : `Foodpanda ${params.action} returned HTTP ${resp.status}.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      httpStatus: null,
+      action: params.action,
+      message: err instanceof Error ? `Foodpanda callback failed: ${err.message}` : 'Foodpanda callback failed',
+    };
+  }
+}
+
+/**
+ * PUT Vendor Availability / Reachability to Delivery Hero POS Middleware v2:
+ * /v2/chains/:chainCode/remoteVendors/:remoteVendorId/availability
+ */
+export async function updateFoodpandaVendorReachability(params: {
+  baseUrl: string;
+  chainCode: string;
+  remoteVendorId: string;
+  accessToken: string;
+  availabilityState: FoodpandaVendorAvailabilityState;
+  closedUntilIso?: string;
+  reason?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{
+  ok: boolean;
+  httpStatus: number | null;
+  availabilityState: FoodpandaVendorAvailabilityState;
+  endpoint: string;
+  message: string;
+}> {
+  const cleanBase = params.baseUrl.replace(/\/+$/, '');
+  const endpoint = `${cleanBase}/v2/chains/${encodeURIComponent(params.chainCode)}/remoteVendors/${encodeURIComponent(params.remoteVendorId)}/availability`;
+  const urlCheck = await validateOutboundHttpUrl(endpoint);
+  if (!urlCheck.ok) {
+    return {
+      ok: false,
+      httpStatus: null,
+      availabilityState: params.availabilityState,
+      endpoint,
+      message: `Blocked vendor availability URL: ${urlCheck.reason}`,
+    };
+  }
+
+  const payload: Record<string, unknown> = {
+    availabilityState: params.availabilityState,
+    platformKey: 'FP_PK',
+    platformRestaurantId: params.remoteVendorId,
+  };
+  if (params.availabilityState === 'CLOSED_UNTIL' && params.closedUntilIso) {
+    payload.closedUntil = params.closedUntilIso;
+  }
+  if (params.reason) {
+    payload.closedReason = params.reason;
+  }
+
+  try {
+    const doFetch = params.fetchImpl || safeOutboundFetch;
+    const resp = await doFetch(endpoint, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${params.accessToken}`,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(10000),
+    });
+    return {
+      ok: resp.ok,
+      httpStatus: resp.status,
+      availabilityState: params.availabilityState,
+      endpoint,
+      message: resp.ok
+        ? `Foodpanda store availability set to ${params.availabilityState} (HTTP ${resp.status}).`
+        : `Foodpanda availability PUT returned HTTP ${resp.status}.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      httpStatus: null,
+      availabilityState: params.availabilityState,
+      endpoint,
+      message: err instanceof Error ? `Foodpanda availability failed: ${err.message}` : 'Foodpanda availability failed',
+    };
+  }
+}

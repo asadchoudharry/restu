@@ -18,6 +18,9 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { BranchIntegrationConfig, SystemContextPayload, WebhookEventSummary } from '../types/rektrs';
+import { PaymentGatewaysStudio } from './PaymentGatewaysStudio';
+import { FiscalAndZatcaStudio } from './FiscalAndZatcaStudio';
+import { FoodpandaMiddlewareConsole } from './FoodpandaMiddlewareConsole';
 
 interface OutboxJobItem {
   id: string;
@@ -482,6 +485,30 @@ export const IntegrationsHubView: React.FC<Props> = ({
           );
         })}
       </div>
+
+      {(categoryFilter === 'ALL' || categoryFilter === 'PAYMENT') && (
+        <PaymentGatewaysStudio
+          apiFetch={apiFetch}
+          onContextUpdated={onContextUpdated}
+          onNotify={onNotify}
+        />
+      )}
+
+      {(categoryFilter === 'ALL' || categoryFilter === 'OPS') && (
+        <FiscalAndZatcaStudio
+          apiFetch={apiFetch}
+          onContextUpdated={onContextUpdated}
+          onNotify={onNotify}
+        />
+      )}
+
+      {(categoryFilter === 'ALL' || categoryFilter === 'AGGREGATOR') && (
+        <FoodpandaMiddlewareConsole
+          apiFetch={apiFetch}
+          onContextUpdated={onContextUpdated}
+          onNotify={onNotify}
+        />
+      )}
 
       {/* Provider Cards */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

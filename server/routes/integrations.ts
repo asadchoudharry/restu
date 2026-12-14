@@ -26,16 +26,39 @@ import {
 } from '../services/fiscal-outbox.ts';
 import {
   buildPaymentClearingJournalLines,
+  executeEasypaisaTransaction,
+  executeJazzCashMWallet,
+  executeRaastPspRequest,
   findPaymentGatewayTxnByRef,
   initiatePaymentGatewayTxn,
+  inquireEasypaisaTransaction,
+  inquireJazzCashTxn,
   isSendqonCanceledEvent,
   listPaymentGatewayTxns,
   normalizePaymentProvider,
+  OFFICIAL_GATEWAY_ENDPOINTS,
+  parseGatewaySecret,
+  refundJazzCashTxn,
   renderBilingualSendqonTemplate,
+  requestPayFastAccessToken,
+  resolveGatewayBaseUrl,
+  serializeGatewaySecret,
   validateGatewayRefundAmount,
-  verifyPaymentIpnSignature,
+  verifyProviderIpn,
+  type GatewayEnvironment,
+  type PaymentGatewayCredentials,
+  type PaymentGatewayProvider,
+  type PaymentInitiationMode,
 } from '../services/payment-gateways.ts';
 import { getRequestScope, withTenantLock } from '../context.ts';
+import {
+  acquireFoodpandaOAuthToken,
+  parseDeliveryHeroOrderDispatch,
+  sendFoodpandaOrderCallback,
+  updateFoodpandaVendorReachability,
+  type FoodpandaRejectionReason,
+  type FoodpandaVendorAvailabilityState,
+} from '../services/foodpanda-auth.ts';
 import {
   normalizeSendqonBaseUrl,
   parseSendqonMerchantMeta,
@@ -474,19 +497,177 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
     res.json({ ok: true, job: updated, context: deps.getPublicContext() });
   });
 
-  // Payment Gateways (P-04 JazzCash, P-05 Easypaisa, P-06 Raast Dynamic QR / MPIN + Pole Display SSE)
+  // =========================================================================
+  // Phase 17: Real Payment Gateways (P-04 JazzCash, P-05 Easypaisa, P-06 PayFast & Raast)
+  // =========================================================================
+
+  const buildProviderCreds = (
+    provider: PaymentGatewayProvider,
+    row?: StoredBranchIntegrationRow
+  ): PaymentGatewayCredentials => {
+    const parsed = parseGatewaySecret(resolveIntegrationSecret(row));
+    const env: GatewayEnvironment = parsed.environment === 'PRODUCTION' ? 'PRODUCTION' : 'SANDBOX';
+    return {
+      provider,
+      environment: env,
+      customBaseUrl: row?.endpointUrl || parsed.customBaseUrl || undefined,
+      merchantId: parsed.merchantId || row?.merchantId || undefined,
+      password: parsed.password || undefined,
+      integritySalt: parsed.integritySalt || undefined,
+      storeId: parsed.storeId || row?.merchantId || undefined,
+      username: parsed.username || undefined,
+      securedKey: parsed.securedKey || undefined,
+      raastAlias: parsed.raastAlias || row?.merchantId || undefined,
+      merchantName: parsed.merchantName || undefined,
+      merchantCity: parsed.merchantCity || undefined,
+      apiKey: parsed.apiKey || undefined,
+      ipnSecret: parsed.ipnSecret || process.env[`${provider}_IPN_SECRET`]?.trim() || undefined,
+    };
+  };
+
+  router.get('/payments/config', adminOnly, async (_req: AuthedRequest, res: Response) => {
+    const scope = getRequestScope();
+    const stored = await listBranchIntegrationsFromSql(scope.tenantId);
+    const providers: PaymentGatewayProvider[] = ['JAZZCASH', 'EASYPAISA', 'PAYFAST', 'RAAST'];
+    const configs = providers.map((provider) => {
+      const row = stored.find((i) => i.providerId === provider);
+      const creds = buildProviderCreds(provider, row);
+      return {
+        provider,
+        enabled: Boolean(row?.enabled),
+        status: row?.status || 'UNCONFIGURED',
+        environment: creds.environment,
+        baseUrl: resolveGatewayBaseUrl(provider, creds.environment, creds.customBaseUrl),
+        officialEndpoints: OFFICIAL_GATEWAY_ENDPOINTS[provider],
+        merchantId: creds.merchantId || '',
+        storeId: creds.storeId || '',
+        username: creds.username || '',
+        raastAlias: creds.raastAlias || '',
+        merchantName: creds.merchantName || scope.db.branchName || '',
+        merchantCity: creds.merchantCity || 'LAHORE',
+        passwordConfigured: Boolean(creds.password),
+        integritySaltConfigured: Boolean(creds.integritySalt),
+        securedKeyConfigured: Boolean(creds.securedKey),
+        apiKeyConfigured: Boolean(creds.apiKey),
+        ipnSecretConfigured: Boolean(creds.ipnSecret),
+        ipnWebhookPath: `/api/v1/webhooks/payments/${provider}/ipn?tenantId=${encodeURIComponent(scope.tenantId)}`,
+        lastHttpStatus: row?.lastHttpStatus ?? null,
+        lastError: row?.lastError ?? null,
+        lastTestedAt: row?.lastTestedAt ?? null,
+      };
+    });
+
+    res.json({
+      ok: true,
+      vaultPersistentKeyConfigured: isVaultPersistentKeyConfigured(),
+      configs,
+      txns: listPaymentGatewayTxns(scope.tenantId).slice(0, 40),
+    });
+  });
+
+  router.post('/payments/config/:provider', adminOnly, async (req: AuthedRequest, res: Response) => {
+    const scope = getRequestScope();
+    const provider = normalizePaymentProvider(req.params.provider || '');
+    if (!provider) {
+      res.status(400).json({ error: 'UNSUPPORTED_PAYMENT_PROVIDER', message: 'Supported: JAZZCASH, EASYPAISA, PAYFAST, RAAST.' });
+      return;
+    }
+    const body = (req.body || {}) as Partial<PaymentGatewayCredentials> & { enabled?: boolean };
+    const stored = await listBranchIntegrationsFromSql(scope.tenantId);
+    const existing = stored.find((i) => i.providerId === provider);
+    const prev = buildProviderCreds(provider, existing);
+
+    const environment: GatewayEnvironment = body.environment === 'PRODUCTION' ? 'PRODUCTION' : 'SANDBOX';
+    const customBaseUrl = (body.customBaseUrl ?? '').trim();
+    const resolvedBaseUrl = resolveGatewayBaseUrl(provider, environment, customBaseUrl || undefined);
+    const urlCheck = await validateOutboundHttpUrl(resolvedBaseUrl);
+    if (!urlCheck.ok) {
+      res.status(400).json({ error: 'INVALID_GATEWAY_URL', message: urlCheck.reason });
+      return;
+    }
+
+    const nextCreds: PaymentGatewayCredentials = {
+      provider,
+      environment,
+      customBaseUrl: customBaseUrl || undefined,
+      merchantId: body.merchantId !== undefined ? body.merchantId.trim() : prev.merchantId,
+      password: body.password?.trim() ? body.password.trim() : prev.password,
+      integritySalt: body.integritySalt?.trim() ? body.integritySalt.trim() : prev.integritySalt,
+      storeId: body.storeId !== undefined ? body.storeId.trim() : prev.storeId,
+      username: body.username !== undefined ? body.username.trim() : prev.username,
+      securedKey: body.securedKey?.trim() ? body.securedKey.trim() : prev.securedKey,
+      raastAlias: body.raastAlias !== undefined ? body.raastAlias.trim() : prev.raastAlias,
+      merchantName: body.merchantName !== undefined ? body.merchantName.trim() : prev.merchantName || scope.db.branchName,
+      merchantCity: body.merchantCity !== undefined ? body.merchantCity.trim() : prev.merchantCity || 'LAHORE',
+      apiKey: body.apiKey?.trim() ? body.apiKey.trim() : prev.apiKey,
+      ipnSecret: body.ipnSecret?.trim() ? body.ipnSecret.trim() : prev.ipnSecret,
+    };
+
+    const primaryId =
+      provider === 'EASYPAISA'
+        ? nextCreds.storeId || ''
+        : provider === 'RAAST'
+          ? nextCreds.raastAlias || ''
+          : nextCreds.merchantId || '';
+
+    const hasRequiredSecret =
+      (provider === 'JAZZCASH' && Boolean(nextCreds.merchantId && nextCreds.password && nextCreds.integritySalt)) ||
+      (provider === 'EASYPAISA' && Boolean(nextCreds.storeId && nextCreds.username && nextCreds.password)) ||
+      (provider === 'PAYFAST' && Boolean(nextCreds.merchantId && nextCreds.securedKey)) ||
+      (provider === 'RAAST' && Boolean(nextCreds.raastAlias));
+
+    const nextEnabled = Boolean(body.enabled ?? true) && hasRequiredSecret;
+
+    await upsertBranchIntegrationToSql({
+      tenantId: scope.tenantId,
+      providerId: provider,
+      category: 'PAYMENT',
+      endpointUrl: resolvedBaseUrl,
+      merchantId: primaryId,
+      encryptedSecretJson: encryptByocSecret(serializeGatewaySecret(nextCreds)),
+      enabled: nextEnabled,
+      status: hasRequiredSecret ? 'CONFIGURED' : 'UNCONFIGURED',
+      lastError: null,
+    });
+    await deps.refreshTenantIntegrationsCache(scope.tenantId);
+
+    scope.db.auditLogs.unshift({
+      id: `aud-pg-cfg-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      actor: scope.user?.name || 'Owner',
+      role: scope.user?.role || 'OWNER',
+      action: 'PAYMENT_GATEWAY_CONFIG_UPDATED',
+      detail: `${provider} (${environment}) credentials saved in encrypted vault (${nextEnabled ? 'ENABLED' : 'SAVED'}).`,
+      severity: 'INFO',
+    });
+
+    res.json({
+      ok: true,
+      provider,
+      environment,
+      enabled: nextEnabled,
+      configured: hasRequiredSecret,
+      baseUrl: resolvedBaseUrl,
+      context: deps.getPublicContext(),
+    });
+  });
+
+  // Initiate Payment (Dynamic EMVCo Raast QR, JazzCash MWallet, Easypaisa MA/OTC, PayFast Token)
   router.post('/payments/initiate', tillRoles, async (req: AuthedRequest, res: Response) => {
     const scope = getRequestScope();
     const body = (req.body || {}) as {
       provider?: string;
-      mode?: 'DYNAMIC_QR' | 'MPIN_PUSH';
+      mode?: PaymentInitiationMode;
       amountPaisa?: number;
       orderId?: string;
       customerPhone?: string;
+      customerCnicLast6?: string;
+      customerEmail?: string;
+      executeLive?: boolean;
     };
     const provider = normalizePaymentProvider(body.provider || '');
     if (!provider) {
-      res.status(400).json({ error: 'UNSUPPORTED_PAYMENT_PROVIDER', message: 'Supported: JAZZCASH, EASYPAISA, RAAST.' });
+      res.status(400).json({ error: 'UNSUPPORTED_PAYMENT_PROVIDER', message: 'Supported: JAZZCASH, EASYPAISA, PAYFAST, RAAST.' });
       return;
     }
     const amountPaisa = Math.round(Number(body.amountPaisa || 0));
@@ -497,16 +678,110 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
 
     const stored = await listBranchIntegrationsFromSql(scope.tenantId);
     const cfg = stored.find((i) => i.providerId === provider);
-    const merchantId = cfg?.merchantId || `ZB-${scope.tenantId.slice(0, 8).toUpperCase()}`;
+    const creds = buildProviderCreds(provider, cfg);
+    const merchantId =
+      provider === 'RAAST'
+        ? creds.raastAlias || `PK00RAAST${scope.tenantId.slice(0, 8).toUpperCase()}`
+        : provider === 'EASYPAISA'
+          ? creds.storeId || `ZB-${scope.tenantId.slice(0, 8).toUpperCase()}`
+          : creds.merchantId || `ZB-${scope.tenantId.slice(0, 8).toUpperCase()}`;
+
+    const mode: PaymentInitiationMode =
+      body.mode === 'MPIN_PUSH' ||
+      body.mode === 'MWALLET' ||
+      body.mode === 'OTC' ||
+      body.mode === 'HOSTED_CHECKOUT' ||
+      body.mode === 'RAAST_RTP'
+        ? body.mode
+        : 'DYNAMIC_QR';
+
     const txn = initiatePaymentGatewayTxn({
       tenantId: scope.tenantId,
       orderId: body.orderId,
       provider,
-      mode: body.mode === 'MPIN_PUSH' ? 'MPIN_PUSH' : 'DYNAMIC_QR',
+      mode,
       amountPaisa,
       merchantId,
+      merchantName: creds.merchantName || scope.db.branchName,
+      merchantCity: creds.merchantCity || 'LAHORE',
+      environment: creds.environment,
       customerPhone: body.customerPhone,
+      customerEmail: body.customerEmail,
     });
+
+    // Execute real outbound gateway call when executeLive is requested or mode requires live push/token
+    const shouldCallLive =
+      Boolean(body.executeLive) ||
+      mode === 'MWALLET' ||
+      mode === 'OTC' ||
+      mode === 'HOSTED_CHECKOUT' ||
+      mode === 'RAAST_RTP';
+
+    if (shouldCallLive) {
+      txn.liveExecuted = true;
+      if (provider === 'JAZZCASH' && (mode === 'MWALLET' || mode === 'MPIN_PUSH')) {
+        const resJc = await executeJazzCashMWallet({
+          creds,
+          merchantTxnRef: txn.merchantTxnRef,
+          amountPaisa: txn.amountPaisa,
+          billReference: body.orderId || txn.merchantTxnRef,
+          description: `${scope.db.branchName || 'Zill Bill'} POS Order`,
+          mobileNumber: body.customerPhone || '',
+          cnicLast6: body.customerCnicLast6 || '',
+        });
+        txn.gatewayHttpStatus = resJc.httpStatus;
+        txn.gatewayResponseCode = resJc.responseCode;
+        txn.gatewayResponseMessage = resJc.responseMessage;
+        txn.gatewayRetrievalRef = resJc.retrievalRef || null;
+        txn.status = resJc.settled ? 'SETTLED' : resJc.pending ? 'PENDING' : 'FAILED';
+        txn.updatedAt = new Date().toISOString();
+      } else if (provider === 'EASYPAISA' && (mode === 'MWALLET' || mode === 'MPIN_PUSH' || mode === 'OTC')) {
+        const resEp = await executeEasypaisaTransaction({
+          creds,
+          orderId: txn.merchantTxnRef,
+          amountPaisa: txn.amountPaisa,
+          transactionType: mode === 'OTC' ? 'OTC' : 'MA',
+          mobileAccountNo: body.customerPhone || '',
+          emailAddress: body.customerEmail || 'receipts@zillbill.com',
+        });
+        txn.gatewayHttpStatus = resEp.httpStatus;
+        txn.gatewayResponseCode = resEp.responseCode;
+        txn.gatewayResponseMessage = resEp.responseMessage;
+        txn.gatewayRetrievalRef = resEp.retrievalRef || null;
+        txn.status = resEp.settled ? 'SETTLED' : resEp.pending ? 'PENDING' : 'FAILED';
+        txn.updatedAt = new Date().toISOString();
+      } else if (provider === 'PAYFAST') {
+        const resPf = await requestPayFastAccessToken({
+          creds,
+          basketId: txn.merchantTxnRef,
+          amountPaisa: txn.amountPaisa,
+          customerEmail: body.customerEmail,
+          customerPhone: body.customerPhone,
+        });
+        txn.gatewayHttpStatus = resPf.httpStatus;
+        txn.gatewayResponseCode = resPf.responseCode;
+        txn.gatewayResponseMessage = resPf.responseMessage;
+        txn.checkoutUrl = resPf.checkoutUrl || null;
+        txn.checkoutFormFields = resPf.checkoutFormFields || null;
+        txn.status = resPf.ok ? 'PENDING' : 'FAILED';
+        txn.updatedAt = new Date().toISOString();
+      } else if (provider === 'RAAST' && (mode === 'RAAST_RTP' || body.executeLive)) {
+        const resRt = await executeRaastPspRequest({
+          creds,
+          merchantTxnRef: txn.merchantTxnRef,
+          amountPaisa: txn.amountPaisa,
+          mode: mode === 'RAAST_RTP' ? 'RAAST_RTP' : 'DYNAMIC_QR',
+          customerAlias: body.customerPhone,
+        });
+        txn.gatewayHttpStatus = resRt.httpStatus;
+        txn.gatewayResponseCode = resRt.responseCode;
+        txn.gatewayResponseMessage = resRt.responseMessage;
+        txn.gatewayRetrievalRef = resRt.retrievalRef || null;
+        if (resRt.qrPayload) txn.qrPayload = resRt.qrPayload;
+        txn.status = resRt.ok ? 'PENDING' : 'FAILED';
+        txn.updatedAt = new Date().toISOString();
+      }
+    }
 
     deps.broadcastTenantEvent?.(scope.tenantId, 'pole:qr_display', {
       provider,
@@ -514,26 +789,79 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
       merchantTxnRef: txn.merchantTxnRef,
       amountPaisa: txn.amountPaisa,
       qrPayload: txn.qrPayload,
+      qrCrcValid: txn.qrCrcValid,
       timestamp: txn.createdAt,
     });
 
     res.status(201).json({ ok: true, txn });
   });
 
-  // Signed Payment Gateway IPN (Fail-Closed HMAC-SHA256 + Balanced Account 1020 Clearing Journal)
+  // Live Gateway Transaction Status Inquiry (JazzCash PaymentInquiry/Inquire & Easypaisa inquire-transaction)
+  router.post('/payments/:id/inquire', tillRoles, async (req: AuthedRequest, res: Response) => {
+    const scope = getRequestScope();
+    const txn = listPaymentGatewayTxns(scope.tenantId).find(
+      (t) => t.id === req.params.id || t.merchantTxnRef === req.params.id
+    );
+    if (!txn) {
+      res.status(404).json({ error: 'PAYMENT_TXN_NOT_FOUND' });
+      return;
+    }
+    const stored = await listBranchIntegrationsFromSql(scope.tenantId);
+    const cfg = stored.find((i) => i.providerId === txn.provider);
+    const creds = buildProviderCreds(txn.provider, cfg);
+
+    let inquiry: { ok: boolean; settled: boolean; httpStatus: number | null; responseCode: string; responseMessage: string; retrievalRef?: string };
+    if (txn.provider === 'JAZZCASH') {
+      inquiry = await inquireJazzCashTxn({ creds, merchantTxnRef: txn.merchantTxnRef });
+    } else if (txn.provider === 'EASYPAISA') {
+      inquiry = await inquireEasypaisaTransaction({ creds, orderId: txn.merchantTxnRef });
+    } else {
+      inquiry = {
+        ok: false,
+        settled: txn.status === 'SETTLED',
+        httpStatus: null,
+        responseCode: 'IPN_DRIVEN',
+        responseMessage: `${txn.provider} settles via signed IPN callback; current status is ${txn.status}.`,
+      };
+    }
+
+    txn.gatewayHttpStatus = inquiry.httpStatus;
+    txn.gatewayResponseCode = inquiry.responseCode;
+    txn.gatewayResponseMessage = inquiry.responseMessage;
+    if (inquiry.retrievalRef) txn.gatewayRetrievalRef = inquiry.retrievalRef;
+    txn.updatedAt = new Date().toISOString();
+
+    if (inquiry.settled && txn.status !== 'SETTLED') {
+      txn.status = 'SETTLED';
+      const lines = buildPaymentClearingJournalLines({
+        provider: txn.provider,
+        amountPaisa: txn.amountPaisa,
+        merchantTxnRef: txn.merchantTxnRef,
+      });
+      const journalId = `jrn-inq-${Date.now()}`;
+      scope.db.journals.unshift({
+        id: journalId,
+        ref: `INQ-${txn.merchantTxnRef}`,
+        createdAt: new Date().toISOString(),
+        sourceModule: `PAYMENT_${txn.provider}`,
+        description: `${txn.provider} Live Inquiry Settlement (${txn.merchantTxnRef}) -> Acct 1020 Clearing`,
+        lines,
+        balanced: true,
+      });
+      txn.journalEntryId = journalId;
+    }
+
+    res.json({ ok: inquiry.ok, inquiry, txn });
+  });
+
+  // Signed Payment Gateway IPN (Native JazzCash pp_SecureHash, PayFast validation_hash, or HMAC-SHA256 + Acct 1020 Clearing)
   router.post('/webhooks/payments/:provider/ipn', async (req: Request, res: Response) => {
     const provider = normalizePaymentProvider(req.params.provider || '');
     if (!provider) {
       res.status(400).json({ error: 'UNSUPPORTED_PAYMENT_PROVIDER' });
       return;
     }
-    const body = (req.body || {}) as {
-      tenantId?: string;
-      merchantTxnRef?: string;
-      amountPaisa?: number;
-      status?: string;
-      ipnRef?: string;
-    };
+    const body = (req.body || {}) as Record<string, any>;
     const tenantId = String(req.header('x-tenant-id') || req.query.tenantId || body.tenantId || 'rektrs-flagship').trim();
     const rawBody = (req as Request & { rawBody?: string }).rawBody || JSON.stringify(body);
     const sigHeader = String(
@@ -545,24 +873,35 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
 
     const stored = await listBranchIntegrationsFromSql(tenantId);
     const cfg = stored.find((i) => i.providerId === provider);
-    const envKey = `${provider}_IPN_SECRET`;
-    const signingSecret = resolveIntegrationSecret(cfg) || process.env[envKey]?.trim() || null;
+    const creds = buildProviderCreds(provider, cfg);
 
-    if (!verifyPaymentIpnSignature(signingSecret, rawBody, sigHeader)) {
+    const verification = verifyProviderIpn({
+      provider,
+      creds,
+      rawBody,
+      body,
+      headerSignature: sigHeader,
+    });
+
+    const merchantTxnRef = String(
+      body.merchantTxnRef || body.pp_TxnRefNo || body.orderId || body.basket_id || body.BASKET_ID || ''
+    ).trim();
+
+    if (!verification.valid) {
       await recordWebhookEventToSql({
         tenantId,
         provider,
-        externalEventId: body.merchantTxnRef || `ipn-${Date.now()}`,
+        externalEventId: merchantTxnRef || `ipn-${Date.now()}`,
         signatureVerified: false,
         payloadJson: body,
         status: 'REJECTED_SIGNATURE',
-        errorMessage: 'Payment IPN HMAC-SHA256 signature verification failed.',
+        errorMessage: `Payment IPN signature verification failed (${verification.method}).`,
       });
       res.status(401).json({ error: 'INVALID_IPN_SIGNATURE', message: 'Payment IPN signature rejected.' });
       return;
     }
 
-    const txn = body.merchantTxnRef ? findPaymentGatewayTxnByRef(tenantId, body.merchantTxnRef) : null;
+    const txn = merchantTxnRef ? findPaymentGatewayTxnByRef(tenantId, merchantTxnRef) : null;
     if (!txn) {
       res.status(404).json({ error: 'PAYMENT_TXN_NOT_FOUND' });
       return;
@@ -589,7 +928,7 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
         });
         txn.status = 'SETTLED';
         txn.ipnVerified = true;
-        txn.ipnRawRef = body.ipnRef || `IPN-${Date.now()}`;
+        txn.ipnRawRef = String(body.ipnRef || body.pp_RetreivalReferenceNo || body.transaction_id || `IPN-${Date.now()}`);
         txn.journalEntryId = journalId;
         txn.updatedAt = new Date().toISOString();
 
@@ -599,7 +938,7 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
           actor: `${provider} IPN`,
           role: 'SYSTEM',
           action: 'PAYMENT_IPN_SETTLED',
-          detail: `Signed ${provider} IPN settled ${txn.merchantTxnRef} for Rs ${(txn.amountPaisa / 100).toFixed(2)} (Account 1020 DR === 1100 CR).`,
+          detail: `Signed ${provider} IPN (${verification.method}) settled ${txn.merchantTxnRef} for Rs ${(txn.amountPaisa / 100).toFixed(2)} (Account 1020 DR === 1100 CR).`,
           severity: 'INFO',
         });
         await deps.persistTenantAfterWebhook(tenantId, state, 'PAYMENT_IPN_SETTLED');
@@ -622,11 +961,11 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
       status: 'PROCESSED',
     });
 
-    res.json({ ok: true, txn, journalLines: lines });
+    res.json({ ok: true, verificationMethod: verification.method, txn, journalLines: lines });
   });
 
-  // Bounded Gateway Refund (cannot exceed remaining settled balance)
-  router.post('/payments/:id/refund', adminOnly, (req: AuthedRequest, res: Response) => {
+  // Bounded Gateway Refund (executes live JazzCash /authorize/Refund when configured + outbox fallback)
+  router.post('/payments/:id/refund', adminOnly, async (req: AuthedRequest, res: Response) => {
     const scope = getRequestScope();
     const txn = listPaymentGatewayTxns(scope.tenantId).find(
       (t) => t.id === req.params.id || t.merchantTxnRef === req.params.id
@@ -640,6 +979,19 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
     if (!check.ok) {
       res.status(400).json({ error: check.error, remainingPaisa: check.remainingPaisa });
       return;
+    }
+
+    let liveRefundResult: { ok: boolean; httpStatus: number | null; responseCode: string; responseMessage: string } | null = null;
+    if (txn.provider === 'JAZZCASH' && Boolean(req.body?.executeLive)) {
+      const stored = await listBranchIntegrationsFromSql(scope.tenantId);
+      const cfg = stored.find((i) => i.providerId === 'JAZZCASH');
+      const creds = buildProviderCreds('JAZZCASH', cfg);
+      liveRefundResult = await refundJazzCashTxn({
+        creds,
+        merchantTxnRef: txn.merchantTxnRef,
+        amountPaisa: requestedPaisa,
+        mpin: req.body?.merchantMpin ? String(req.body.merchantMpin) : undefined,
+      });
     }
 
     txn.refundedPaisa += requestedPaisa;
@@ -656,6 +1008,7 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
         merchantTxnRef: txn.merchantTxnRef,
         refundAmountPaisa: requestedPaisa,
         reason: String(req.body?.reason || 'Owner refund'),
+        liveRefundResult,
       },
     });
 
@@ -665,11 +1018,11 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
       actor: scope.user?.name || 'Owner',
       role: scope.user?.role || 'OWNER',
       action: 'PAYMENT_GATEWAY_REFUND_QUEUED',
-      detail: `Queued bounded ${txn.provider} refund of Rs ${(requestedPaisa / 100).toFixed(2)} for ${txn.merchantTxnRef} (${txn.status}).`,
+      detail: `Bounded ${txn.provider} refund of Rs ${(requestedPaisa / 100).toFixed(2)} for ${txn.merchantTxnRef} (${txn.status}).`,
       severity: 'WARNING',
     });
 
-    res.json({ ok: true, txn, outboxJob });
+    res.json({ ok: true, txn, outboxJob, liveRefundResult });
   });
 
   // Sendqon API v1 Live Configuration & Credential Vault (https://sendqon.rektrs.com/api)
@@ -1014,6 +1367,110 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
       couponCode: body.couponCode,
     });
     res.json({ ok: true, rendered });
+  });
+
+
+  // =========================================================================
+  // Phase 19: Real Foodpanda / Delivery Hero POS Middleware v2 (P-08)
+  // =========================================================================
+
+  router.post('/aggregators/foodpanda/sponsorship-audit', tillRoles, (req: AuthedRequest, res: Response) => {
+    const parsed = parseDeliveryHeroOrderDispatch((req.body || {}) as Record<string, any>);
+    res.json({ ok: true, parsed });
+  });
+
+  router.post('/aggregators/foodpanda/order-callback', tillRoles, async (req: AuthedRequest, res: Response) => {
+    const scope = getRequestScope();
+    const body = (req.body || {}) as {
+      action?: 'order_accepted' | 'order_rejected' | 'order_prepared';
+      callbackUrl?: string;
+      remoteOrderId?: string;
+      rejectionReason?: FoodpandaRejectionReason;
+      rejectionMessage?: string;
+    };
+    const action =
+      body.action === 'order_rejected' || body.action === 'order_prepared' ? body.action : 'order_accepted';
+    const stored = await listBranchIntegrationsFromSql(scope.tenantId);
+    const fpRow = stored.find((i) => i.providerId === 'FOODPANDA');
+    const tokenRes = fpRow?.endpointUrl
+      ? await acquireFoodpandaOAuthToken({
+          tenantId: scope.tenantId,
+          vendorCode: fpRow.merchantId || scope.tenantId,
+          baseUrl: fpRow.endpointUrl,
+          clientId: fpRow.merchantId || scope.tenantId,
+          clientSecret: resolveIntegrationSecret(fpRow) || '',
+        })
+      : { ok: false, accessToken: '' };
+
+    const result = await sendFoodpandaOrderCallback({
+      action,
+      callbackUrl: String(body.callbackUrl || '').trim(),
+      accessToken: tokenRes.accessToken || resolveIntegrationSecret(fpRow) || '',
+      remoteOrderId: String(body.remoteOrderId || `POS-${Date.now()}`),
+      rejectionReason: body.rejectionReason,
+      rejectionMessage: body.rejectionMessage,
+    });
+
+    scope.db.auditLogs.unshift({
+      id: `aud-fp-cb-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      actor: scope.user?.name || 'Operator',
+      role: scope.user?.role || 'MANAGER',
+      action: 'FOODPANDA_ORDER_CALLBACK',
+      detail: `${action} -> ${result.message}`,
+      severity: result.ok ? 'INFO' : 'WARNING',
+    });
+
+    res.status(result.ok ? 200 : 502).json({ ...result, context: deps.getPublicContext() });
+  });
+
+  router.put('/aggregators/foodpanda/reachability', adminOnly, async (req: AuthedRequest, res: Response) => {
+    const scope = getRequestScope();
+    const body = (req.body || {}) as {
+      availabilityState?: FoodpandaVendorAvailabilityState;
+      closedMinutes?: number;
+      reason?: string;
+      chainCode?: string;
+      remoteVendorId?: string;
+    };
+    const state: FoodpandaVendorAvailabilityState =
+      body.availabilityState === 'CLOSED_UNTIL' ||
+      body.availabilityState === 'CLOSED_TODAY' ||
+      body.availabilityState === 'INACTIVE'
+        ? body.availabilityState
+        : 'OPEN';
+
+    const stored = await listBranchIntegrationsFromSql(scope.tenantId);
+    const fpRow = stored.find((i) => i.providerId === 'FOODPANDA');
+    const baseUrl = fpRow?.endpointUrl || 'https://integration-middleware.as.restaurant-partners.com';
+    const chainCode = (body.chainCode || 'REKTRS_CHAIN').trim();
+    const remoteVendorId = (body.remoteVendorId || fpRow?.merchantId || scope.tenantId).trim();
+    const closedUntilIso =
+      state === 'CLOSED_UNTIL'
+        ? new Date(Date.now() + Math.max(10, Number(body.closedMinutes || 30)) * 60_000).toISOString()
+        : undefined;
+
+    const result = await updateFoodpandaVendorReachability({
+      baseUrl,
+      chainCode,
+      remoteVendorId,
+      accessToken: resolveIntegrationSecret(fpRow) || '',
+      availabilityState: state,
+      closedUntilIso,
+      reason: body.reason,
+    });
+
+    scope.db.auditLogs.unshift({
+      id: `aud-fp-avail-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      actor: scope.user?.name || 'Owner',
+      role: scope.user?.role || 'OWNER',
+      action: 'FOODPANDA_VENDOR_AVAILABILITY',
+      detail: `Foodpanda store availability ${state}: ${result.message}`,
+      severity: result.ok ? 'INFO' : 'WARNING',
+    });
+
+    res.status(result.ok ? 200 : 502).json({ ...result, context: deps.getPublicContext() });
   });
 
   return router;

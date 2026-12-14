@@ -82,6 +82,16 @@ export const SUPPORTED_INTEGRATION_PROVIDERS: Array<{
     webhookPathSegment: 'easypaisa',
   },
   {
+    providerId: 'PAYFAST',
+    label: 'PayFast Pakistan (Card & Raast IPG)',
+    category: 'PAYMENT',
+    defaultEndpointHint: 'https://ipg1.apps.net.pk/Ecommerce/api/Transaction',
+    webhookPathSegment: 'payfast',
+    merchantIdLabel: 'PayFast Merchant ID',
+    merchantIdPlaceholder: 'e.g. 102',
+    secretLabel: 'PayFast Secured Key',
+  },
+  {
     providerId: 'STRIPE',
     label: 'Stripe / PayFast Card Gateway',
     category: 'PAYMENT',
