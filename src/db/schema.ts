@@ -92,7 +92,40 @@ export const auditLogs = pgTable('audit_logs', {
   action: text('action').notNull(),
   detail: text('detail').notNull(),
   severity: text('severity').notNull().default('INFO'),
+  requestedBy: text('requested_by'),
+  approvedBy: text('approved_by'),
+  reasonCode: text('reason_code'),
+  amountPaisa: bigint('amount_paisa', { mode: 'number' }),
   createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const tenantDeviceSessions = pgTable('tenant_device_sessions', {
+  id: text('id').primaryKey(),
+  tenantId: text('tenant_id')
+    .references(() => tenants.id, { onDelete: 'cascade' })
+    .notNull(),
+  branchId: text('branch_id').notNull().default('main'),
+  deviceId: text('device_id').notNull(),
+  deviceLabel: text('device_label').notNull().default('POS Terminal'),
+  surface: text('surface').notNull().default('pos'),
+  staffId: text('staff_id').notNull().default(''),
+  staffName: text('staff_name').notNull(),
+  role: text('role').notNull(),
+  ip: text('ip').notNull().default(''),
+  geoCity: text('geo_city').notNull().default(''),
+  lastSeenAt: timestamp('last_seen_at', { withTimezone: true }).defaultNow().notNull(),
+  revokedAt: timestamp('revoked_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const pinLockoutCounters = pgTable('pin_lockout_counters', {
+  scopeKey: text('scope_key').primaryKey(),
+  tenantId: text('tenant_id')
+    .references(() => tenants.id, { onDelete: 'cascade' })
+    .notNull(),
+  failedAttempts: integer('failed_attempts').notNull().default(0),
+  lockedUntil: timestamp('locked_until', { withTimezone: true }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
 export const idempotencyKeys = pgTable('idempotency_keys', {

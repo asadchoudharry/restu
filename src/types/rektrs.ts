@@ -6,8 +6,28 @@ export type ModuleId =
   | 'P-01' | 'P-02' | 'P-03' | 'P-04' | 'P-05' | 'P-06' | 'P-07' | 'P-08' | 'P-09'
   | 'E-01' | 'E-02' | 'E-03' | 'E-04' | 'E-05' | 'E-06' | 'E-07' | 'E-08';
 
-export type UserRole = 'PLATFORM_ADMIN' | 'OWNER' | 'MANAGER' | 'CASHIER' | 'WAITER' | 'KITCHEN';
+export type UserRole =
+  | 'PLATFORM_ADMIN'
+  | 'OWNER'
+  | 'MANAGER'
+  | 'ACCOUNTANT'
+  | 'CASHIER'
+  | 'WAITER'
+  | 'KITCHEN';
 export type CurrencyCode = 'PKR' | 'AED' | 'SAR' | 'KWD' | 'BHD' | 'GBP';
+
+export interface ReceiptBranding {
+  businessName?: string;
+  logoDataUrl?: string;
+  address?: string;
+  phone?: string;
+  ntn?: string;
+  strn?: string;
+  province?: string;
+  thermalHeader?: string;
+  thermalFooter?: string;
+  updatedAt?: string;
+}
 
 export interface TenantSummary {
   id: string;
@@ -213,6 +233,8 @@ export interface StaffMember {
   name: string;
   email?: string;
   role: UserRole;
+  status?: 'ACTIVE' | 'DISABLED';
+  assignedBranchIds?: string[];
   pin?: string;
   pinHash?: string;
   pinAttempts: number;
@@ -774,6 +796,10 @@ export interface AuditLogEntry {
   action: string;
   detail: string;
   severity: 'INFO' | 'WARNING' | 'CRITICAL';
+  requestedBy?: string;
+  approvedBy?: string;
+  reasonCode?: string;
+  amountPaisa?: number;
   cctvBookmarkId?: string;
   geoLocation?: {
     ip: string;
@@ -782,6 +808,23 @@ export interface AuditLogEntry {
     isp: string;
     suspicious: boolean;
   };
+}
+
+export interface DeviceSessionSummary {
+  id: string;
+  tenantId: string;
+  branchId: string;
+  deviceId: string;
+  deviceLabel: string;
+  surface: string;
+  staffId: string;
+  staffName: string;
+  role: string;
+  ip: string;
+  geoCity: string;
+  lastSeenAt: string;
+  revokedAt: string | null;
+  createdAt: string;
 }
 
 export interface FeedbackEntry {
@@ -885,6 +928,14 @@ export interface SystemContextPayload {
   onboarded: boolean;
   snapshotVersion: number;
   vaultPersistentKeyConfigured: boolean;
+  vaultStatus?: {
+    configured: boolean;
+    source: string;
+    ephemeralWarning: boolean;
+    productionBlocked: boolean;
+    message?: string;
+  };
+  deviceSessions?: DeviceSessionSummary[];
   tenants: TenantSummary[];
   branchName: string;
   currency: string;
@@ -927,6 +978,7 @@ export interface SystemContextPayload {
   aggregatorPayoutBatches?: AggregatorPayoutBatch[];
   taxConfig?: TenantTaxConfig;
   coaAccounts?: CoaAccountEntry[];
+  receiptBranding?: ReceiptBranding;
   khataEvents?: KhataCollectionEvent[];
   offlineCreditBufferCapPaisa?: number;
 }

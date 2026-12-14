@@ -26,6 +26,29 @@ import {
   type NormalizedSyncPayload,
   type ProvisionPosTenantInput,
 } from '../services/zillbill-control-plane.ts';
+import { getVaultHealthStatus } from '../../src/lib/crypto-vault.ts';
+import {
+  buildCsvDocument,
+  computeProRatedUpgradePaisa,
+  createBranchForTenant,
+  createSupportTicketForTenant,
+  findActiveTenantMemberByEmail,
+  getBranchCapForPlan,
+  getLatestPaymentSlipForInvoice,
+  getTenantBrandingAndChecklist,
+  inviteTenantMember,
+  listBranchesForTenant,
+  listPaymentSlipsForAccount,
+  listSupportTicketsForTenant,
+  listTenantMembers,
+  revokeTenantMember,
+  savePaymentSlipToStore,
+  saveTenantBranding,
+  saveTenantChecklist,
+  updateBranchForTenant,
+  validatePaymentSlipUpload,
+  validateReceiptLogoDataUrl,
+} from '../services/owner-hub.ts';
 
 export interface ZillBillPosBridge {
   provisionLiveTenant: (
@@ -42,10 +65,124 @@ export interface ZillBillPosBridge {
       slug: string;
       role: UserRole;
       name: string;
+      staffId?: string;
+      assignedBranchIds?: string[];
+      surface?: string;
       email?: string;
       authMode: 'OIDC' | 'PIN';
     }
-  ) => Promise<{ sessionToken: string }>;
+  ) => Promise<{ sessionToken: string; deviceSessionId?: string }>;
+  authenticateStaffPinForTenant?: (
+    req: Request,
+    res: Response,
+    params: {
+      slug: string;
+      pin: string;
+      surface: 'pos' | 'kitchen' | 'waiter' | 'pay';
+      bootstrapPinHash?: string;
+      branchName: string;
+    }
+  ) => Promise<
+    | {
+        ok: true;
+        staffId: string;
+        name: string;
+        role: UserRole;
+        assignedBranchIds: string[];
+        sessionToken: string;
+        deviceSessionId?: string;
+      }
+    | {
+        ok: false;
+        status: number;
+        error: string;
+        message: string;
+        remainingAttempts?: number;
+      }
+  >;
+  syncTenantPlanModules?: (slug: string, plan: PlanId, sendqonAddon: boolean) => Promise<void>;
+  syncTenantReceiptBranding?: (
+    slug: string,
+    branding: {
+      businessName?: string;
+      logoDataUrl?: string;
+      address?: string;
+      phone?: string;
+      ntn?: string;
+      strn?: string;
+      province?: string;
+      thermalHeader?: string;
+      thermalFooter?: string;
+      updatedAt?: string;
+    }
+  ) => Promise<void>;
+  getTenantLiveOverview?: (slug: string) => Promise<{
+    ordersCount: number;
+    todaySalesPaisa: number;
+    openShiftNumber: number | null;
+    staffCount: number;
+    activeDevicesCount: number;
+    edgeBridgeStatus: 'ONLINE' | 'LOCAL_QUEUE';
+    pendingFiscalCount: number;
+    branchSalesBreakdown: Array<{ branchName: string; ordersCount: number; salesPaisa: number }>;
+  }>;
+  getTenantExportData?: (
+    slug: string,
+    dataset: 'orders' | 'shifts' | 'ledger' | 'inventory' | 'payroll'
+  ) => Promise<{
+    headers: string[];
+    rows: unknown[][];
+    records: unknown[];
+  }>;
+  listTenantStaffAndDevices?: (slug: string) => Promise<{
+    staff: Array<{
+      id: string;
+      name: string;
+      role: string;
+      branch: string;
+      status: string;
+      pinAttempts: number;
+      lockedUntil?: string | null;
+      assignedBranchIds?: string[];
+    }>;
+    devices: Array<{
+      id: string;
+      deviceLabel: string;
+      surface: string;
+      staffId: string;
+      staffName: string;
+      role: string;
+      ip: string;
+      geoCity?: string | null;
+      lastSeenAt: string;
+      revokedAt?: string | null;
+      active: boolean;
+    }>;
+  }>;
+  saveTenantStaffMember?: (
+    slug: string,
+    actorName: string,
+    payload: {
+      id?: string;
+      name: string;
+      role: UserRole;
+      branch: string;
+      pin?: string;
+      assignedBranchIds?: string[];
+    }
+  ) => Promise<{ ok: true; staffId: string } | { ok: false; status: number; error: string; message: string }>;
+  runTenantStaffAction?: (
+    slug: string,
+    actorName: string,
+    staffId: string,
+    action: 'status' | 'unlock-pin' | 'reset-pin',
+    payload: { status?: 'ACTIVE' | 'DISABLED'; newPin?: string }
+  ) => Promise<{ ok: true; revokedSessions?: number } | { ok: false; status: number; error: string; message: string }>;
+  revokeTenantDeviceSession?: (
+    slug: string,
+    actorName: string,
+    sessionIdOrAll: string
+  ) => Promise<{ ok: true; revokedCount: number }>;
 }
 
 const MARKETING_SITEMAP_PATHS = [
@@ -1553,13 +1690,103 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
   // --------------------------------------------------------------------------
   // 6. Customer Dashboard & Idempotent Onboarding
   // --------------------------------------------------------------------------
-  router.get('/api/v1/dashboard', (req: Request, res: Response) => {
+  async function resolveOwnerPortalAccess(session: SessionTokenPayload): Promise<{
+    bundle: TenantBundle;
+    portalRole: 'OWNER' | 'SUB_OWNER' | 'ACCOUNTANT';
+  } | null> {
+    const ownedSlug = store.slugByEmail.get(session.email.toLowerCase());
+    if (ownedSlug) {
+      const ownedBundle = store.bundlesBySlug.get(ownedSlug);
+      if (ownedBundle) {
+        return { bundle: ownedBundle, portalRole: 'OWNER' };
+      }
+    }
+    const member = await findActiveTenantMemberByEmail(session.email);
+    if (member) {
+      const memberBundle = store.bundlesBySlug.get(member.tenant_slug);
+      if (memberBundle) {
+        return { bundle: memberBundle, portalRole: member.role };
+      }
+    }
+    return null;
+  }
+
+  router.get('/api/v1/dashboard', async (req: Request, res: Response) => {
     const session = getZillBillSession(req);
     if (!session) {
       res.status(401).json({ error: 'login required' });
       return;
     }
-    res.json(store.buildDashboardForUser(session, req));
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.json(store.buildDashboardForUser(session, req));
+      return;
+    }
+    const { bundle, portalRole } = access;
+    const plan = getPlan(bundle.subscription.plan_id) || PLANS[1];
+    const latestInvoice = bundle.invoices[bundle.invoices.length - 1];
+    const prod = isProductionZillBillHost(req);
+    const [meta, branches, slips, liveSummary] = await Promise.all([
+      getTenantBrandingAndChecklist(bundle.tenant.slug),
+      listBranchesForTenant({
+        accountId: bundle.account.id,
+        tenantSlug: bundle.tenant.slug,
+        primaryBranchName: bundle.tenant.branch_name,
+        primaryTablesCount: bundle.tenant.tables_count,
+      }),
+      listPaymentSlipsForAccount(bundle.account.id),
+      posBridge?.getTenantLiveOverview
+        ? posBridge.getTenantLiveOverview(bundle.tenant.slug).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    const autoChecklist = {
+      menu_verified: Boolean(meta.checklist.menu_verified || (bundle.tenant.menu_items?.length || 0) >= 2),
+      staff_pin_tested: Boolean(meta.checklist.staff_pin_tested || (liveSummary?.activeDevicesCount || 0) > 0),
+      pos_order_placed: Boolean(meta.checklist.pos_order_placed || (liveSummary?.ordersCount || 0) > 0),
+      receipt_branding_saved: Boolean(
+        meta.checklist.receipt_branding_saved ||
+          Boolean(meta.branding.thermal_header || meta.branding.ntn || meta.branding.address)
+      ),
+      payment_slip_submitted: Boolean(
+        meta.checklist.payment_slip_submitted ||
+          slips.length > 0 ||
+          bundle.invoices.some((i) => i.status === 'paid')
+      ),
+      updated_at: meta.checklist.updated_at,
+    };
+
+    res.json({
+      authenticated: true,
+      user: {
+        email: session.email,
+        name: session.name,
+        master_admin: session.master_admin,
+      },
+      onboarded: true,
+      portal_role: portalRole,
+      account: bundle.account,
+      tenant: bundle.tenant,
+      subscription: bundle.subscription,
+      invoice: latestInvoice,
+      invoices_count: bundle.invoices.length,
+      plan,
+      trial_days_left: computeTrialDaysLeft(bundle.subscription),
+      tenant_url: prod
+        ? `https://${bundle.tenant.slug}.zillbill.com`
+        : `${req.protocol}://${req.get('host')}/t/${bundle.tenant.slug}`,
+      surfaces: buildSurfaces(bundle.tenant.slug, req),
+      vault_status: getVaultHealthStatus(),
+      branding: meta.branding,
+      checklist: autoChecklist,
+      province: meta.province,
+      branches_count: branches.length,
+      branch_cap: getBranchCapForPlan(bundle.subscription.plan_id),
+      latest_slip: latestInvoice
+        ? slips.find((s) => s.invoice_id === latestInvoice.id) || null
+        : null,
+      live_summary: liveSummary,
+    });
   });
 
   router.post('/api/v1/onboarding', async (req: Request, res: Response) => {
@@ -1786,6 +2013,26 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     const pin = String(b.pin || '').trim();
     const slug = String(b.slug || '').trim().toLowerCase() || resolveSlugFromHost(req) || '';
     const surface = String(b.surface || 'pos').trim().toLowerCase();
+
+    // P0 Security Fix: Strictly reject /owner escalation via Staff PIN pad.
+    // /owner MUST ONLY unlock via authenticated Owner/Manager account session (/api/v1/tenant/:slug/enter-owner).
+    if (surface === 'owner') {
+      res.status(403).json({
+        error: 'OWNER_LOGIN_REQUIRED',
+        message: 'Owner Console cannot be unlocked with a Staff PIN. Sign in with your Owner/Manager account.',
+      });
+      return;
+    }
+
+    const validSurfaces = new Set(['pos', 'kitchen', 'waiter', 'pay']);
+    if (!validSurfaces.has(surface)) {
+      res.status(400).json({
+        error: 'INVALID_SURFACE',
+        message: 'Unsupported staff surface. Allowed surfaces: pos, kitchen, waiter, pay.',
+      });
+      return;
+    }
+
     const bundle = store.bundlesBySlug.get(slug);
     if (!bundle) {
       res.status(404).json({ error: 'Tenant not found.' });
@@ -1798,12 +2045,58 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       res.status(403).json({ error: 'Workspace access is currently suspended or expired.' });
       return;
     }
+    if (!/^\d{4,6}$/.test(pin)) {
+      res.status(400).json({ error: 'INVALID_PIN_FORMAT', message: 'Enter a valid 4 to 6 digit numeric staff PIN.' });
+      return;
+    }
+
+    await ensureLiveTenantSynced(bundle);
+
+    if (posBridge?.authenticateStaffPinForTenant) {
+      const result = await posBridge.authenticateStaffPinForTenant(req, res, {
+        slug: bundle.tenant.slug,
+        pin,
+        surface: surface as 'pos' | 'kitchen' | 'waiter' | 'pay',
+        bootstrapPinHash: bundle.tenant.staff_pin_set ? (bundle.staffPinHash ?? undefined) : undefined,
+        branchName: bundle.tenant.branch_name,
+      });
+      if (!result.ok) {
+        res.status(result.status).json({
+          error: result.error,
+          message: result.message,
+          ...(typeof result.remainingAttempts === 'number' ? { remainingAttempts: result.remainingAttempts } : {}),
+        });
+        return;
+      }
+
+      const token = signCookiePayload({
+        slug: bundle.tenant.slug,
+        staffId: result.staffId,
+        role: result.role,
+        exp: Date.now() + 12 * 60 * 60 * 1000,
+      });
+      setZillBillCookie(req, res, 'zillbill_staff', token, 12 * 60 * 60);
+
+      res.json({
+        authenticated: true,
+        slug: bundle.tenant.slug,
+        staffId: result.staffId,
+        name: result.name,
+        role: result.role,
+        assignedBranchIds: result.assignedBranchIds,
+        deviceSessionId: result.deviceSessionId,
+        sessionToken: result.sessionToken,
+      });
+      return;
+    }
+
+    // Fallback when running standalone gateway tests without POS bridge attached
     if (!bundle.tenant.staff_pin_set || !bundle.staffPinHash) {
       res.status(403).json({ error: 'Staff PIN has not been set for this restaurant yet.' });
       return;
     }
-    if (!/^\d{4,6}$/.test(pin) || !verifySecretScrypt(pin, bundle.staffPinHash)) {
-      res.status(401).json({ error: 'Incorrect staff PIN.' });
+    if (!verifySecretScrypt(pin, bundle.staffPinHash)) {
+      res.status(401).json({ error: 'INVALID_PIN', message: 'Incorrect staff PIN.' });
       return;
     }
 
@@ -1815,17 +2108,16 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       kitchen: 'KITCHEN',
       waiter: 'WAITER',
       pay: 'CASHIER',
-      owner: 'OWNER',
     };
     const role: UserRole = roleMap[surface] || 'CASHIER';
 
-    await ensureLiveTenantSynced(bundle);
     let sessionToken = '';
     if (posBridge) {
       const issued = await posBridge.issuePosSessionForTenant(req, res, {
         slug: bundle.tenant.slug,
         role,
         name: `${bundle.tenant.branch_name} ${role}`,
+        surface,
         authMode: 'PIN',
       });
       sessionToken = issued.sessionToken;
@@ -2198,6 +2490,848 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     }
     persistControlState();
     res.json(result);
+  });
+
+  // --------------------------------------------------------------------------
+  // 10. Phase 2 — Customer / Owner Dashboard Hub APIs
+  // --------------------------------------------------------------------------
+
+  // Full Invoice History Ledger (Owner, Sub-Owner, Accountant, or Master Admin)
+  router.get('/api/v1/invoices', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found for this account.' });
+      return;
+    }
+    const { bundle, portalRole } = access;
+    const slips = await listPaymentSlipsForAccount(bundle.account.id);
+    const meta = await getTenantBrandingAndChecklist(bundle.tenant.slug);
+    const invoices = [...bundle.invoices]
+      .sort((a, b) => (a.created_at < b.created_at ? 1 : -1))
+      .map((inv) => ({
+        ...inv,
+        restaurant_name: bundle.account.restaurant_name,
+        owner_email: bundle.account.email,
+        slug: bundle.tenant.slug,
+        plan_name: (getPlan(bundle.subscription.plan_id) || PLANS[1]).name,
+        ntn: meta.branding.ntn || '',
+        strn: meta.branding.strn || '',
+        latest_slip: slips.find((s) => s.invoice_id === inv.id) || null,
+      }));
+    res.json({
+      invoices,
+      portal_role: portalRole,
+      bank_instructions: {
+        bank_name: 'Meezan Bank (Pakistan)',
+        account_title: 'Zill Bill / Rektrs Technologies (Pvt) Ltd',
+        iban: 'PK42MEZN0002810104928172',
+        raast_id: '0300-8449912',
+        support_whatsapp: '+923008449912',
+      },
+    });
+  });
+
+  // Upload IBFT / Raast Payment Slip (<= 2 MB stored in PostgreSQL zb_payment_slips)
+  router.post('/api/v1/invoices/:id/submit-slip', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found for this account.' });
+      return;
+    }
+    if (access.portalRole === 'ACCOUNTANT') {
+      res.status(403).json({
+        error: 'ACCOUNTANT_READ_ONLY',
+        message: 'Accountant role has read-only access and cannot submit payment slips.',
+      });
+      return;
+    }
+    const { bundle } = access;
+    const invoice = bundle.invoices.find((i) => i.id === req.params.id);
+    if (!invoice) {
+      res.status(404).json({ error: 'Invoice not found for your restaurant workspace.' });
+      return;
+    }
+    if (invoice.status === 'void') {
+      res.status(409).json({ error: 'Cannot attach a payment slip to a void invoice.' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      file_name?: string;
+      mime_type?: string;
+      data_base64?: string;
+      submitted_amount_paisa?: number;
+      payment_method?: string;
+      bank_reference?: string;
+    };
+
+    const validated = validatePaymentSlipUpload({
+      fileName: String(body.file_name || 'payment-slip'),
+      mimeType: String(body.mime_type || ''),
+      dataBase64: String(body.data_base64 || ''),
+    });
+    if (!validated.ok) {
+      res.status(validated.status).json({ error: validated.error, message: validated.message });
+      return;
+    }
+
+    const methodRaw = String(body.payment_method || 'IBFT').toUpperCase();
+    const paymentMethod: 'IBFT' | 'RAAST' | 'BANK_DEPOSIT' =
+      methodRaw === 'RAAST' || methodRaw === 'BANK_DEPOSIT' ? methodRaw : 'IBFT';
+    const submittedAmountPaisa =
+      typeof body.submitted_amount_paisa === 'number' && Number.isFinite(body.submitted_amount_paisa) && body.submitted_amount_paisa > 0
+        ? Math.round(body.submitted_amount_paisa)
+        : invoice.amount_paisa;
+    const idemHeader = String(req.headers['idempotency-key'] || '').trim() || undefined;
+
+    const saved = await savePaymentSlipToStore({
+      invoiceId: invoice.id,
+      accountId: bundle.account.id,
+      tenantSlug: bundle.tenant.slug,
+      fileName: validated.fileName,
+      mimeType: validated.mimeType,
+      sizeBytes: validated.sizeBytes,
+      dataBase64: validated.cleanBase64,
+      submittedAmountPaisa,
+      paymentMethod,
+      bankReference: String(body.bank_reference || ''),
+      idempotencyKey: idemHeader,
+    });
+
+    await saveTenantChecklist(bundle.tenant.slug, { payment_slip_submitted: true });
+
+    res.status(saved.idempotentReplay ? 200 : 201).json({
+      slip: saved.slip,
+      idempotent_replay: saved.idempotentReplay,
+    });
+  });
+
+  // Download Payment Slip (Strictly Owner, Sub-Owner, Accountant of that tenant, or Master Admin)
+  router.get('/api/v1/invoices/:id/slip', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const slip = await getLatestPaymentSlipForInvoice(req.params.id);
+    if (!slip) {
+      res.status(404).json({ error: 'No payment slip attached to this invoice.' });
+      return;
+    }
+
+    if (!session.master_admin) {
+      const access = await resolveOwnerPortalAccess(session);
+      if (!access || access.bundle.account.id !== slip.account_id) {
+        res.status(403).json({
+          error: 'SLIP_ACCESS_FORBIDDEN',
+          message: 'You are not authorized to access payment slips belonging to another restaurant.',
+        });
+        return;
+      }
+    }
+
+    if (String(req.query.format || '') === 'raw') {
+      const buf = Buffer.from(slip.data_base64, 'base64');
+      res.setHeader('Content-Type', slip.mime_type);
+      res.setHeader('Content-Disposition', `inline; filename="${slip.file_name}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(buf);
+      return;
+    }
+
+    res.json({
+      slip: {
+        id: slip.id,
+        invoice_id: slip.invoice_id,
+        file_name: slip.file_name,
+        mime_type: slip.mime_type,
+        size_bytes: slip.size_bytes,
+        submitted_amount_paisa: slip.submitted_amount_paisa,
+        payment_method: slip.payment_method,
+        bank_reference: slip.bank_reference,
+        status: slip.status,
+        reviewer_note: slip.reviewer_note,
+        reviewed_by: slip.reviewed_by,
+        reviewed_at: slip.reviewed_at,
+        created_at: slip.created_at,
+        data_url: `data:${slip.mime_type};base64,${slip.data_base64}`,
+      },
+    });
+  });
+
+  // Self-Serve Plan Upgrade (Starter -> Growth -> Pro + Sendqon flag) with Pro-Rated Integer Paisa Preview
+  const upgradeIdempotencyCache = new Map<string, Record<string, unknown>>();
+  router.post('/api/v1/subscription/upgrade', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    if (access.portalRole === 'ACCOUNTANT') {
+      res.status(403).json({ error: 'ACCOUNTANT_READ_ONLY', message: 'Accountants cannot change subscription plans.' });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      plan_id?: string;
+      sendqon_addon?: boolean;
+      preview_only?: boolean;
+    };
+    const targetPlan = getPlan(String(body.plan_id || access.bundle.subscription.plan_id));
+    if (!targetPlan) {
+      res.status(400).json({ error: 'Select a valid plan: starter, growth, or pro.' });
+      return;
+    }
+
+    const { bundle } = access;
+    const currentPlan = getPlan(bundle.subscription.plan_id) || PLANS[1];
+    const orderRank: Record<PlanId, number> = { starter: 1, growth: 2, pro: 3 };
+    if (orderRank[targetPlan.id] < orderRank[currentPlan.id]) {
+      res.status(400).json({
+        error: 'DOWNGRADE_VIA_SUPPORT',
+        message: 'Self-serve plan changes support upgrades and Sendqon add-ons. Contact Zill Bill support to downgrade.',
+      });
+      return;
+    }
+
+    const nextSendqon =
+      typeof body.sendqon_addon === 'boolean' ? body.sendqon_addon : bundle.subscription.sendqon_addon;
+
+    const preview = computeProRatedUpgradePaisa({
+      currentMonthlyPaisa: bundle.subscription.monthly_paisa,
+      targetMonthlyPaisa: targetPlan.monthly_paisa,
+      currentPeriodEndIso: bundle.subscription.current_period_end,
+      subscriptionStatus: bundle.subscription.status,
+    });
+
+    if (body.preview_only) {
+      res.json({
+        preview_only: true,
+        current_plan: currentPlan,
+        target_plan: targetPlan,
+        sendqon_addon: nextSendqon,
+        ...preview,
+        branch_cap: getBranchCapForPlan(targetPlan.id),
+      });
+      return;
+    }
+
+    const idemKey = String(req.headers['idempotency-key'] || '').trim();
+    if (idemKey && upgradeIdempotencyCache.has(`${bundle.tenant.slug}:${idemKey}`)) {
+      res.json(upgradeIdempotencyCache.get(`${bundle.tenant.slug}:${idemKey}`));
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    bundle.subscription.plan_id = targetPlan.id;
+    bundle.subscription.monthly_paisa = targetPlan.monthly_paisa;
+    bundle.subscription.sendqon_addon = nextSendqon;
+
+    let upgradeInvoice: InvoiceRecord | null = null;
+    if (preview.proratedDuePaisa > 0) {
+      if (bundle.subscription.status === 'trial') {
+        const latestInitial = [...bundle.invoices].reverse().find((i) => i.status === 'unpaid' && i.kind === 'initial');
+        if (latestInitial) {
+          latestInitial.amount_paisa = targetPlan.monthly_paisa;
+          upgradeInvoice = latestInitial;
+        }
+      }
+      if (!upgradeInvoice) {
+        upgradeInvoice = {
+          id: `inv_upg_${crypto.randomBytes(4).toString('hex')}`,
+          amount_paisa: preview.proratedDuePaisa,
+          status: 'unpaid',
+          kind: 'renewal',
+          period_start: nowIso,
+          period_end: bundle.subscription.current_period_end,
+          created_at: nowIso,
+        };
+        bundle.invoices.push(upgradeInvoice);
+      }
+    }
+
+    if (posBridge?.syncTenantPlanModules) {
+      await posBridge.syncTenantPlanModules(bundle.tenant.slug, targetPlan.id, nextSendqon);
+    }
+    persistControlState();
+
+    const payload = {
+      upgraded: true,
+      subscription: bundle.subscription,
+      plan: targetPlan,
+      invoice: upgradeInvoice,
+      ...preview,
+      branch_cap: getBranchCapForPlan(targetPlan.id),
+    };
+    if (idemKey) {
+      upgradeIdempotencyCache.set(`${bundle.tenant.slug}:${idemKey}`, payload);
+    }
+    res.json(payload);
+  });
+
+  // Multi-Branch Manager (Enforcing Plan-Tier Caps)
+  router.get('/api/v1/branches', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    const { bundle } = access;
+    const [branches, liveOverview] = await Promise.all([
+      listBranchesForTenant({
+        accountId: bundle.account.id,
+        tenantSlug: bundle.tenant.slug,
+        primaryBranchName: bundle.tenant.branch_name,
+        primaryTablesCount: bundle.tenant.tables_count,
+      }),
+      posBridge?.getTenantLiveOverview
+        ? posBridge.getTenantLiveOverview(bundle.tenant.slug).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+    const cap = getBranchCapForPlan(bundle.subscription.plan_id);
+    res.json({
+      branches,
+      branch_cap: cap,
+      plan_id: bundle.subscription.plan_id,
+      consolidated_sales: {
+        total_orders: liveOverview?.ordersCount ?? 0,
+        total_sales_paisa: liveOverview?.todaySalesPaisa ?? 0,
+        per_branch: liveOverview?.branchSalesBreakdown ?? [],
+      },
+    });
+  });
+
+  router.post('/api/v1/branches', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    if (access.portalRole === 'ACCOUNTANT') {
+      res.status(403).json({ error: 'ACCOUNTANT_READ_ONLY', message: 'Accountants cannot create branches.' });
+      return;
+    }
+    const { bundle } = access;
+    const existing = await listBranchesForTenant({
+      accountId: bundle.account.id,
+      tenantSlug: bundle.tenant.slug,
+      primaryBranchName: bundle.tenant.branch_name,
+      primaryTablesCount: bundle.tenant.tables_count,
+    });
+    const cap = getBranchCapForPlan(bundle.subscription.plan_id);
+    if (existing.length >= cap) {
+      res.status(403).json({
+        error: 'BRANCH_LIMIT_REACHED',
+        message: `Your ${bundle.subscription.plan_id.toUpperCase()} plan supports up to ${cap} branch${cap === 1 ? '' : 'es'}. Upgrade to Pro (up to 3 branches) or contact support for enterprise overrides.`,
+        branch_cap: cap,
+      });
+      return;
+    }
+    const body = (req.body || {}) as {
+      name?: string;
+      code?: string;
+      city?: string;
+      address?: string;
+      phone?: string;
+      tables_count?: number;
+    };
+    if (!body.name || body.name.trim().length < 2) {
+      res.status(400).json({ error: 'Branch name must be at least 2 characters.' });
+      return;
+    }
+    const created = await createBranchForTenant({
+      accountId: bundle.account.id,
+      tenantSlug: bundle.tenant.slug,
+      name: body.name,
+      code: body.code,
+      city: body.city,
+      address: body.address,
+      phone: body.phone,
+      tablesCount: body.tables_count,
+    });
+    res.status(201).json({ branch: created, branch_cap: cap });
+  });
+
+  router.patch('/api/v1/branches/:id', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    if (access.portalRole === 'ACCOUNTANT') {
+      res.status(403).json({ error: 'ACCOUNTANT_READ_ONLY', message: 'Accountants cannot edit branches.' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      name?: string;
+      code?: string;
+      city?: string;
+      address?: string;
+      phone?: string;
+      tables_count?: number;
+      status?: 'ACTIVE' | 'INACTIVE';
+    };
+    const updated = await updateBranchForTenant(access.bundle.tenant.slug, req.params.id, body);
+    if (!updated) {
+      res.status(404).json({ error: 'Branch not found.' });
+      return;
+    }
+    if (updated.is_primary && body.name) {
+      access.bundle.tenant.branch_name = updated.name;
+      if (typeof body.tables_count === 'number') {
+        access.bundle.tenant.tables_count = updated.tables_count;
+      }
+      persistControlState();
+    }
+    res.json({ branch: updated });
+  });
+
+  // Business Profile & Receipt Branding (Synced live to POS thermal receipts)
+  router.post('/api/v1/tenant/branding', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    if (access.portalRole === 'ACCOUNTANT') {
+      res.status(403).json({ error: 'ACCOUNTANT_READ_ONLY', message: 'Accountants cannot modify receipt branding.' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      business_name?: string;
+      logo_data_url?: string;
+      address?: string;
+      phone?: string;
+      ntn?: string;
+      strn?: string;
+      province?: string;
+      thermal_header?: string;
+      thermal_footer?: string;
+    };
+
+    if (body.logo_data_url !== undefined) {
+      const logoCheck = validateReceiptLogoDataUrl(body.logo_data_url);
+      if (!logoCheck.ok) {
+        res.status(logoCheck.status).json({ error: logoCheck.error, message: logoCheck.message });
+        return;
+      }
+      body.logo_data_url = logoCheck.value;
+    }
+
+    const saved = await saveTenantBranding(
+      access.bundle.tenant.slug,
+      {
+        business_name: body.business_name !== undefined ? String(body.business_name).trim().slice(0, 100) : undefined,
+        logo_data_url: body.logo_data_url,
+        address: body.address !== undefined ? String(body.address).trim().slice(0, 220) : undefined,
+        phone: body.phone !== undefined ? String(body.phone).trim().slice(0, 40) : undefined,
+        ntn: body.ntn !== undefined ? String(body.ntn).trim().slice(0, 40) : undefined,
+        strn: body.strn !== undefined ? String(body.strn).trim().slice(0, 40) : undefined,
+        province: body.province !== undefined ? String(body.province).trim().slice(0, 40) : undefined,
+        thermal_header: body.thermal_header !== undefined ? String(body.thermal_header).trim().slice(0, 180) : undefined,
+        thermal_footer: body.thermal_footer !== undefined ? String(body.thermal_footer).trim().slice(0, 220) : undefined,
+      },
+      body.province
+    );
+
+    await saveTenantChecklist(access.bundle.tenant.slug, { receipt_branding_saved: true });
+
+    if (posBridge?.syncTenantReceiptBranding) {
+      await posBridge.syncTenantReceiptBranding(access.bundle.tenant.slug, {
+        businessName: saved.branding.business_name || access.bundle.account.restaurant_name,
+        logoDataUrl: saved.branding.logo_data_url,
+        address: saved.branding.address,
+        phone: saved.branding.phone,
+        ntn: saved.branding.ntn,
+        strn: saved.branding.strn,
+        province: saved.province,
+        thermalHeader: saved.branding.thermal_header,
+        thermalFooter: saved.branding.thermal_footer,
+        updatedAt: saved.branding.updated_at,
+      });
+    }
+
+    res.json({ branding: saved.branding, province: saved.province });
+  });
+
+  // Trial Activation Checklist Update
+  router.post('/api/v1/tenant/checklist', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    const b = (req.body || {}) as Record<string, unknown>;
+    const updated = await saveTenantChecklist(access.bundle.tenant.slug, {
+      ...(typeof b.menu_verified === 'boolean' ? { menu_verified: b.menu_verified } : {}),
+      ...(typeof b.staff_pin_tested === 'boolean' ? { staff_pin_tested: b.staff_pin_tested } : {}),
+      ...(typeof b.pos_order_placed === 'boolean' ? { pos_order_placed: b.pos_order_placed } : {}),
+      ...(typeof b.receipt_branding_saved === 'boolean' ? { receipt_branding_saved: b.receipt_branding_saved } : {}),
+      ...(typeof b.payment_slip_submitted === 'boolean' ? { payment_slip_submitted: b.payment_slip_submitted } : {}),
+    });
+    res.json({ checklist: updated });
+  });
+
+  // Portal Members (SUB_OWNER & Read-Only ACCOUNTANT Management)
+  router.get('/api/v1/tenant/members', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    const members = await listTenantMembers(access.bundle.tenant.slug);
+    res.json({ members, portal_role: access.portalRole });
+  });
+
+  router.post('/api/v1/tenant/members', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    if (access.portalRole !== 'OWNER' && access.portalRole !== 'SUB_OWNER') {
+      res.status(403).json({ error: 'OWNER_REQUIRED', message: 'Only Owners can invite Accountant or Sub-Owner members.' });
+      return;
+    }
+    const body = (req.body || {}) as { email?: string; name?: string; role?: string };
+    const email = String(body.email || '').trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+    if (email === access.bundle.account.email.toLowerCase()) {
+      res.status(400).json({ error: 'This email is already the primary workspace owner.' });
+      return;
+    }
+    const role: 'SUB_OWNER' | 'ACCOUNTANT' =
+      String(body.role || '').toUpperCase() === 'SUB_OWNER' ? 'SUB_OWNER' : 'ACCOUNTANT';
+    const member = await inviteTenantMember({
+      accountId: access.bundle.account.id,
+      tenantSlug: access.bundle.tenant.slug,
+      email,
+      name: String(body.name || email.split('@')[0]),
+      role,
+      invitedBy: session.email,
+    });
+    res.status(201).json({ member });
+  });
+
+  router.delete('/api/v1/tenant/members/:id', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    if (access.portalRole !== 'OWNER' && access.portalRole !== 'SUB_OWNER') {
+      res.status(403).json({ error: 'OWNER_REQUIRED', message: 'Only Owners can revoke portal members.' });
+      return;
+    }
+    const revoked = await revokeTenantMember(access.bundle.tenant.slug, req.params.id);
+    if (!revoked) {
+      res.status(404).json({ error: 'Member not found.' });
+      return;
+    }
+    res.json({ member: revoked });
+  });
+
+  // Owner Hub Bridge: Manage Live POS Staff PINs & Active Device Sessions
+  router.get('/api/v1/tenant/staff-devices', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    if (!posBridge?.listTenantStaffAndDevices) {
+      res.json({ staff: [], devices: [] });
+      return;
+    }
+    const snapshot = await posBridge.listTenantStaffAndDevices(access.bundle.tenant.slug);
+    res.json({ ...snapshot, portal_role: access.portalRole });
+  });
+
+  router.post('/api/v1/tenant/staff', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    if (access.portalRole === 'ACCOUNTANT') {
+      res.status(403).json({ error: 'ACCOUNTANT_READ_ONLY', message: 'Accountants cannot modify staff PINs.' });
+      return;
+    }
+    if (!posBridge?.saveTenantStaffMember) {
+      res.status(501).json({ error: 'Staff sync bridge unavailable.' });
+      return;
+    }
+    const b = (req.body || {}) as {
+      id?: string;
+      name?: string;
+      role?: UserRole;
+      branch?: string;
+      pin?: string;
+      assignedBranchIds?: string[];
+    };
+    const result = await posBridge.saveTenantStaffMember(access.bundle.tenant.slug, session.name || session.email, {
+      id: b.id,
+      name: String(b.name || ''),
+      role: (b.role || 'CASHIER') as UserRole,
+      branch: String(b.branch || access.bundle.tenant.branch_name),
+      pin: b.pin ? String(b.pin) : undefined,
+      assignedBranchIds: b.assignedBranchIds,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, message: result.message });
+      return;
+    }
+    res.json(result);
+  });
+
+  router.post('/api/v1/tenant/staff/:id/:action', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    if (access.portalRole === 'ACCOUNTANT') {
+      res.status(403).json({ error: 'ACCOUNTANT_READ_ONLY', message: 'Accountants cannot manage staff status or PINs.' });
+      return;
+    }
+    const action = req.params.action;
+    if (action !== 'status' && action !== 'unlock-pin' && action !== 'reset-pin') {
+      res.status(400).json({ error: 'Unsupported staff action.' });
+      return;
+    }
+    if (!posBridge?.runTenantStaffAction) {
+      res.status(501).json({ error: 'Staff sync bridge unavailable.' });
+      return;
+    }
+    const b = (req.body || {}) as { status?: 'ACTIVE' | 'DISABLED'; newPin?: string };
+    const result = await posBridge.runTenantStaffAction(
+      access.bundle.tenant.slug,
+      session.name || session.email,
+      req.params.id,
+      action,
+      b
+    );
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, message: result.message });
+      return;
+    }
+    res.json(result);
+  });
+
+  router.post('/api/v1/tenant/devices/:id/revoke', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    if (access.portalRole === 'ACCOUNTANT') {
+      res.status(403).json({ error: 'ACCOUNTANT_READ_ONLY', message: 'Accountants cannot revoke terminal sessions.' });
+      return;
+    }
+    if (!posBridge?.revokeTenantDeviceSession) {
+      res.json({ ok: true, revokedCount: 0 });
+      return;
+    }
+    const result = await posBridge.revokeTenantDeviceSession(
+      access.bundle.tenant.slug,
+      session.name || session.email,
+      req.params.id
+    );
+    res.json(result);
+  });
+
+  // 1-Click CSV / JSON Export Center (Owner, Sub-Owner, Accountant)
+  router.get('/api/v1/exports/:dataset', async (req: Request, res: Response, next: NextFunction) => {
+    const session = getZillBillSession(req);
+    // If no Zill Bill portal session, defer to POS token-authenticated /api/v1/exports/:dataset in server.ts
+    if (!session) {
+      next();
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    const dataset = String(req.params.dataset || '').toLowerCase();
+    if (
+      dataset !== 'orders' &&
+      dataset !== 'shifts' &&
+      dataset !== 'ledger' &&
+      dataset !== 'inventory' &&
+      dataset !== 'payroll'
+    ) {
+      res.status(400).json({
+        error: 'INVALID_EXPORT_DATASET',
+        message: 'Supported export datasets: orders, shifts, ledger, inventory, payroll.',
+      });
+      return;
+    }
+    const format = String(req.query.format || 'csv').toLowerCase() === 'json' ? 'json' : 'csv';
+    const data = posBridge?.getTenantExportData
+      ? await posBridge.getTenantExportData(access.bundle.tenant.slug, dataset)
+      : { headers: ['id'], rows: [], records: [] };
+
+    const stamp = new Date().toISOString().slice(0, 10);
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${access.bundle.tenant.slug}-${dataset}-${stamp}.json"`
+      );
+      res.json({
+        tenant_slug: access.bundle.tenant.slug,
+        dataset,
+        exported_at: new Date().toISOString(),
+        count: data.records.length,
+        records: data.records,
+      });
+      return;
+    }
+    const csv = buildCsvDocument(data.headers, data.rows);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${access.bundle.tenant.slug}-${dataset}-${stamp}.csv"`
+    );
+    res.send(csv);
+  });
+
+  // In-App Support Tickets & 1-Click WhatsApp Escalation
+  router.get('/api/v1/support/tickets', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    const tickets = await listSupportTicketsForTenant(access.bundle.tenant.slug);
+    res.json({
+      tickets,
+      support_whatsapp: '+923008449912',
+      support_email: publicContactEmail,
+    });
+  });
+
+  router.post('/api/v1/support/tickets', async (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    const access = await resolveOwnerPortalAccess(session);
+    if (!access) {
+      res.status(404).json({ error: 'No restaurant workspace found.' });
+      return;
+    }
+    const body = (req.body || {}) as {
+      subject?: string;
+      category?: string;
+      priority?: 'LOW' | 'NORMAL' | 'HIGH' | 'URGENT';
+      message?: string;
+      whatsapp_escalated?: boolean;
+    };
+    if (!body.subject || body.subject.trim().length < 3 || !body.message || body.message.trim().length < 8) {
+      res.status(400).json({ error: 'Please include a clear subject and message (at least 8 characters).' });
+      return;
+    }
+    const ticket = await createSupportTicketForTenant({
+      accountId: access.bundle.account.id,
+      tenantSlug: access.bundle.tenant.slug,
+      subject: body.subject,
+      category: body.category || 'POS_OPS',
+      priority: body.priority || 'NORMAL',
+      message: body.message,
+      whatsappEscalated: Boolean(body.whatsapp_escalated),
+    });
+    const waText = encodeURIComponent(
+      `Zill Bill Support [${ticket.id}] (${access.bundle.account.restaurant_name} / ${access.bundle.tenant.slug})\nSubject: ${ticket.subject}\nPriority: ${ticket.priority}\n${ticket.message}`
+    );
+    res.status(201).json({
+      ticket,
+      whatsapp_url: `https://wa.me/923008449912?text=${waText}`,
+    });
   });
 
   return router;

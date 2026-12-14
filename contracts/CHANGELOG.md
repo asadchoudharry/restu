@@ -2,6 +2,43 @@
 
 All schema, API contract, and event-bus additions follow strict additive backward-compatibility rules.
 
+## [1.5.0] - 2026-12-14 — Phase 2 Customer/Owner Dashboard, IBFT/Raast Slips & Multi-Branch Manager
+
+### Added
+- **SQL Migration (`migrations/006_phase2_owner_dashboard.sql`):**
+  - `zb_payment_slips` with PostgreSQL `CHECK (size_bytes > 0 AND size_bytes <= 2097152)` enforcing the strict 2 MB IBFT/Raast payment slip cap and `BIGINT` `submitted_amount_paisa`.
+  - `zb_branches` for Pro multi-branch configuration and cross-branch sales summaries.
+  - `zb_tenant_members` for Owner-invited `SUB_OWNER` and read-only `ACCOUNTANT` portal access.
+  - `zb_support_tickets` for in-app support tickets and WhatsApp escalation tracking.
+  - Additive columns on `zb_tenants`: `receipt_branding_json`, `checklist_json`, and `province`.
+- **Owner Hub & Export Endpoints:**
+  - `GET /api/v1/invoices`, `POST /api/v1/invoices/:id/submit-slip` (`Idempotency-Key` + 2 MB / MIME / magic-byte validation), `GET /api/v1/invoices/:id/slip` (Owner, `ACCOUNTANT`, or Admin only).
+  - `POST /api/v1/subscription/upgrade` (self-serve Starter → Growth → Pro + Sendqon flag with pro-rated integer paisa preview & commit).
+  - `GET / POST / PATCH /api/v1/branches` (enforcing plan-tier branch caps).
+  - `POST /api/v1/tenant/branding` (logo `<= 512 KB`, address, phone, NTN/STRN, province, thermal header/footer synced to live POS receipts) and `POST /api/v1/tenant/checklist`.
+  - `GET / POST / DELETE /api/v1/tenant/members` (`SUB_OWNER` & read-only `ACCOUNTANT` management).
+  - `GET /api/v1/exports/:dataset` (`orders`, `shifts`, `ledger`, `inventory`, `payroll` in CSV/JSON for `OWNER`, `MANAGER`, `ACCOUNTANT`, `PLATFORM_ADMIN`).
+  - `GET / POST /api/v1/support/tickets` (Owner support desk + WhatsApp escalation).
+
+## [1.4.0] - 2026-12-14 — Phase 1 Critical Security, Unified Staff PINs & Active Device Sessions
+
+### Added
+- **SQL Migration (`migrations/005_phase1_security_devices.sql`):**
+  - `tenant_device_sessions` for live active terminal/browser tracking and 1-click remote force logout.
+  - `pin_lockout_counters` for per-staff + per-IP/terminal R-35 15-minute lockout enforcement.
+  - Additive columns on `audit_logs`: `requested_by`, `approved_by`, `reason_code`, and `amount_paisa` (`BIGINT`).
+- **Staff Lifecycle & Override Endpoints:**
+  - `POST /api/v1/staff/:id/status` (`ACTIVE` | `DISABLED` with instant active device session revocation).
+  - `POST /api/v1/staff/:id/unlock-pin` (Owner/Manager audit-logged lockout reset).
+  - `POST /api/v1/staff/:id/reset-pin` (4–6 digit scrypt PIN rotation with instant session revocation).
+  - `POST /api/v1/auth/verify-override` (rate-limited dual-actor Manager/Owner Override PIN check).
+  - `GET /api/v1/devices/sessions`, `POST /api/v1/devices/sessions/:id/revoke`, and `POST /api/v1/devices/sessions/revoke-all-staff`.
+- **Hardening:**
+  - `POST /api/v1/tenant/pin` strictly rejects `surface === 'owner'` (`403 OWNER_LOGIN_REQUIRED`) and validates individual 4–6 digit scrypt-hashed `db.staff` PINs with surface-to-role authorization.
+  - `src/lib/crypto-vault.ts` unified on `BYOC_ENCRYPTION_KEY || REKTRS_VAULT_KEY`, failing closed in `NODE_ENV=production` and returning preview warning metadata otherwise.
+  - `csrfOriginGuard` hoisted ahead of all API routes and covers `rektrs_session`, `zillbill_session`, and `zillbill_staff` cookies.
+  - Public inbound aggregator webhooks fail closed (`401 WEBHOOK_SECRET_REQUIRED`) when unconfigured.
+
 ## [1.3.0] - 2026-12-13 — CORE-01, CORE-03, CORE-04, CORE-05 & CORE-06 Production Extensions
 
 ### Added

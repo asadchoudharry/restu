@@ -18,7 +18,7 @@ import {
 import crypto from 'crypto';
 import { verifyHmacSha256Signature } from '../services/security.ts';
 import { decryptByocSecret } from '../../src/lib/crypto-vault.ts';
-import type { AuthedRequest } from '../../src/middleware/auth.ts';
+import { requireRoles, type AuthedRequest } from '../../src/middleware/auth.ts';
 import type { RektrsDatabase } from '../seed.ts';
 import type {
   AggregatorItemMapping,
@@ -115,9 +115,15 @@ function verifyAggregatorInboundAuth(
   req: AuthedRequest,
   rawBody: string,
   secret: string | null
-): { ok: boolean; verified: boolean } {
+): { ok: boolean; verified: boolean; reason?: string } {
   if (req.sessionUser) return { ok: true, verified: true };
-  if (!secret) return { ok: true, verified: false };
+  if (!secret) {
+    return {
+      ok: false,
+      verified: false,
+      reason: 'WEBHOOK_SECRET_REQUIRED: Configure a webhook secret in Integrations Hub before accepting public external aggregator dispatches.',
+    };
+  }
 
   const sigHeader = String(
     req.header('x-signature-256') ||
@@ -138,11 +144,13 @@ function verifyAggregatorInboundAuth(
     }
   }
 
-  return { ok: false, verified: false };
+  return { ok: false, verified: false, reason: 'Webhook HMAC-SHA256 signature or Bearer credential mismatch.' };
 }
 
 export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
   const router = express.Router();
+  const aggOpsRoles = requireRoles('KITCHEN', 'CASHIER', 'WAITER', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
+  const aggAdminOnly = requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN');
 
   // ===========================================================================
   // 1. INBOUND DISPATCH WEBHOOK (Delivery Hero / Foodpanda / Yango / Krave Mart)
@@ -166,23 +174,27 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
       return;
     }
 
-    // Verify HMAC-SHA256 / Bearer token if webhook secret is configured for external requests
+    // Verify HMAC-SHA256 / Bearer token strictly (fail-closed when unconfigured)
     const branchSecret = resolveAggregatorCredentialSecret(platform, deps.getTenantIntegrations(tenantId));
     const rawPayload = (req as AuthedRequest & { rawBody?: string | Buffer }).rawBody;
     const rawBodyStr = typeof rawPayload === 'string' ? rawPayload : rawPayload ? rawPayload.toString('utf8') : JSON.stringify(body);
     const authCheck = verifyAggregatorInboundAuth(req, rawBodyStr, branchSecret);
     const signatureVerified = authCheck.verified;
     if (!authCheck.ok) {
+      const errorCode = !branchSecret ? 'WEBHOOK_SECRET_REQUIRED' : 'INVALID_WEBHOOK_SIGNATURE';
       await recordWebhookEventToSql({
         tenantId,
         provider: platform,
         externalEventId: String(body.code || body.token || `dispatch-${Date.now()}`),
         signatureVerified: false,
         payloadJson: body,
-        status: 'REJECTED_SIGNATURE',
-        errorMessage: 'Webhook HMAC-SHA256 signature or Bearer credential mismatch.',
+        status: !branchSecret ? 'UNCONFIGURED' : 'REJECTED_SIGNATURE',
+        errorMessage: authCheck.reason || 'Webhook verification failed.',
       });
-      res.status(401).json({ error: 'INVALID_WEBHOOK_SIGNATURE', message: 'Webhook signature verification failed.' });
+      res.status(401).json({
+        error: errorCode,
+        message: authCheck.reason || 'Webhook signature verification failed.',
+      });
       return;
     }
 
@@ -850,7 +862,7 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
   // ===========================================================================
   // 3. KDS COOKING STARTED & PREP-TIME DELAY ADJUSTMENT
   // ===========================================================================
-  router.post('/aggregators/orders/:orderId/start-cooking', async (req: AuthedRequest, res) => {
+  router.post('/aggregators/orders/:orderId/start-cooking', aggOpsRoles, async (req: AuthedRequest, res) => {
     const db = deps.getDb();
     const order = db.orders.find((o) => o.id === req.params.orderId);
     if (!order || !order.aggregatorMeta) {
@@ -880,7 +892,7 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
     res.json({ ok: true, meta: order.aggregatorMeta, context: deps.getPublicContext() });
   });
 
-  router.post('/aggregators/orders/:orderId/prep-delay', async (req: AuthedRequest, res) => {
+  router.post('/aggregators/orders/:orderId/prep-delay', aggOpsRoles, async (req: AuthedRequest, res) => {
     const db = deps.getDb();
     const order = db.orders.find((o) => o.id === req.params.orderId);
     if (!order || !order.aggregatorMeta) {
@@ -927,7 +939,7 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
   // ===========================================================================
   // 4. SKU MARKUP MAPPINGS (Decoupled from Dine-In POS Menu Pricing)
   // ===========================================================================
-  router.post('/aggregators/mappings', async (req: AuthedRequest, res) => {
+  router.post('/aggregators/mappings', aggAdminOnly, async (req: AuthedRequest, res) => {
     const db = deps.getDb();
     const mappings = ensureMappingsInitialized(db);
     const body = req.body as Partial<AggregatorItemMapping>;
@@ -974,7 +986,7 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
   // ===========================================================================
   // 5. WEEKLY / BI-WEEKLY PAYOUT CSV RECONCILIATION & BALANCED JOURNAL POSTER
   // ===========================================================================
-  router.post('/aggregators/payouts/preview', (req: AuthedRequest, res) => {
+  router.post('/aggregators/payouts/preview', aggAdminOnly, (req: AuthedRequest, res) => {
     const db = deps.getDb();
     const body = req.body as {
       platform?: string;
@@ -1018,7 +1030,7 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
     res.json({ ok: true, preview });
   });
 
-  router.post('/aggregators/payouts/post-journal', async (req: AuthedRequest, res) => {
+  router.post('/aggregators/payouts/post-journal', aggAdminOnly, async (req: AuthedRequest, res) => {
     const db = deps.getDb();
     const body = req.body as {
       platform?: string;

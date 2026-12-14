@@ -12,7 +12,9 @@ import {
   idempotencyKeys,
   journalEntries,
   ordersLedger,
+  pinLockoutCounters,
   sendqonOutbox,
+  tenantDeviceSessions,
   tenants,
   tenantSnapshots,
   webhookEvents,
@@ -24,6 +26,7 @@ import type {
   AggregatorPlatform,
   BranchIntegrationConfig,
   CurrencyCode,
+  DeviceSessionSummary,
   SendqonMessage,
   TenantSummary,
   WebhookEventSummary,
@@ -480,6 +483,10 @@ async function syncNormalizedLedgerTables(
         action: a.action,
         detail: a.detail,
         severity: a.severity,
+        requestedBy: a.requestedBy ?? null,
+        approvedBy: a.approvedBy ?? null,
+        reasonCode: a.reasonCode ?? null,
+        amountPaisa: typeof a.amountPaisa === 'number' ? Math.round(a.amountPaisa) : null,
         createdAt: safeTimestamp(a.timestamp),
       });
     }
@@ -1124,3 +1131,368 @@ export async function upsertAggregatorConnectionToSql(params: {
     console.error('Failed upserting aggregator connection:', error);
   }
 }
+
+/* ── Phase 1: Active Device Sessions & Per-Staff / Per-IP PIN Lockout Store ── */
+
+const deviceSessionMemoryCache = new Map<string, DeviceSessionSummary>();
+const revokedDeviceSessionIds = new Set<string>();
+const pinLockoutMemoryCache = new Map<string, { tenantId: string; failedAttempts: number; lockedUntil: number | null }>();
+
+export async function createDeviceSessionInSql(params: {
+  id: string;
+  tenantId: string;
+  branchId?: string;
+  deviceId: string;
+  deviceLabel: string;
+  surface: string;
+  staffId: string;
+  staffName: string;
+  role: string;
+  ip: string;
+  geoCity?: string;
+}): Promise<DeviceSessionSummary> {
+  const nowIso = new Date().toISOString();
+  const summary: DeviceSessionSummary = {
+    id: params.id,
+    tenantId: params.tenantId,
+    branchId: params.branchId || 'main',
+    deviceId: params.deviceId,
+    deviceLabel: params.deviceLabel,
+    surface: params.surface,
+    staffId: params.staffId,
+    staffName: params.staffName,
+    role: params.role,
+    ip: params.ip,
+    geoCity: params.geoCity || '',
+    lastSeenAt: nowIso,
+    revokedAt: null,
+    createdAt: nowIso,
+  };
+  deviceSessionMemoryCache.set(summary.id, summary);
+  revokedDeviceSessionIds.delete(summary.id);
+
+  try {
+    await withTransientSqlRetry(() =>
+      sqlDb
+        .insert(tenantDeviceSessions)
+        .values({
+          id: summary.id,
+          tenantId: summary.tenantId,
+          branchId: summary.branchId,
+          deviceId: summary.deviceId,
+          deviceLabel: summary.deviceLabel,
+          surface: summary.surface,
+          staffId: summary.staffId,
+          staffName: summary.staffName,
+          role: summary.role,
+          ip: summary.ip,
+          geoCity: summary.geoCity,
+          lastSeenAt: new Date(summary.lastSeenAt),
+          revokedAt: null,
+          createdAt: new Date(summary.createdAt),
+        })
+        .onConflictDoNothing()
+    );
+  } catch (error) {
+    console.warn('[device-sessions] SQL persist fallback (kept in memory):', error instanceof Error ? error.message : error);
+  }
+  return summary;
+}
+
+export async function listDeviceSessionsFromSql(tenantId: string): Promise<DeviceSessionSummary[]> {
+  try {
+    const rows = await withTransientSqlRetry(() =>
+      sqlDb
+        .select()
+        .from(tenantDeviceSessions)
+        .where(eq(tenantDeviceSessions.tenantId, tenantId))
+        .orderBy(desc(tenantDeviceSessions.lastSeenAt))
+        .limit(100)
+    );
+    const mapped: DeviceSessionSummary[] = rows.map((r) => {
+      const s: DeviceSessionSummary = {
+        id: r.id,
+        tenantId: r.tenantId,
+        branchId: r.branchId,
+        deviceId: r.deviceId,
+        deviceLabel: r.deviceLabel,
+        surface: r.surface,
+        staffId: r.staffId,
+        staffName: r.staffName,
+        role: r.role,
+        ip: r.ip,
+        geoCity: r.geoCity,
+        lastSeenAt: r.lastSeenAt.toISOString(),
+        revokedAt: r.revokedAt ? r.revokedAt.toISOString() : null,
+        createdAt: r.createdAt.toISOString(),
+      };
+      deviceSessionMemoryCache.set(s.id, s);
+      if (s.revokedAt) revokedDeviceSessionIds.add(s.id);
+      return s;
+    });
+    // Merge any in-memory-only sessions (e.g. if SQL was temporarily unavailable)
+    const seenIds = new Set(mapped.map((m) => m.id));
+    for (const mem of deviceSessionMemoryCache.values()) {
+      if (mem.tenantId === tenantId && !seenIds.has(mem.id)) {
+        mapped.unshift(mem);
+      }
+    }
+    return mapped.sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
+  } catch {
+    return Array.from(deviceSessionMemoryCache.values())
+      .filter((s) => s.tenantId === tenantId)
+      .sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
+  }
+}
+
+export async function checkDeviceSessionActiveInSql(
+  tenantId: string,
+  sessionId: string
+): Promise<{ active: boolean; reason?: string }> {
+  if (!sessionId) return { active: true };
+  if (revokedDeviceSessionIds.has(sessionId)) {
+    return { active: false, reason: 'This device session was remotely revoked by an Owner or Manager.' };
+  }
+  const mem = deviceSessionMemoryCache.get(sessionId);
+  if (mem) {
+    if (mem.tenantId !== tenantId) {
+      return { active: false, reason: 'Device session tenant mismatch.' };
+    }
+    if (mem.revokedAt) {
+      revokedDeviceSessionIds.add(sessionId);
+      return { active: false, reason: 'This device session was revoked.' };
+    }
+    mem.lastSeenAt = new Date().toISOString();
+    return { active: true };
+  }
+
+  try {
+    const [row] = await withTransientSqlRetry(() =>
+      sqlDb
+        .select()
+        .from(tenantDeviceSessions)
+        .where(and(eq(tenantDeviceSessions.id, sessionId), eq(tenantDeviceSessions.tenantId, tenantId)))
+        .limit(1)
+    );
+    if (!row) return { active: true };
+    const summary: DeviceSessionSummary = {
+      id: row.id,
+      tenantId: row.tenantId,
+      branchId: row.branchId,
+      deviceId: row.deviceId,
+      deviceLabel: row.deviceLabel,
+      surface: row.surface,
+      staffId: row.staffId,
+      staffName: row.staffName,
+      role: row.role,
+      ip: row.ip,
+      geoCity: row.geoCity,
+      lastSeenAt: row.lastSeenAt.toISOString(),
+      revokedAt: row.revokedAt ? row.revokedAt.toISOString() : null,
+      createdAt: row.createdAt.toISOString(),
+    };
+    deviceSessionMemoryCache.set(summary.id, summary);
+    if (summary.revokedAt) {
+      revokedDeviceSessionIds.add(summary.id);
+      return { active: false, reason: 'This device session was revoked.' };
+    }
+    return { active: true };
+  } catch {
+    return { active: true };
+  }
+}
+
+export async function revokeDeviceSessionInSql(tenantId: string, sessionId: string): Promise<boolean> {
+  const now = new Date();
+  revokedDeviceSessionIds.add(sessionId);
+  const mem = deviceSessionMemoryCache.get(sessionId);
+  if (mem && mem.tenantId === tenantId) {
+    mem.revokedAt = now.toISOString();
+  }
+  try {
+    await withTransientSqlRetry(() =>
+      sqlDb
+        .update(tenantDeviceSessions)
+        .set({ revokedAt: now })
+        .where(and(eq(tenantDeviceSessions.id, sessionId), eq(tenantDeviceSessions.tenantId, tenantId)))
+    );
+  } catch (error) {
+    console.warn('[device-sessions] SQL revoke fallback:', error instanceof Error ? error.message : error);
+  }
+  return true;
+}
+
+export async function revokeDeviceSessionsForStaffInSql(tenantId: string, staffId: string): Promise<number> {
+  const now = new Date();
+  let count = 0;
+  for (const mem of deviceSessionMemoryCache.values()) {
+    if (mem.tenantId === tenantId && mem.staffId === staffId && !mem.revokedAt) {
+      mem.revokedAt = now.toISOString();
+      revokedDeviceSessionIds.add(mem.id);
+      count += 1;
+    }
+  }
+  try {
+    const rows = await withTransientSqlRetry(() =>
+      sqlDb
+        .select({ id: tenantDeviceSessions.id })
+        .from(tenantDeviceSessions)
+        .where(and(eq(tenantDeviceSessions.tenantId, tenantId), eq(tenantDeviceSessions.staffId, staffId)))
+    );
+    for (const r of rows) {
+      revokedDeviceSessionIds.add(r.id);
+    }
+    await withTransientSqlRetry(() =>
+      sqlDb
+        .update(tenantDeviceSessions)
+        .set({ revokedAt: now })
+        .where(and(eq(tenantDeviceSessions.tenantId, tenantId), eq(tenantDeviceSessions.staffId, staffId)))
+    );
+    return Math.max(count, rows.length);
+  } catch {
+    return count;
+  }
+}
+
+export async function revokeAllStaffDeviceSessionsInSql(tenantId: string, excludeSessionId?: string): Promise<number> {
+  const now = new Date();
+  let count = 0;
+  for (const mem of deviceSessionMemoryCache.values()) {
+    if (mem.tenantId === tenantId && mem.id !== excludeSessionId && !mem.revokedAt && mem.role !== 'OWNER' && mem.role !== 'PLATFORM_ADMIN') {
+      mem.revokedAt = now.toISOString();
+      revokedDeviceSessionIds.add(mem.id);
+      count += 1;
+    }
+  }
+  try {
+    const rows = await withTransientSqlRetry(() =>
+      sqlDb
+        .select({ id: tenantDeviceSessions.id, role: tenantDeviceSessions.role })
+        .from(tenantDeviceSessions)
+        .where(eq(tenantDeviceSessions.tenantId, tenantId))
+    );
+    for (const r of rows) {
+      if (r.id !== excludeSessionId && r.role !== 'OWNER' && r.role !== 'PLATFORM_ADMIN') {
+        revokedDeviceSessionIds.add(r.id);
+        await sqlDb
+          .update(tenantDeviceSessions)
+          .set({ revokedAt: now })
+          .where(and(eq(tenantDeviceSessions.id, r.id), eq(tenantDeviceSessions.tenantId, tenantId)));
+        count += 1;
+      }
+    }
+  } catch {
+    // In-memory revocation already applied
+  }
+  return count;
+}
+
+export async function getPinLockoutState(
+  tenantId: string,
+  scopeKey: string
+): Promise<{ failedAttempts: number; lockedUntilMs: number | null; isLocked: boolean }> {
+  const fullKey = `${tenantId}:${scopeKey}`;
+  const now = Date.now();
+  const mem = pinLockoutMemoryCache.get(fullKey);
+  if (mem) {
+    if (mem.lockedUntil && mem.lockedUntil <= now) {
+      pinLockoutMemoryCache.delete(fullKey);
+    } else {
+      return {
+        failedAttempts: mem.failedAttempts,
+        lockedUntilMs: mem.lockedUntil,
+        isLocked: Boolean(mem.lockedUntil && mem.lockedUntil > now),
+      };
+    }
+  }
+  try {
+    const [row] = await withTransientSqlRetry(() =>
+      sqlDb
+        .select()
+        .from(pinLockoutCounters)
+        .where(and(eq(pinLockoutCounters.scopeKey, fullKey), eq(pinLockoutCounters.tenantId, tenantId)))
+        .limit(1)
+    );
+    if (!row) return { failedAttempts: 0, lockedUntilMs: null, isLocked: false };
+    const lockedMs = row.lockedUntil ? row.lockedUntil.getTime() : null;
+    if (lockedMs && lockedMs <= now) {
+      await clearPinLockout(tenantId, scopeKey);
+      return { failedAttempts: 0, lockedUntilMs: null, isLocked: false };
+    }
+    pinLockoutMemoryCache.set(fullKey, { tenantId, failedAttempts: row.failedAttempts, lockedUntil: lockedMs });
+    return {
+      failedAttempts: row.failedAttempts,
+      lockedUntilMs: lockedMs,
+      isLocked: Boolean(lockedMs && lockedMs > now),
+    };
+  } catch {
+    return { failedAttempts: 0, lockedUntilMs: null, isLocked: false };
+  }
+}
+
+export async function recordFailedPinAttempt(
+  tenantId: string,
+  scopeKey: string,
+  maxAttempts = 5,
+  lockMinutes = 15
+): Promise<{ failedAttempts: number; remainingAttempts: number; lockedUntilMs: number | null; isLocked: boolean }> {
+  const fullKey = `${tenantId}:${scopeKey}`;
+  const current = await getPinLockoutState(tenantId, scopeKey);
+  const nextAttempts = current.failedAttempts + 1;
+  const lockedUntilMs = nextAttempts >= maxAttempts ? Date.now() + lockMinutes * 60 * 1000 : null;
+
+  pinLockoutMemoryCache.set(fullKey, { tenantId, failedAttempts: nextAttempts, lockedUntil: lockedUntilMs });
+
+  try {
+    await withTransientSqlRetry(() =>
+      sqlDb
+        .insert(pinLockoutCounters)
+        .values({
+          scopeKey: fullKey,
+          tenantId,
+          failedAttempts: nextAttempts,
+          lockedUntil: lockedUntilMs ? new Date(lockedUntilMs) : null,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: pinLockoutCounters.scopeKey,
+          set: {
+            failedAttempts: nextAttempts,
+            lockedUntil: lockedUntilMs ? new Date(lockedUntilMs) : null,
+            updatedAt: new Date(),
+          },
+        })
+    );
+  } catch {
+    // In-memory counter enforces lockout immediately
+  }
+
+  return {
+    failedAttempts: nextAttempts,
+    remainingAttempts: Math.max(0, maxAttempts - nextAttempts),
+    lockedUntilMs,
+    isLocked: Boolean(lockedUntilMs),
+  };
+}
+
+export async function clearPinLockout(tenantId: string, scopeKey: string): Promise<void> {
+  const fullKey = `${tenantId}:${scopeKey}`;
+  pinLockoutMemoryCache.delete(fullKey);
+  try {
+    await withTransientSqlRetry(() =>
+      sqlDb
+        .update(pinLockoutCounters)
+        .set({ failedAttempts: 0, lockedUntil: null, updatedAt: new Date() })
+        .where(and(eq(pinLockoutCounters.scopeKey, fullKey), eq(pinLockoutCounters.tenantId, tenantId)))
+    );
+  } catch {
+    // ignore
+  }
+}
+
+export function resetDeviceAndLockoutCachesForTests(): void {
+  deviceSessionMemoryCache.clear();
+  revokedDeviceSessionIds.clear();
+  pinLockoutMemoryCache.clear();
+}
+
