@@ -196,3 +196,61 @@ export function playBarcodeScanBeep() {
   });
 }
 
+
+/**
+ * Bright, pleasant 3-tone dining-room notification chime for Waiter Handheld
+ * when kitchen bumps an order to Expo Ready.
+ */
+export function playWaiterReadyAlert() {
+  withUnlockedAudio((ctx) => {
+    const now = ctx.currentTime;
+    const notes = [
+      { freq: 783.99, offset: 0, duration: 0.11 },     // G5
+      { freq: 987.77, offset: 0.10, duration: 0.11 },  // B5
+      { freq: 1318.51, offset: 0.20, duration: 0.20 }, // E6
+    ];
+    for (const n of notes) {
+      const start = now + n.offset;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(n.freq, start);
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.linearRampToValueAtTime(0.16, start + 0.01);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + n.duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + n.duration + 0.02);
+    }
+  });
+}
+
+/**
+ * Browser Web Speech API voice announcer for Kitchen KDS (new orders)
+ * and Waiter Handheld (Expo Ready orders for assigned tables).
+ * Gracefully no-ops in headless / unsupported browsers.
+ */
+export function speakAnnouncement(
+  text: string,
+  options: { lang?: string; rate?: number; pitch?: number; volume?: number; interrupt?: boolean } = {}
+): boolean {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window) || !text.trim()) {
+    return false;
+  }
+  try {
+    const synth = window.speechSynthesis;
+    if (options.interrupt !== false) {
+      synth.cancel();
+    }
+    const utterance = new SpeechSynthesisUtterance(text.trim());
+    utterance.lang = options.lang || 'en-US';
+    utterance.rate = options.rate ?? 1.05;
+    utterance.pitch = options.pitch ?? 1.0;
+    utterance.volume = options.volume ?? 1.0;
+    synth.speak(utterance);
+    return true;
+  } catch {
+    return false;
+  }
+}

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
   CheckCircle2,
@@ -13,10 +13,12 @@ import {
   ShoppingBag,
   Sparkles,
   Utensils,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import type { FloorTable, MenuItem, OrderItem, SystemContextPayload } from '../types/rektrs.ts';
 import { formatMoney } from '../utils/money.ts';
-import { playClickTone, playOrderBell } from '../utils/sound.ts';
+import { playClickTone, playOrderBell, playWaiterReadyAlert, speakAnnouncement } from '../utils/sound.ts';
 
 interface Props {
   ctx: SystemContextPayload;
@@ -86,6 +88,44 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
       ),
     [ctx.kdsTickets]
   );
+
+  const [voiceAlertsEnabled, setVoiceAlertsEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('rektrs_waiter_voice_v1');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const announcedReadyIdsRef = useRef<Set<string>>(new Set(readyTickets.map((t) => t.id)));
+
+  // Relevant Waiter-Targeted Voice & Sound Announcement when Kitchen bumps an order to Ready
+  useEffect(() => {
+    const currentUserId = ctx.user?.id;
+    const currentUserName = (ctx.user?.name || '').trim().toLowerCase();
+    const newlyReady = readyTickets.filter((t) => !announcedReadyIdsRef.current.has(t.id));
+    if (newlyReady.length === 0) return;
+
+    for (const t of newlyReady) {
+      announcedReadyIdsRef.current.add(t.id);
+      const tbl = t.tableName ? ctx.tables.find((x) => x.name === t.tableName) : undefined;
+      const isRelevantToWaiter =
+        !tbl?.assignedWaiterId && !tbl?.assignedWaiterName
+          ? true
+          : (currentUserId && tbl.assignedWaiterId === currentUserId) ||
+            (Boolean(currentUserName) && (tbl.assignedWaiterName || '').trim().toLowerCase() === currentUserName);
+
+      if (isRelevantToWaiter) {
+        if (voiceAlertsEnabled) {
+          playWaiterReadyAlert();
+          speakAnnouncement(
+            `Order ${t.orderNumber} for ${t.tableName ? `Table ${t.tableName}` : 'Dine In'} is ready at Expo`
+          );
+        }
+        showToast(`Order ${t.orderNumber} (${t.tableName || 'Expo'}) is READY to serve!`);
+      }
+    }
+  }, [readyTickets, ctx.tables, ctx.user?.id, ctx.user?.name, voiceAlertsEnabled]);
 
   const heldCourseTickets = useMemo(
     () => ctx.kdsTickets.filter((t) => t.status === 'HELD_COURSE'),
@@ -266,21 +306,55 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
 
   return (
     <div className="flex h-full w-full flex-col bg-[#F8FAFC] text-slate-900">
-      {/* Compact Handheld Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-4 py-3">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-sm">
-            <Utensils className="h-4.5 w-4.5" />
+      {/* Branded Zill Bill Waiter Handheld Header */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-950 px-4 py-3 text-white shadow-sm">
+        <div className="flex items-center gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-emerald-500 to-emerald-700 text-white shadow-md ring-1 ring-emerald-400/30">
+            <Utensils className="h-5 w-5" />
           </div>
           <div>
-            <h1 className="font-display text-sm font-extrabold tracking-tight text-slate-900 sm:text-base">
-              Waiter Handheld · {ctx.branchName}
-            </h1>
-            <p className="text-[11px] text-slate-500">
+            <div className="flex items-center gap-2">
+              <h1 className="font-display text-sm font-extrabold tracking-tight text-white sm:text-base">
+                Zill Bill Waiter · {ctx.branchName}
+              </h1>
+              {readyTickets.length > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/20 px-2 py-0.5 text-[10px] font-bold text-amber-300 ring-1 ring-amber-400/40">
+                  <Bell className="h-3 w-3" /> {readyTickets.length} Ready
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-400">
+              {ctx.user?.name ? `${ctx.user.name} · ` : ''}
               {selectedTable ? `Active Table: ${selectedTable.name} (${selectedTable.zone})` : 'Select a table to start'}
             </p>
           </div>
         </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            const next = !voiceAlertsEnabled;
+            setVoiceAlertsEnabled(next);
+            try {
+              localStorage.setItem('rektrs_waiter_voice_v1', String(next));
+            } catch {
+              // ignore storage quota
+            }
+            if (next) {
+              playWaiterReadyAlert();
+              speakAnnouncement('Waiter ready order alerts enabled');
+            }
+          }}
+          className={`flex min-h-[38px] items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-bold transition cursor-pointer ${
+            voiceAlertsEnabled
+              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+              : 'border-slate-700 bg-slate-800 text-slate-400 hover:bg-slate-700'
+          }`}
+          title="Toggle Waiter Expo Ready Voice & Chime Alerts"
+        >
+          {voiceAlertsEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+          <span>{voiceAlertsEnabled ? 'Ready Voice: ON' : 'Voice: OFF'}</span>
+        </button>
 
         {/* Desktop quick tab switcher (hidden on small mobile where bottom thumb nav takes over) */}
         <div className="hidden items-center gap-1 rounded-xl bg-slate-100 p-1 sm:flex">

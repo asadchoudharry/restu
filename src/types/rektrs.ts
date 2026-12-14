@@ -646,6 +646,14 @@ export interface GiftCard {
   code: string;
   balancePaisa: number;
   issuedTo: string;
+  initialValuePaisa?: number;
+  redeemedPaisa?: number;
+  brandTheme?: 'GOLD_VIP' | 'EMERALD_CLASSIC' | 'EID_FESTIVE' | 'CORPORATE_BLACK';
+  templateName?: string;
+  status?: 'ACTIVE' | 'FROZEN' | 'REDEEMED' | 'VOIDED';
+  expiresAt?: string;
+  issuedAt?: string;
+  issuedBy?: string;
 }
 
 export interface CorporateAccount {
@@ -1162,4 +1170,78 @@ export interface ReturnToVendorNote {
   journalId?: string;
   authorizedBy: string;
   createdAt: string;
+}
+
+export type ReceiptTemplateId =
+  | 'COMPACT_58MM'
+  | 'STANDARD_80MM'
+  | 'GST_FISCAL_80MM'
+  | 'NO_TAX_CLEAN_80MM'
+  | 'A4_CATERING_INVOICE';
+
+export interface BusinessProfileConfig {
+  legalName: string;
+  brandName: string;
+  branchAddress: string;
+  phone: string;
+  email?: string;
+  website?: string;
+  logoUrl?: string;
+  taxMode: 'NONE' | 'GST_DUAL' | 'VAT_FLAT';
+  taxRegistered: boolean;
+  taxAuthority?: 'PRA' | 'FBR' | 'SRB' | 'ZATCA' | 'NONE';
+  ntnNumber?: string;
+  strnNumber?: string;
+  posId?: string;
+  flatTaxRatePct?: number;
+  receiptTemplate: ReceiptTemplateId;
+  receiptHeader: string;
+  receiptFooter: string;
+  showQrOnReceipt: boolean;
+  showTaxBreakdown: boolean;
+  showWaiterName: boolean;
+  showTableName: boolean;
+}
+
+export interface FranchiseBranchConfig {
+  id: string;
+  branchCode: string;
+  branchName: string;
+  city: string;
+  isFranchise: boolean;
+  franchiseeName?: string;
+  royaltyPct: number;
+  marketingFundPct: number;
+  taxMode: 'NONE' | 'GST_DUAL' | 'VAT_FLAT';
+  active: boolean;
+  createdAt: string;
+}
+
+export interface EventBooking {
+  id: string;
+  eventNumber: string;
+  clientName: string;
+  clientPhone: string;
+  eventType: 'WEDDING' | 'CORPORATE' | 'BIRTHDAY' | 'HI_TEA' | 'CATERING_OFFSITE';
+  venueHall: string;
+  eventDate: string; // YYYY-MM-DD
+  startTime: string; // HH:MM
+  endTime: string;   // HH:MM
+  guestCount: number;
+  pricePerHeadPaisa: number;
+  totalPackagePaisa: number;
+  advancePaidPaisa: number;
+  balanceDuePaisa: number;
+  status: 'INQUIRY' | 'CONFIRMED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED';
+  menuNotes?: string;
+  journalIds: string[];
+  createdAt: string;
+}
+
+export interface OfflineLanSyncItem {
+  idempotencyKey: string;
+  entityType: 'ORDER' | 'KDS_BUMP' | 'STOCK_ADJUSTMENT';
+  terminalId: string;
+  occurredAt: string;
+  payload: Record<string, unknown>;
 }

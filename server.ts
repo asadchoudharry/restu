@@ -41,6 +41,11 @@ import type {
   VendorRateContract,
   WarehouseLocation,
   WarehouseStockBalance,
+  BusinessProfileConfig,
+  EventBooking,
+  FranchiseBranchConfig,
+  OfflineLanSyncItem,
+  ReceiptTemplateId,
   WarehouseTransferOrder,
   OrderItem,
   SendqonMessage,
@@ -242,6 +247,15 @@ import {
   issueWarehouseTransfer,
   receiveWarehouseTransfer,
 } from './server/services/warehouse-erp.ts';
+import {
+  buildDefaultBusinessProfile,
+  computeFranchiseRoyaltyStatement,
+  computeGiftCardLiabilityRegistry,
+  createEventBookingRecord,
+  reconcileOfflineLanBatch,
+  renderReceiptTemplate,
+  resolveOrderTaxByBusinessProfile,
+} from './server/services/enterprise-suite.ts';
 import crypto from 'crypto';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -1610,6 +1624,15 @@ async function startServer() {
   app.use('/api/v1/customers/corporate-settle', adminOnly);
   app.use('/api/v1/customers/corporate-employee', adminOnly);
   app.use('/api/v1/gift-cards/issue', tillRoles);
+  app.use('/api/v1/gift-cards/registry', tillRoles);
+  app.use('/api/v1/gift-cards/:code/status', adminOnly);
+  app.use('/api/v1/enterprise/branches', adminOnly);
+  app.use('/api/v1/enterprise/franchise', adminOnly);
+  app.use('/api/v1/enterprise/events', adminOnly);
+  app.use('/api/v1/enterprise/business-profile', adminOnly);
+  app.use('/api/v1/enterprise/receipt-preview', tillRoles);
+  app.use('/api/v1/sync/lan-status', tillRoles);
+  app.use('/api/v1/sync/lan-batch', tillRoles);
   app.use('/api/v1/fiscal/retry-queue', adminOnly);
   app.use('/api/v1/plugins/simulate-ipn', adminOnly);
   app.use('/api/v1/plugins/verify-ipn', tillRoles);
@@ -6171,10 +6194,13 @@ async function startServer() {
   });
 
   app.post('/api/v1/gift-cards/issue', (req, res) => {
-    const { issuedTo, amountPaisa, paymentMethod = 'CASH' } = req.body as {
+    const { issuedTo, amountPaisa, paymentMethod = 'CASH', brandTheme = 'EMERALD_CLASSIC', templateName = 'Zill Bill Signature Card', expiresAt } = req.body as {
       issuedTo: string;
       amountPaisa: number;
       paymentMethod?: 'CASH' | 'CARD' | 'RAAST';
+      brandTheme?: 'GOLD_VIP' | 'EMERALD_CLASSIC' | 'EID_FESTIVE' | 'CORPORATE_BLACK';
+      templateName?: string;
+      expiresAt?: string;
     };
     if (!issuedTo?.trim() || !amountPaisa || amountPaisa < 50000) {
       res.status(400).json({ error: 'INVALID_GIFT_CARD_ISSUE', message: 'Recipient name and minimum Rs 500 value required.' });
@@ -6182,7 +6208,19 @@ async function startServer() {
     }
     const amt = Math.round(amountPaisa);
     const code = `REK-GC-${Math.floor(1000 + Math.random() * 8999)}`;
-    const card = { code, balancePaisa: amt, issuedTo: issuedTo.trim() };
+    const card = {
+      code,
+      balancePaisa: amt,
+      initialValuePaisa: amt,
+      redeemedPaisa: 0,
+      issuedTo: issuedTo.trim(),
+      brandTheme,
+      templateName: templateName.trim(),
+      status: 'ACTIVE' as const,
+      expiresAt: expiresAt?.trim() || undefined,
+      issuedAt: new Date().toISOString(),
+      issuedBy: getCurrentUser()?.name ?? 'Cashier',
+    };
     db.giftCards.unshift(card);
     addBalancedJournal(`GC-${code.slice(-4)}`, 'Core Gift Card Liability', `Issued Gift Card ${code} to ${card.issuedTo}`, [
       {
@@ -6196,6 +6234,277 @@ async function startServer() {
     addAudit(getCurrentUser()?.name ?? 'Cashier', getCurrentUser()?.role ?? 'CASHIER', 'GIFT_CARD_ISSUED', `Issued Gift Card ${code} worth Rs ${Math.round(amt / 100)} to ${card.issuedTo}.`);
     saveDb();
     res.json({ card, context: getPublicContext() });
+  });
+
+  app.get('/api/v1/gift-cards/registry', (_req, res) => {
+    res.json(computeGiftCardLiabilityRegistry(db.giftCards));
+  });
+
+  app.post('/api/v1/gift-cards/:code/status', (req, res) => {
+    const card = db.giftCards.find((c) => c.code.toLowerCase() === String(req.params.code || '').toLowerCase());
+    if (!card) {
+      res.status(404).json({ error: 'GIFT_CARD_NOT_FOUND' });
+      return;
+    }
+    const { status } = req.body as { status: 'ACTIVE' | 'FROZEN' | 'VOIDED' };
+    if (!['ACTIVE', 'FROZEN', 'VOIDED'].includes(status)) {
+      res.status(400).json({ error: 'INVALID_STATUS' });
+      return;
+    }
+    card.status = status;
+    if (status === 'VOIDED') card.balancePaisa = 0;
+    addAudit(getCurrentUser()?.name ?? 'Manager', getCurrentUser()?.role ?? 'MANAGER', 'GIFT_CARD_STATUS_UPDATED', `Updated Gift Card ${card.code} status to ${status}.`, 'WARNING');
+    saveDb();
+    res.json({ card, registry: computeGiftCardLiabilityRegistry(db.giftCards) });
+  });
+
+  // Enterprise Suite: Franchise & Multi-Branch, Event Management, Business Profile / Without-Tax Mode / Receipt Templates, Offline LAN Sync
+  const franchiseBranchesByTenant = new Map<string, FranchiseBranchConfig[]>();
+  const eventBookingsByTenant = new Map<string, EventBooking[]>();
+  const businessProfileByTenant = new Map<string, BusinessProfileConfig>();
+  const offlineLanKeysByTenant = new Map<string, Set<string>>();
+
+  const getTenantProfile = (tid: string): BusinessProfileConfig => {
+    let prof = businessProfileByTenant.get(tid);
+    if (!prof) {
+      prof = buildDefaultBusinessProfile(db.branchName);
+      businessProfileByTenant.set(tid, prof);
+    }
+    return prof;
+  };
+
+  app.get('/api/v1/enterprise/branches', (_req, res) => {
+    const tid = getActiveTenantId();
+    const list = franchiseBranchesByTenant.get(tid) || [];
+    res.json({ branches: list, totalCount: list.length });
+  });
+
+  app.post('/api/v1/enterprise/branches', (req, res) => {
+    const tid = getActiveTenantId();
+    const { branchCode, branchName, city, isFranchise = false, franchiseeName, royaltyPct = 0, marketingFundPct = 0, taxMode = 'GST_DUAL' } = req.body as Partial<FranchiseBranchConfig>;
+    const code = (branchCode || '').trim().toUpperCase();
+    if (!code || !branchName?.trim() || !city?.trim()) {
+      res.status(400).json({ error: 'INVALID_BRANCH', message: 'branchCode, branchName, and city are required.' });
+      return;
+    }
+    const list = franchiseBranchesByTenant.get(tid) || [];
+    if (list.some((b) => b.branchCode === code)) {
+      res.status(409).json({ error: 'BRANCH_CODE_EXISTS' });
+      return;
+    }
+    const branch: FranchiseBranchConfig = {
+      id: `br-${Date.now()}`,
+      branchCode: code,
+      branchName: branchName.trim(),
+      city: city.trim(),
+      isFranchise: Boolean(isFranchise),
+      franchiseeName: franchiseeName?.trim(),
+      royaltyPct: Math.max(0, Math.min(35, Number(royaltyPct) || 0)),
+      marketingFundPct: Math.max(0, Math.min(15, Number(marketingFundPct) || 0)),
+      taxMode: taxMode || 'GST_DUAL',
+      active: true,
+      createdAt: new Date().toISOString(),
+    };
+    list.push(branch);
+    franchiseBranchesByTenant.set(tid, list);
+    addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'FRANCHISE_BRANCH_CREATED', `Registered ${branch.isFranchise ? 'Franchise' : 'Company'} branch ${branch.branchCode} (${branch.branchName}, ${branch.city}).`);
+    res.json({ branch, branches: list });
+  });
+
+  app.post('/api/v1/enterprise/franchise/royalty-statement', async (req, res) => {
+    const tid = getActiveTenantId();
+    const { branchId, periodLabel, grossSalesPaisa, discountsPaisa = 0, postJournal = false } = req.body as {
+      branchId: string;
+      periodLabel: string;
+      grossSalesPaisa: number;
+      discountsPaisa?: number;
+      postJournal?: boolean;
+    };
+    const branch = (franchiseBranchesByTenant.get(tid) || []).find((b) => b.id === branchId);
+    if (!branch) {
+      res.status(404).json({ error: 'BRANCH_NOT_FOUND' });
+      return;
+    }
+    const statement = computeFranchiseRoyaltyStatement({
+      branch,
+      periodLabel: periodLabel || new Date().toISOString().slice(0, 7),
+      grossSalesPaisa: Math.max(0, Math.round(grossSalesPaisa || 0)),
+      discountsPaisa: Math.max(0, Math.round(discountsPaisa || 0)),
+    });
+    let journalId: string | undefined;
+    if (postJournal && statement.journalLines.length > 0) {
+      const jrn = addBalancedJournal(
+        `ROY-${branch.branchCode}-${statement.periodLabel}`,
+        'Enterprise Franchise Royalty',
+        `Franchise Royalty & Marketing Fund for ${branch.branchName} (${statement.periodLabel})`,
+        statement.journalLines
+      );
+      journalId = jrn.id;
+      await withTenantLock(tid, () => saveDbAsync('FRANCHISE_ROYALTY_POSTED'));
+    }
+    res.json({ statement, journalId });
+  });
+
+  app.get('/api/v1/enterprise/events', (_req, res) => {
+    const list = eventBookingsByTenant.get(getActiveTenantId()) || [];
+    res.json({ events: list, totalCount: list.length });
+  });
+
+  app.post('/api/v1/enterprise/events', async (req, res) => {
+    const tid = getActiveTenantId();
+    const list = eventBookingsByTenant.get(tid) || [];
+    const created = createEventBookingRecord({
+      ...(req.body as Omit<Parameters<typeof createEventBookingRecord>[0], 'existing'>),
+      existing: list,
+    });
+    if (!created.ok) {
+      res.status(created.status).json({ error: created.error, message: created.message });
+      return;
+    }
+    if (created.advanceJournalLines.length > 0) {
+      const jrn = addBalancedJournal(
+        created.booking.eventNumber,
+        'Enterprise Event & Banquet',
+        `Event Advance Deposit for ${created.booking.clientName} (${created.booking.venueHall} · ${created.booking.eventDate})`,
+        created.advanceJournalLines
+      );
+      created.booking.journalIds.push(jrn.id);
+    }
+    list.unshift(created.booking);
+    eventBookingsByTenant.set(tid, list);
+    addAudit(getCurrentUser()?.name ?? 'Manager', getCurrentUser()?.role ?? 'MANAGER', 'EVENT_BOOKING_CREATED', `Booked ${created.booking.eventNumber} for ${created.booking.clientName} (${created.booking.guestCount} guests at ${created.booking.venueHall}).`);
+    await withTenantLock(tid, () => saveDbAsync('EVENT_BOOKING_CREATED'));
+    res.json({ booking: created.booking });
+  });
+
+  app.post('/api/v1/enterprise/events/:id/payment', async (req, res) => {
+    const tid = getActiveTenantId();
+    const list = eventBookingsByTenant.get(tid) || [];
+    const booking = list.find((e) => e.id === req.params.id);
+    if (!booking) {
+      res.status(404).json({ error: 'EVENT_NOT_FOUND' });
+      return;
+    }
+    const { amountPaisa, markCompleted = false } = req.body as { amountPaisa: number; markCompleted?: boolean };
+    const cleanAmt = Math.min(booking.balanceDuePaisa, Math.max(0, Math.round(amountPaisa || 0)));
+    if (cleanAmt <= 0 && !markCompleted) {
+      res.status(400).json({ error: 'INVALID_PAYMENT' });
+      return;
+    }
+    if (cleanAmt > 0) {
+      booking.advancePaidPaisa += cleanAmt;
+      booking.balanceDuePaisa = Math.max(0, booking.totalPackagePaisa - booking.advancePaidPaisa);
+      booking.status = booking.balanceDuePaisa === 0 && markCompleted ? 'COMPLETED' : 'CONFIRMED';
+      const jrn = addBalancedJournal(
+        `${booking.eventNumber}-PAY`,
+        'Enterprise Event & Banquet',
+        `Event Payment received for ${booking.eventNumber} (${booking.clientName})`,
+        [
+          { accountCode: '1020', accountName: 'Bank / Digital Clearing', debitPaisa: cleanAmt, creditPaisa: 0 },
+          {
+            accountCode: markCompleted ? '4010' : '2310',
+            accountName: markCompleted ? 'Banquet & Event Sales Revenue' : 'Customer Event Deposits Liability',
+            debitPaisa: 0,
+            creditPaisa: cleanAmt,
+          },
+        ]
+      );
+      booking.journalIds.push(jrn.id);
+    }
+    await withTenantLock(tid, () => saveDbAsync('EVENT_PAYMENT_RECORDED'));
+    res.json({ booking });
+  });
+
+  app.get('/api/v1/enterprise/business-profile', (_req, res) => {
+    const profile = getTenantProfile(getActiveTenantId());
+    res.json({
+      profile,
+      supportedTemplates: ['COMPACT_58MM', 'STANDARD_80MM', 'GST_FISCAL_80MM', 'NO_TAX_CLEAN_80MM', 'A4_CATERING_INVOICE'],
+    });
+  });
+
+  app.put('/api/v1/enterprise/business-profile', (req, res) => {
+    const tid = getActiveTenantId();
+    const current = getTenantProfile(tid);
+    const patch = (req.body || {}) as Partial<BusinessProfileConfig>;
+    const updated: BusinessProfileConfig = {
+      ...current,
+      ...patch,
+      taxRegistered: patch.taxMode === 'NONE' ? false : (patch.taxRegistered ?? current.taxRegistered),
+    };
+    if (!updated.taxRegistered) {
+      updated.taxMode = 'NONE';
+      updated.taxAuthority = 'NONE';
+      updated.showTaxBreakdown = false;
+    }
+    businessProfileByTenant.set(tid, updated);
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'BUSINESS_PROFILE_UPDATED',
+      `Updated Business Profile (${updated.brandName} · Tax Mode: ${updated.taxMode} · Template: ${updated.receiptTemplate}).`
+    );
+    res.json({ profile: updated });
+  });
+
+  app.post('/api/v1/enterprise/receipt-preview', (req, res) => {
+    const tid = getActiveTenantId();
+    const profile = getTenantProfile(tid);
+    const { orderId, templateId } = (req.body || {}) as { orderId?: string; templateId?: ReceiptTemplateId };
+    const ord = orderId ? db.orders.find((o) => o.id === orderId) : db.orders[0];
+    const sampleOrder = ord || {
+      orderNumber: 'ORD-PREVIEW-101',
+      channel: 'DINE_IN' as const,
+      tableName: 'T-01',
+      createdAt: new Date().toISOString(),
+      items: [{ lineId: 'l1', itemId: 'i1', name: 'Signature Karahi', qty: 1, unitPricePaisa: 185_000, discountPaisa: 0, station: 'Karahi' as const, prepMinutes: 12, modifiers: [] }],
+      subtotalPaisa: 185_000,
+      discountPaisa: 0,
+      taxPaisa: resolveOrderTaxByBusinessProfile({ profile, taxableSubtotalPaisa: 185_000 }).taxPaisa,
+      totalPaisa: 185_000 + resolveOrderTaxByBusinessProfile({ profile, taxableSubtotalPaisa: 185_000 }).taxPaisa,
+      reprintCount: 0,
+    };
+    const rendered = renderReceiptTemplate({
+      templateId,
+      profile,
+      order: sampleOrder,
+      waiterName: getCurrentUser()?.name,
+      currency: db.currency,
+    });
+    res.json({ profile, rendered });
+  });
+
+  app.get('/api/v1/sync/lan-status', (_req, res) => {
+    const tid = getActiveTenantId();
+    const keys = offlineLanKeysByTenant.get(tid);
+    res.json({
+      online: true,
+      tenantId: tid,
+      syncedTransactionsCount: keys ? keys.size : 0,
+      serverTime: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/v1/sync/lan-batch', (req, res) => {
+    const tid = getActiveTenantId();
+    const { items } = (req.body || {}) as { items?: OfflineLanSyncItem[] };
+    if (!Array.isArray(items) || items.length === 0) {
+      res.status(400).json({ error: 'EMPTY_SYNC_BATCH', message: 'Provide offline LAN sync items.' });
+      return;
+    }
+    let processed = offlineLanKeysByTenant.get(tid);
+    if (!processed) {
+      processed = new Set<string>();
+      offlineLanKeysByTenant.set(tid, processed);
+    }
+    const outcome = reconcileOfflineLanBatch({ items, processedKeys: processed });
+    addAudit(
+      getCurrentUser()?.name ?? 'POS Terminal',
+      getCurrentUser()?.role ?? 'CASHIER',
+      'OFFLINE_LAN_BATCH_SYNCED',
+      `LAN sync batch reconciled: ${outcome.accepted.length} accepted, ${outcome.duplicates.length} duplicate(s), ${outcome.rejected.length} rejected.`
+    );
+    res.json({ ...outcome, syncedTotal: processed.size });
   });
 
   app.post('/api/v1/comms/sendqon', requireModule('P-07'), async (req, res) => {

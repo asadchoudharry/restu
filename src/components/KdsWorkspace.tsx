@@ -20,7 +20,7 @@ import {
   Send,
 } from 'lucide-react';
 import type { KdsTicket, MenuItem, SystemContextPayload } from '../types/rektrs.ts';
-import { playKdsBumpBeep, playKdsChime, playKdsRecallBeep } from '../utils/sound.ts';
+import { playKdsBumpBeep, playKdsChime, playKdsRecallBeep, speakAnnouncement } from '../utils/sound.ts';
 import { hardwareHub, useHardwareHub } from '../lib/hardware-hub.ts';
 import {
   formatKeyCodeLabel,
@@ -67,6 +67,15 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   const [bumpingIds, setBumpingIds] = useState<Record<string, boolean>>({});
   const [recalledId, setRecalledId] = useState<string | null>(null);
   const [boardBumpFlash, setBoardBumpFlash] = useState(false);
+  const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('rektrs_kds_voice_v1');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('rektrs_kds_sound_v1');
@@ -121,17 +130,24 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
       setTimeout(() => setPingNotice(null), 4000);
     }
 
-    let hasNewTicket = false;
+    const newActiveTickets: KdsTicket[] = [];
     for (const t of ctx.kdsTickets) {
       if (!seenTicketIdsRef.current.has(t.id)) {
         seenTicketIdsRef.current.add(t.id);
-        if (t.status !== 'BUMPED') hasNewTicket = true;
+        if (t.status !== 'BUMPED') newActiveTickets.push(t);
       }
     }
-    if (hasNewTicket && soundEnabled) {
-      playKdsChime('new');
+    if (newActiveTickets.length > 0) {
+      if (soundEnabled) playKdsChime('new');
+      if (voiceEnabled) {
+        const latest = newActiveTickets[0];
+        const totalItems = latest.items.reduce((sum, item) => sum + item.qty, 0);
+        const dest = latest.tableName ? `Table ${latest.tableName}` : latest.channel.replace('_', ' ');
+        const prefix = latest.priority === 'RUSH' ? 'Rush order' : 'New order';
+        speakAnnouncement(`${prefix} ${latest.orderNumber} for ${dest}, ${totalItems} item${totalItems === 1 ? '' : 's'}`);
+      }
     }
-  }, [ctx.intercomPings, ctx.kdsTickets, soundEnabled]);
+  }, [ctx.intercomPings, ctx.kdsTickets, soundEnabled, voiceEnabled]);
 
   useEffect(() => {
     const id = setInterval(() => setTickNow((t) => t + 1), 1000);
@@ -692,6 +708,28 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
           >
             {soundEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
             <span>{soundEnabled ? 'Bump Beep: ON' : 'Muted'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !voiceEnabled;
+              setVoiceEnabled(next);
+              try {
+                localStorage.setItem('rektrs_kds_voice_v1', String(next));
+              } catch {
+                // ignore storage quota errors
+              }
+              if (next) speakAnnouncement('Kitchen voice announcements enabled');
+            }}
+            title={voiceEnabled ? 'Mute Kitchen Voice Announcements' : 'Enable Kitchen Voice Announcements'}
+            className={`min-h-[42px] px-3 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
+              voiceEnabled
+                ? 'bg-sky-500/15 border-sky-400/50 text-sky-200 hover:bg-sky-500/25'
+                : 'bg-slate-800 border-slate-700 text-slate-400 hover:bg-slate-700'
+            }`}
+          >
+            {voiceEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+            <span>{voiceEnabled ? 'Voice: ON' : 'Voice: OFF'}</span>
           </button>
           <button
             type="button"
