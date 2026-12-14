@@ -24,6 +24,8 @@ import { BillingAndSlipsPanel } from '@zb/components/dashboard/BillingAndSlipsPa
 import { SetupQrAndChecklistCard } from '@zb/components/dashboard/SetupQrAndChecklistCard';
 import { TenantDomainDnsPanel } from '@zb/components/dashboard/TenantDomainDnsPanel';
 import { TenantApiServicesPanel } from '@zb/components/dashboard/TenantApiServicesPanel';
+import { TwoFactorSecurityCard } from '@zb/components/dashboard/TwoFactorSecurityCard';
+import { RealtimeNotificationBell } from '../../../components/RealtimeNotificationBell';
 import { useFeedback } from '@zb/components/ui/FeedbackProvider';
 import {
   ApiError,
@@ -210,9 +212,12 @@ export function CustomerDashboardPage() {
         <div className="flex flex-col lg:flex-row gap-6 items-start">
           {/* Left Sidebar Portal Navigation */}
           <aside className="w-full lg:w-64 shrink-0 rounded-2xl bg-white border border-[#101820]/12 p-3 space-y-1 lg:sticky lg:top-6">
-            <div className="px-3 py-2 border-b border-[#101820]/8 mb-2">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">Tenant Portal</p>
-              <p className="text-xs font-bold text-[#101820] truncate mt-0.5">{data.tenant?.branch_name}</p>
+            <div className="px-3 py-2 border-b border-[#101820]/8 mb-2 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[#64748B]">Tenant Portal</p>
+                <p className="text-xs font-bold text-[#101820] truncate mt-0.5">{data.tenant?.branch_name}</p>
+              </div>
+              <RealtimeNotificationBell audience="TENANT" />
             </div>
             <div className="flex lg:flex-col gap-1 overflow-x-auto pb-1 lg:pb-0">
               {navItems.map((item) => {
@@ -460,6 +465,8 @@ export function CustomerDashboardPage() {
 
             {/* TAB: ACCOUNT & SUPPORT */}
             {activeTab === 'ACCOUNT' && (
+              <div className="space-y-5">
+              <TwoFactorSecurityCard email={data.account?.email || ''} />
               <div className="rounded-2xl bg-white border border-[#101820]/12 p-5 space-y-4 text-xs">
                 <h2 className="text-base font-bold text-[#101820]">Workspace Account &amp; Support</h2>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -495,6 +502,7 @@ export function CustomerDashboardPage() {
                     Compare Plans &amp; Upgrade
                   </Link>
                 </div>
+              </div>
               </div>
             )}
           </div>

@@ -22,6 +22,7 @@ import {
 import { BRAND_ASSETS } from '@zb/data/assets';
 import { useAuth } from '@zb/context/AuthContext';
 import { useFeedback } from '@zb/components/ui/FeedbackProvider';
+import { RealtimeNotificationBell } from '../../../components/RealtimeNotificationBell';
 
 const ADMIN_NAV_ITEMS = [
   { to: '/admin', label: 'Overview', icon: LayoutDashboard },
@@ -218,6 +219,7 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
 
           <div className="w-full sm:w-auto flex flex-wrap items-center justify-end gap-2 shrink-0">
             {action}
+            <RealtimeNotificationBell audience="SUPER_ADMIN" />
             <button
               type="button"
               onClick={() => void handleLogout()}

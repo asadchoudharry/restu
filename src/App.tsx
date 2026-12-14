@@ -41,6 +41,7 @@ import {
 import { setActiveCurrency } from './utils/money.ts';
 import type { ModuleId, SystemContextPayload } from './types/rektrs.ts';
 import { AuthLockScreen } from './components/AuthLockScreen.tsx';
+import { RealtimeNotificationBell } from './components/RealtimeNotificationBell.tsx';
 import { TillWorkspace } from './components/TillWorkspace.tsx';
 import { KdsWorkspace } from './components/KdsWorkspace.tsx';
 import { FloorAndWaitlistView } from './components/FloorAndWaitlistView.tsx';
@@ -841,6 +842,8 @@ export default function App(props: LivePosEmbedProps = {}) {
           </div>
 
           <PWAInstallButton dark={effectiveDark} />
+
+          <RealtimeNotificationBell audience="POS" darkTheme={effectiveDark} />
 
           <button
             type="button"

@@ -6,6 +6,8 @@ import { createWarehouseOpsRouter } from './server/routes/warehouse-ops.ts';
 import { createCorporateB2BRouter } from './server/routes/corporate-b2b.ts';
 import { createTenantPortalRouter } from './server/routes/tenant-portal.ts';
 import { createSuperAdminSuiteRouter } from './server/routes/super-admin-suite.ts';
+import { createSecurityAndPushRouter } from './server/routes/auth-security-and-push.ts';
+import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
 import { assignRiderToOrder, pickBestAvailableRider } from './server/services/smart-delivery.ts';
 import { parseSendqonSecret, parseSendqonWebhookEnvelope, verifySendqonWebhookSignature } from './server/services/sendqon-client.ts';
@@ -6677,6 +6679,29 @@ async function startServer() {
     createSuperAdminSuiteRouter({
       onBroadcastCreated: (bc) => {
         addAudit('SUPER_ADMIN_BROADCAST', 'Super Admin', 'PLATFORM_ADMIN', `${bc.type}: ${bc.title}`);
+        emitPushNotification({
+          audience: 'TENANT',
+          severity: bc.severity,
+          category: bc.type === 'PRICE_CHANGE' ? 'PRICE_CHANGE' : 'SYSTEM',
+          title: bc.title,
+          body: bc.body,
+        });
+      },
+    })
+  );
+
+  // Phase 15: Cross-Dashboard Real-Time Push Notifications (SSE), Forgot Password OTP (SMTP + Sendqon) & TOTP 2FA
+  app.use(
+    '/api/v1/security-push',
+    createSecurityAndPushRouter({
+      onSendWhatsappOtp: (phone, messageBody) => {
+        pushSendqonMessage({
+          recipientPhone: phone,
+          recipientName: 'Account Security',
+          category: 'RECEIPT',
+          messageBody,
+          status: 'SENT',
+        });
       },
     })
   );
