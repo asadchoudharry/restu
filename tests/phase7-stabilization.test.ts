@@ -80,3 +80,17 @@ test('Phase 7.4 — Frontend uses React.lazy() code-splitting and installs auto-
   const queueSrc = fs.readFileSync(path.join(process.cwd(), 'src/utils/offlineQueue.ts'), 'utf-8');
   assert.ok(queueSrc.includes('/api/v1/sync/lan-batch'), 'offlineQueue.ts must flush to /api/v1/sync/lan-batch');
 });
+
+test('Phase 7.5 — POS Till and Toast/Oracle-grade Waiter Handheld both expose Order View button & OrderViewModal', () => {
+  const modal = fs.readFileSync(path.join(process.cwd(), 'src/components/OrderViewModal.tsx'), 'utf-8');
+  const till = fs.readFileSync(path.join(process.cwd(), 'src/components/TillWorkspace.tsx'), 'utf-8');
+  const waiter = fs.readFileSync(path.join(process.cwd(), 'src/components/WaiterHandheldWorkspace.tsx'), 'utf-8');
+  assert.ok(modal.includes('Already Sent to Kitchen'), 'OrderViewModal must separate Sent vs New items');
+  assert.ok(till.includes('Order View (Inspect Full Check)'), 'POS Till must render Order View button');
+  assert.ok(till.includes('<OrderViewModal'), 'POS Till must mount OrderViewModal');
+  assert.ok(waiter.includes('Zill Bill Waiter Pro'), 'Waiter Handheld must render upgraded Pro header');
+  assert.ok(waiter.includes('Order View'), 'Waiter Handheld must render Order View button');
+  assert.ok(waiter.includes('<OrderViewModal'), 'Waiter Handheld must mount OrderViewModal');
+  assert.ok(waiter.includes('QUICK_NOTES'), 'Waiter Handheld must support quick kitchen notes');
+  assert.ok(waiter.includes('activeSeat'), 'Waiter Handheld must support seat-level ordering');
+});

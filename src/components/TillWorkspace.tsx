@@ -57,6 +57,7 @@ import { playBeep } from '../utils/sound.ts';
 import { hardwareHub } from '../lib/hardware-hub.ts';
 import { broadcastPoleDisplayState, mapCartItemsForPole } from '../lib/pole-display-channel.ts';
 import { DailyZReportModal } from './DailyZReportModal.tsx';
+import { OrderViewModal } from './OrderViewModal.tsx';
 import { BarcodeScannerModal } from './BarcodeScannerModal.tsx';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 import { CashEventsSlideOverDrawer } from './CashEventsSlideOverDrawer.tsx';
@@ -183,6 +184,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
 
   // Checkout Sheet state (Screen 06)
   const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [orderViewOpen, setOrderViewOpen] = useState(false);
   const [activeHeldOrder, setActiveHeldOrder] = useState<Order | null>(null);
   const [selectedMethod, setSelectedMethod] = useState<TenderMethod>('CASH');
   const [tenderLines, setTenderLines] = useState<TenderLine[]>([]);
@@ -3295,6 +3297,20 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                       </div>
                     )}
 
+                    <button
+                      type="button"
+                      onClick={() => setOrderViewOpen(true)}
+                      className="w-full mb-2 min-h-[40px] px-3 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-950 text-xs font-extrabold flex items-center justify-between cursor-pointer transition-colors"
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Eye className="w-4 h-4 text-emerald-700" />
+                        <span>Order View (Inspect Full Check)</span>
+                      </span>
+                      <span className="px-2 py-0.5 rounded-md bg-slate-950 text-emerald-300 font-mono text-[11px] tabular-nums">
+                        {cart.reduce((sum, l) => sum + l.qty, 0)} items
+                      </span>
+                    </button>
+
                     <div className="grid grid-cols-2 gap-2.5">
                       <button
                         type="button"
@@ -3330,6 +3346,55 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
           </div>
         </div>
       )}
+
+      {/* International POS Order View Modal (Sent vs Unsent Full Breakdown) */}
+      <OrderViewModal
+        open={orderViewOpen}
+        onClose={() => setOrderViewOpen(false)}
+        title={`${channel === 'DINE_IN' ? (ctx.tables.find((t) => t.id === selectedTableId)?.name || 'Dine-In Table') : channel.replace('_', ' ')} · Order View`}
+        subtitle={`${ctx.branchName} · Cashier: ${ctx.user?.name || 'Staff'}`}
+        currency={ctx.currency}
+        unsentItems={cart}
+        sentOrder={
+          channel === 'DINE_IN' && selectedTableId
+            ? ctx.orders.find((o) => o.tableId === selectedTableId && (o.status === 'FIRED' || o.status === 'HELD')) || null
+            : null
+        }
+        guestsCount={guestsCount}
+        isWithoutTax={isWithoutTaxBusiness}
+        estimatedTaxPaisa={checkoutTaxPaisa}
+        discountPaisa={billDiscountPaisa}
+        onAdjustQty={(lineId, delta) => {
+          setCart((prev) =>
+            prev
+              .map((l) => (l.lineId === lineId ? { ...l, qty: l.qty + delta } : l))
+              .filter((l) => l.qty > 0)
+          );
+        }}
+        onRemoveLine={(lineId) => setCart((prev) => prev.filter((l) => l.lineId !== lineId))}
+        onFireToKitchen={
+          cart.length > 0 && kdsActive
+            ? () => {
+                setOrderViewOpen(false);
+                void submitOrder('FIRE');
+              }
+            : undefined
+        }
+        onProceedToPay={
+          cart.length > 0
+            ? () => {
+                setOrderViewOpen(false);
+                setActiveHeldOrder(null);
+                setTenderLines([]);
+                setSelectedMethod('CASH');
+                setApplyTillCashback(false);
+                setCheckoutTipMode('NONE');
+                setCheckoutOpen(true);
+              }
+            : undefined
+        }
+        payButtonLabel="Proceed to Checkout / Pay"
+      />
 
       {/* Screen 04: Slide-Over Modifier & Combo Deal Drawer */}
       {drawerItem && (
