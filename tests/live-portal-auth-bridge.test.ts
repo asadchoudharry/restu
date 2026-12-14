@@ -127,6 +127,34 @@ test('Live HTTP E2E: zillbill_session cookie bridges Super Admin, Tenant Portal,
     assert.equal(ackData.ping?.acknowledged, true, 'Intercom ping must be marked acknowledged');
     assert.ok(ackData.context?.user?.id, 'KDS ACK must preserve context.currentUser (no login screen kick!)');
 
+    // 5c. Regression: Both app-host & unified-host in src/zb-site/App.tsx must register all /admin/* routes
+    const fsMod = await import('node:fs');
+    const appTsx = fsMod.readFileSync('src/zb-site/App.tsx', 'utf8');
+    for (const r of ['/admin/comms', '/admin/crm', '/admin/sla-reports', '/admin/plans']) {
+      const cnt = appTsx.split(`path="${r}"`).length - 1;
+      assert.equal(cnt, 2, `Route ${r} must exist in BOTH app-host and unified-host blocks in App.tsx (found ${cnt})`);
+    }
+
+    // 5d. Regression: Stale/invalid POS rektrs_session cookie alongside valid zillbill_session must NOT break /admin/plans
+    const dualCookieRes = await fetch(`${base}/api/v1/super-admin/plans`, {
+      headers: { Cookie: `rektrs_session=stale.invalid; ${adminCookie}` },
+    });
+    assert.equal(dualCookieRes.status, 200, 'Valid zillbill_session must win over stale POS cookie on /super-admin/plans');
+
+    // 5e. Regression: Brand Kit logo saved via PUT /api/v1/business/profile syncs to BOTH businessProfile & enterpriseProfile
+    const sampleLogo = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const bpRes = await fetch(`${base}/api/v1/business/profile`, {
+      method: 'PUT',
+      headers: { Cookie: ownerCookie, 'Content-Type': 'application/json', Origin: base },
+      body: JSON.stringify({ businessName: 'Lahore Spice Grill', logoDataUrl: sampleLogo }),
+    });
+    assert.equal(bpRes.status, 200, 'PUT /api/v1/business/profile must return 200');
+    const bpJson = (await bpRes.json()) as {
+      context?: { businessProfile?: { logoDataUrl?: string }; enterpriseProfile?: { logoUrl?: string } };
+    };
+    assert.equal(bpJson.context?.businessProfile?.logoDataUrl, sampleLogo, 'businessProfile.logoDataUrl must persist');
+    assert.equal(bpJson.context?.enterpriseProfile?.logoUrl, sampleLogo, 'enterpriseProfile.logoUrl must stay synced');
+
   } finally {
     child.kill('SIGTERM');
     await new Promise((r) => setTimeout(r, 200));

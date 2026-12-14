@@ -342,8 +342,13 @@ export async function attachSessionUser(req: AuthedRequest, res: Response, next:
   // Resolve active tenant with strict cross-tenant isolation
   const cookies = parseCookieHeader(req.headers.cookie);
 
-  // Bridge Zill Bill Portal cookie (zillbill_session) when no POS rektrs_session token is present
-  if (!req.sessionUser && cookies['zillbill_session']) {
+  // Bridge Zill Bill Portal cookie (zillbill_session): always prefer valid Super Admin / Portal cookie on portal routes or when no POS session is set
+  const isPortalApi =
+    req.path.startsWith('/super-admin') ||
+    req.path.startsWith('/sla-ops') ||
+    req.path.startsWith('/tenant-portal') ||
+    req.path.startsWith('/security-push');
+  if ((!req.sessionUser || isPortalApi) && cookies['zillbill_session']) {
     const zb = verifyZillBillSessionCookie(cookies['zillbill_session']);
     if (zb) {
       const nowSec = Math.floor(Date.now() / 1000);

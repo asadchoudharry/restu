@@ -196,8 +196,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
     if (!clean || intercomBusy) return;
     setIntercomBusy(true);
     try {
-      const res = await fetch('/api/v1/kds/intercom', {
-        method: 'POST',
+      const res = await fetch('/api/v1/kds/intercom', { credentials: 'include', method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           fromStation: station === 'All' ? 'Expo' : station,
@@ -218,7 +217,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   };
 
   const ackIntercomPing = async (id: string) => {
-    const res = await fetch(`/api/v1/kds/intercom/${id}/ack`, { method: 'POST', credentials: 'include' });
+    const res = await fetch(`/api/v1/kds/intercom/${id}/ack`, { credentials: 'include', method: 'POST', credentials: 'include' });
     if (res.ok) {
       if (soundEnabled) playKdsBumpBeep();
       const data = await res.json();
@@ -265,7 +264,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   }, [soundEnabled]);
 
   const startAggregatorCooking = async (orderId: string, pickupCode: string) => {
-    const res = await fetch(`/api/v1/aggregators/orders/${orderId}/start-cooking`, { method: 'POST' });
+    const res = await fetch(`/api/v1/aggregators/orders/${orderId}/start-cooking`, { credentials: 'include', method: 'POST' });
     if (res.ok) {
       const data = await res.json();
       if (data.context) onRefresh(data.context);
@@ -274,8 +273,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   };
 
   const sendAggregatorPrepDelay = async (orderId: string, pickupCode: string, extraMinutes = 10) => {
-    const res = await fetch(`/api/v1/aggregators/orders/${orderId}/prep-delay`, {
-      method: 'POST',
+    const res = await fetch(`/api/v1/aggregators/orders/${orderId}/prep-delay`, { credentials: 'include', method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ extraMinutes }),
     });
@@ -304,8 +302,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
       return;
     }
 
-    const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/bump`, {
-      method: 'POST',
+    const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/bump`, { credentials: 'include', method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ bagVerified }),
     });
@@ -349,7 +346,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   const recallLast = async () => {
     if (!undoTicket) return;
     const targetId = undoTicket.id;
-    const res = await fetch(`/api/v1/kds/tickets/${targetId}/recall`, { method: 'POST' });
+    const res = await fetch(`/api/v1/kds/tickets/${targetId}/recall`, { credentials: 'include', method: 'POST' });
     if (res.ok) {
       if (soundEnabled) playKdsRecallBeep();
       onRefresh(await res.json());
@@ -363,14 +360,13 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
 
   const ackDiff = async (ticketId: string) => {
     if (soundEnabled) playKdsChime('diff');
-    const res = await fetch(`/api/v1/kds/tickets/${ticketId}/ack-diff`, { method: 'POST', credentials: 'include' });
+    const res = await fetch(`/api/v1/kds/tickets/${ticketId}/ack-diff`, { credentials: 'include', method: 'POST', credentials: 'include' });
     if (res.ok) onRefresh(await res.json());
   };
 
   const toggleTicketPriority = async (ticket: KdsTicket) => {
     const nextPriority = ticket.priority === 'RUSH' ? 'NORMAL' : 'RUSH';
-    const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/priority`, {
-      method: 'POST',
+    const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/priority`, { credentials: 'include', method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         priority: nextPriority,
@@ -390,8 +386,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   };
 
   const holdActiveTicket = async (ticket: KdsTicket) => {
-    const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/hold`, {
-      method: 'POST',
+    const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/hold`, { credentials: 'include', method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reason: 'Held by Kitchen Expo' }),
     });
@@ -403,7 +398,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   };
 
   const fireHeldTicket = async (ticket: KdsTicket) => {
-    const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/fire`, { method: 'POST' });
+    const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/fire`, { credentials: 'include', method: 'POST' });
     if (res.ok) {
       onRefresh(await res.json());
       triggerPing(
@@ -771,8 +766,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
               max={225}
               value={Math.min(225, Math.max(150, liveScaleGrams))}
               onChange={async (e) => {
-                const res = await fetch('/api/v1/enterprise/action', {
-                  method: 'POST',
+                const res = await fetch('/api/v1/enterprise/action', { credentials: 'include', method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ type: 'SIMULATE_SCALE', payload: { grams: Number(e.target.value) } }),
                 });
@@ -1291,7 +1285,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
                       <button
                         type="button"
                         onClick={async () => {
-                          const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/fire`, { method: 'POST' });
+                          const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/fire`, { credentials: 'include', method: 'POST' });
                           if (res.ok) {
                             onRefresh(await res.json());
                             triggerPing(
@@ -1553,8 +1547,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
             <button
               type="button"
               onClick={async () => {
-                const res = await fetch('/api/v1/shifts/hygiene-signoff', {
-                  method: 'POST',
+                const res = await fetch('/api/v1/shifts/hygiene-signoff', { credentials: 'include', method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ chefPin }),
                 });

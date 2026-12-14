@@ -11,6 +11,7 @@ import {
   Printer,
   RefreshCw,
   Activity,
+  Globe,
   ShieldAlert,
   Store,
   Truck,
@@ -1080,9 +1081,20 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
                 <span className="text-xs font-bold uppercase tracking-wider text-emerald-400">Live Thermal / A4 Receipt Preview</span>
                 <span className="text-[11px] text-slate-400">{previewTemplate}</span>
               </div>
-              <pre className="flex-1 bg-white text-slate-900 font-mono text-[11px] leading-relaxed p-4 rounded-xl overflow-x-auto whitespace-pre-wrap shadow-inner">
-                {receiptPreview || 'Loading receipt preview...'}
-              </pre>
+              <div className="flex-1 bg-white text-slate-900 p-4 rounded-xl overflow-x-auto shadow-inner">
+                {(profile?.logoUrl || ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl) && (
+                  <div className="flex justify-center pb-2 mb-2 border-b border-dashed border-slate-200">
+                    <img
+                      src={profile?.logoUrl || ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl}
+                      alt="Brand Logo"
+                      className="h-12 max-w-[160px] object-contain"
+                    />
+                  </div>
+                )}
+                <pre className="font-mono text-[11px] leading-relaxed whitespace-pre-wrap">
+                  {receiptPreview || 'Loading receipt preview...'}
+                </pre>
+              </div>
             </div>
           </div>
         )}

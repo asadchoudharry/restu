@@ -1755,6 +1755,13 @@ async function startServer() {
       updatedAt: new Date().toISOString(),
     };
     (db as typeof db & { businessProfile?: import('./src/types/rektrs.ts').BusinessBrandingProfile }).businessProfile = nextProfile;
+    db.enterpriseProfile = {
+      ...(db.enterpriseProfile || buildDefaultBusinessProfile(db.branchName)),
+      logoUrl: nextProfile.logoDataUrl || db.enterpriseProfile?.logoUrl || '',
+      legalName: nextProfile.businessName || db.enterpriseProfile?.legalName || db.branchName,
+      brandName: nextProfile.businessName || db.enterpriseProfile?.brandName || db.branchName,
+      receiptFooter: nextProfile.receiptFooter || db.enterpriseProfile?.receiptFooter || '',
+    };
     db.taxConfig = {
       cashTaxBps: nextProfile.cashTaxBps,
       digitalTaxBps: nextProfile.digitalTaxBps,
@@ -6608,6 +6615,15 @@ async function startServer() {
       updated.showTaxBreakdown = false;
     }
     db.enterpriseProfile = updated;
+    const curBp = resolveBusinessProfile(db);
+    (db as typeof db & { businessProfile?: import('./src/types/rektrs.ts').BusinessBrandingProfile }).businessProfile = {
+      ...curBp,
+      businessName: updated.brandName || updated.legalName || curBp.businessName,
+      logoDataUrl: updated.logoUrl || curBp.logoDataUrl,
+      receiptFooter: updated.receiptFooter || curBp.receiptFooter,
+      ntn: updated.ntnNumber ?? curBp.ntn,
+      strn: updated.strnNumber ?? curBp.strn,
+    };
     saveDb();
     addAudit(
       getCurrentUser()?.name ?? 'Owner',

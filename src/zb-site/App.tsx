@@ -128,10 +128,7 @@ function HostRouter() {
           <Route path="/admin/comms" element={<AdminCommsAndEmailPage />} />
           <Route path="/admin/crm" element={<AdminCrmPipelinePage />} />
           <Route path="/admin/sla-reports" element={<AdminSlaAndWhatsappPage />} />
-          <Route path="/admin/comms" element={<AdminCommsAndEmailPage />} />
-        <Route path="/admin/crm" element={<AdminCrmPipelinePage />} />
-        <Route path="/admin/sla-reports" element={<AdminSlaAndWhatsappPage />} />
-        <Route path="/admin/plans" element={<AdminPlansPage />} />
+          <Route path="/admin/plans" element={<AdminPlansPage />} />
           <Route path="/status" element={<SystemStatusPage />} />
           <Route path="/t/:slug/*" element={<TenantHostRouter />} />
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
@@ -166,6 +163,9 @@ function HostRouter() {
         <Route path="/admin/demo-requests" element={<AdminDemoRequestsPage />} />
         <Route path="/admin/health" element={<AdminPlatformHealthPage />} />
         <Route path="/admin/team" element={<AdminTeamRolesPage />} />
+        <Route path="/admin/comms" element={<AdminCommsAndEmailPage />} />
+        <Route path="/admin/crm" element={<AdminCrmPipelinePage />} />
+        <Route path="/admin/sla-reports" element={<AdminSlaAndWhatsappPage />} />
         <Route path="/admin/plans" element={<AdminPlansPage />} />
 
         {/* Live Provisioned Restaurant Workspaces & POS (/t/:slug/*) */}

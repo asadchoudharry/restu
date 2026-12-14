@@ -222,17 +222,17 @@ export function buildFranchiseMultiBranchRollup(db: RektrsDatabase, state: Tenan
   const completedOrders = (db.orders || []).filter((o) => o.status !== 'VOIDED' && o.status !== 'REFUNDED');
   const primarySalesPaisa = completedOrders.reduce((s, o) => s + Number(o.totalPaisa || 0), 0);
   const lowStockCount = (db.ingredients || []).filter((i) => i.stockQty <= i.reorderLevel).length;
-  const occupiedTables = (db.tables || []).filter((t) => t.status !== 'AVAILABLE').length;
+  const occupiedTables = (db.tables || []).filter((t) => t.status !== 'FREE').length;
   const totalTables = (db.tables || []).length;
 
   const extraBranches = (db.enterprise?.franchises || []).map((fr) => ({
     branchId: fr.id,
     branchName: fr.branchName,
-    city: fr.city,
-    ordersCount: Math.max(0, Math.round((fr.monthlyGrossSalesPaisa || 0) / 180000)),
-    grossSalesPaisa: fr.monthlyGrossSalesPaisa || 0,
+    city: fr.ownerName || 'Franchise',
+    ordersCount: Math.max(0, Math.round((fr.grossSalesPaisa || 0) / 180000)),
+    grossSalesPaisa: fr.grossSalesPaisa || 0,
     royaltyRatePct: fr.royaltyPct || 0,
-    status: fr.status || 'ACTIVE',
+    status: fr.invoiceStatus || 'ACTIVE',
     occupiedTables: 0,
     totalTables: 0,
     lowStockCount: 0,
