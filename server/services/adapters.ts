@@ -2,6 +2,14 @@ import { decryptByocSecret, maskSecret } from '../../src/lib/crypto-vault.ts';
 import type { StoredBranchIntegrationRow } from '../../src/db/repository.ts';
 import { computeHmacSha256Hex, safeOutboundFetch, validateOutboundHttpUrl } from './security.ts';
 import type { ProviderLifecycleStatus } from './foodpanda-auth.ts';
+import {
+  isSendqonEndpointUrl,
+  parseSendqonMerchantMeta,
+  parseSendqonSecret,
+  SENDQON_DEFAULT_BASE_URL,
+  sendSendqonMessage,
+  testSendqonConnection,
+} from './sendqon-client.ts';
 
 export interface AdapterDeliveryResult {
   delivered: boolean;
@@ -89,10 +97,13 @@ export const SUPPORTED_INTEGRATION_PROVIDERS: Array<{
   },
   {
     providerId: 'WHATSAPP_CLOUD',
-    label: 'WhatsApp Cloud API / Sendqon Gateway',
+    label: 'Sendqon API v1 (WhatsApp / WABA / SMS) & Meta Cloud',
     category: 'WHATSAPP',
-    defaultEndpointHint: 'https://graph.facebook.com/v20.0/{PHONE_NUMBER_ID}/messages',
+    defaultEndpointHint: SENDQON_DEFAULT_BASE_URL,
     webhookPathSegment: 'whatsapp',
+    merchantIdLabel: 'Channel (whatsapp | waba | sms | auto)',
+    merchantIdPlaceholder: 'whatsapp',
+    secretLabel: 'Sendqon Bearer API Key (from sendqon.rektrs.com)',
   },
   {
     providerId: 'NVR_CCTV',
@@ -107,7 +118,9 @@ export function sanitizeIntegrationForClient(row: StoredBranchIntegrationRow) {
   let secretPreview: string | undefined;
   if (row.encryptedSecretJson) {
     try {
-      secretPreview = maskSecret(decryptByocSecret(row.encryptedSecretJson));
+      const decrypted = decryptByocSecret(row.encryptedSecretJson);
+      const parsedSq = row.providerId === 'WHATSAPP_CLOUD' ? parseSendqonSecret(decrypted) : null;
+      secretPreview = maskSecret(parsedSq ? parsedSq.apiKey : decrypted);
     } catch {
       secretPreview = '••••(re-enter key)';
     }
@@ -177,8 +190,32 @@ export async function dispatchWhatsAppMessageAdapter(params: {
     };
   }
 
+  const isMetaGraph = urlCheck.url.hostname.includes('graph.facebook.com');
+  if (!isMetaGraph && isSendqonEndpointUrl(integration.endpointUrl)) {
+    const sqSecret = parseSendqonSecret(token);
+    const meta = parseSendqonMerchantMeta(integration.merchantId);
+    const sqRes = await sendSendqonMessage({
+      baseUrl: integration.endpointUrl,
+      apiKey: sqSecret?.apiKey || token,
+      channel: meta.channel,
+      recipientPhone: params.recipientPhone,
+      messageBody: params.messageBody,
+      reference: `${params.category}-${Date.now()}`,
+      waAccountId: meta.waAccountId,
+      fromPhoneId: meta.fromPhoneId,
+      senderId: meta.senderId,
+    });
+    return {
+      delivered: sqRes.delivered,
+      status: sqRes.status,
+      lifecycleStatus: sqRes.delivered ? 'PROVIDER_ACCEPTED' : sqRes.status === 'UNCONFIGURED' ? 'NOT_CONFIGURED' : 'FAILED',
+      httpStatus: sqRes.httpStatus,
+      externalRef: sqRes.externalRef,
+      message: sqRes.message,
+    };
+  }
+
   try {
-    const isMetaGraph = urlCheck.url.hostname.includes('graph.facebook.com');
     const cleanPhone = params.recipientPhone.replace(/[^0-9]/g, '');
     const payload = isMetaGraph
       ? {
@@ -461,6 +498,22 @@ export async function testBranchIntegrationConnection(
       latencyMs: 0,
       lifecycleStatus: 'FAILED',
       message: urlCheck.reason,
+    };
+  }
+
+  if (integration.providerId === 'WHATSAPP_CLOUD' && isSendqonEndpointUrl(integration.endpointUrl)) {
+    const rawSecret = resolveIntegrationSecret(integration);
+    const sqSecret = parseSendqonSecret(rawSecret);
+    const sqTest = await testSendqonConnection({
+      baseUrl: integration.endpointUrl,
+      apiKey: sqSecret?.apiKey || '',
+    });
+    return {
+      ok: sqTest.ok,
+      httpStatus: sqTest.httpStatus,
+      latencyMs: sqTest.latencyMs,
+      lifecycleStatus: sqTest.ok ? 'PROVIDER_ACCEPTED' : sqTest.httpStatus ? 'FAILED' : 'NOT_CONFIGURED',
+      message: sqTest.message,
     };
   }
 

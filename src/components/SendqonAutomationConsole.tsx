@@ -15,7 +15,9 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { KeyRound } from 'lucide-react';
 import type { SystemContextPayload } from '../types/rektrs';
+import { SendqonApiSetupPanel } from './SendqonApiSetupPanel';
 
 interface WorkflowItem {
   id: string;
@@ -112,7 +114,9 @@ function fmtPkr(paisa: number): string {
 }
 
 export const SendqonAutomationConsole: React.FC<Props> = ({ ctx, onNotify }) => {
-  const [activeTab, setActiveTab] = useState<'WORKFLOWS' | 'COUPONS' | 'RUNS'>('WORKFLOWS');
+  const [activeTab, setActiveTab] = useState<'API_SETUP' | 'WORKFLOWS' | 'COUPONS' | 'RUNS'>('API_SETUP');
+  const [sendqonLiveReady, setSendqonLiveReady] = useState(false);
+  const [sendqonLiveChannel, setSendqonLiveChannel] = useState('whatsapp');
   const [workflows, setWorkflows] = useState<WorkflowItem[]>([]);
   const [analytics, setAnalytics] = useState<AutomationAnalytics | null>(null);
   const [coupons, setCoupons] = useState<CouponItem[]>([]);
@@ -135,12 +139,18 @@ export const SendqonAutomationConsole: React.FC<Props> = ({ ctx, onNotify }) => 
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [wfRes, anRes, cpRes, rnRes] = await Promise.all([
+      const [wfRes, anRes, cpRes, rnRes, sqRes] = await Promise.all([
         fetch('/api/v1/automations/workflows'),
         fetch('/api/v1/automations/analytics'),
         fetch('/api/v1/coupons'),
         fetch('/api/v1/automations/runs'),
+        fetch('/api/v1/integrations/sendqon/config'),
       ]);
+      if (sqRes.ok) {
+        const sqData = await sqRes.json();
+        setSendqonLiveReady(Boolean(sqData?.config?.enabled && sqData?.config?.apiKeyConfigured));
+        setSendqonLiveChannel(sqData?.config?.channel || 'whatsapp');
+      }
       if (wfRes.ok) {
         const d = await wfRes.json();
         setWorkflows(d.workflows || []);
@@ -286,14 +296,28 @@ export const SendqonAutomationConsole: React.FC<Props> = ({ ctx, onNotify }) => 
             50 owner-controlled WhatsApp/SMS workflows across 10 categories with 6 automatic profit-protection guardrails &amp; phone-locked single-use coupons.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void loadAll()}
-          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 cursor-pointer self-start"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
+        <div className="flex items-center gap-2 self-start">
+          <button
+            type="button"
+            onClick={() => setActiveTab('API_SETUP')}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-lg border cursor-pointer ${
+              sendqonLiveReady
+                ? 'bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100'
+                : 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+            }`}
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            {sendqonLiveReady ? `Sendqon Live (${sendqonLiveChannel.toUpperCase()})` : 'Connect Sendqon API Key'}
+          </button>
+          <button
+            type="button"
+            onClick={() => void loadAll()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {/* 6 Mandatory Guardrails Status Banner */}
@@ -360,6 +384,7 @@ export const SendqonAutomationConsole: React.FC<Props> = ({ ctx, onNotify }) => 
       {/* Top View Tabs */}
       <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3">
         {[
+          { id: 'API_SETUP' as const, label: 'Sendqon API Key & Live Setup', icon: KeyRound },
           { id: 'WORKFLOWS' as const, label: `50 Workflows (${workflows.length})`, icon: Sparkles },
           { id: 'COUPONS' as const, label: `Dynamic Coupons (${coupons.length})`, icon: Ticket },
           { id: 'RUNS' as const, label: `Audit Runs & Opt-Outs (${runs.length})`, icon: BarChart3 },
@@ -382,6 +407,18 @@ export const SendqonAutomationConsole: React.FC<Props> = ({ ctx, onNotify }) => 
           );
         })}
       </div>
+
+      {/* TAB 0: SENDQON LIVE API KEY & CONNECTION SETUP */}
+      {activeTab === 'API_SETUP' && (
+        <SendqonApiSetupPanel
+          tenantId={ctx.tenantId}
+          onNotify={onNotify}
+          onStatusChanged={(ready, ch) => {
+            setSendqonLiveReady(ready);
+            setSendqonLiveChannel(ch);
+          }}
+        />
+      )}
 
       {/* TAB 1: 50 WORKFLOWS */}
       {activeTab === 'WORKFLOWS' && (

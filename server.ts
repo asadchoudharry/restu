@@ -1,4 +1,5 @@
 import { createBulkImportRouter } from './server/routes/bulk-import.ts';
+import { parseSendqonSecret, parseSendqonWebhookEnvelope, verifySendqonWebhookSignature } from './server/services/sendqon-client.ts';
 import { computeSubRecipeUnitCostPaisa, normalizeUsageUnitToBase } from './server/services/excel-template-builder.ts';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import http from 'http';
@@ -9255,14 +9256,15 @@ async function startServer() {
     });
   });
 
-  app.post('/api/v1/automations/test-trigger', adminOnly, (req, res) => {
+  app.post('/api/v1/automations/test-trigger', adminOnly, async (req, res) => {
     const tid = getActiveTenantId();
-    const { workflowId, customerPhone, customerName, orderNumber, amountPaisa } = req.body as {
+    const { workflowId, customerPhone, customerName, orderNumber, amountPaisa, liveDispatch } = req.body as {
       workflowId?: string;
       customerPhone?: string;
       customerName?: string;
       orderNumber?: string;
       amountPaisa?: number;
+      liveDispatch?: boolean;
     };
     if (!workflowId || !customerPhone) {
       res.status(400).json({ error: 'MISSING_FIELDS', message: 'workflowId and customerPhone are required.' });
@@ -9279,7 +9281,38 @@ async function startServer() {
         amountPaisa,
         bypassDisabledCheck: true,
       });
-      res.json({ ok: true, run, analytics: computeAutomationRoiAnalytics(tid) });
+
+      let liveDelivery: { delivered: boolean; status: string; message: string; externalRef?: string } | null = null;
+      const waIntegration = (tenantIntegrationsCache.get(tid) || []).find(
+        (i) => i.providerId === 'WHATSAPP_CLOUD'
+      );
+      if (run.status === 'SENT' && run.renderedMessage && (liveDispatch || waIntegration?.enabled)) {
+        const delivery = await dispatchWhatsAppMessageAdapter({
+          integration: waIntegration,
+          recipientPhone: customerPhone.trim(),
+          recipientName: (customerName || 'Guest').trim(),
+          messageBody: run.renderedMessage,
+          category: 'RECEIPT',
+        });
+        liveDelivery = {
+          delivered: delivery.delivered,
+          status: delivery.status,
+          message: delivery.message,
+          externalRef: delivery.externalRef,
+        };
+        pushSendqonMessage(
+          {
+            recipientPhone: customerPhone.trim(),
+            recipientName: (customerName || 'Guest').trim(),
+            category: 'RECEIPT',
+            messageBody: run.renderedMessage,
+            status: delivery.status === 'SENT' ? 'SENT' : delivery.status === 'UNCONFIGURED' ? 'UNCONFIGURED' : 'FAILED',
+          },
+          { verifiedLiveDelivery: delivery.status === 'SENT' }
+        );
+      }
+
+      res.json({ ok: true, run, liveDelivery, analytics: computeAutomationRoiAnalytics(tid) });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'TRIGGER_FAILED' });
     }
@@ -9331,13 +9364,31 @@ async function startServer() {
     res.json({ ok: true, coupon: updated });
   });
 
-  app.post('/api/v1/webhooks/sendqon/inbound', (req, res) => {
-    const body = (req.body || {}) as { tenantId?: string; phone?: string; from?: string; text?: string; message?: string };
+  app.post('/api/v1/webhooks/sendqon/inbound', async (req, res) => {
+    const rawBody = (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body || {});
+    const body = (req.body || {}) as Record<string, any>;
     const tid = String(req.header('x-tenant-id') || req.query.tenantId || body.tenantId || getActiveTenantId() || DEFAULT_TENANT_ID);
-    const phone = String(body.phone || body.from || '').trim();
-    const text = String(body.text || body.message || '').trim();
+
+    const waRow = (tenantIntegrationsCache.get(tid) || []).find((i) => i.providerId === 'WHATSAPP_CLOUD');
+    const sqSecret = parseSendqonSecret(resolveIntegrationSecret(waRow));
+    if (sqSecret?.webhookSecret) {
+      const check = verifySendqonWebhookSignature({
+        rawBody,
+        signatureHeader: req.header('x-webhook-signature') || req.header('x-gateway-signature') || '',
+        timestampHeader: req.header('x-webhook-timestamp') || req.header('x-gateway-timestamp') || '',
+        webhookSecret: sqSecret.webhookSecret,
+      });
+      if (!check.valid) {
+        res.status(401).json({ error: 'INVALID_WEBHOOK_SIGNATURE', reason: check.reason });
+        return;
+      }
+    }
+
+    const parsed = parseSendqonWebhookEnvelope(body);
+    const phone = parsed.fromPhone || parsed.toPhone;
+    const text = parsed.text;
     const result = processInboundOptOutKeyword({ tenantId: tid, customerPhone: phone, messageText: text });
-    res.json({ ok: true, ...result });
+    res.json({ ok: true, event: parsed.event || 'inbound', ...result });
   });
 
   const httpServer = http.createServer(app);
