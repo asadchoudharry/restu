@@ -709,16 +709,47 @@ export interface GiftCard {
   issuedBy?: string;
 }
 
+export interface CorporateInvoiceRecord {
+  id: string;
+  invoiceNumber: string;
+  billingMonth: string;
+  grossPaisa: number;
+  whtPercent: number;
+  whtPaisa: number;
+  netReceivablePaisa: number;
+  dueDate: string;
+  status: 'UNPAID' | 'PAID';
+  whtChallanRef?: string;
+  bankTransferRef?: string;
+  issuedAt: string;
+  paidAt?: string;
+}
+
 export interface CorporateAccount {
   id: string;
   companyName: string;
   logoUrl?: string;
   ntn: string;
+  strn?: string;
+  agreementType?: 'POSTPAID_MONTHLY' | 'PREPAID_WALLET' | 'SUBSIDIZED_MEAL' | 'EVENT_CATERING';
+  paymentTermsDays?: number;
   creditLimitPaisa: number;
   unbilledBalancePaisa: number;
+  prepaidWalletPaisa?: number;
   whtPercent: number;
+  specialDiscountPct?: number;
+  freeDelivery?: boolean;
+  waiveServiceCharge?: boolean;
+  focalPersonName?: string;
+  focalPersonPhone?: string;
+  focalPersonEmail?: string;
+  billingAddress?: string;
+  contractStartDate?: string;
+  contractEndDate?: string;
+  status?: 'ACTIVE' | 'ON_HOLD' | 'EXPIRED';
   employees: { id: string; name: string; department: string; dailyCapPaisa: number; dailySpentPaisa?: number }[];
   lastInvoiceMonth?: string;
+  invoices?: CorporateInvoiceRecord[];
 }
 
 export interface CashEvent {

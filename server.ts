@@ -3,6 +3,8 @@ import { createMediaRouter } from './server/routes/media.ts';
 import { createTaxEngineRouter } from './server/routes/tax-engine.ts';
 import { createSmartDeliveryRouter } from './server/routes/smart-delivery.ts';
 import { createWarehouseOpsRouter } from './server/routes/warehouse-ops.ts';
+import { createCorporateB2BRouter } from './server/routes/corporate-b2b.ts';
+import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
 import { assignRiderToOrder, pickBestAvailableRider } from './server/services/smart-delivery.ts';
 import { parseSendqonSecret, parseSendqonWebhookEnvelope, verifySendqonWebhookSignature } from './server/services/sendqon-client.ts';
 import { computeSubRecipeUnitCostPaisa, normalizeUsageUnitToBase } from './server/services/excel-template-builder.ts';
@@ -1660,6 +1662,7 @@ async function startServer() {
   app.use('/api/v1/customers/corporate-invoice', adminOnly);
   app.use('/api/v1/customers/corporate-settle', adminOnly);
   app.use('/api/v1/customers/corporate-employee', adminOnly);
+  app.use('/api/v1/corporate-b2b', adminOnly);
   app.use('/api/v1/gift-cards/issue', tillRoles);
   app.use('/api/v1/gift-cards/registry', tillRoles);
   app.use('/api/v1/gift-cards/:code/status', adminOnly);
@@ -3168,10 +3171,30 @@ async function startServer() {
     }
 
     const appliedLoyalty = Math.max(0, Math.round(loyaltyRedeemPaisa || 0));
-    const effectiveDiscount = cleanDiscountPaisa + appliedLoyalty + appliedCouponDiscountPaisa;
+    // Phase 12: Auto-apply Corporate B2B Agreement perks (Special Discount %, Free Delivery, Waive Service Charge)
+    const activeCorpForOrder =
+      corporateId && isModuleActive('M-07') ? db.corporates.find((c) => c.id === corporateId) : undefined;
+    const rawServiceChargePaisa = Math.max(0, Math.round(serviceChargePaisa || 0));
+    const rawDeliveryFeePaisa = Math.max(0, Math.round(deliveryFeePaisa || 0));
+    const corpPerks = activeCorpForOrder
+      ? computeCorporateOrderPerks({
+          corporate: activeCorpForOrder,
+          subtotalPaisa,
+          deliveryFeePaisa: rawDeliveryFeePaisa,
+          serviceChargePaisa: rawServiceChargePaisa,
+        })
+      : null;
+    const appliedCorpDiscountPaisa =
+      corpPerks && corpPerks.eligible && cleanDiscountPaisa === 0 ? corpPerks.corporateDiscountPaisa : 0;
+    const effectiveDiscount =
+      cleanDiscountPaisa + appliedLoyalty + appliedCouponDiscountPaisa + appliedCorpDiscountPaisa;
     const netSubtotal = Math.max(0, subtotalPaisa - effectiveDiscount);
-    const cleanServiceChargePaisa = Math.max(0, Math.round(serviceChargePaisa || 0));
-    const cleanDeliveryFeePaisa = Math.max(0, Math.round(deliveryFeePaisa || 0));
+    const cleanServiceChargePaisa = corpPerks && corpPerks.eligible
+      ? corpPerks.effectiveServiceChargePaisa
+      : rawServiceChargePaisa;
+    const cleanDeliveryFeePaisa = corpPerks && corpPerks.eligible
+      ? corpPerks.effectiveDeliveryFeePaisa
+      : rawDeliveryFeePaisa;
     const cleanTipPaisa = Math.max(0, Math.round(tipPaisa || 0));
     const zatcaEnabled = isModuleActive('P-09');
     const dualTaxEnabled = isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03');
@@ -6630,6 +6653,28 @@ async function startServer() {
               messageBody: payload.messageBody,
               status: 'SENT',
             }),
+    })
+  );
+
+  // Phase 12: Complete Corporate B2B Clients, Agreements, Tax Invoices & WHT Challan Settlement
+  app.use(
+    '/api/v1/corporate-b2b',
+    requireModule('M-07'),
+    createCorporateB2BRouter({
+      getDb: () => db,
+      getCurrentUser,
+      saveDb,
+      getPublicContext,
+      addAudit,
+      addBalancedJournal,
+      queueSendqon: (payload) =>
+        pushSendqonMessage({
+          recipientPhone: payload.recipientPhone,
+          recipientName: payload.recipientName,
+          category: 'RECEIPT',
+          messageBody: payload.messageBody,
+          status: 'SENT',
+        }),
     })
   );
 

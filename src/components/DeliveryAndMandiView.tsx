@@ -24,6 +24,7 @@ import { BarcodeScannerModal } from './BarcodeScannerModal.tsx';
 import { DeliveryDispatchMap } from './DeliveryDispatchMap.tsx';
 import { RiderHandheldView } from './RiderHandheldView.tsx';
 import { RecipeCostingCalculator } from './RecipeCostingCalculator.tsx';
+import { CorporateB2BConsole } from './CorporateB2BConsole.tsx';
 
 interface DeliveryAndMandiViewProps {
   mode: 'DELIVERY' | 'INVENTORY' | 'CUSTOMERS';
@@ -1122,6 +1123,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
         </div>
       )}
       <div className="max-w-7xl mx-auto space-y-6">
+        <CorporateB2BConsole ctx={ctx} onRefresh={onRefresh} onNotify={notify} />
         <div>
           <h2 className="text-xl font-bold text-slate-900">Customers, Udhaar Khata & Corporate Monthly Invoicing</h2>
           <p className="text-sm text-slate-500">

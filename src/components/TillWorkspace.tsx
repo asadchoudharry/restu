@@ -631,13 +631,22 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
     applyTillCashback && activeCheckoutCustomer && activeCheckoutCustomer.loyaltyCashbackPaisa > 0
       ? Math.min(activeCheckoutCustomer.loyaltyCashbackPaisa, baseNetSubtotalPaisa)
       : 0;
-  const netSubtotalPaisa = Math.max(0, baseNetSubtotalPaisa - appliedCashbackPaisa);
-  const serviceChargePaisa = activeHeldOrder
+  const activeCheckoutCorp = selectedCorporateId
+    ? ctx.corporates.find((c) => c.id === selectedCorporateId && (c.status || 'ACTIVE') === 'ACTIVE')
+    : undefined;
+  const autoCorpDiscountPaisa =
+    activeCheckoutCorp && !activeHeldOrder && billDiscountPaisa === 0 && (activeCheckoutCorp.specialDiscountPct || 0) > 0
+      ? Math.round((cartSubtotalPaisa * (activeCheckoutCorp.specialDiscountPct || 0)) / 100)
+      : 0;
+  const netSubtotalPaisa = Math.max(0, baseNetSubtotalPaisa - appliedCashbackPaisa - autoCorpDiscountPaisa);
+  const rawServiceChargePaisa = activeHeldOrder
     ? activeHeldOrder.serviceChargePaisa || 0
     : Math.round((netSubtotalPaisa * serviceChargePct) / 100);
+  const serviceChargePaisa = activeCheckoutCorp?.waiveServiceCharge ? 0 : rawServiceChargePaisa;
   const isWithoutTaxBusiness = ctx.enterpriseProfile?.taxMode === 'NONE' || ctx.enterpriseProfile?.taxRegistered === false;
   const effectiveTaxExempt = isWithoutTaxBusiness || (activeHeldOrder ? Boolean(activeHeldOrder.taxExempt) : taxExempt);
-  const deliveryFeePaisa = channel === 'DELIVERY' && deliveryActive && !activeHeldOrder ? deliveryZone.feePaisa : 0;
+  const rawDeliveryFeePaisa = channel === 'DELIVERY' && deliveryActive && !activeHeldOrder ? deliveryZone.feePaisa : 0;
+  const deliveryFeePaisa = activeCheckoutCorp?.freeDelivery ? 0 : rawDeliveryFeePaisa;
   const checkoutTipPaisa =
     checkoutTipMode === '5PCT'
       ? Math.round(netSubtotalPaisa * 0.05)
