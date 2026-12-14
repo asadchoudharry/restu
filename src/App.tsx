@@ -135,6 +135,19 @@ export default function App(props: LivePosEmbedProps = {}) {
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('view') === 'pole-display';
   const [ctx, setCtx] = useState<SystemContextPayload | null>(null);
+  const safeSetCtx = useCallback((next: SystemContextPayload | { context?: SystemContextPayload } | null) => {
+    if (!next) {
+      setCtx(null);
+      return;
+    }
+    const unwrapped =
+      typeof next === 'object' && 'context' in next && next.context
+        ? (next.context as SystemContextPayload)
+        : (next as SystemContextPayload);
+    if (unwrapped && typeof unwrapped === 'object' && Array.isArray(unwrapped.catalog)) {
+      setCtx(unwrapped);
+    }
+  }, []);
   const [loading, setLoading] = useState(true);
   const [surface, setSurface] = useState<TopSurface>(initialSurface || 'POS');
 
@@ -1004,7 +1017,7 @@ export default function App(props: LivePosEmbedProps = {}) {
             {posRoute === 'TABLES' && tablesActive ? (
               <FloorAndWaitlistView
                 ctx={ctx}
-                onRefresh={setCtx}
+                onRefresh={safeSetCtx}
                 onOpenTableInTill={(tableId) => {
                   setPreselectedTableId(tableId);
                   setPreselectSplit(false);
@@ -1017,16 +1030,16 @@ export default function App(props: LivePosEmbedProps = {}) {
                 }}
               />
             ) : posRoute === 'DELIVERY' && deliveryActive ? (
-              <DeliveryAndMandiView mode="DELIVERY" ctx={ctx} onRefresh={setCtx} />
+              <DeliveryAndMandiView mode="DELIVERY" ctx={ctx} onRefresh={safeSetCtx} />
             ) : posRoute === 'MANDI' && mandiActive ? (
-              <DeliveryAndMandiView mode="INVENTORY" ctx={ctx} onRefresh={setCtx} />
+              <DeliveryAndMandiView mode="INVENTORY" ctx={ctx} onRefresh={safeSetCtx} />
             ) : posRoute === 'AGGREGATORS' && aggActive ? (
-              <AdminOperqonAndEnterprise mode="AGGREGATORS" ctx={ctx} onRefresh={setCtx} />
+              <AdminOperqonAndEnterprise mode="AGGREGATORS" ctx={ctx} onRefresh={safeSetCtx} />
             ) : (
               <TillWorkspace
                 ctx={ctx}
                 offlineMode={offlineMode}
-                onRefresh={setCtx}
+                onRefresh={safeSetCtx}
                 onQueueOfflineOrder={(payload) => setOfflineOutbox((prev) => [...prev, payload])}
                 preselectedTableId={preselectedTableId}
                 preselectSplit={preselectSplit}
@@ -1067,7 +1080,7 @@ export default function App(props: LivePosEmbedProps = {}) {
       {/* Surface 2: KDS Kitchen (M-01 High-Contrast Dark Mode) */}
       {activeSurface === 'KDS' && canUseKds && (
         <main className="flex-1 overflow-hidden">
-          <KdsWorkspace ctx={ctx} onRefresh={setCtx} />
+          <KdsWorkspace ctx={ctx} onRefresh={safeSetCtx} />
         </main>
       )}
 
@@ -1233,23 +1246,23 @@ export default function App(props: LivePosEmbedProps = {}) {
               ) : adminRoute === 'CONSOLIDATED_PNL' ? (
                 <ConsolidatedPnlView />
               ) : adminRoute === 'RECIPE_BOM' ? (
-                <RecipeCostingCalculator ctx={ctx} onRefresh={setCtx} notify={(msg) => { setSyncNotice(msg); setTimeout(() => setSyncNotice(null), 4500); }} />
+                <RecipeCostingCalculator ctx={ctx} onRefresh={safeSetCtx} notify={(msg) => { setSyncNotice(msg); setTimeout(() => setSyncNotice(null), 4500); }} />
               ) : adminRoute === 'WAREHOUSE_ERP' ? (
-                <WarehouseErpConsole ctx={ctx} onRefresh={setCtx} />
+                <WarehouseErpConsole ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'ENTERPRISE_HUB' ? (
-                <EnterpriseSuiteHubView ctx={ctx} onRefresh={setCtx} />
+                <EnterpriseSuiteHubView ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'MENU_ENGINEERING' ? (
-                <MenuEngineeringView ctx={ctx} onRefresh={setCtx} />
+                <MenuEngineeringView ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'HARDWARE_HUB' ? (
-                <HardwareHubView ctx={ctx} onRefresh={setCtx} />
+                <HardwareHubView ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'OPEN_APIS' ? (
-                <OpenApisHubView ctx={ctx} onRefresh={setCtx} />
+                <OpenApisHubView ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'INVENTORY' && mandiActive ? (
-                <DeliveryAndMandiView mode="INVENTORY" ctx={ctx} onRefresh={setCtx} />
+                <DeliveryAndMandiView mode="INVENTORY" ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'DELIVERY' && deliveryActive ? (
-                <DeliveryAndMandiView mode="DELIVERY" ctx={ctx} onRefresh={setCtx} />
+                <DeliveryAndMandiView mode="DELIVERY" ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'CUSTOMERS' ? (
-                <DeliveryAndMandiView mode="CUSTOMERS" ctx={ctx} onRefresh={setCtx} />
+                <DeliveryAndMandiView mode="CUSTOMERS" ctx={ctx} onRefresh={safeSetCtx} />
               ) : (
                 <AdminOperqonAndEnterprise
                   mode={
@@ -1270,7 +1283,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                       : 'OPERQON'
                   }
                   ctx={ctx}
-                  onRefresh={setCtx}
+                  onRefresh={safeSetCtx}
                 />
               )}
               </Suspense>
@@ -1356,9 +1369,9 @@ export default function App(props: LivePosEmbedProps = {}) {
 
           <main className="flex-1 overflow-hidden">
             {guestRoute === 'KIOSK' ? (
-              <SelfServiceKioskView ctx={ctx} onRefresh={setCtx} />
+              <SelfServiceKioskView ctx={ctx} onRefresh={safeSetCtx} />
             ) : (
-              <GuestAndDisplayViews mode={guestRoute} ctx={ctx} onRefresh={setCtx} />
+              <GuestAndDisplayViews mode={guestRoute} ctx={ctx} onRefresh={safeSetCtx} />
             )}
           </main>
         </div>

@@ -902,6 +902,12 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         }
         if (hwState.autoPrintReceipt) {
           void hardwareHub.printOrderReceipt(data.order, ctx.branchName, {
+                    logoUrl: ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl || '',
+                    businessName: ctx.businessProfile?.businessName || ctx.enterpriseProfile?.displayName || ctx.branchName,
+                    receiptFooter: ctx.businessProfile?.receiptFooter || ctx.enterpriseProfile?.receiptFooter || '',
+                    isTaxFree: ctx.enterpriseProfile?.taxMode === 'NONE' || ctx.businessProfile?.taxAuthority === 'NONE',
+                    ntn: ctx.businessProfile?.ntn || ctx.enterpriseProfile?.ntnNumber || '',
+                    strn: ctx.businessProfile?.strn || ctx.enterpriseProfile?.strnNumber || '',
             width: receiptWidth,
             openOsPrint: true,
             zatcaActive,
@@ -4754,20 +4760,30 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 }`}
               >
                 <div className="text-center border-b border-dashed border-slate-300 pb-3 space-y-0.5">
+                  {(ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl) && (
+                    <img
+                      src={ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl}
+                      alt="Restaurant Logo"
+                      className="h-12 max-w-[150px] object-contain mx-auto mb-1.5"
+                    />
+                  )}
                   <p className="font-sans text-base font-extrabold tracking-tight">
                     {receiptOrder.virtualBrand && receiptOrder.virtualBrand !== 'REKTRS_MAIN'
                       ? receiptOrder.virtualBrand.replace('_', ' ')
-                      : 'REKTRS KITCHEN'}
+                      : (ctx.businessProfile?.businessName || ctx.enterpriseProfile?.displayName || ctx.branchName || 'REKTRS KITCHEN')}
                   </p>
-                  <p className="text-[11px] text-slate-500">{ctx.branchName} · Lahore</p>
-                  <p className="text-[11px] text-slate-500">
-                    {receiptOrder.virtualBrand === 'NASHTA_EXPRESS'
-                      ? 'STRN: 32-99102-1'
-                      : receiptOrder.virtualBrand === 'BIRYANI_HUB'
-                      ? 'STRN: 32-88401-9'
-                      : 'NTN: 4419281-7'}{' '}
-                    · {receiptOrder.fiscalProvider || 'PRA e-IMS'}
-                  </p>
+                  <p className="text-[11px] text-slate-500">{ctx.branchName}</p>
+                  {!(ctx.enterpriseProfile?.taxMode === 'NONE' || ctx.businessProfile?.taxAuthority === 'NONE') && (
+                    <p className="text-[11px] text-slate-500">
+                      {[
+                        ctx.businessProfile?.ntn ? `NTN: ${ctx.businessProfile.ntn}` : '',
+                        ctx.businessProfile?.strn ? `STRN: ${ctx.businessProfile.strn}` : '',
+                        receiptOrder.fiscalProvider || 'PRA e-IMS',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex justify-between text-[11px] text-slate-600">
@@ -4916,6 +4932,12 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                     width: receiptWidth,
                     openOsPrint: true,
                     zatcaActive,
+                    logoUrl: ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl || '',
+                    businessName: ctx.businessProfile?.businessName || ctx.enterpriseProfile?.displayName || ctx.branchName,
+                    receiptFooter: ctx.businessProfile?.receiptFooter || ctx.enterpriseProfile?.receiptFooter || '',
+                    isTaxFree: ctx.enterpriseProfile?.taxMode === 'NONE' || ctx.businessProfile?.taxAuthority === 'NONE',
+                    ntn: ctx.businessProfile?.ntn || ctx.enterpriseProfile?.ntnNumber || '',
+                    strn: ctx.businessProfile?.strn || ctx.enterpriseProfile?.strnNumber || '',
                   });
                   showToast('ok', `${receiptWidth} Print: ${job.statusMessage}`);
                 }}
@@ -4931,6 +4953,12 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                     width: receiptWidth,
                     forceOsDialog: true,
                     zatcaActive,
+                    logoUrl: ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl || '',
+                    businessName: ctx.businessProfile?.businessName || ctx.enterpriseProfile?.displayName || ctx.branchName,
+                    receiptFooter: ctx.businessProfile?.receiptFooter || ctx.enterpriseProfile?.receiptFooter || '',
+                    isTaxFree: ctx.enterpriseProfile?.taxMode === 'NONE' || ctx.businessProfile?.taxAuthority === 'NONE',
+                    ntn: ctx.businessProfile?.ntn || ctx.enterpriseProfile?.ntnNumber || '',
+                    strn: ctx.businessProfile?.strn || ctx.enterpriseProfile?.strnNumber || '',
                   });
                 }}
                 className="px-3 min-h-[44px] bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded-lg flex items-center justify-center cursor-pointer whitespace-nowrap"

@@ -188,7 +188,9 @@ export function verifyZillBillSessionCookie(raw: string | undefined): ZillBillPo
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
   try {
     const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as ZillBillPortalCookiePayload;
-    if (!parsed?.email || !parsed?.exp || parsed.exp < Math.floor(Date.now() / 1000)) return null;
+    if (!parsed?.email || !parsed?.exp) return null;
+    const expMs = parsed.exp > 1e12 ? parsed.exp : parsed.exp * 1000;
+    if (expMs < Date.now()) return null;
     return parsed;
   } catch {
     return null;
@@ -354,7 +356,7 @@ export async function attachSessionUser(req: AuthedRequest, res: Response, next:
         tenantId: cookies['rektrs_tenant'] || 'rektrs-flagship',
         surface: zb.master_admin ? 'SUPER_ADMIN' : 'TENANT_PORTAL',
         iat: nowSec,
-        exp: zb.exp,
+        exp: zb.exp > 1e12 ? Math.floor(zb.exp / 1000) : zb.exp,
       };
     }
   }

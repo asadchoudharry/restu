@@ -751,6 +751,12 @@ class HardwareHubController {
       openOsPrint?: boolean;
       forceOsDialog?: boolean;
       zatcaActive?: boolean;
+      logoUrl?: string;
+      businessName?: string;
+      receiptFooter?: string;
+      isTaxFree?: boolean;
+      ntn?: string;
+      strn?: string;
     }
   ): Promise<EscPosJob> {
     const width = opts?.width || this.state.printerPaperWidth;
@@ -773,10 +779,24 @@ class HardwareHubController {
             )
           : `REKTRS-FISCAL|INV:${order.fiscalInvoiceNo || order.orderNumber}|TOTAL:${(order.totalPaisa / 100).toFixed(2)}|TAX:${(order.taxPaisa / 100).toFixed(2)}`;
       const qrDataUrl = await generateQrDataUrl(qrPayload, 130);
+      const isTaxFree = Boolean(opts?.isTaxFree);
       const brand =
         order.virtualBrand && order.virtualBrand !== 'REKTRS_MAIN'
           ? order.virtualBrand.replace(/_/g, ' ')
-          : 'REKTRS KITCHEN';
+          : (opts?.businessName?.trim() || 'REKTRS KITCHEN');
+      const resolvedLogoUrl = opts?.logoUrl?.trim() || '';
+      const logoHtml = resolvedLogoUrl
+        ? `<img src="${escapeHtml(resolvedLogoUrl)}" alt="${escapeHtml(brand)} Logo" style="max-height:56px;max-width:160px;object-fit:contain;margin:0 auto 6px;display:block;" />`
+        : '';
+      const taxIdentityLine = isTaxFree
+        ? ''
+        : [
+            opts?.ntn ? `NTN: ${opts.ntn}` : '',
+            opts?.strn ? `STRN: ${opts.strn}` : '',
+            order.fiscalProvider || 'PRA e-IMS Fiscal POS',
+          ]
+            .filter(Boolean)
+            .join(' · ');
 
       const itemsHtml = order.items
         .map(
@@ -802,9 +822,10 @@ class HardwareHubController {
         title: `Receipt ${order.orderNumber}`,
         bodyHtml: `
           <div class="center">
+            ${logoHtml}
             <div class="bold" style="font-size:15px;">${escapeHtml(brand)}</div>
             <div class="sub">${escapeHtml(branchName)}</div>
-            <div class="sub">${escapeHtml(order.fiscalProvider || 'PRA e-IMS Fiscal POS')}</div>
+            ${taxIdentityLine ? `<div class="sub">${escapeHtml(taxIdentityLine)}</div>` : ''}
           </div>
           <div class="rule"></div>
           <div class="row sub">
@@ -823,16 +844,16 @@ class HardwareHubController {
           ${(order.serviceChargePaisa || 0) > 0 ? `<div class="row"><span>Service Charge</span><span class="mono">${escapeHtml(formatPKR(order.serviceChargePaisa || 0))}</span></div>` : ''}
           ${order.deliveryFeePaisa > 0 ? `<div class="row"><span>Delivery Fee</span><span class="mono">${escapeHtml(formatPKR(order.deliveryFeePaisa))}</span></div>` : ''}
           ${order.tipPaisa > 0 ? `<div class="row"><span>Tip</span><span class="mono">${escapeHtml(formatPKR(order.tipPaisa))}</span></div>` : ''}
-          <div class="row"><span>Tax (${escapeHtml(order.taxRateLabel)})</span><span class="mono">${escapeHtml(formatPKR(order.taxPaisa))}</span></div>
+          ${isTaxFree ? '' : `<div class="row"><span>Tax (${escapeHtml(order.taxRateLabel)})</span><span class="mono">${escapeHtml(formatPKR(order.taxPaisa))}</span></div>`}
           <div class="solid-rule"></div>
           <div class="row bold" style="font-size:14px;"><span>TOTAL</span><span class="mono">${escapeHtml(formatPKR(order.totalPaisa))}</span></div>
           ${order.tenders.map((t) => `<div class="row sub"><span>Tender: ${escapeHtml(t.method)}${t.reference ? ` (${escapeHtml(t.reference)})` : ''}</span><span class="mono">${escapeHtml(formatPKR(t.amountPaisa))}</span></div>`).join('')}
           ${order.changeDuePaisa > 0 ? `<div class="row bold"><span>Change Due</span><span class="mono">${escapeHtml(formatPKR(order.changeDuePaisa))}</span></div>` : ''}
           <div class="rule"></div>
           <div class="center">
-            ${qrDataUrl ? `<img src="${qrDataUrl}" alt="Fiscal QR" style="width:92px;height:92px;margin:4px auto;display:block;" />` : ''}
-            <div class="mono bold" style="font-size:10px;">${escapeHtml(order.fiscalInvoiceNo || `INV-${order.orderNumber.replace('#', '')}`)}</div>
-            <div class="sub" style="margin-top:4px;">Thank you for dining with us!</div>
+            ${!isTaxFree && qrDataUrl ? `<img src="${qrDataUrl}" alt="Fiscal QR" style="width:92px;height:92px;margin:4px auto;display:block;" />` : ''}
+            ${!isTaxFree ? `<div class="mono bold" style="font-size:10px;">${escapeHtml(order.fiscalInvoiceNo || `INV-${order.orderNumber.replace('#', '')}`)}</div>` : ''}
+            <div class="sub" style="margin-top:4px;">${escapeHtml(opts?.receiptFooter?.trim() || 'Thank you for dining with us!')}</div>
           </div>
         `,
       });

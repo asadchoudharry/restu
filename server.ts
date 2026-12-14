@@ -1544,6 +1544,8 @@ async function startServer() {
           req.path === '/security-push/2fa/status' ||
           req.path === '/security-push/2fa/verify' ||
           req.path === '/super-admin/pricing/public' ||
+          req.path === '/super-admin/plans/public' ||
+          req.path === '/super-admin/broadcasts/public' ||
           req.path === '/sla-ops/public-status' ||
           req.path.startsWith('/loyalty-ordering/public/') ||
           req.path.startsWith('/super-admin/crm/webhooks/');

@@ -65,6 +65,7 @@ export function printElementInIsolation(
 <html>
   <head>
     <meta charset="utf-8" />
+    <base href="${window.location.origin}/" />
     <title>${docTitle}</title>
     ${styleNodes.join('\n')}
     <style>${pageCss}</style>

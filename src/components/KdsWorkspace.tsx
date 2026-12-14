@@ -207,7 +207,8 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
         }),
       });
       if (res.ok) {
-        onRefresh(await res.json());
+        const data = await res.json();
+        onRefresh(data.context || data);
         setIntercomDraft('');
         triggerPing(`Intercom → ${toStation}: ${clean}`, priority === 'URGENT' ? 'rush' : 'new');
       }
@@ -217,10 +218,11 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   };
 
   const ackIntercomPing = async (id: string) => {
-    const res = await fetch(`/api/v1/kds/intercom/${id}/ack`, { method: 'POST' });
+    const res = await fetch(`/api/v1/kds/intercom/${id}/ack`, { method: 'POST', credentials: 'include' });
     if (res.ok) {
       if (soundEnabled) playKdsBumpBeep();
-      onRefresh(await res.json());
+      const data = await res.json();
+      onRefresh(data.context || data);
     }
   };
 
@@ -361,7 +363,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
 
   const ackDiff = async (ticketId: string) => {
     if (soundEnabled) playKdsChime('diff');
-    const res = await fetch(`/api/v1/kds/tickets/${ticketId}/ack-diff`, { method: 'POST' });
+    const res = await fetch(`/api/v1/kds/tickets/${ticketId}/ack-diff`, { method: 'POST', credentials: 'include' });
     if (res.ok) onRefresh(await res.json());
   };
 

@@ -98,6 +98,35 @@ test('Live HTTP E2E: zillbill_session cookie bridges Super Admin, Tenant Portal,
       (slaJson.metrics?.totalRequests || 0) >= 5,
       `SLA middleware must capture live requests (got ${slaJson.metrics?.totalRequests})`
     );
+    // 5b. Verify public plans & broadcasts endpoints + Super Admin /plans + KDS intercom ACK preserves context
+    const pubPlansRes = await fetch(`${base}/api/v1/super-admin/plans/public`);
+    assert.equal(pubPlansRes.status, 200, 'Public /plans/public must return 200');
+    const pubBcRes = await fetch(`${base}/api/v1/super-admin/broadcasts/public`);
+    assert.equal(pubBcRes.status, 200, 'Public /broadcasts/public must return 200');
+
+    const adminPlansRes = await fetch(`${base}/api/v1/super-admin/plans`, { headers: { Cookie: adminCookie } });
+    assert.equal(adminPlansRes.status, 200, 'Super Admin /plans must return 200');
+
+    // KDS Intercom send + ACK must return valid context.currentUser (never wipe session!)
+    const icCreate = await fetch(`${base}/api/v1/kds/intercom`, {
+      method: 'POST',
+      headers: { Cookie: ownerCookie, 'Content-Type': 'application/json', Origin: base },
+      body: JSON.stringify({ fromStation: 'Expo', toStation: 'Grill', message: 'Check burger #4', priority: 'URGENT' }),
+    });
+    assert.equal(icCreate.status, 200, 'KDS intercom send must return 200');
+    const icData = (await icCreate.json()) as { ping?: { id: string }; context?: { user?: { id: string } } };
+    assert.ok(icData.ping?.id, 'Intercom create must return ping.id');
+    assert.ok(icData.context?.user?.id, 'Intercom create must preserve context.currentUser');
+
+    const icAck = await fetch(`${base}/api/v1/kds/intercom/${icData.ping!.id}/ack`, {
+      method: 'POST',
+      headers: { Cookie: ownerCookie, Origin: base },
+    });
+    assert.equal(icAck.status, 200, 'KDS intercom ACK must return 200');
+    const ackData = (await icAck.json()) as { ping?: { acknowledged: boolean }; context?: { user?: { id: string } } };
+    assert.equal(ackData.ping?.acknowledged, true, 'Intercom ping must be marked acknowledged');
+    assert.ok(ackData.context?.user?.id, 'KDS ACK must preserve context.currentUser (no login screen kick!)');
+
   } finally {
     child.kill('SIGTERM');
     await new Promise((r) => setTimeout(r, 200));
