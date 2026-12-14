@@ -291,11 +291,29 @@ export async function dispatchFiscalInvoiceAdapter(params: {
     });
     clearTimeout(timeout);
     if (resp.ok) {
+      let authorityRef: string | undefined;
+      try {
+        const parsed = (await resp.json()) as {
+          InvoiceNumber?: string;
+          fiscalInvoiceNo?: string;
+          invoiceNumber?: string;
+          irn?: string;
+        };
+        const candidate = parsed.InvoiceNumber || parsed.fiscalInvoiceNo || parsed.invoiceNumber || parsed.irn;
+        if (typeof candidate === 'string' && candidate.trim()) {
+          authorityRef = candidate.trim();
+        }
+      } catch {
+        // Non-JSON 2xx response
+      }
       return {
         delivered: true,
         status: 'SYNCED',
         httpStatus: resp.status,
-        message: `Fiscal invoice ${params.invoiceNo} accepted (HTTP ${resp.status}).`,
+        externalRef: authorityRef,
+        message: authorityRef
+          ? `Authority confirmed fiscal invoice ${authorityRef} (HTTP ${resp.status}).`
+          : `Fiscal invoice ${params.invoiceNo} accepted (HTTP ${resp.status}).`,
       };
     }
     return {

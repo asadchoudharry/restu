@@ -1,0 +1,128 @@
+/* ============================================================================
+ * Rektrs Restaurant System — SYS-00 Orion POS Design Token Layer (@rektrs/ui)
+ * Strictly Additive CSS Custom Properties & Accessibility Utilities
+ * ============================================================================ */
+
+:root,
+[data-orion-theme='daylight'] {
+  /* Daylight Light Mode Surfaces (POS Till, Admin, Floor Plan) */
+  --orion-canvas: #F8F9FB;
+  --orion-surface: #FFFFFF;
+  --orion-surface-subtle: #F3F4F6;
+  --orion-border: #E5E7EB;
+  --orion-border-strong: #D1D5DB;
+
+  /* Brand & Action Accents */
+  --orion-primary: #4338CA;
+  --orion-primary-hover: #3730A3;
+  --orion-primary-tint: #EEF2FF;
+  --orion-emerald: #059669;
+  --orion-emerald-hover: #047857;
+  --orion-emerald-tint: #ECFDF5;
+
+  /* Typography & Ink Hierarchy (WCAG AA >= 4.5:1) */
+  --orion-ink: #111827;
+  --orion-ink-secondary: #374151;
+  --orion-ink-muted: #6B7280;
+
+  /* Semantic Icon + Text + Tint Badges (Never Hue-Only) */
+  --orion-info-ink: #1D4ED8;
+  --orion-info-bg: #EFF6FF;
+  --orion-info-border: #BFDBFE;
+
+  --orion-warn-ink: #B45309;
+  --orion-warn-bg: #FFFBEB;
+  --orion-warn-border: #FDE68A;
+
+  /* Danger reserved strictly for errors, failed syncs, and late KDS/SLA alerts */
+  --orion-danger-ink: #B42318;
+  --orion-danger-bg: #FEECEC;
+  --orion-danger-border: #FECDCA;
+
+  /* Typography Families */
+  --orion-font-sans: 'Inter', 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  --orion-font-urdu: 'Noto Nastaliq Urdu', serif;
+  --orion-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+  /* Ergonomic POS Touch Targets */
+  --orion-touch-min: 44px;
+  --orion-touch-lg: 48px;
+  --orion-radius-card: 12px;
+  --orion-radius-control: 8px;
+}
+
+/* Dark Slate Mode strictly for KDS & Digital Menu Board TV */
+[data-orion-theme='dark-slate'],
+.orion-dark-slate {
+  --orion-canvas: #0B1120;
+  --orion-surface: #111827;
+  --orion-surface-subtle: #1E293B;
+  --orion-border: #1F2937;
+  --orion-border-strong: #374151;
+  --orion-ink: #F9FAFB;
+  --orion-ink-secondary: #D1D5DB;
+  --orion-ink-muted: #9CA3AF;
+  --orion-primary: #6366F1;
+  --orion-primary-hover: #4F46E5;
+  --orion-primary-tint: rgba(99, 102, 241, 0.16);
+  --orion-emerald: #10B981;
+  --orion-emerald-tint: rgba(16, 185, 129, 0.16);
+  --orion-danger-ink: #FCA5A5;
+  --orion-danger-bg: rgba(180, 35, 24, 0.22);
+  --orion-danger-border: rgba(252, 165, 165, 0.35);
+}
+
+.orion-surface-canvas {
+  background-color: var(--orion-canvas);
+  color: var(--orion-ink);
+  font-family: var(--orion-font-sans);
+}
+
+.orion-card {
+  background-color: var(--orion-surface);
+  border: 1px solid var(--orion-border);
+  border-radius: var(--orion-radius-card);
+}
+
+.orion-touch-target {
+  min-height: var(--orion-touch-min);
+  min-width: var(--orion-touch-min);
+}
+
+.orion-touch-target-lg {
+  min-height: var(--orion-touch-lg);
+}
+
+.orion-tabular {
+  font-variant-numeric: tabular-nums;
+  font-family: var(--orion-font-mono);
+}
+
+.orion-urdu {
+  font-family: var(--orion-font-urdu);
+  line-height: 1.9;
+}
+
+.orion-badge-danger {
+  color: var(--orion-danger-ink);
+  background-color: var(--orion-danger-bg);
+  border: 1px solid var(--orion-danger-border);
+}
+
+.orion-badge-success {
+  color: var(--orion-emerald);
+  background-color: var(--orion-emerald-tint);
+  border: 1px solid rgba(5, 150, 105, 0.25);
+}
+
+.orion-badge-primary {
+  color: var(--orion-primary);
+  background-color: var(--orion-primary-tint);
+  border: 1px solid rgba(67, 56, 202, 0.22);
+}
+
+.orion-badge-warn {
+  color: var(--orion-warn-ink);
+  background-color: var(--orion-warn-bg);
+  border: 1px solid var(--orion-warn-border);
+}

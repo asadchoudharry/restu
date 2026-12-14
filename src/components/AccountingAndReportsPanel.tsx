@@ -5,8 +5,10 @@ import {
   Download,
   FileSpreadsheet,
   FileText,
+  Plus,
   Printer,
   Scale,
+  Trash2,
   X,
 } from 'lucide-react';
 import type {
@@ -430,6 +432,68 @@ export const AccountingAndReportsPanel: React.FC<{
   const [printReport, setPrintReport] = useState<A4ReportSpec | null>(null);
   const [fiscalBusy, setFiscalBusy] = useState(false);
   const [fiscalMsg, setFiscalMsg] = useState<string | null>(null);
+  const [journalFilter, setJournalFilter] = useState<
+    'ALL' | 'Z_REPORT' | 'MANDI' | 'WASTAGE' | 'AGGREGATOR' | 'PAYROLL' | 'MANUAL'
+  >('ALL');
+
+  // CORE-06 Manual Journal Entry Modal state
+  const [manualOpen, setManualOpen] = useState(false);
+  const [manualDesc, setManualDesc] = useState('');
+  const [manualBusy, setManualBusy] = useState(false);
+  const [manualErr, setManualErr] = useState<string | null>(null);
+  const [manualLines, setManualLines] = useState<
+    Array<{ id: string; accountCode: string; debitPkr: string; creditPkr: string }>
+  >([
+    { id: 'ml-1', accountCode: '5101', debitPkr: '', creditPkr: '' },
+    { id: 'ml-2', accountCode: '1101', debitPkr: '', creditPkr: '' },
+  ]);
+
+  const coaOptions = useMemo(() => {
+    const base = [
+      { code: '1101', name: 'Cash on Hand — Till' },
+      { code: '1102', name: 'Bank / Digital Settlement Clearing' },
+      { code: '1105', name: 'Accounts Receivable — Udhaar Khata' },
+      { code: '1108', name: 'WHT Tax Recoverable' },
+      { code: '4101', name: 'Food & Beverage Sales Revenue' },
+      ...(ctx.coaAccounts || []).map((a) => ({ code: a.accountCode, name: a.accountName })),
+    ];
+    const seen = new Map<string, string>();
+    for (const item of base) {
+      if (!seen.has(item.code)) seen.set(item.code, item.name);
+    }
+    return Array.from(seen.entries())
+      .map(([code, name]) => ({ code, name }))
+      .sort((a, b) => a.code.localeCompare(b.code));
+  }, [ctx.coaAccounts]);
+
+  const manualTotals = useMemo(() => {
+    let debitPaisa = 0;
+    let creditPaisa = 0;
+    for (const row of manualLines) {
+      debitPaisa += Math.max(0, Math.round((Number(row.debitPkr) || 0) * 100));
+      creditPaisa += Math.max(0, Math.round((Number(row.creditPkr) || 0) * 100));
+    }
+    return {
+      debitPaisa,
+      creditPaisa,
+      diffPaisa: debitPaisa - creditPaisa,
+      balanced: debitPaisa > 0 && debitPaisa === creditPaisa,
+    };
+  }, [manualLines]);
+
+  const filteredJournals = useMemo(() => {
+    if (journalFilter === 'ALL') return ctx.journals;
+    return ctx.journals.filter((j) => {
+      const mod = `${j.sourceModule} ${j.description}`.toUpperCase();
+      if (journalFilter === 'Z_REPORT') return mod.includes('CLOSE-Z') || mod.includes('Z-REPORT') || mod.includes('CORE-01');
+      if (journalFilter === 'MANDI') return mod.includes('MANDI') || mod.includes('M-04') || mod.includes('INVENTORY');
+      if (journalFilter === 'WASTAGE') return mod.includes('WAST') || mod.includes('SPOIL');
+      if (journalFilter === 'AGGREGATOR') return mod.includes('AGGREGATOR') || mod.includes('FOODPANDA') || mod.includes('M-10');
+      if (journalFilter === 'PAYROLL') return mod.includes('PAYROLL') || mod.includes('PESHGI') || mod.includes('M-09');
+      if (journalFilter === 'MANUAL') return mod.includes('MANUAL');
+      return true;
+    });
+  }, [ctx.journals, journalFilter]);
 
   const trialBalance = useMemo<TrialBalanceRow[]>(() => {
     const map = new Map<string, TrialBalanceRow>();
@@ -553,6 +617,23 @@ export const AccountingAndReportsPanel: React.FC<{
     );
   };
 
+  const exportPnlCsv = () => {
+    const revRows = trialBalance.filter((r) => r.category === 'Revenue');
+    const expRows = trialBalance.filter((r) => r.category === 'Expense');
+    const totalRev = revRows.reduce((s, r) => s + (r.creditPaisa - r.debitPaisa), 0);
+    const totalExp = expRows.reduce((s, r) => s + (r.debitPaisa - r.creditPaisa), 0);
+    const rows: (string | number)[][] = [
+      ...revRows.map((r) => ['Revenue', r.accountCode, r.accountName, ((r.creditPaisa - r.debitPaisa) / 100).toFixed(2)]),
+      ...expRows.map((r) => ['Expense', r.accountCode, r.accountName, ((r.debitPaisa - r.creditPaisa) / 100).toFixed(2)]),
+      ['Summary', 'TOTAL', 'Net Operating Profit / (Loss)', ((totalRev - totalExp) / 100).toFixed(2)],
+    ];
+    downloadCsvWithBom(
+      `rektrs-pnl-summary-${new Date().toISOString().slice(0, 10)}.csv`,
+      ['Section', 'Account Code', 'Account Name', 'Amount'],
+      rows
+    );
+  };
+
   return (
     <div className="space-y-5">
       {/* Header & Controls */}
@@ -567,20 +648,41 @@ export const AccountingAndReportsPanel: React.FC<{
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <button
+            type="button"
+            onClick={() => {
+              setManualErr(null);
+              setManualOpen(true);
+            }}
+            className="flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white hover:bg-emerald-700 cursor-pointer"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span>Manual Journal</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setPrintReport({ kind: subTab === 'TAX' ? 'TAX_FILING' : 'TRIAL_BALANCE' })}
-            className="flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-slate-800"
+            className="flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-bold text-white hover:bg-slate-800 cursor-pointer"
           >
             <Printer className="h-3.5 w-3.5" />
             <span>Print A4 PDF</span>
           </button>
           <button
+            type="button"
             onClick={() =>
               subTab === 'TAX' ? exportTaxCsv() : subTab === 'JOURNALS' ? exportJournalsCsv() : exportCoaCsv()
             }
-            className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+            className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
           >
             <Download className="h-3.5 w-3.5 text-emerald-600" />
             <span>Export CSV</span>
+          </button>
+          <button
+            type="button"
+            onClick={exportPnlCsv}
+            className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5 text-blue-600" />
+            <span>P&amp;L CSV</span>
           </button>
         </div>
       </div>
@@ -871,38 +973,76 @@ export const AccountingAndReportsPanel: React.FC<{
         </div>
       )}
 
-      {/* SUBTAB 3: JOURNALS */}
+      {/* SUBTAB 3: JOURNALS (CORE-06 Source-Module Filter Chips) */}
       {subTab === 'JOURNALS' && (
         <div className="space-y-3">
-          {ctx.journals.map((j) => (
-            <div key={j.id} className="rounded-2xl border border-slate-200 bg-white p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
-                <div>
-                  <span className="font-mono text-xs font-extrabold text-slate-900">{j.ref}</span>
-                  <span className="ml-2 text-xs font-semibold text-slate-600">{j.description}</span>
-                </div>
-                <span className="text-[11px] font-bold text-emerald-700">
-                  {j.sourceModule} · {new Date(j.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                </span>
-              </div>
-              <table className="mt-2 w-full text-xs">
-                <tbody>
-                  {j.lines.map((l, idx) => (
-                    <tr key={`${j.id}-${idx}`} className="border-b border-slate-50 last:border-0">
-                      <td className="py-1 font-mono text-slate-500">{l.accountCode}</td>
-                      <td className="py-1 font-semibold text-slate-800">{l.accountName}</td>
-                      <td className="py-1 text-right font-mono tabular-nums text-slate-900">
-                        {l.debitPaisa > 0 ? formatMoney(l.debitPaisa) : '—'}
-                      </td>
-                      <td className="py-1 text-right font-mono tabular-nums text-slate-900">
-                        {l.creditPaisa > 0 ? formatMoney(l.creditPaisa) : '—'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  { id: 'ALL', label: 'All Modules' },
+                  { id: 'Z_REPORT', label: 'Z-Report' },
+                  { id: 'MANDI', label: 'Mandi Buy' },
+                  { id: 'WASTAGE', label: 'Wastage' },
+                  { id: 'AGGREGATOR', label: 'Aggregator Payout' },
+                  { id: 'PAYROLL', label: 'Payroll' },
+                  { id: 'MANUAL', label: 'Manual' },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setJournalFilter(f.id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold border cursor-pointer transition-colors ${
+                    journalFilter === f.id
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
             </div>
-          ))}
+            <span className="text-xs font-mono-tabular text-slate-500">
+              Showing {filteredJournals.length} of {ctx.journals.length} entries
+            </span>
+          </div>
+
+          {filteredJournals.length === 0 ? (
+            <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center text-xs text-slate-500">
+              No journal entries match the selected module filter yet.
+            </div>
+          ) : (
+            filteredJournals.map((j) => (
+              <div key={j.id} className="rounded-2xl border border-slate-200 bg-white p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+                  <div>
+                    <span className="font-mono text-xs font-extrabold text-slate-900">{j.ref}</span>
+                    <span className="ml-2 text-xs font-semibold text-slate-600">{j.description}</span>
+                  </div>
+                  <span className="text-[11px] font-bold text-emerald-700">
+                    {j.sourceModule} · {new Date(j.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                </div>
+                <table className="mt-2 w-full text-xs">
+                  <tbody>
+                    {j.lines.map((l, idx) => (
+                      <tr key={`${j.id}-${idx}`} className="border-b border-slate-50 last:border-0">
+                        <td className="py-1 font-mono text-slate-500">{l.accountCode}</td>
+                        <td className="py-1 font-semibold text-slate-800">{l.accountName}</td>
+                        <td className="py-1 text-right font-mono tabular-nums text-slate-900">
+                          {l.debitPaisa > 0 ? formatMoney(l.debitPaisa) : '—'}
+                        </td>
+                        <td className="py-1 text-right font-mono tabular-nums text-slate-900">
+                          {l.creditPaisa > 0 ? formatMoney(l.creditPaisa) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ))
+          )}
         </div>
       )}
 
@@ -956,6 +1096,222 @@ export const AccountingAndReportsPanel: React.FC<{
               </div>
             ))
           )}
+        </div>
+      )}
+
+      {/* CORE-06 Manual Journal Entry Modal (CTA Locked Until Debit == Credit) */}
+      {manualOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-2xl bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="px-5 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+              <div>
+                <p className="text-xs font-semibold text-slate-500">CORE-06 Double-Entry Ledger</p>
+                <h3 className="text-base font-bold text-slate-900">Post Manual Adjusting Journal</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setManualOpen(false)}
+                className="p-2 hover:bg-slate-200 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {manualErr && (
+                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs font-semibold text-red-800">
+                  {manualErr}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1">
+                  Journal Description / Narration
+                </label>
+                <input
+                  type="text"
+                  value={manualDesc}
+                  onChange={(e) => setManualDesc(e.target.value)}
+                  placeholder="e.g. Month-end kitchen wastage adjustment or cash deposit"
+                  className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm"
+                />
+              </div>
+
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-500">
+                    <tr>
+                      <th className="text-left px-3 py-2 font-semibold">COA Account</th>
+                      <th className="text-right px-3 py-2 font-semibold w-32">Debit ({ctx.currency})</th>
+                      <th className="text-right px-3 py-2 font-semibold w-32">Credit ({ctx.currency})</th>
+                      <th className="w-10 px-2 py-2" />
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {manualLines.map((row) => (
+                      <tr key={row.id}>
+                        <td className="px-3 py-2">
+                          <select
+                            value={row.accountCode}
+                            onChange={(e) =>
+                              setManualLines((prev) =>
+                                prev.map((r) => (r.id === row.id ? { ...r, accountCode: e.target.value } : r))
+                              )
+                            }
+                            className="w-full h-9 px-2 border border-slate-200 rounded-md bg-white text-xs font-medium"
+                          >
+                            {coaOptions.map((acc) => (
+                              <option key={acc.code} value={acc.code}>
+                                {acc.code} — {acc.name}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td className="px-3 py-2">
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            placeholder="0.00"
+                            value={row.debitPkr}
+                            onChange={(e) =>
+                              setManualLines((prev) =>
+                                prev.map((r) =>
+                                  r.id === row.id ? { ...r, debitPkr: e.target.value, creditPkr: e.target.value ? '' : r.creditPkr } : r
+                                )
+                              )
+                            }
+                            className="w-full h-9 px-2 border border-slate-200 rounded-md text-right font-mono-tabular"
+                          />
+                        </td>
+                        <td className="px-3 py-2">
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.01"
+                            placeholder="0.00"
+                            value={row.creditPkr}
+                            onChange={(e) =>
+                              setManualLines((prev) =>
+                                prev.map((r) =>
+                                  r.id === row.id ? { ...r, creditPkr: e.target.value, debitPkr: e.target.value ? '' : r.debitPkr } : r
+                                )
+                              )
+                            }
+                            className="w-full h-9 px-2 border border-slate-200 rounded-md text-right font-mono-tabular"
+                          />
+                        </td>
+                        <td className="px-2 py-2 text-center">
+                          {manualLines.length > 2 && (
+                            <button
+                              type="button"
+                              onClick={() => setManualLines((prev) => prev.filter((r) => r.id !== row.id))}
+                              className="p-1.5 text-slate-400 hover:text-red-600 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setManualLines((prev) => [
+                      ...prev,
+                      { id: `ml-${Date.now()}`, accountCode: '5205', debitPkr: '', creditPkr: '' },
+                    ])
+                  }
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Add Journal Line</span>
+                </button>
+
+                <div className="flex items-center gap-4 text-xs font-mono-tabular">
+                  <span className="text-slate-600">
+                    Dr: <strong className="text-slate-900">{formatMoney(manualTotals.debitPaisa)}</strong>
+                  </span>
+                  <span className="text-slate-600">
+                    Cr: <strong className="text-slate-900">{formatMoney(manualTotals.creditPaisa)}</strong>
+                  </span>
+                  <span
+                    className={`font-bold ${
+                      manualTotals.balanced ? 'text-emerald-700' : 'text-red-600'
+                    }`}
+                  >
+                    {manualTotals.balanced
+                      ? 'Balanced ✓'
+                      : `Diff: ${formatMoney(Math.abs(manualTotals.diffPaisa))}`}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-5 py-4 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setManualOpen(false)}
+                className="px-4 py-2 border border-slate-200 bg-white rounded-lg text-xs font-semibold text-slate-700 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={manualBusy || !manualTotals.balanced || !manualDesc.trim()}
+                onClick={async () => {
+                  setManualBusy(true);
+                  setManualErr(null);
+                  try {
+                    const lines = manualLines
+                      .map((r) => {
+                        const acc = coaOptions.find((a) => a.code === r.accountCode);
+                        return {
+                          accountCode: r.accountCode,
+                          accountName: acc?.name || r.accountCode,
+                          debitPaisa: Math.max(0, Math.round((Number(r.debitPkr) || 0) * 100)),
+                          creditPaisa: Math.max(0, Math.round((Number(r.creditPkr) || 0) * 100)),
+                        };
+                      })
+                      .filter((l) => l.debitPaisa > 0 || l.creditPaisa > 0);
+                    const res = await fetch('/api/v1/accounting/manual-journal', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({
+                        description: manualDesc.trim(),
+                        idempotencyKey: `man-${Date.now()}`,
+                        lines,
+                      }),
+                    });
+                    const data = await res.json();
+                    if (!res.ok) {
+                      setManualErr(data.message || 'Journal rejected by double-entry ledger.');
+                      return;
+                    }
+                    if (onRefresh && data.context) onRefresh(data.context);
+                    setManualDesc('');
+                    setManualLines([
+                      { id: 'ml-1', accountCode: '5101', debitPkr: '', creditPkr: '' },
+                      { id: 'ml-2', accountCode: '1101', debitPkr: '', creditPkr: '' },
+                    ]);
+                    setManualOpen(false);
+                    setSubTab('JOURNALS');
+                    setJournalFilter('MANUAL');
+                  } finally {
+                    setManualBusy(false);
+                  }
+                }}
+                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs font-bold rounded-lg cursor-pointer"
+              >
+                {manualBusy ? 'Posting...' : 'Post Balanced Journal'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

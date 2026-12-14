@@ -4,7 +4,15 @@ import net from 'net';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import { createInitialDatabase, type RektrsDatabase } from './server/seed.ts';
-import { computeDualTax, splitNWayPaisa } from './src/utils/money.ts';
+import { computeDualTax, computeRefundTaxReversal, splitNWayPaisa } from './src/utils/money.ts';
+import {
+  buildCustomerKhataStatement,
+  lookupCatalogBarcodeCached,
+  runCloseZPreChecks,
+  V31_COA_SEED,
+  validateCashEventInput,
+  verifyVoidAuthorization,
+} from './server/services/core-extensions.ts';
 import {
   clampTrimLossPct,
   clampWastageBufferPct,
@@ -21,6 +29,7 @@ import type {
   IntercomPing,
   JournalEntry,
   ModuleId,
+  ModuleManifest,
   NvrWebhookConfig,
   Order,
   OrderChannel,
@@ -44,8 +53,10 @@ import {
   searchDeliveryAddress,
 } from './src/lib/open-apis.ts';
 import {
+  countAppUsersForTenant,
   createTenantInSql,
   ensureTenantsSeeded,
+  getAppUserByUid,
   getCachedSnapshotVersion,
   getIdempotencyRecordFromSql,
   listBranchIntegrationsFromSql,
@@ -121,6 +132,17 @@ import {
 import { createHealthRouter } from './server/routes/health.ts';
 import { createOnboardingRouter } from './server/routes/onboarding.ts';
 import { createIntegrationsRouter } from './server/routes/integrations.ts';
+import { createZillBillGateway, type ZillBillPosBridge } from './server/routes/zillbill-gateway.ts';
+import {
+  buildProvisionedPosDatabase,
+  mapPlanIdToPackageTier,
+  upsertTenantWithExactSlugInSql,
+} from './server/services/zillbill-control-plane.ts';
+import {
+  recomputeOrderItemsServerSide,
+  validateAndPlanTenderMutations,
+  validateOrderAuthorizations,
+} from './server/services/order-validation.ts';
 import crypto from 'crypto';
 
 const PORT = 3000;
@@ -261,19 +283,35 @@ async function ensureTenantLoadedForRequest(
   targetTenantId: string
 ): Promise<{ tenantId: string; db: RektrsDatabase; isSandbox: boolean }> {
   if (!sqlBootstrapped) {
-    await ensureTenantsSeeded(createSeedForTenant);
-    tenantsDirectory = await listTenantsFromSql();
-    sqlBootstrapped = true;
+    try {
+      await ensureTenantsSeeded(createSeedForTenant);
+      const sqlTenants = await listTenantsFromSql();
+      // Preserve any Zill Bill tenants already added to in-memory directory before SQL bootstrap
+      const byId = new Map(sqlTenants.map((t) => [t.id, t]));
+      for (const mem of tenantsDirectory) {
+        if (!byId.has(mem.id)) byId.set(mem.id, mem);
+      }
+      tenantsDirectory = Array.from(byId.values());
+      sqlBootstrapped = true;
+    } catch (err) {
+      console.warn('[server] SQL bootstrap unavailable, continuing with cached tenants:', err instanceof Error ? err.message : String(err));
+      sqlBootstrapped = true;
+    }
   }
   const matchedMeta =
-    tenantsDirectory.find((t) => t.id === targetTenantId) ||
+    tenantsDirectory.find((t) => t.id === targetTenantId || t.slug === targetTenantId) ||
     tenantsDirectory.find((t) => t.id === DEFAULT_TENANT_ID) ||
     tenantsDirectory[0];
-  const resolvedId = matchedMeta?.id || DEFAULT_TENANT_ID;
+  const resolvedId = matchedMeta?.id || targetTenantId || DEFAULT_TENANT_ID;
 
   let cached = tenantCache.get(resolvedId);
   if (!cached) {
-    const fromSql = await loadTenantSnapshotFromSql(resolvedId);
+    let fromSql: { state: RektrsDatabase; version: number } | null = null;
+    try {
+      fromSql = await loadTenantSnapshotFromSql(resolvedId);
+    } catch {
+      fromSql = null;
+    }
     if (fromSql) {
       cached = fromSql.state;
       setCachedSnapshotVersion(resolvedId, fromSql.version);
@@ -287,7 +325,7 @@ async function ensureTenantLoadedForRequest(
         isSandbox: matchedMeta?.isSandbox,
       });
       ensureSecurityMigrations(cached);
-      await saveTenantSnapshotToSql(resolvedId, cached);
+      void saveTenantSnapshotToSql(resolvedId, cached).catch(() => {});
     }
     const migrated = ensureSecurityMigrations(cached);
     tenantCache.set(resolvedId, cached);
@@ -374,18 +412,28 @@ function saveDb(eventReason?: string) {
     });
 }
 
-function pushSendqonMessage(msg: Omit<SendqonMessage, 'id' | 'createdAt'>) {
+function pushSendqonMessage(
+  msg: Omit<SendqonMessage, 'id' | 'createdAt'>,
+  opts?: { verifiedLiveDelivery?: boolean }
+) {
   const tid = getActiveTenantId();
+  // Never fabricate a "SENT" status unless a real live WhatsApp Cloud API call returned HTTP 2xx.
+  const honestStatus: SendqonMessage['status'] =
+    msg.status === 'SENT' && !opts?.verifiedLiveDelivery ? 'QUEUED_LOCAL' : msg.status;
+  const sanitizedMsg: Omit<SendqonMessage, 'id' | 'createdAt'> = {
+    ...msg,
+    status: honestStatus,
+  };
   const optimistic: SendqonMessage = {
     id: `sq-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-    ...msg,
+    ...sanitizedMsg,
     createdAt: new Date().toISOString(),
   };
   const list = tenantSendqonCache.get(tid) || [];
   list.unshift(optimistic);
-  if (list.length > 80) list.length = 80;
+  if (list.length > 200) list.length = 200;
   tenantSendqonCache.set(tid, list);
-  void logSendqonMessageToSql(tid, msg).then((saved) => {
+  void logSendqonMessageToSql(tid, sanitizedMsg).then((saved) => {
     const idx = list.findIndex((x) => x.id === optimistic.id);
     if (idx >= 0) list[idx] = { ...saved, visualChart: msg.visualChart };
   });
@@ -527,7 +575,8 @@ function addAudit(
     cctvBookmarkId,
   };
   db.auditLogs.unshift(entry);
-  if (db.auditLogs.length > 80) db.auditLogs.length = 80;
+  // Keep a generous 500-entry rolling cache in snapshot; permanent append-only records live in Cloud SQL audit_logs table.
+  if (db.auditLogs.length > 500) db.auditLogs.length = 500;
   if (cctvBookmarkId) {
     dispatchNvrWebhook(action, detail, cctvBookmarkId);
   }
@@ -555,7 +604,8 @@ function addBalancedJournal(
     balanced,
   };
   db.journals.unshift(jrn);
-  if (db.journals.length > 60) db.journals.length = 60;
+  // Keep a 500-entry rolling cache in snapshot; permanent append-only ledger lives in Cloud SQL journal_entries table.
+  if (db.journals.length > 500) db.journals.length = 500;
   return jrn;
 }
 
@@ -693,7 +743,7 @@ function getPublicContext() {
     };
   });
 
-  // When unauthenticated, return only minimal public terminal lock-screen metadata
+  // When unauthenticated, return ONLY minimal lock-screen shell (zero tenant directory, zero enterprise data)
   if (!user) {
     return {
       tenantId: tid,
@@ -702,24 +752,13 @@ function getPublicContext() {
       onboarded: activeMeta?.onboarded ?? true,
       snapshotVersion: getCachedSnapshotVersion(tid),
       vaultPersistentKeyConfigured: isVaultPersistentKeyConfigured(),
-      tenants: tenantsDirectory.map((t) => ({
-        id: t.id,
-        slug: t.slug,
-        name: t.name,
-        branchName: t.branchName,
-        currency: t.currency,
-        packageTier: t.packageTier,
-        status: t.status,
-        isSandbox: t.isSandbox,
-        onboarded: t.onboarded,
-        monthlyMrrPkr: 0,
-        createdAt: t.createdAt,
-      })),
+      tenants: [],
       branchName: db.branchName,
       currency: db.currency,
       user: null,
       shift: null,
       modules: [],
+      active_modules: [],
       catalog: [],
       orders: [],
       kdsTickets: [],
@@ -738,7 +777,19 @@ function getPublicContext() {
       staff: [],
       aggregators: [],
       feedbacks: [],
-      enterprise: db.enterprise,
+      enterprise: {
+        whatsappAiOrders: [],
+        commissaryTransfers: [],
+        franchises: [],
+        cateringEvents: [],
+        scaleTargetGrams: 250,
+        scaleLiveGrams: 0,
+        activeDarkBrand: 'REKTRS_MAIN',
+        kdsQueueThrottled: false,
+        prepForecasts: [],
+        lanMeshNodes: [],
+        supplierPOs: [],
+      },
       happyHourActive: false,
       sendqonOutbox: [],
       intercomPings: [],
@@ -756,6 +807,12 @@ function getPublicContext() {
     };
   }
 
+  // Only verified non-sandbox Platform Admins may view the full cross-tenant directory.
+  const visibleTenants =
+    user.role === 'PLATFORM_ADMIN' && tid !== 'rektrs-sandbox'
+      ? tenantsDirectory
+      : tenantsDirectory.filter((t) => t.id === tid);
+
   return {
     tenantId: tid,
     tenantName: activeMeta?.name || 'Rektrs Flagship BBQ & Burgers',
@@ -763,7 +820,7 @@ function getPublicContext() {
     onboarded: activeMeta?.onboarded ?? true,
     snapshotVersion: getCachedSnapshotVersion(tid),
     vaultPersistentKeyConfigured: isVaultPersistentKeyConfigured(),
-    tenants: tenantsDirectory,
+    tenants: visibleTenants,
     branchName: db.branchName,
     currency: db.currency,
     user,
@@ -779,6 +836,15 @@ function getPublicContext() {
           }
         : m
     ),
+    active_modules: [
+      'CORE-01',
+      'CORE-02',
+      'CORE-03',
+      'CORE-04',
+      'CORE-05',
+      'CORE-06',
+      ...db.modules.filter((m) => m.active).map((m) => m.id),
+    ],
     catalog: db.catalog,
     orders: db.orders,
     kdsTickets: isModuleActive('M-01') ? db.kdsTickets : [],
@@ -816,6 +882,15 @@ function getPublicContext() {
         ? db.aggregatorItemMappings
         : buildDefaultAggregatorMappings(db.catalog),
     aggregatorPayoutBatches: db.aggregatorPayoutBatches || [],
+    taxConfig: db.taxConfig || {
+      cashTaxBps: 1600,
+      digitalTaxBps: 800,
+      dualTaxEnabled: isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03'),
+      taxAuthority: isModuleActive('P-09') ? 'ZATCA' : 'PRA',
+    },
+    coaAccounts: V31_COA_SEED,
+    khataEvents: db.khataEvents || [],
+    offlineCreditBufferCapPaisa: db.offlineCreditBufferCapPaisa ?? 500000,
   };
 }
 
@@ -824,17 +899,18 @@ function resolveFiscalStamp(seqLabel: string | number): {
   fiscalProvider?: string;
   fiscalModuleId?: ModuleId;
 } {
+  // Always issue an explicit PROVISIONAL local reference until a configured tax authority endpoint returns a real authority invoice number.
   if (isModuleActive('P-09')) {
-    return { fiscalInvoiceNo: `ZATCA-TLV-0${seqLabel}`, fiscalProvider: 'ZATCA Phase 2 (15% VAT)', fiscalModuleId: 'P-09' };
+    return { fiscalInvoiceNo: `PROVISIONAL-ZATCA-0${seqLabel}`, fiscalProvider: 'ZATCA Phase 2 (Pending Sync)', fiscalModuleId: 'P-09' };
   }
   if (isModuleActive('P-02')) {
-    return { fiscalInvoiceNo: `FBR-PRAL-0${seqLabel}`, fiscalProvider: 'FBR POS (PRAL)', fiscalModuleId: 'P-02' };
+    return { fiscalInvoiceNo: `PROVISIONAL-FBR-0${seqLabel}`, fiscalProvider: 'FBR POS (Pending Sync)', fiscalModuleId: 'P-02' };
   }
   if (isModuleActive('P-03')) {
-    return { fiscalInvoiceNo: `SRB-IMS-0${seqLabel}`, fiscalProvider: 'SRB / KPRA Provincial', fiscalModuleId: 'P-03' };
+    return { fiscalInvoiceNo: `PROVISIONAL-SRB-0${seqLabel}`, fiscalProvider: 'SRB / KPRA (Pending Sync)', fiscalModuleId: 'P-03' };
   }
   if (isModuleActive('P-01')) {
-    return { fiscalInvoiceNo: `PRA-88412-0${seqLabel}`, fiscalProvider: 'PRA e-IMS', fiscalModuleId: 'P-01' };
+    return { fiscalInvoiceNo: `PROVISIONAL-PRA-0${seqLabel}`, fiscalProvider: 'PRA e-IMS (Pending Sync)', fiscalModuleId: 'P-01' };
   }
   return {};
 }
@@ -875,14 +951,14 @@ function enqueueFiscalSync(order: Order, moduleId?: ModuleId): void {
     lastAttemptAt: new Date().toISOString(),
     lastError: hasLiveEndpoint
       ? 'Queued for live fiscal HTTP transmission'
-      : 'Fiscal API endpoint not configured — add live PRA/FBR/ZATCA credentials in Integrations',
+      : 'Provisional local number only — add live PRA/FBR/ZATCA API credentials in Integrations to obtain authority invoice numbers',
     totalPaisa: order.totalPaisa,
     taxPaisa: order.taxPaisa,
   };
   db.fiscalOutbox.unshift(entry);
-  db.fiscalOutbox = db.fiscalOutbox.slice(0, 60);
+  db.fiscalOutbox = db.fiscalOutbox.slice(0, 200);
 
-  // If a real fiscal HTTP endpoint is configured, transmit non-blocking and update honest status
+  // If a real fiscal HTTP endpoint is configured, transmit non-blocking and stamp the authority-issued number on HTTP 2xx.
   if (hasLiveEndpoint) {
     void dispatchFiscalInvoiceAdapter({
       integration: fiscalIntegration,
@@ -898,6 +974,12 @@ function enqueueFiscalSync(order: Order, moduleId?: ModuleId): void {
       if (result.delivered) {
         entry.status = 'SYNCED';
         entry.lastError = undefined;
+        if (result.externalRef) {
+          entry.invoiceNo = result.externalRef;
+          order.fiscalInvoiceNo = result.externalRef;
+        }
+        order.fiscalProvider = order.fiscalProvider?.replace(' (Pending Sync)', '') || order.fiscalProvider;
+        entry.provider = order.fiscalProvider || entry.provider;
       } else {
         entry.status = 'FAILED';
         entry.lastError = result.message;
@@ -939,6 +1021,96 @@ async function startServer() {
   app.use(requestCorrelationMiddleware);
   app.use(securityHeadersMiddleware);
 
+  // Clean URLs only: 301 redirect any legacy *.html requests to clean paths
+  app.use((req, res, next) => {
+    if (req.method === 'GET' && !req.path.startsWith('/api/') && !req.path.startsWith('/internal/') && /\.html$/i.test(req.path)) {
+      const clean = req.path.replace(/\/index\.html$/i, '/').replace(/\.html$/i, '') || '/';
+      const qs = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
+      res.redirect(301, `${clean}${qs}`);
+      return;
+    }
+    next();
+  });
+
+  // Rate-limit native Zill Bill authentication & PIN endpoints against brute-force attacks
+  const zillBillAuthLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    maxRequests: 40,
+    errorMessage: 'Too many authentication attempts. Please wait a few minutes and try again.',
+  });
+  app.use('/api/v1/auth/login', zillBillAuthLimiter);
+  app.use('/api/v1/auth/register', zillBillAuthLimiter);
+  app.use('/api/v1/auth/google', zillBillAuthLimiter);
+  app.use('/api/v1/tenant/pin', zillBillAuthLimiter);
+
+  // Zill Bill Website, Customer Panel, Tenant & Super Admin Gateway — connected live to POS Engine
+  const zillBillPosBridge: ZillBillPosBridge = {
+    async provisionLiveTenant(input) {
+      if (!sqlBootstrapped) {
+        try {
+          await ensureTenantsSeeded(createSeedForTenant);
+          tenantsDirectory = await listTenantsFromSql();
+          sqlBootstrapped = true;
+        } catch {
+          sqlBootstrapped = true;
+        }
+      }
+      const existingMeta = tenantsDirectory.find((t) => t.id === input.slug || t.slug === input.slug);
+      if (existingMeta) {
+        if (input.status && existingMeta.status !== input.status) {
+          existingMeta.status = input.status;
+        }
+        return;
+      }
+
+      const seedState = buildProvisionedPosDatabase(input);
+      ensureSecurityMigrations(seedState);
+      const summary = await upsertTenantWithExactSlugInSql({
+        slug: input.slug,
+        name: input.restaurantName,
+        branchName: input.branchName,
+        currency: 'PKR',
+        packageTier: mapPlanIdToPackageTier(input.plan),
+        status: input.status || 'ACTIVE',
+        monthlyMrrPkr: input.monthlyMrrPkr,
+        seedState,
+      });
+      tenantCache.set(input.slug, seedState);
+      tenantsDirectory = [
+        ...tenantsDirectory.filter((t) => t.id !== input.slug && t.slug !== input.slug),
+        summary,
+      ];
+    },
+
+    async syncTenantStatus(slug, status) {
+      try {
+        await setTenantStatusInSql(slug, status);
+      } catch {
+        // Fallback: keep in-memory directory synchronized even if SQL is offline
+      }
+      tenantsDirectory = tenantsDirectory.map((t) =>
+        t.id === slug || t.slug === slug ? { ...t, status } : t
+      );
+    },
+
+    async issuePosSessionForTenant(req, res, params) {
+      await ensureTenantLoadedForRequest(params.slug);
+      const sessionToken = signSessionToken({
+        id: `zb-${params.authMode.toLowerCase()}-${params.slug}-${Date.now().toString(36)}`,
+        name: params.name,
+        role: params.role,
+        authMode: params.authMode,
+        tenantId: params.slug,
+        email: params.email,
+        isSandboxSession: false,
+      });
+      setSessionCookies(req, res, sessionToken, params.slug);
+      return { sessionToken };
+    },
+  };
+
+  app.use(createZillBillGateway(zillBillPosBridge));
+
   // Public liveness & Cloud SQL readiness probes (/api/health, /api/ready)
   app.use('/api', createHealthRouter());
 
@@ -971,6 +1143,16 @@ async function startServer() {
       const requestedTenant = req.activeTenantId || DEFAULT_TENANT_ID;
       const loaded = await ensureTenantLoadedForRequest(requestedTenant);
 
+      // Enforce live tenant suspension across operational POS / KDS / Waiter / Owner routes
+      const tenantMeta = tenantsDirectory.find((t) => t.id === loaded.tenantId || t.slug === loaded.tenantId);
+      if (tenantMeta?.status === 'SUSPENDED' && !req.path.startsWith('/platform/')) {
+        res.status(403).json({
+          error: 'TENANT_SUSPENDED',
+          message: 'This restaurant workspace is currently suspended. Contact Zill Bill support or settle your invoice to restore live access.',
+        });
+        return;
+      }
+
       const scopedUser: ScopedSessionUser | null = req.sessionUser
         ? {
             id: req.sessionUser.id,
@@ -1000,6 +1182,7 @@ async function startServer() {
         // Require authenticated session on operational endpoints (allow lock screen context, auth, guest QR & webhooks)
         const isPublicApiPath =
           req.path === '/session/context' ||
+          req.path === '/onboarding/provision-branch' ||
           req.path.startsWith('/auth/') ||
           req.path.startsWith('/guest/') ||
           req.path === '/feedback/submit' ||
@@ -1109,8 +1292,9 @@ async function startServer() {
     })
   );
 
-  // Strict Server-Side RBAC Guard on Privileged Admin / Operqon / Accounting / Workforce / Platform Endpoints
+  // Strict Server-Side RBAC Guard on Privileged Admin / Operqon / Accounting / Workforce / Platform / Till Endpoints
   const adminOnly = requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN');
+  const tillRoles = requireRoles('CASHIER', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
   app.use('/api/v1/operqon', adminOnly);
   app.use('/api/v1/staff', adminOnly);
   app.use('/api/v1/workforce', adminOnly);
@@ -1120,6 +1304,14 @@ async function startServer() {
   app.use('/api/v1/catalog/happy-hour', adminOnly);
   app.use('/api/v1/enterprise', adminOnly);
   app.use('/api/v1/analytics', adminOnly);
+  app.use('/api/v1/shifts/open', tillRoles);
+  app.use('/api/v1/shifts/cash-event', tillRoles);
+  app.use('/api/v1/shifts/no-sale', tillRoles);
+  app.use('/api/v1/shifts/x-report', tillRoles);
+  app.use('/api/v1/shifts/close-z', tillRoles);
+  app.use('/api/v1/hardware/drawer-kick', tillRoles);
+  app.use('/api/v1/hardware/network-print', tillRoles);
+  app.use('/api/v1/accounting/manual-journal', adminOnly);
 
   // 0. Real-Time Multi-Device SSE Stream & Terminal Presence
   app.get('/api/v1/events/stream', (req: AuthedRequest, res: Response) => {
@@ -1165,7 +1357,7 @@ async function startServer() {
   });
 
   // 2. Dual-Mode Auth (R-16 + Firebase Google Sign-In)
-  app.post('/api/v1/auth/pin-login', (req, res) => {
+  app.post('/api/v1/auth/pin-login', async (req, res) => {
     const { pin } = req.body as { pin?: string };
     if (!pin || !/^\d{4,6}$/.test(pin.trim())) {
       res.status(400).json({ error: 'Enter a 4 to 6 digit staff PIN.' });
@@ -1245,6 +1437,7 @@ async function startServer() {
     staffMember.pinAttempts = 0;
     staffMember.lockedUntil = null;
     const tid = getActiveTenantId();
+    const isSandboxTid = Boolean(tenantsDirectory.find((t) => t.id === tid)?.isSandbox || tid === 'rektrs-sandbox');
     const loggedInUser = { id: staffMember.id, name: staffMember.name, role: staffMember.role, authMode: 'PIN' as const };
     setCurrentUser(loggedInUser);
     const sessionToken = signSessionToken({
@@ -1253,14 +1446,15 @@ async function startServer() {
       role: staffMember.role,
       authMode: 'PIN',
       tenantId: tid,
+      isSandboxSession: isSandboxTid,
     });
     addAudit(staffMember.name, staffMember.role, 'PIN_LOGIN', `Logged in to ${db.branchName} via Staff PIN.`);
-    saveDb();
+    await saveDbAsync('PIN_LOGIN');
     setSessionCookies(req, res, sessionToken, tid);
     res.json({ user: loggedInUser, sessionToken, context: getPublicContext() });
   });
 
-  app.post('/api/v1/auth/oidc-login', (req, res) => {
+  app.post('/api/v1/auth/oidc-login', async (req, res) => {
     const tid = getActiveTenantId();
     const meta = tenantsDirectory.find((t) => t.id === tid);
     const isSandbox = Boolean(meta?.isSandbox || tid === 'rektrs-sandbox');
@@ -1268,23 +1462,27 @@ async function startServer() {
       role?: 'OWNER' | 'MANAGER' | 'PLATFORM_ADMIN';
       credentialPin?: string;
     };
-    const targetRole: UserRole =
-      role === 'MANAGER' ? 'MANAGER' : role === 'PLATFORM_ADMIN' ? 'PLATFORM_ADMIN' : 'OWNER';
 
     let resolvedUser: ScopedSessionUser;
 
     if (isSandbox) {
-      const staffMatch = db.staff.find((s) => s.role === targetRole);
-      resolvedUser =
-        targetRole === 'PLATFORM_ADMIN'
-          ? { id: 'operqon-superadmin', name: 'Operqon Platform Admin', role: 'PLATFORM_ADMIN', authMode: 'OIDC', tenantId: tid }
-          : {
-              id: staffMatch?.id || 'staff-owner',
-              name: staffMatch?.name || 'Sandbox Owner',
-              role: targetRole,
-              authMode: 'OIDC',
-              tenantId: tid,
-            };
+      // Sandbox training mode NEVER grants PLATFORM_ADMIN and is strictly pinned to rektrs-sandbox.
+      if (role === 'PLATFORM_ADMIN') {
+        res.status(403).json({
+          error: 'SANDBOX_PLATFORM_ADMIN_FORBIDDEN',
+          message: 'Platform Admin sessions cannot be created from Training Sandbox.',
+        });
+        return;
+      }
+      const sandboxRole: UserRole = role === 'MANAGER' ? 'MANAGER' : 'OWNER';
+      const staffMatch = db.staff.find((s) => s.role === sandboxRole);
+      resolvedUser = {
+        id: staffMatch?.id || (sandboxRole === 'MANAGER' ? 'staff-mgr' : 'staff-owner'),
+        name: staffMatch?.name || (sandboxRole === 'MANAGER' ? 'Sandbox Manager' : 'Sandbox Owner'),
+        role: sandboxRole,
+        authMode: 'OIDC',
+        tenantId: 'rektrs-sandbox',
+      };
     } else {
       const cleanPin = (credentialPin || '').trim();
       if (!/^\d{4,6}$/.test(cleanPin)) {
@@ -1301,7 +1499,7 @@ async function startServer() {
       );
       if (!matched) {
         addAudit('Admin Console', 'SYSTEM', 'FAILED_ADMIN_LOGIN', `Invalid Owner/Manager passcode attempt on ${db.branchName}.`, 'WARNING');
-        saveDb();
+        await saveDbAsync('FAILED_ADMIN_LOGIN');
         res.status(401).json({
           error: 'INVALID_ADMIN_CREDENTIAL',
           message: 'Invalid Owner or Manager passcode.',
@@ -1321,11 +1519,12 @@ async function startServer() {
     const sessionToken = signSessionToken({
       ...resolvedUser,
       authMode: resolvedUser.authMode || 'OIDC',
-      tenantId: tid,
+      tenantId: isSandbox ? 'rektrs-sandbox' : tid,
+      isSandboxSession: isSandbox,
     });
     addAudit(resolvedUser.name, resolvedUser.role, 'REKTRS_ID_OIDC_LOGIN', `Authenticated via Rektrs ID (${resolvedUser.role}).`);
-    saveDb();
-    setSessionCookies(req, res, sessionToken, tid);
+    await saveDbAsync('OIDC_LOGIN');
+    setSessionCookies(req, res, sessionToken, isSandbox ? 'rektrs-sandbox' : tid);
     res.json({ user: resolvedUser, sessionToken, context: getPublicContext() });
 
     // Non-blocking GeoJS Anti-Fraud Login Location Check (never slows auth)
@@ -1357,7 +1556,7 @@ async function startServer() {
             recipientName: 'Branch Owner Security',
             category: 'AI_BOT',
             messageBody: `Security Alert (GeoJS): ${resolvedUser.name} (${resolvedUser.role}) signed into ${db.branchName} from ${geo.city}, ${geo.country} · ISP: ${geo.isp}.`,
-            status: 'SENT',
+            status: 'QUEUED_LOCAL',
           });
         }
         saveDb();
@@ -1368,23 +1567,98 @@ async function startServer() {
   });
 
   app.post('/api/v1/auth/firebase-login', async (req, res) => {
-    const { idToken, rolePreference } = req.body as { idToken?: string; rolePreference?: 'OWNER' | 'PLATFORM_ADMIN' };
-    if (!idToken) {
+    // Strictly ignore any client-supplied rolePreference; roles are resolved exclusively on the server.
+    const { idToken } = req.body as { idToken?: string };
+    if (!idToken || typeof idToken !== 'string') {
       res.status(400).json({ error: 'MISSING_ID_TOKEN', message: 'Firebase ID token is required.' });
       return;
     }
     try {
       const decoded = await adminAuth.verifyIdToken(idToken);
-      const role: UserRole = rolePreference === 'PLATFORM_ADMIN' ? 'PLATFORM_ADMIN' : 'OWNER';
-      const displayName = decoded.name || decoded.email?.split('@')[0] || 'Tenant Owner';
-      const tid = getActiveTenantId();
-      await upsertFirebaseUserInSql({
-        uid: decoded.uid,
-        email: decoded.email || `${decoded.uid}@rektrs.app`,
-        name: displayName,
-        tenantId: tid,
-        role,
-      });
+      const email = (decoded.email || '').trim().toLowerCase();
+      const displayName = decoded.name || email.split('@')[0] || 'Authorized User';
+      const requestedTid = getActiveTenantId();
+      const meta = tenantsDirectory.find((t) => t.id === requestedTid);
+      const isSandbox = Boolean(meta?.isSandbox || requestedTid === 'rektrs-sandbox');
+
+      const parseEmailAllowlist = (envVal?: string) =>
+        new Set(
+          (envVal || '')
+            .split(',')
+            .map((e) => e.trim().toLowerCase())
+            .filter(Boolean)
+        );
+
+      const platformAdminEmails = parseEmailAllowlist(process.env['PLATFORM_ADMIN_EMAILS']);
+      const configuredOwnerEmails = parseEmailAllowlist(process.env['OWNER_EMAILS']);
+
+      let role: UserRole | null = null;
+      let boundTenantId = requestedTid;
+
+      if (isSandbox) {
+        // Any verified Google account may evaluate the isolated sandbox as a sandbox-only Owner (never PLATFORM_ADMIN).
+        role = 'OWNER';
+        boundTenantId = 'rektrs-sandbox';
+      } else if (email && platformAdminEmails.has(email)) {
+        role = 'PLATFORM_ADMIN';
+      } else {
+        // 1. Check authoritative Cloud SQL app_users binding first (prevents tenant/role spoofing)
+        const existingAppUser = await getAppUserByUid(decoded.uid);
+        if (existingAppUser) {
+          role = existingAppUser.role as UserRole;
+          boundTenantId = existingAppUser.tenantId;
+          if (role !== 'PLATFORM_ADMIN' && boundTenantId !== requestedTid) {
+            res.status(403).json({
+              error: 'CROSS_TENANT_FORBIDDEN',
+              message: 'Your Google account is assigned to a different branch.',
+            });
+            return;
+          }
+        } else if (email && configuredOwnerEmails.has(email)) {
+          role = 'OWNER';
+        } else {
+          // 2. Check if this email matches a provisioned staff member on this branch
+          const staffMatch = email
+            ? db.staff.find((s) => (s.email || '').trim().toLowerCase() === email)
+            : undefined;
+          if (staffMatch) {
+            role = staffMatch.role;
+          } else if (configuredOwnerEmails.size === 0) {
+            // 3. One-time first-run owner claim when no owner has been bound in Cloud SQL yet for this branch
+            const existingUserCount = await countAppUsersForTenant(requestedTid);
+            if (existingUserCount === 0) {
+              role = 'OWNER';
+            }
+          }
+        }
+      }
+
+      if (!role) {
+        addAudit(
+          displayName,
+          'SYSTEM',
+          'UNAUTHORIZED_GOOGLE_LOGIN_BLOCKED',
+          `Blocked unprovisioned Google account (${email || decoded.uid}) from accessing ${db.branchName}.`,
+          'WARNING'
+        );
+        await saveDbAsync('UNAUTHORIZED_GOOGLE_LOGIN_BLOCKED');
+        res.status(403).json({
+          error: 'UNAUTHORIZED_GOOGLE_ACCOUNT',
+          message: 'This Google account is not authorized for this branch. Ask the branch owner to add your email or sign in via Training Sandbox.',
+        });
+        return;
+      }
+
+      if (!isSandbox) {
+        await upsertFirebaseUserInSql({
+          uid: decoded.uid,
+          email: email || `${decoded.uid}@rektrs.app`,
+          name: displayName,
+          tenantId: boundTenantId,
+          role,
+        });
+      }
+
       const fbUser = {
         id: decoded.uid,
         name: displayName,
@@ -1398,12 +1672,13 @@ async function startServer() {
         name: displayName,
         role,
         authMode: 'FIREBASE',
-        tenantId: tid,
+        tenantId: boundTenantId,
         email: decoded.email,
+        isSandboxSession: isSandbox,
       });
-      addAudit(displayName, role, 'FIREBASE_GOOGLE_LOGIN', `Signed in via Google Firebase Auth (${decoded.email || decoded.uid}).`);
-      saveDb();
-      setSessionCookies(req, res, sessionToken, tid);
+      addAudit(displayName, role, 'FIREBASE_GOOGLE_LOGIN', `Signed in via Google Firebase Auth (${decoded.email || decoded.uid}) as ${role}.`);
+      await saveDbAsync('FIREBASE_GOOGLE_LOGIN');
+      setSessionCookies(req, res, sessionToken, boundTenantId);
       res.json({ user: fbUser, sessionToken, context: getPublicContext() });
 
       const fbIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0]?.trim();
@@ -1446,7 +1721,7 @@ async function startServer() {
   });
 
   // 3. Shifts, Pay-In/Out & Blind Close-Z (R-19 / R-27 / R-28 / R-34)
-  app.post('/api/v1/shifts/open', (req, res) => {
+  app.post('/api/v1/shifts/open', async (req, res) => {
     const { openingFloatPaisa } = req.body as { openingFloatPaisa: number };
     if (db.currentShift && db.currentShift.status === 'OPEN') {
       res.status(409).json({ error: 'SHIFT_ALREADY_OPEN', message: 'A shift is already open.' });
@@ -1465,29 +1740,45 @@ async function startServer() {
       hygieneChecklistDone: false,
     };
     addAudit(getCurrentUser()?.name ?? 'Ali Raza', getCurrentUser()?.role ?? 'CASHIER', 'SHIFT_OPENED', `Opened Shift #${shiftNo} with float Rs ${(db.currentShift.openingFloatPaisa / 100).toLocaleString()}`);
-    saveDb();
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('SHIFT_OPENED'));
     res.json(getPublicContext());
   });
 
-  app.post('/api/v1/shifts/cash-event', (req, res) => {
+  app.post('/api/v1/shifts/cash-event', async (req, res) => {
     if (!db.currentShift || db.currentShift.status !== 'OPEN') {
       res.status(409).json({ error: 'NO_OPEN_SHIFT', message: 'Open a shift first.' });
       return;
     }
-    const { type, amountPaisa, reason } = req.body as {
-      type: 'PAY_IN' | 'PAY_OUT';
-      amountPaisa: number;
-      reason: string;
+    const { type, amountPaisa = 0, reasonCode, reason, managerPin } = req.body as {
+      type: 'PAY_IN' | 'PAY_OUT' | 'NO_SALE';
+      amountPaisa?: number;
+      reasonCode?: string;
+      reason?: string;
+      managerPin?: string;
     };
-    if (!amountPaisa || amountPaisa <= 0 || !reason?.trim()) {
-      res.status(400).json({ error: 'INVALID_CASH_EVENT', message: 'Amount and reason are required.' });
+    const mgr = verifyManagerOrOwnerPin(managerPin);
+    const check = validateCashEventInput({
+      type,
+      amountPaisa: Math.round(Number(amountPaisa) || 0),
+      reasonCode,
+      reason,
+      actorRole: getCurrentUser()?.role,
+      managerPinVerified: Boolean(mgr),
+    });
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error, message: check.message });
       return;
     }
+    const bookmarkId = `CAM-01-${new Date().toTimeString().slice(0, 8)}`;
+    const cleanAmt = type === 'NO_SALE' ? 0 : Math.round(Number(amountPaisa) || 0);
     db.currentShift.cashEvents.push({
       id: `ce-${Date.now()}`,
       type,
-      amountPaisa: Math.round(amountPaisa),
-      reason: reason.trim(),
+      amountPaisa: cleanAmt,
+      reason: check.reasonLabel,
+      reasonCode: check.reasonCode,
+      authorizedBy: mgr ? mgr.name : getCurrentUser()?.name ?? 'Cashier',
+      cctvBookmarkId: type === 'PAY_OUT' || type === 'NO_SALE' ? bookmarkId : undefined,
       createdBy: getCurrentUser()?.name ?? 'Cashier',
       createdAt: new Date().toISOString(),
     });
@@ -1496,25 +1787,90 @@ async function startServer() {
         getCurrentUser()?.name ?? 'Cashier',
         getCurrentUser()?.role ?? 'CASHIER',
         'CASH_DRAWER_PAYOUT',
-        `Pay-Out Rs ${Math.round(amountPaisa / 100)}: ${reason.trim()}`,
+        `Pay-Out Rs ${Math.round(cleanAmt / 100)} [${check.reasonCode}]: ${check.reasonLabel}${mgr ? ` (Approved by ${mgr.name})` : ''}`,
         'WARNING',
-        `CAM-01-${new Date().toTimeString().slice(0, 8)}`
+        bookmarkId
+      );
+    } else if (type === 'NO_SALE') {
+      addAudit(
+        getCurrentUser()?.name ?? 'Cashier',
+        getCurrentUser()?.role ?? 'CASHIER',
+        'NO_SALE_DRAWER_OPEN',
+        `No-Sale drawer kick [${check.reasonCode}]: ${check.reasonLabel}${mgr ? ` (Approved by ${mgr.name})` : ''}`,
+        'WARNING',
+        bookmarkId
+      );
+      broadcastTenantEvent(getActiveTenantId(), 'drawer.opened_no_sale', {
+        shiftId: db.currentShift.id,
+        reasonCode: check.reasonCode,
+        reason: check.reasonLabel,
+        cctvBookmarkId: bookmarkId,
+        actor: getCurrentUser()?.name ?? 'Cashier',
+        occurredAt: new Date().toISOString(),
+      });
+    } else {
+      addAudit(
+        getCurrentUser()?.name ?? 'Cashier',
+        getCurrentUser()?.role ?? 'CASHIER',
+        'CASH_DRAWER_PAYIN',
+        `Pay-In Rs ${Math.round(cleanAmt / 100)} [${check.reasonCode}]: ${check.reasonLabel}`,
+        'INFO'
       );
     }
-    saveDb();
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('SHIFT_CASH_EVENT'));
     res.json(getPublicContext());
   });
 
-  app.post('/api/v1/shifts/no-sale', (_req, res) => {
+  app.post('/api/v1/shifts/no-sale', async (req, res) => {
+    const { reasonCode = 'MAKE_CHANGE', reason, managerPin } = (req.body || {}) as {
+      reasonCode?: string;
+      reason?: string;
+      managerPin?: string;
+    };
+    const mgr = verifyManagerOrOwnerPin(managerPin);
+    const check = validateCashEventInput({
+      type: 'NO_SALE',
+      amountPaisa: 0,
+      reasonCode,
+      reason,
+      actorRole: getCurrentUser()?.role,
+      managerPinVerified: Boolean(mgr),
+    });
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error, message: check.message });
+      return;
+    }
+    const bookmarkId = `CAM-01-${new Date().toTimeString().slice(0, 8)}`;
+    if (db.currentShift && db.currentShift.status === 'OPEN') {
+      db.currentShift.cashEvents.push({
+        id: `ce-ns-${Date.now()}`,
+        type: 'NO_SALE',
+        amountPaisa: 0,
+        reason: check.reasonLabel,
+        reasonCode: check.reasonCode,
+        authorizedBy: mgr ? mgr.name : getCurrentUser()?.name ?? 'Cashier',
+        cctvBookmarkId: bookmarkId,
+        createdBy: getCurrentUser()?.name ?? 'Cashier',
+        createdAt: new Date().toISOString(),
+      });
+    }
     addAudit(
       getCurrentUser()?.name ?? 'Ali Raza',
       getCurrentUser()?.role ?? 'CASHIER',
       'NO_SALE_DRAWER_OPEN',
-      'Cash drawer manually kicked open without sale.',
+      `Cash drawer kicked without sale [${check.reasonCode}]: ${check.reasonLabel}${mgr ? ` (Approved by ${mgr.name})` : ''}`,
       'WARNING',
-      `CAM-01-${new Date().toTimeString().slice(0, 8)}`
+      bookmarkId
     );
-    saveDb();
+    broadcastTenantEvent(getActiveTenantId(), 'drawer.opened_no_sale', {
+      shiftId: db.currentShift?.id || null,
+      reasonCode: check.reasonCode,
+      reason: check.reasonLabel,
+      cctvBookmarkId: bookmarkId,
+      actor: getCurrentUser()?.name ?? 'Ali Raza',
+      occurredAt: new Date().toISOString(),
+    });
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('NO_SALE_DRAWER_OPEN'));
     res.json(getPublicContext());
   });
 
@@ -1557,22 +1913,26 @@ async function startServer() {
     });
   });
 
-  app.post('/api/v1/shifts/close-z', (req, res) => {
+  app.post('/api/v1/shifts/close-z', async (req, res) => {
     if (!db.currentShift || db.currentShift.status !== 'OPEN') {
       res.status(409).json({ error: 'NO_OPEN_SHIFT', message: 'No open shift to close.' });
       return;
     }
 
-    // M-06 Rule: Block Close-Z if any rider has unsettled COD cash
-    if (isModuleActive('M-06')) {
-      const unsettledRiders = db.riders.filter((r) => r.codCollectedPaisa > 0 || r.assignedOrderIds.length > 0);
-      if (unsettledRiders.length > 0) {
-        res.status(409).json({
-          error: 'UNSETTLED_RIDERS',
-          message: `Cannot seal Close-Z: ${unsettledRiders.map((r) => r.name).join(', ')} still hold unsettled COD cash/orders. Settle riders in Delivery Dispatch first.`,
-        });
-        return;
-      }
+    // CORE-01 Extensible PreCloseCheck hook (M-06 in-house rider float/COD blocks; 3rd-party aggregators never block)
+    const preCloseBlockers = runCloseZPreChecks({
+      m06Active: isModuleActive('M-06'),
+      riders: db.riders,
+      orders: db.orders,
+      shiftId: db.currentShift.id,
+    });
+    if (preCloseBlockers.length > 0) {
+      res.status(409).json({
+        error: preCloseBlockers[0].code,
+        message: `Cannot seal Close-Z: ${preCloseBlockers.map((b) => b.entityName).join(', ')} hold unsettled opening float or COD cash. Settle in-house riders in Delivery Dispatch first.`,
+        blockers: preCloseBlockers,
+      });
+      return;
     }
 
     const { countedCashPaisa, varianceReason } = req.body as {
@@ -1658,7 +2018,7 @@ async function startServer() {
       recipientName: 'Owner Nightly Pulse',
       category: 'RECEIPT',
       messageBody: `Close-Z Shift #${zSnap.shiftNumber} (${db.branchName}): Net Sales ${Math.round(zSnap.netSalesPaisa / 100)} ${db.currency} | Cash ${Math.round(zSnap.cashSalesPaisa / 100)} vs Digital ${Math.round(zSnap.digitalSalesPaisa / 100)} | Variance ${Math.round(variancePaisa / 100)}.`,
-      status: 'SENT',
+      status: 'QUEUED_LOCAL',
       visualChart: {
         title: `Shift #${zSnap.shiftNumber} Close-Z Visual Summary`,
         subtitle: `${db.branchName} · Cashier ${zSnap.cashierName}`,
@@ -1677,11 +2037,28 @@ async function startServer() {
       variancePaisa !== 0 ? 'WARNING' : 'INFO'
     );
     db.currentShift = null;
-    saveDb();
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('BLIND_CLOSE_Z_SEALED'));
     res.json({ zReport: zSnap, context: getPublicContext() });
   });
 
-  // 4. Catalog & 86 Control
+  // 4. Catalog, Cached Open Food Facts Barcode Lookup & Multi-Surface 86 Control (CORE-04)
+  app.get('/api/v1/catalog/barcode-lookup/:ean', async (req, res) => {
+    const ean = String(req.params.ean || '').replace(/[^0-9]/g, '').slice(0, 18);
+    if (ean.length < 4) {
+      res.status(400).json({ error: 'INVALID_EAN', message: 'Enter a valid numeric barcode (4–18 digits).' });
+      return;
+    }
+    const found = await lookupCatalogBarcodeCached(ean);
+    if (!found) {
+      res.status(404).json({
+        error: 'BARCODE_NOT_FOUND',
+        message: `No Open Food Facts product found for barcode ${ean}. Continue with manual entry.`,
+      });
+      return;
+    }
+    res.json(found);
+  });
+
   app.post('/api/v1/catalog/toggle-86', (req, res) => {
     const { itemId } = req.body as { itemId: string };
     const item = db.catalog.find((c) => c.id === itemId);
@@ -1690,11 +2067,39 @@ async function startServer() {
       return;
     }
     item.soldOut86 = !item.soldOut86;
+
+    // Async multi-surface fan-out to M-10 (Aggregator Hub), M-11 (Webstore), M-13 (Menu Board TV)
+    const activeSurfaces: string[] = ['TILL', 'QR_MENU', 'KDS'];
+    if (isModuleActive('M-10')) {
+      activeSurfaces.push('M-10_AGGREGATORS');
+      if (Array.isArray(db.aggregatorItemMappings)) {
+        for (const mapping of db.aggregatorItemMappings) {
+          if (mapping.internalItemId === item.id) {
+            mapping.isAvailable = !item.soldOut86;
+            mapping.updatedAt = new Date().toISOString();
+          }
+        }
+      }
+    }
+    if (isModuleActive('M-11')) activeSurfaces.push('M-11_WEBSTORE');
+    if (isModuleActive('M-13')) activeSurfaces.push('M-13_MENU_TV');
+
+    const activeTid = getActiveTenantId();
+    queueMicrotask(() => {
+      broadcastTenantEvent(activeTid, 'catalog:86_changed', {
+        itemId: item.id,
+        itemName: item.name,
+        soldOut86: item.soldOut86,
+        surfaces: activeSurfaces,
+        emittedAt: new Date().toISOString(),
+      });
+    });
+
     addAudit(
       getCurrentUser()?.name ?? 'Owner',
       getCurrentUser()?.role ?? 'OWNER',
       item.soldOut86 ? 'ITEM_86_SOLD_OUT' : 'ITEM_86_RESTOCKED',
-      `${item.name} marked ${item.soldOut86 ? 'SOLD OUT (86)' : 'AVAILABLE'} across Till, KDS, Menu TV & Aggregators.`
+      `${item.name} marked ${item.soldOut86 ? 'SOLD OUT (86)' : 'AVAILABLE'} across ${activeSurfaces.join(', ')}.`
     );
     saveDb();
     res.json(getPublicContext());
@@ -2044,152 +2449,114 @@ async function startServer() {
       }
     }
 
-    if (!items || items.length === 0) {
-      res.status(400).json({ error: 'EMPTY_ORDER', message: 'Add at least one item.' });
+    // 1. Recompute item & modifier prices strictly from server-side catalog (never trust client prices)
+    const pricing = recomputeOrderItemsServerSide({
+      items,
+      catalog: db.catalog,
+      branchName: db.branchName,
+      happyHourActive: db.happyHourActive && isModuleActive('M-05'),
+    });
+    if (!pricing.ok) {
+      res.status(pricing.status).json({ error: pricing.error, message: pricing.message });
       return;
     }
+    const { sanitizedItems, subtotalPaisa } = pricing;
 
-    // Recompute prices server-side
-    let subtotalPaisa = 0;
-    const sanitizedItems: OrderItem[] = items.map((line) => {
-      const cat = db.catalog.find((c) => c.id === line.itemId);
-      const branchBase = cat?.branchPrices?.[db.branchName] ?? cat?.pricePaisa;
-      const basePrice = cat
-        ? db.happyHourActive && isModuleActive('M-05') && cat.happyHourPricePaisa
-          ? cat.happyHourPricePaisa
-          : branchBase ?? cat.pricePaisa
-        : line.unitPricePaisa;
-      const modSum = line.modifiers.reduce((s, m) => s + m.pricePaisa, 0);
-      const effectiveUnit = line.unitPricePaisa > basePrice ? line.unitPricePaisa : basePrice + modSum;
-      subtotalPaisa += Math.max(0, effectiveUnit * line.qty - (line.discountPaisa || 0));
-      return {
-        ...line,
-        unitPricePaisa: effectiveUnit,
-      };
+    // 2. Enforce server-side authorization on discounts & tax-exempt overrides
+    const cleanDiscountPaisa = Math.max(0, Math.round(Number(discountPaisa) || 0));
+    const lineDiscountSumPaisa = sanitizedItems.reduce((s, it) => s + (it.discountPaisa || 0), 0);
+    const managerPinFromReq = typeof (req.body as { managerPin?: string })?.managerPin === 'string'
+      ? (req.body as { managerPin?: string }).managerPin
+      : undefined;
+    const authCheck = validateOrderAuthorizations({
+      actorRole: getCurrentUser()?.role,
+      hasValidManagerPin: Boolean(verifyManagerOrOwnerPin(managerPinFromReq)),
+      taxExempt: Boolean(taxExempt),
+      subtotalPaisa,
+      discountPaisa: cleanDiscountPaisa,
+      lineDiscountSumPaisa,
     });
+    if (!authCheck.ok) {
+      res.status(authCheck.status).json({ error: authCheck.error, message: authCheck.message });
+      return;
+    }
 
     const appliedLoyalty = Math.max(0, Math.round(loyaltyRedeemPaisa || 0));
-    const effectiveDiscount = discountPaisa + appliedLoyalty;
+    const effectiveDiscount = cleanDiscountPaisa + appliedLoyalty;
     const netSubtotal = Math.max(0, subtotalPaisa - effectiveDiscount);
     const cleanServiceChargePaisa = Math.max(0, Math.round(serviceChargePaisa || 0));
+    const cleanDeliveryFeePaisa = Math.max(0, Math.round(deliveryFeePaisa || 0));
+    const cleanTipPaisa = Math.max(0, Math.round(tipPaisa || 0));
     const zatcaEnabled = isModuleActive('P-09');
     const dualTaxEnabled = isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03');
-    const { taxPaisa, taxRateLabel } = computeDualTax(netSubtotal, tenders, dualTaxEnabled, zatcaEnabled, Boolean(taxExempt));
-    const totalPaisa = netSubtotal + taxPaisa + cleanServiceChargePaisa + deliveryFeePaisa + tipPaisa;
+    const taxCfg = db.taxConfig || { cashTaxBps: 1600, digitalTaxBps: 800, dualTaxEnabled, taxAuthority: zatcaEnabled ? 'ZATCA' : 'PRA' };
+    const dualTaxResult = computeDualTax(netSubtotal, tenders, dualTaxEnabled, zatcaEnabled, Boolean(taxExempt), {
+      cashTaxBps: taxCfg.cashTaxBps,
+      digitalTaxBps: taxCfg.digitalTaxBps,
+    });
+    const { taxPaisa, cashTaxPaisa, digitalTaxPaisa, taxRateLabel, allocations: tenderTaxAllocations } = dualTaxResult;
+    const totalPaisa = netSubtotal + taxPaisa + cleanServiceChargePaisa + cleanDeliveryFeePaisa + cleanTipPaisa;
     const syncConflicts: string[] = [];
 
-    // Validate Udhaar, Corporate Khata, Gift Card & Loyalty Wallet
+    // 3. Two-phase atomic tender validation: validate ALL balances & tender coverage BEFORE mutating any balance
+    const udhaarOverridePin =
+      typeof (req.body as { udhaarOverridePin?: string })?.udhaarOverridePin === 'string'
+        ? (req.body as { udhaarOverridePin?: string }).udhaarOverridePin
+        : managerPinFromReq;
+    const udhaarOverrideMgr = verifyManagerOrOwnerPin(udhaarOverridePin);
+
+    let paidSum = 0;
     if (mode === 'PAY') {
-      if (appliedLoyalty > 0) {
-        const lCust = db.customers.find((c) => c.id === customerId);
-        if (!lCust || lCust.loyaltyCashbackPaisa < appliedLoyalty) {
-          if (!offlineSyncReplay) {
-            res.status(400).json({ error: 'INSUFFICIENT_LOYALTY', message: 'Insufficient loyalty cashback wallet balance.' });
-            return;
-          }
-          syncConflicts.push('Loyalty wallet mismatch on offline replay');
-        } else {
-          lCust.loyaltyCashbackPaisa -= appliedLoyalty;
-        }
-      }
-
-      for (const gcTender of tenders.filter((t) => t.method === 'GIFT_CARD' && t.amountPaisa > 0)) {
-        const gc = db.giftCards.find((g) => g.code.toUpperCase() === (gcTender.reference || '').trim().toUpperCase());
-        if (!gc) {
-          if (!offlineSyncReplay) {
-            res.status(400).json({ error: 'INVALID_GIFT_CARD', message: 'Enter a valid Gift Card code (e.g. REK-GC-1000).' });
-            return;
-          }
-          syncConflicts.push(`Unknown Gift Card ${gcTender.reference || ''} synced offline`);
-        } else if (gc.balancePaisa < gcTender.amountPaisa) {
-          if (!offlineSyncReplay) {
-            res.status(409).json({
-              error: 'GIFT_CARD_LOW_BALANCE',
-              message: `Gift Card ${gc.code} balance Rs ${Math.round(gc.balancePaisa / 100)} is less than Rs ${Math.round(gcTender.amountPaisa / 100)}.`,
-            });
-            return;
-          }
-          syncConflicts.push(`Gift Card ${gc.code} overdrawn offline`);
-          gc.balancePaisa = 0;
-        } else {
-          gc.balancePaisa -= gcTender.amountPaisa;
-        }
-      }
-
-      const udhaarTender = tenders.find((t) => t.method === 'UDHAAR');
-      if (udhaarTender && udhaarTender.amountPaisa > 0) {
-        const cust = db.customers.find((c) => c.id === customerId);
-        if (!cust) {
-          res.status(400).json({ error: 'CUSTOMER_REQUIRED', message: 'Select a customer for Udhaar Khata.' });
-          return;
-        }
-        if (cust.currentDuePaisa + udhaarTender.amountPaisa > cust.creditLimitPaisa) {
-          if (!offlineSyncReplay) {
-            res.status(409).json({
-              error: 'CREDIT_LIMIT_EXCEEDED',
-              message: `${cust.name} credit limit exceeded (Due Rs ${cust.currentDuePaisa / 100} + New Rs ${udhaarTender.amountPaisa / 100} > Limit Rs ${cust.creditLimitPaisa / 100}).`,
-            });
-            return;
-          }
-          syncConflicts.push(`${cust.name} credit limit breached during offline edge queue`);
-          addAudit(
-            'Offline Edge Sync',
-            'SYSTEM',
-            'OFFLINE_CREDIT_BREACH',
-            `Synced offline order exceeding ${cust.name} Khata limit (Due Rs ${Math.round((cust.currentDuePaisa + udhaarTender.amountPaisa) / 100)} > Limit Rs ${Math.round(cust.creditLimitPaisa / 100)}).`,
-            'CRITICAL'
-          );
-        }
-        cust.currentDuePaisa += udhaarTender.amountPaisa;
-      }
-
-      const corpTender = tenders.find((t) => t.method === 'CORPORATE_KHATA');
-      if (corpTender && corpTender.amountPaisa > 0) {
-        if (!isModuleActive('M-07')) {
-          res.status(403).json({ error: 'MODULE_NOT_ACTIVE', moduleId: 'M-07' });
-          return;
-        }
-        const corp = db.corporates.find((c) => c.id === corporateId);
-        if (!corp) {
-          res.status(400).json({ error: 'CORPORATE_REQUIRED', message: 'Select a corporate account.' });
-          return;
-        }
-        if (corp.unbilledBalancePaisa + corpTender.amountPaisa > corp.creditLimitPaisa) {
-          if (!offlineSyncReplay) {
-            res.status(409).json({ error: 'CORPORATE_LIMIT_EXCEEDED', message: 'Corporate credit limit exceeded.' });
-            return;
-          }
-          syncConflicts.push(`${corp.companyName} limit breached offline`);
-        }
-        if (corporateEmployeeId) {
-          const emp = corp.employees.find((e) => e.id === corporateEmployeeId);
-          if (emp) {
-            const spent = emp.dailySpentPaisa || 0;
-            if (spent + corpTender.amountPaisa > emp.dailyCapPaisa) {
-              if (!offlineSyncReplay) {
-                res.status(409).json({
-                  error: 'CORPORATE_EMP_CAP_EXCEEDED',
-                  message: `${emp.name} daily meal cap exceeded (Used Rs ${Math.round(spent / 100)} + Rs ${Math.round(corpTender.amountPaisa / 100)} > Cap Rs ${Math.round(emp.dailyCapPaisa / 100)}).`,
-                });
-                return;
-              }
-              syncConflicts.push(`${emp.name} daily cap exceeded offline`);
-            }
-            emp.dailySpentPaisa = spent + corpTender.amountPaisa;
-          }
-        }
-        corp.unbilledBalancePaisa += corpTender.amountPaisa;
-      }
-    }
-
-    const paidSum = tenders.reduce((s, t) => s + t.amountPaisa, 0);
-    if (mode === 'PAY' && paidSum < totalPaisa) {
-      res.status(400).json({
-        error: 'INSUFFICIENT_TENDER',
-        message: `Tendered Rs ${(paidSum / 100).toFixed(0)} is less than total Rs ${(totalPaisa / 100).toFixed(0)}.`,
+      const tenderPlan = validateAndPlanTenderMutations({
+        tenders,
+        totalPaisa,
+        appliedLoyalty,
+        customerId,
+        corporateId,
+        corporateEmployeeId,
+        customers: db.customers,
+        giftCards: db.giftCards,
+        corporates: db.corporates,
+        m07Active: isModuleActive('M-07'),
+        offlineSyncReplay,
+        udhaarManagerOverride: udhaarOverrideMgr
+          ? { verified: true, managerName: udhaarOverrideMgr.name }
+          : undefined,
       });
-      return;
+      if (!tenderPlan.ok) {
+        res.status(tenderPlan.status).json({ error: tenderPlan.error, message: tenderPlan.message });
+        return;
+      }
+      paidSum = tenderPlan.paidSum;
+      syncConflicts.push(...tenderPlan.syncConflicts);
+      if (tenderPlan.offlineCreditBreachAudit) {
+        addAudit('Offline Edge Sync', 'SYSTEM', 'OFFLINE_CREDIT_BREACH', tenderPlan.offlineCreditBreachAudit, 'CRITICAL');
+      }
+      if (tenderPlan.udhaarOverrideAudit) {
+        addAudit(
+          udhaarOverrideMgr?.name ?? 'Manager',
+          udhaarOverrideMgr?.role ?? 'MANAGER',
+          'UDHAAR_LIMIT_OVERRIDE',
+          tenderPlan.udhaarOverrideAudit,
+          'WARNING'
+        );
+      }
+      // All checks passed — commit wallet, gift card, Udhaar, and corporate balance updates atomically
+      tenderPlan.commit();
     }
+
+    const enrichedTenders: TenderLine[] = tenders.map((t, idx) => {
+      const alloc = tenderTaxAllocations.find((a) => a.tenderLineId === t.id) || tenderTaxAllocations[idx];
+      return alloc
+        ? {
+            ...t,
+            taxRateBps: alloc.taxRateBps,
+            taxableBasePaisa: alloc.taxableBasePaisa,
+            taxPaisa: alloc.taxPaisa,
+            taxLiabilityAccount: alloc.taxLiabilityAccount,
+          }
+        : t;
+    });
 
     const changeDuePaisa = mode === 'PAY' ? Math.max(0, paidSum - totalPaisa) : 0;
     const seq = db.nextOrderSeq++;
@@ -2211,7 +2578,7 @@ async function startServer() {
       corporateId,
       corporateEmployeeId,
       deliveryZone,
-      deliveryFeePaisa,
+      deliveryFeePaisa: cleanDeliveryFeePaisa,
       status: mode === 'HOLD' ? 'HELD' : mode === 'FIRE' ? 'FIRED' : 'PAID',
       items: sanitizedItems,
       subtotalPaisa,
@@ -2221,10 +2588,13 @@ async function startServer() {
       guestsCount: typeof guestsCount === 'number' && guestsCount > 0 ? Math.round(guestsCount) : undefined,
       orderNote: orderNote?.trim() || undefined,
       taxPaisa,
+      cashTaxPaisa,
+      digitalTaxPaisa,
+      tenderTaxAllocations,
       taxRateLabel,
-      tipPaisa,
+      tipPaisa: cleanTipPaisa,
       totalPaisa,
-      tenders,
+      tenders: enrichedTenders,
       changeDuePaisa,
       fiscalInvoiceNo: fiscal.fiscalInvoiceNo,
       fiscalProvider: fiscal.fiscalProvider,
@@ -2343,10 +2713,17 @@ async function startServer() {
         accountCode: '4001',
         accountName: 'Food & Beverage Revenue',
         debitPaisa: 0,
-        creditPaisa: netSubtotal + cleanServiceChargePaisa + deliveryFeePaisa + tipPaisa,
+        creditPaisa: netSubtotal + cleanServiceChargePaisa + cleanDeliveryFeePaisa + cleanTipPaisa,
       });
-      if (taxPaisa > 0) {
-        journalLines.push({ accountCode: '2201', accountName: 'PRA Output Tax Payable', debitPaisa: 0, creditPaisa: taxPaisa });
+      if (zatcaEnabled && taxPaisa > 0) {
+        journalLines.push({ accountCode: '2201', accountName: 'ZATCA Output Tax Payable (15%)', debitPaisa: 0, creditPaisa: taxPaisa });
+      } else {
+        if (cashTaxPaisa > 0) {
+          journalLines.push({ accountCode: '2210-CASH', accountName: 'Output Tax Payable (16% Cash)', debitPaisa: 0, creditPaisa: cashTaxPaisa });
+        }
+        if (digitalTaxPaisa > 0) {
+          journalLines.push({ accountCode: '2210-DIGITAL', accountName: 'Output Tax Payable (8% Digital)', debitPaisa: 0, creditPaisa: digitalTaxPaisa });
+        }
       }
       addBalancedJournal(`ORD-${orderNumber}`, 'Core POS + Fiscal', `${channel} Order ${orderNumber} (${taxRateLabel})`, journalLines);
 
@@ -2354,11 +2731,11 @@ async function startServer() {
         const earned = Math.round(netSubtotal * 0.05);
         if (earned > 0) cust.loyaltyCashbackPaisa += earned;
       }
-      if (tipPaisa > 0 && isModuleActive('E-07')) {
+      if (cleanTipPaisa > 0 && isModuleActive('E-07')) {
         const eligibleStaff = db.staff.filter((s) => s.baseSalaryPaisa > 0);
         if (eligibleStaff.length > 0) {
-          const share = Math.floor(tipPaisa / eligibleStaff.length);
-          let remTip = tipPaisa - share * eligibleStaff.length;
+          const share = Math.floor(cleanTipPaisa / eligibleStaff.length);
+          let remTip = cleanTipPaisa - share * eligibleStaff.length;
           for (const st of eligibleStaff) {
             const extra = remTip > 0 ? 1 : 0;
             if (remTip > 0) remTip--;
@@ -2384,10 +2761,14 @@ async function startServer() {
     res.json({ order, context: getPublicContext(), syncConflicts });
   });
 
-  app.post('/api/v1/orders/:id/pay-held', (req, res) => {
+  app.post('/api/v1/orders/:id/pay-held', tillRoles, async (req, res) => {
     const order = db.orders.find((o) => o.id === req.params.id);
     if (!order) {
       res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+      return;
+    }
+    if (order.status === 'PAID' || order.status === 'VOIDED' || order.status === 'REFUNDED') {
+      res.status(409).json({ error: 'ORDER_NOT_PAYABLE', message: `Order ${order.orderNumber} is already ${order.status}.` });
       return;
     }
     const {
@@ -2396,6 +2777,7 @@ async function startServer() {
       loyaltyRedeemPaisa = 0,
       serviceChargePaisa,
       taxExempt,
+      managerPin,
       customerId,
       corporateId,
       corporateEmployeeId,
@@ -2405,6 +2787,7 @@ async function startServer() {
       loyaltyRedeemPaisa?: number;
       serviceChargePaisa?: number;
       taxExempt?: boolean;
+      managerPin?: string;
       customerId?: string;
       corporateId?: string;
       corporateEmployeeId?: string;
@@ -2418,96 +2801,69 @@ async function startServer() {
       0,
       Math.round(typeof serviceChargePaisa === 'number' ? serviceChargePaisa : order.serviceChargePaisa || 0)
     );
+    const effTipPaisa = Math.max(0, Math.round(tipPaisa || 0));
     const effTaxExempt = typeof taxExempt === 'boolean' ? taxExempt : Boolean(order.taxExempt);
-    const { taxPaisa, taxRateLabel } = computeDualTax(
+
+    // Require Manager/Owner authorization when enabling tax-exempt on settlement
+    if (effTaxExempt && !order.taxExempt) {
+      const authCheck = validateOrderAuthorizations({
+        actorRole: getCurrentUser()?.role,
+        hasValidManagerPin: Boolean(verifyManagerOrOwnerPin(managerPin)),
+        taxExempt: true,
+        subtotalPaisa: order.subtotalPaisa,
+        discountPaisa: order.discountPaisa,
+      });
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ error: authCheck.error, message: authCheck.message });
+        return;
+      }
+    }
+
+    const zatcaActiveHeld = isModuleActive('P-09');
+    const dualActiveHeld = isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03');
+    const taxCfgHeld = db.taxConfig || { cashTaxBps: 1600, digitalTaxBps: 800, dualTaxEnabled: dualActiveHeld, taxAuthority: zatcaActiveHeld ? 'ZATCA' : 'PRA' };
+    const {
+      taxPaisa,
+      cashTaxPaisa: heldCashTaxPaisa,
+      digitalTaxPaisa: heldDigitalTaxPaisa,
+      taxRateLabel,
+      allocations: heldTaxAllocs,
+    } = computeDualTax(
       netSubtotal,
       tenders,
-      isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03'),
-      isModuleActive('P-09'),
-      effTaxExempt
+      dualActiveHeld,
+      zatcaActiveHeld,
+      effTaxExempt,
+      { cashTaxBps: taxCfgHeld.cashTaxBps, digitalTaxBps: taxCfgHeld.digitalTaxBps }
     );
-    const totalPaisa = netSubtotal + taxPaisa + effServiceChargePaisa + order.deliveryFeePaisa + tipPaisa;
-    const paidSum = tenders.reduce((s, t) => s + t.amountPaisa, 0);
-    if (paidSum < totalPaisa) {
-      res.status(400).json({ error: 'INSUFFICIENT_TENDER', message: 'Tender amount is less than total due.' });
+    const totalPaisa = netSubtotal + taxPaisa + effServiceChargePaisa + order.deliveryFeePaisa + effTipPaisa;
+    const effCustomerId = customerId || order.customerId;
+    const effCorporateId = corporateId || order.corporateId;
+    const heldOverrideMgr = verifyManagerOrOwnerPin(managerPin);
+
+    // Two-phase atomic tender validation (ZERO balance mutation if any check fails)
+    const tenderPlan = validateAndPlanTenderMutations({
+      tenders,
+      totalPaisa,
+      appliedLoyalty,
+      customerId: effCustomerId,
+      corporateId: effCorporateId,
+      corporateEmployeeId,
+      customers: db.customers,
+      giftCards: db.giftCards,
+      corporates: db.corporates,
+      m07Active: isModuleActive('M-07'),
+      udhaarManagerOverride: heldOverrideMgr ? { verified: true, managerName: heldOverrideMgr.name } : undefined,
+    });
+    if (!tenderPlan.ok) {
+      res.status(tenderPlan.status).json({ error: tenderPlan.error, message: tenderPlan.message });
       return;
     }
-
-    const effCustomerId = customerId || order.customerId;
-    if (appliedLoyalty > 0) {
-      const lCust = db.customers.find((c) => c.id === effCustomerId);
-      if (!lCust || lCust.loyaltyCashbackPaisa < appliedLoyalty) {
-        res.status(400).json({ error: 'INSUFFICIENT_LOYALTY', message: 'Insufficient loyalty cashback wallet balance.' });
-        return;
-      }
-      lCust.loyaltyCashbackPaisa -= appliedLoyalty;
+    const paidSum = tenderPlan.paidSum;
+    if (tenderPlan.udhaarOverrideAudit) {
+      addAudit(heldOverrideMgr?.name ?? 'Manager', heldOverrideMgr?.role ?? 'MANAGER', 'UDHAAR_LIMIT_OVERRIDE', tenderPlan.udhaarOverrideAudit, 'WARNING');
     }
-
-    for (const gcTender of tenders.filter((t) => t.method === 'GIFT_CARD' && t.amountPaisa > 0)) {
-      const gc = db.giftCards.find((g) => g.code.toUpperCase() === (gcTender.reference || '').trim().toUpperCase());
-      if (!gc) {
-        res.status(400).json({ error: 'INVALID_GIFT_CARD', message: 'Enter a valid Gift Card code (e.g. REK-GC-1000).' });
-        return;
-      }
-      if (gc.balancePaisa < gcTender.amountPaisa) {
-        res.status(409).json({
-          error: 'GIFT_CARD_LOW_BALANCE',
-          message: `Gift Card ${gc.code} balance Rs ${Math.round(gc.balancePaisa / 100)} is less than Rs ${Math.round(gcTender.amountPaisa / 100)}.`,
-        });
-        return;
-      }
-      gc.balancePaisa -= gcTender.amountPaisa;
-    }
-
-    const udhaar = tenders.find((t) => t.method === 'UDHAAR');
-    if (udhaar && udhaar.amountPaisa > 0) {
-      const cust = db.customers.find((c) => c.id === effCustomerId);
-      if (!cust) {
-        res.status(400).json({ error: 'CUSTOMER_REQUIRED', message: 'Select a customer for Udhaar Khata.' });
-        return;
-      }
-      if (cust.currentDuePaisa + udhaar.amountPaisa > cust.creditLimitPaisa) {
-        res.status(409).json({
-          error: 'CREDIT_LIMIT_EXCEEDED',
-          message: `${cust.name} credit limit exceeded.`,
-        });
-        return;
-      }
-      cust.currentDuePaisa += udhaar.amountPaisa;
-    }
-
-    const effCorporateId = corporateId || order.corporateId;
-    const corpTender = tenders.find((t) => t.method === 'CORPORATE_KHATA');
-    if (corpTender && corpTender.amountPaisa > 0) {
-      if (!isModuleActive('M-07')) {
-        res.status(403).json({ error: 'MODULE_NOT_ACTIVE', moduleId: 'M-07' });
-        return;
-      }
-      const corp = db.corporates.find((c) => c.id === effCorporateId);
-      if (!corp) {
-        res.status(400).json({ error: 'CORPORATE_REQUIRED', message: 'Select a corporate account.' });
-        return;
-      }
-      if (corp.unbilledBalancePaisa + corpTender.amountPaisa > corp.creditLimitPaisa) {
-        res.status(409).json({ error: 'CORPORATE_LIMIT_EXCEEDED', message: 'Corporate credit limit exceeded.' });
-        return;
-      }
-      if (corporateEmployeeId) {
-        const emp = corp.employees.find((e) => e.id === corporateEmployeeId);
-        if (emp) {
-          const spent = emp.dailySpentPaisa || 0;
-          if (spent + corpTender.amountPaisa > emp.dailyCapPaisa) {
-            res.status(409).json({
-              error: 'CORPORATE_EMP_CAP_EXCEEDED',
-              message: `${emp.name} daily meal cap exceeded.`,
-            });
-            return;
-          }
-          emp.dailySpentPaisa = spent + corpTender.amountPaisa;
-        }
-      }
-      corp.unbilledBalancePaisa += corpTender.amountPaisa;
-    }
+    tenderPlan.commit();
 
     order.discountPaisa = effectiveDiscount;
     order.serviceChargePaisa = effServiceChargePaisa || undefined;
@@ -2517,10 +2873,24 @@ async function startServer() {
     order.corporateId = effCorporateId;
     order.corporateEmployeeId = corporateEmployeeId;
     order.taxPaisa = taxPaisa;
+    order.cashTaxPaisa = heldCashTaxPaisa;
+    order.digitalTaxPaisa = heldDigitalTaxPaisa;
+    order.tenderTaxAllocations = heldTaxAllocs;
     order.taxRateLabel = taxRateLabel;
-    order.tipPaisa = tipPaisa;
+    order.tipPaisa = effTipPaisa;
     order.totalPaisa = totalPaisa;
-    order.tenders = tenders;
+    order.tenders = tenders.map((t, idx) => {
+      const alloc = heldTaxAllocs.find((a) => a.tenderLineId === t.id) || heldTaxAllocs[idx];
+      return alloc
+        ? {
+            ...t,
+            taxRateBps: alloc.taxRateBps,
+            taxableBasePaisa: alloc.taxableBasePaisa,
+            taxPaisa: alloc.taxPaisa,
+            taxLiabilityAccount: alloc.taxLiabilityAccount,
+          }
+        : t;
+    });
     order.changeDuePaisa = Math.max(0, paidSum - totalPaisa);
     order.status = 'PAID';
     order.paidAt = new Date().toISOString();
@@ -2565,23 +2935,30 @@ async function startServer() {
       accountCode: '4001',
       accountName: 'Food & Beverage Revenue',
       debitPaisa: 0,
-      creditPaisa: netSubtotal + effServiceChargePaisa + order.deliveryFeePaisa + tipPaisa,
+      creditPaisa: netSubtotal + effServiceChargePaisa + order.deliveryFeePaisa + effTipPaisa,
     });
-    if (taxPaisa > 0) {
-      journalLines.push({ accountCode: '2201', accountName: 'PRA Output Tax Payable', debitPaisa: 0, creditPaisa: taxPaisa });
+    if (zatcaActiveHeld && taxPaisa > 0) {
+      journalLines.push({ accountCode: '2201', accountName: 'ZATCA Output Tax Payable (15%)', debitPaisa: 0, creditPaisa: taxPaisa });
+    } else {
+      if (heldCashTaxPaisa > 0) {
+        journalLines.push({ accountCode: '2210-CASH', accountName: 'Output Tax Payable (16% Cash)', debitPaisa: 0, creditPaisa: heldCashTaxPaisa });
+      }
+      if (heldDigitalTaxPaisa > 0) {
+        journalLines.push({ accountCode: '2210-DIGITAL', accountName: 'Output Tax Payable (8% Digital)', debitPaisa: 0, creditPaisa: heldDigitalTaxPaisa });
+      }
     }
-    addBalancedJournal(`ORD-${order.orderNumber}`, 'Core POS Settlement', `Settled ${order.orderNumber}`, journalLines);
+    addBalancedJournal(`ORD-${order.orderNumber}`, 'Core POS Settlement', `Settled ${order.orderNumber} (${taxRateLabel})`, journalLines);
 
     const custForLoyalty = effCustomerId ? db.customers.find((c) => c.id === effCustomerId) : undefined;
     if (custForLoyalty && (isModuleActive('E-07') || order.channel === 'WEBSTORE' || order.channel === 'QR_GUEST')) {
       const earned = Math.round(netSubtotal * 0.05);
       if (earned > 0) custForLoyalty.loyaltyCashbackPaisa += earned;
     }
-    if (tipPaisa > 0 && isModuleActive('E-07')) {
+    if (effTipPaisa > 0 && isModuleActive('E-07')) {
       const eligibleStaff = db.staff.filter((s) => s.baseSalaryPaisa > 0);
       if (eligibleStaff.length > 0) {
-        const share = Math.floor(tipPaisa / eligibleStaff.length);
-        let remTip = tipPaisa - share * eligibleStaff.length;
+        const share = Math.floor(effTipPaisa / eligibleStaff.length);
+        let remTip = effTipPaisa - share * eligibleStaff.length;
         for (const st of eligibleStaff) {
           const extra = remTip > 0 ? 1 : 0;
           if (remTip > 0) remTip--;
@@ -2590,15 +2967,28 @@ async function startServer() {
       }
     }
 
-    saveDb();
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('ORDER_PAID_HELD'));
     res.json({ order, context: getPublicContext() });
   });
 
-  app.post('/api/v1/orders/:id/void', (req, res) => {
-    const { managerPin, reason } = req.body as { managerPin: string; reason: string };
+  app.post('/api/v1/orders/:id/void', tillRoles, async (req, res) => {
+    const { managerPin, reasonCode, reason, ownerSessionConfirmed } = req.body as {
+      managerPin?: string;
+      reasonCode?: string;
+      reason?: string;
+      ownerSessionConfirmed?: boolean;
+    };
     const mgr = verifyManagerOrOwnerPin(managerPin);
-    if (!mgr) {
-      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Valid Manager or Owner staff PIN required to void an order.' });
+    const authResult = verifyVoidAuthorization({
+      actorRole: getCurrentUser()?.role,
+      actorName: getCurrentUser()?.name,
+      ownerSessionConfirmed: Boolean(ownerSessionConfirmed),
+      managerPinSigner: mgr ? { name: mgr.name, role: mgr.role } : null,
+      reasonCode,
+      reason,
+    });
+    if (!authResult.ok) {
+      res.status(authResult.status).json({ error: authResult.error, message: authResult.message });
       return;
     }
     const order = db.orders.find((o) => o.id === req.params.id);
@@ -2607,7 +2997,9 @@ async function startServer() {
       return;
     }
     order.status = 'VOIDED';
-    order.voidReason = reason || 'Customer Cancelled';
+    order.voidReason = authResult.reasonLabel;
+    order.voidReasonCode = authResult.reasonCode;
+    order.voidAuthMode = authResult.authMode;
     db.kdsTickets = db.kdsTickets.filter((k) => k.orderId !== order.id);
     if (order.tableId) {
       const tbl = db.tables.find((t) => t.id === order.tableId);
@@ -2618,14 +3010,14 @@ async function startServer() {
       }
     }
     addAudit(
-      getCurrentUser()?.name ?? 'Cashier',
-      getCurrentUser()?.role ?? 'CASHIER',
+      authResult.authorizedByName,
+      authResult.authorizedByRole,
       'ORDER_VOIDED',
-      `Order ${order.orderNumber} (Rs ${Math.round(order.totalPaisa / 100)}) voided by ${mgr.name}: ${order.voidReason}`,
+      `Order ${order.orderNumber} (Rs ${Math.round(order.totalPaisa / 100)}) voided via ${authResult.authMode} [${authResult.reasonCode}]: ${order.voidReason}`,
       order.totalPaisa >= 150000 ? 'CRITICAL' : 'WARNING',
       `CAM-01-${new Date().toTimeString().slice(0, 8)}`
     );
-    saveDb();
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('ORDER_VOIDED'));
     res.json(getPublicContext());
   });
 
@@ -2661,13 +3053,25 @@ async function startServer() {
     res.json({ order, context: getPublicContext() });
   });
 
-  app.post('/api/v1/orders/:id/refund', (req, res) => {
-    const { managerPin, reason } = req.body as { managerPin?: string; reason?: string };
+  app.post('/api/v1/orders/:id/refund', tillRoles, async (req, res) => {
+    const { managerPin, reason, ownerSessionConfirmed, lineItems } = req.body as {
+      managerPin?: string;
+      reason?: string;
+      ownerSessionConfirmed?: boolean;
+      lineItems?: Array<{ lineId: string; qty: number }>;
+    };
+    const currentActor = getCurrentUser();
+    const isOwnerSession =
+      Boolean(ownerSessionConfirmed) &&
+      (currentActor?.role === 'OWNER' || currentActor?.role === 'MANAGER' || currentActor?.role === 'PLATFORM_ADMIN');
     const mgr = verifyManagerOrOwnerPin(managerPin);
-    if (!mgr) {
-      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Valid Manager or Owner staff PIN required to issue a paid order refund.' });
+    if (!mgr && !isOwnerSession) {
+      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Valid Manager/Owner session or staff PIN required to issue a refund.' });
       return;
     }
+    const approverName = mgr?.name ?? currentActor?.name ?? 'Manager';
+    const approverRole = mgr?.role ?? currentActor?.role ?? 'MANAGER';
+
     const order = db.orders.find((o) => o.id === req.params.id);
     if (!order) {
       res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Order not found.' });
@@ -2681,62 +3085,165 @@ async function startServer() {
       return;
     }
 
-    const refundReason = reason?.trim() || 'Manager Approved Full Refund';
-    order.status = 'REFUNDED';
+    const origNetBase = Math.max(0, order.subtotalPaisa - order.discountPaisa);
+    const origAllocs =
+      order.tenderTaxAllocations && order.tenderTaxAllocations.length > 0
+        ? order.tenderTaxAllocations
+        : computeDualTax(
+            origNetBase,
+            order.tenders,
+            isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03'),
+            isModuleActive('P-09'),
+            Boolean(order.taxExempt),
+            db.taxConfig
+          ).allocations;
+
+    const isPartialRequest = Array.isArray(lineItems) && lineItems.length > 0;
+    const prevRefundedByLine = order.refundedLineQuantities || {};
+    let refundBasePaisa = origNetBase;
+    let refundNonTaxExtras = (order.serviceChargePaisa || 0) + order.deliveryFeePaisa + order.tipPaisa;
+    const newlyRefundedQty: Record<string, number> = { ...prevRefundedByLine };
+
+    if (isPartialRequest) {
+      let partialLineGross = 0;
+      for (const reqLine of lineItems!) {
+        const line = order.items.find((i) => i.lineId === reqLine.lineId);
+        if (!line) {
+          res.status(400).json({ error: 'INVALID_REFUND_LINE', message: `Line ${reqLine.lineId} does not exist on order ${order.orderNumber}.` });
+          return;
+        }
+        const already = prevRefundedByLine[line.lineId] || 0;
+        const remainingQty = Math.max(0, line.qty - already);
+        const qtyToRefund = Math.floor(Number(reqLine.qty) || 0);
+        if (qtyToRefund <= 0 || qtyToRefund > remainingQty) {
+          res.status(400).json({
+            error: 'INVALID_REFUND_QTY',
+            message: `Cannot refund ${qtyToRefund}x ${line.name} (only ${remainingQty} refundable remaining).`,
+          });
+          return;
+        }
+        const perUnitNet = Math.round((line.unitPricePaisa * line.qty - (line.discountPaisa || 0)) / line.qty);
+        partialLineGross += perUnitNet * qtyToRefund;
+        newlyRefundedQty[line.lineId] = already + qtyToRefund;
+      }
+      if (partialLineGross <= 0) {
+        res.status(400).json({ error: 'EMPTY_PARTIAL_REFUND', message: 'Select at least one item quantity to refund.' });
+        return;
+      }
+      const orderDiscountRatio = order.subtotalPaisa > 0 ? order.discountPaisa / order.subtotalPaisa : 0;
+      refundBasePaisa = Math.min(origNetBase, Math.max(0, Math.round(partialLineGross * (1 - orderDiscountRatio))));
+      refundNonTaxExtras = 0;
+    }
+
+    const { cashTaxReversalPaisa, digitalTaxReversalPaisa, totalTaxReversalPaisa } = computeRefundTaxReversal(
+      origAllocs,
+      refundBasePaisa
+    );
+    const refundTotalPaisa = refundBasePaisa + refundNonTaxExtras + totalTaxReversalPaisa;
+    const alreadyRefundedTotal = order.refundedTotalPaisa || 0;
+    const cappedRefundTotal = Math.min(Math.max(0, order.totalPaisa - alreadyRefundedTotal), refundTotalPaisa);
+    if (cappedRefundTotal <= 0) {
+      res.status(409).json({ error: 'ALREADY_FULLY_REFUNDED', message: `Order ${order.orderNumber} has no remaining refundable balance.` });
+      return;
+    }
+
+    const allLinesExhausted =
+      !isPartialRequest ||
+      order.items.every((it) => (newlyRefundedQty[it.lineId] || 0) >= it.qty) ||
+      alreadyRefundedTotal + cappedRefundTotal >= order.totalPaisa;
+
+    const refundReason = reason?.trim() || (allLinesExhausted ? 'Manager Approved Full Refund' : 'Manager Approved Partial Line Refund');
+    order.refundedLineQuantities = newlyRefundedQty;
+    order.refundedTotalPaisa = alreadyRefundedTotal + cappedRefundTotal;
     order.refundReason = refundReason;
     order.refundedAt = new Date().toISOString();
-
-    // Reverse Udhaar or Corporate balances if used
-    const udhaar = order.tenders.find((t) => t.method === 'UDHAAR');
-    if (udhaar && order.customerId) {
-      const cust = db.customers.find((c) => c.id === order.customerId);
-      if (cust) cust.currentDuePaisa = Math.max(0, cust.currentDuePaisa - udhaar.amountPaisa);
-    }
-    const corpT = order.tenders.find((t) => t.method === 'CORPORATE_KHATA');
-    if (corpT && order.corporateId) {
-      const corp = db.corporates.find((c) => c.id === order.corporateId);
-      if (corp) corp.unbilledBalancePaisa = Math.max(0, corp.unbilledBalancePaisa - corpT.amountPaisa);
+    if (allLinesExhausted) {
+      order.status = 'REFUNDED';
     }
 
-    // Balanced reversal double-entry journal
-    const netRev =
-      Math.max(0, order.subtotalPaisa - order.discountPaisa) +
-      (order.serviceChargePaisa || 0) +
-      order.deliveryFeePaisa +
-      order.tipPaisa;
-    const revLines: JournalEntry['lines'] = [
-      { accountCode: '4001', accountName: 'Sales Returns & Refunds (Reversal)', debitPaisa: netRev, creditPaisa: 0 },
-    ];
-    if (order.taxPaisa > 0) {
-      revLines.push({ accountCode: '2201', accountName: 'PRA Output Tax Reversed', debitPaisa: order.taxPaisa, creditPaisa: 0 });
+    // Proportionally reverse tenders up to cappedRefundTotal
+    let remTenderRev = cappedRefundTotal;
+    const revLines: JournalEntry['lines'] = [];
+    const revTaxCash = Math.min(cashTaxReversalPaisa, cappedRefundTotal);
+    const revTaxDigital = Math.min(digitalTaxReversalPaisa, Math.max(0, cappedRefundTotal - revTaxCash));
+    const revNetSales = Math.max(0, cappedRefundTotal - revTaxCash - revTaxDigital);
+
+    if (revNetSales > 0) {
+      revLines.push({ accountCode: '4001', accountName: 'Sales Returns & Refunds (Reversal)', debitPaisa: revNetSales, creditPaisa: 0 });
     }
-    let remRefund = order.totalPaisa;
+    if (revTaxCash > 0) {
+      revLines.push({
+        accountCode: isModuleActive('P-09') ? '2201' : '2210-CASH',
+        accountName: isModuleActive('P-09') ? 'ZATCA Output Tax Reversed' : 'Output Tax Reversed (16% Cash)',
+        debitPaisa: revTaxCash,
+        creditPaisa: 0,
+      });
+    }
+    if (revTaxDigital > 0) {
+      revLines.push({
+        accountCode: '2210-DIGITAL',
+        accountName: 'Output Tax Reversed (8% Digital)',
+        debitPaisa: revTaxDigital,
+        creditPaisa: 0,
+      });
+    }
+
     for (const t of order.tenders) {
-      const applied = Math.min(t.amountPaisa, remRefund);
+      const applied = Math.min(t.amountPaisa, remTenderRev);
       if (applied <= 0) continue;
-      remRefund -= applied;
+      remTenderRev -= applied;
       if (t.method === 'CASH') {
         revLines.push({ accountCode: '1001', accountName: 'Cash Refunded from Drawer', debitPaisa: 0, creditPaisa: applied });
-      } else if (t.method === 'UDHAAR' || t.method === 'CORPORATE_KHATA') {
+      } else if (t.method === 'UDHAAR') {
+        if (order.customerId) {
+          const cust = db.customers.find((c) => c.id === order.customerId);
+          if (cust) cust.currentDuePaisa = Math.max(0, cust.currentDuePaisa - applied);
+        }
         revLines.push({ accountCode: '1101', accountName: 'Accounts Receivable Reversed', debitPaisa: 0, creditPaisa: applied });
+      } else if (t.method === 'CORPORATE_KHATA') {
+        if (order.corporateId) {
+          const corp = db.corporates.find((c) => c.id === order.corporateId);
+          if (corp) corp.unbilledBalancePaisa = Math.max(0, corp.unbilledBalancePaisa - applied);
+        }
+        revLines.push({ accountCode: '1101', accountName: 'Corporate Receivable Reversed', debitPaisa: 0, creditPaisa: applied });
       } else if (t.method === 'GIFT_CARD') {
+        const gc = db.giftCards.find((g) => g.code.toUpperCase() === (t.reference || '').trim().toUpperCase());
+        if (gc) gc.balancePaisa += applied;
         revLines.push({ accountCode: '2305', accountName: 'Gift Card Liability Restored', debitPaisa: 0, creditPaisa: applied });
       } else {
         revLines.push({ accountCode: '1020', accountName: `${t.method} Idempotent Refund Clearing`, debitPaisa: 0, creditPaisa: applied });
       }
     }
-    addBalancedJournal(`RFD-${order.orderNumber}`, 'Core Refunds + Gateway Reversal', `Full Refund for ${order.orderNumber}: ${refundReason}`, revLines);
+    if (remTenderRev > 0) {
+      revLines.push({ accountCode: '1001', accountName: 'Cash Refunded from Drawer', debitPaisa: 0, creditPaisa: remTenderRev });
+    }
+
+    addBalancedJournal(
+      `RFD-${order.orderNumber}${allLinesExhausted ? '' : '-P'}`,
+      'Core Refunds + Dual-Tax Reversal',
+      `${allLinesExhausted ? 'Full' : 'Partial'} Refund for ${order.orderNumber}: ${refundReason}`,
+      revLines
+    );
 
     addAudit(
-      mgr?.name ?? 'Bilal Khan',
-      'MANAGER',
-      'ORDER_REFUNDED',
-      `Refunded ${order.orderNumber} (Rs ${Math.round(order.totalPaisa / 100)}): ${refundReason}`,
+      approverName,
+      approverRole,
+      allLinesExhausted ? 'ORDER_REFUNDED' : 'ORDER_PARTIAL_REFUND',
+      `Refunded ${order.orderNumber} (Rs ${(cappedRefundTotal / 100).toFixed(2)} incl. Cash Tax Rs ${(revTaxCash / 100).toFixed(2)} / Digital Tax Rs ${(revTaxDigital / 100).toFixed(2)}): ${refundReason}`,
       'CRITICAL',
       `CAM-01-${new Date().toTimeString().slice(0, 8)}`
     );
-    saveDb();
-    res.json({ order, context: getPublicContext() });
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('ORDER_REFUNDED'));
+    res.json({
+      order,
+      refundSummary: {
+        partial: !allLinesExhausted,
+        refundedTotalPaisa: cappedRefundTotal,
+        cashTaxReversalPaisa: revTaxCash,
+        digitalTaxReversalPaisa: revTaxDigital,
+      },
+      context: getPublicContext(),
+    });
   });
 
   // 6. Split Check, Table Transfer & Check Merge (M-02 / M-03)
@@ -2886,11 +3393,16 @@ async function startServer() {
     res.json({ table: tbl, context: getPublicContext() });
   });
 
-  // 7. KDS Actions (M-01) — auto-triggers Aggregator orderPreparedUrl (READY_FOR_PICKUP) on bump
+  // 7. KDS Actions (M-01) — atomic persistence + dedicated SSE delta sync + Aggregator orderPreparedUrl on bump
   app.post('/api/v1/kds/tickets/:id/bump', requireModule('M-01'), async (req, res) => {
     const ticket = db.kdsTickets.find((k) => k.id === req.params.id);
     if (!ticket) {
       res.status(404).json({ error: 'TICKET_NOT_FOUND' });
+      return;
+    }
+    // Idempotent guard: double-tap or network retry on an already-bumped ticket is a clean no-op
+    if (ticket.status === 'BUMPED') {
+      res.json(getPublicContext());
       return;
     }
     const hasUnackedDiff = ticket.items.some((i) => i.modifiedDiff && !i.modifiedDiff.acknowledged);
@@ -2898,14 +3410,23 @@ async function startServer() {
       res.status(409).json({ error: 'DIFF_ACK_REQUIRED', message: 'Tap ACK CHANGE! on modified items before bumping.' });
       return;
     }
+    const tid = getActiveTenantId();
+    const actorName = getCurrentUser()?.name ?? 'Kitchen Expo';
+    const actorRole = getCurrentUser()?.role ?? 'KITCHEN';
+    const excludeClientId = getRequestScopeOrNull()?.clientId;
+
     ticket.status = 'BUMPED';
     ticket.bagChecklistVerified = Boolean(req.body?.bagVerified);
     // Mark dine-in table FOOD_READY
     const ord = db.orders.find((o) => o.id === ticket.orderId);
+    let updatedTableId: string | undefined;
+    let updatedTableStatus: 'FOOD_READY' | undefined;
     if (ord?.tableId) {
       const tbl = db.tables.find((t) => t.id === ord.tableId);
       if (tbl && tbl.status === 'OCCUPIED') {
         tbl.status = 'FOOD_READY';
+        updatedTableId = tbl.id;
+        updatedTableStatus = 'FOOD_READY';
       }
     }
     // Aggregator Two-Way Sync: Notify Foodpanda / Yango / Krave Mart rider immediately via orderPreparedUrl
@@ -2916,8 +3437,7 @@ async function startServer() {
       if (!ord.aggregatorMeta.cookingStartedAt) {
         ord.aggregatorMeta.cookingStartedAt = nowIso;
       }
-      const activeTenantId = getActiveTenantId();
-      const storedPlatformCfg = (tenantIntegrationsCache.get(activeTenantId) || []).find(
+      const storedPlatformCfg = (tenantIntegrationsCache.get(tid) || []).find(
         (i) => i.providerId === ord.aggregatorMeta!.platform && i.enabled
       );
       const envFallbackKey = `${ord.aggregatorMeta.platform}_WEBHOOK_SECRET`;
@@ -2938,55 +3458,148 @@ async function startServer() {
       ord.aggregatorMeta.callbackLog.unshift(prepAttempt);
       ticket.aggregatorMeta = { ...ord.aggregatorMeta };
       addAudit(
-        getCurrentUser()?.name ?? 'Kitchen Expo',
-        getCurrentUser()?.role ?? 'KITCHEN',
+        actorName,
+        actorRole,
         'AGGREGATOR_ORDER_PREPARED',
         `Marked ${ord.aggregatorMeta.platform} ${ord.aggregatorMeta.shortPickupCode} READY_FOR_PICKUP -> triggered orderPreparedUrl (${prepAttempt.status}).`
       );
       await upsertAggregatorOrderToSql({
-        tenantId: getActiveTenantId(),
+        tenantId: tid,
         posOrderId: ord.id,
         meta: ord.aggregatorMeta,
       });
     }
-    saveDb('KDS_TICKET_BUMPED');
+    await withTenantLock(tid, () => saveDbAsync('KDS_TICKET_BUMPED'));
+    broadcastTenantEvent(
+      tid,
+      'kds:bump',
+      {
+        action: 'BUMP',
+        ticketId: ticket.id,
+        orderId: ticket.orderId,
+        orderNumber: ticket.orderNumber,
+        status: ticket.status,
+        channel: ticket.channel,
+        tableId: updatedTableId || ord?.tableId,
+        tableName: ticket.tableName,
+        tableStatus: updatedTableStatus,
+        bagChecklistVerified: Boolean(ticket.bagChecklistVerified),
+        actor: actorName,
+      },
+      excludeClientId
+    );
     res.json(getPublicContext());
   });
 
-  app.post('/api/v1/kds/tickets/:id/recall', requireModule('M-01'), (req, res) => {
+  app.post('/api/v1/kds/tickets/:id/recall', requireModule('M-01'), async (req, res) => {
     const ticket = db.kdsTickets.find((k) => k.id === req.params.id);
-    if (ticket) {
+    if (!ticket) {
+      res.status(404).json({ error: 'TICKET_NOT_FOUND' });
+      return;
+    }
+    if (ticket.status !== 'ACTIVE') {
+      const tid = getActiveTenantId();
+      const actorName = getCurrentUser()?.name ?? 'Kitchen Expo';
+      const excludeClientId = getRequestScopeOrNull()?.clientId;
       ticket.status = 'ACTIVE';
-      saveDb();
+      const ord = db.orders.find((o) => o.id === ticket.orderId);
+      let updatedTableId: string | undefined;
+      let updatedTableStatus: 'OCCUPIED' | undefined;
+      if (ord?.tableId) {
+        const tbl = db.tables.find((t) => t.id === ord.tableId);
+        if (tbl && tbl.status === 'FOOD_READY') {
+          tbl.status = 'OCCUPIED';
+          updatedTableId = tbl.id;
+          updatedTableStatus = 'OCCUPIED';
+        }
+      }
+      await withTenantLock(tid, () => saveDbAsync('KDS_TICKET_RECALLED'));
+      broadcastTenantEvent(
+        tid,
+        'kds:recall',
+        {
+          action: 'RECALL',
+          ticketId: ticket.id,
+          orderId: ticket.orderId,
+          orderNumber: ticket.orderNumber,
+          status: ticket.status,
+          channel: ticket.channel,
+          tableId: updatedTableId || ord?.tableId,
+          tableName: ticket.tableName,
+          tableStatus: updatedTableStatus,
+          actor: actorName,
+        },
+        excludeClientId
+      );
     }
     res.json(getPublicContext());
   });
 
-  app.post('/api/v1/kds/tickets/:id/ack-diff', requireModule('M-01'), (req, res) => {
+  app.post('/api/v1/kds/tickets/:id/ack-diff', requireModule('M-01'), async (req, res) => {
     const ticket = db.kdsTickets.find((k) => k.id === req.params.id);
-    if (ticket) {
-      ticket.items.forEach((i) => {
-        if (i.modifiedDiff) i.modifiedDiff.acknowledged = true;
-      });
-      saveDb();
+    if (!ticket) {
+      res.status(404).json({ error: 'TICKET_NOT_FOUND' });
+      return;
     }
+    const tid = getActiveTenantId();
+    const actorName = getCurrentUser()?.name ?? 'Kitchen Expo';
+    const excludeClientId = getRequestScopeOrNull()?.clientId;
+    ticket.items.forEach((i) => {
+      if (i.modifiedDiff) i.modifiedDiff.acknowledged = true;
+    });
+    await withTenantLock(tid, () => saveDbAsync('KDS_DIFF_ACKED'));
+    broadcastTenantEvent(
+      tid,
+      'kds:diff_ack',
+      {
+        action: 'DIFF_ACK',
+        ticketId: ticket.id,
+        orderId: ticket.orderId,
+        orderNumber: ticket.orderNumber,
+        status: ticket.status,
+        actor: actorName,
+      },
+      excludeClientId
+    );
     res.json(getPublicContext());
   });
 
-  app.post('/api/v1/kds/tickets/:id/fire', requireModule('M-01'), (req, res) => {
+  app.post('/api/v1/kds/tickets/:id/fire', requireModule('M-01'), async (req, res) => {
     const ticket = db.kdsTickets.find((k) => k.id === req.params.id);
-    if (ticket && (ticket.status === 'HOLD_FOR_RIDER' || ticket.status === 'HELD_COURSE')) {
+    if (!ticket) {
+      res.status(404).json({ error: 'TICKET_NOT_FOUND' });
+      return;
+    }
+    if (ticket.status === 'HOLD_FOR_RIDER' || ticket.status === 'HELD_COURSE') {
+      const tid = getActiveTenantId();
+      const actorName = getCurrentUser()?.name ?? 'Kitchen Expo';
+      const excludeClientId = getRequestScopeOrNull()?.clientId;
       const prevStatus = ticket.status;
       ticket.status = 'ACTIVE';
       addAudit(
-        getCurrentUser()?.name ?? 'Kitchen Expo',
+        actorName,
         getCurrentUser()?.role ?? 'KITCHEN',
         prevStatus === 'HELD_COURSE' ? 'KDS_COURSE_FIRED' : 'KDS_RIDER_HOLD_FIRED',
         prevStatus === 'HELD_COURSE'
           ? `Course ${ticket.courseNo || 2} ticket ${ticket.orderNumber} fired to active kitchen stations.`
           : `Rider arrived — fired held delivery ticket ${ticket.orderNumber} to active stations.`
       );
-      saveDb();
+      await withTenantLock(tid, () => saveDbAsync('KDS_TICKET_FIRED'));
+      broadcastTenantEvent(
+        tid,
+        'kds:fire',
+        {
+          action: 'FIRE',
+          ticketId: ticket.id,
+          orderId: ticket.orderId,
+          orderNumber: ticket.orderNumber,
+          status: ticket.status,
+          courseNo: ticket.courseNo,
+          tableName: ticket.tableName,
+          actor: actorName,
+        },
+        excludeClientId
+      );
     }
     res.json(getPublicContext());
   });
@@ -3339,11 +3952,15 @@ async function startServer() {
     });
 
     if (db.currentShift && db.currentShift.status === 'OPEN') {
+      const mandiRef = `MANDI-${Date.now().toString().slice(-4)}`;
       db.currentShift.cashEvents.push({
         id: `ce-${Date.now()}`,
         type: 'MANDI_BUY',
         amountPaisa: totalCostPaisa,
         reason: `Mandi: ${qty}${ing.unit} ${ing.name}`,
+        reasonCode: 'MANDI_QUICK_BUY',
+        mandiPurchaseRef: mandiRef,
+        authorizedBy: getCurrentUser()?.name ?? 'Ali Raza',
         createdBy: getCurrentUser()?.name ?? 'Ali Raza',
         createdAt: nowIso,
       });
@@ -3921,25 +4538,170 @@ async function startServer() {
     res.json(getPublicContext());
   });
 
-  app.post('/api/v1/customers/collect-due', (req, res) => {
-    const { customerId, amountPaisa, method } = req.body as {
+  app.post('/api/v1/customers/collect-due', async (req, res) => {
+    const { customerId, amountPaisa, method, sendWhatsAppReceipt } = req.body as {
       customerId: string;
       amountPaisa: number;
-      method: 'CASH' | 'JAZZCASH' | 'RAAST';
+      method: 'CASH' | 'JAZZCASH' | 'RAAST' | 'EASYPAISA';
+      sendWhatsAppReceipt?: boolean;
     };
     const cust = db.customers.find((c) => c.id === customerId);
-    if (!cust || amountPaisa <= 0) {
-      res.status(400).json({ error: 'INVALID_COLLECTION' });
+    if (!cust || !amountPaisa || amountPaisa <= 0) {
+      res.status(400).json({ error: 'INVALID_COLLECTION', message: 'Select a customer and positive collection amount.' });
       return;
     }
     const collected = Math.min(cust.currentDuePaisa, Math.round(amountPaisa));
+    if (collected <= 0) {
+      res.status(409).json({ error: 'NO_DUE_BALANCE', message: `${cust.name} has zero outstanding Khata balance.` });
+      return;
+    }
     cust.currentDuePaisa -= collected;
-    addBalancedJournal(`UDH-${Date.now().toString().slice(-4)}`, 'Core Udhaar Collection', `Collected due from ${cust.name} via ${method}`, [
+    const refNo = `UDH-${Date.now().toString().slice(-4)}`;
+    addBalancedJournal(refNo, 'Core Udhaar Collection', `Collected due from ${cust.name} via ${method}`, [
       { accountCode: method === 'CASH' ? '1001' : '1020', accountName: method === 'CASH' ? 'Cash in Till Drawer' : `${method} Clearing`, debitPaisa: collected, creditPaisa: 0 },
       { accountCode: '1101', accountName: 'Accounts Receivable (Khata)', debitPaisa: 0, creditPaisa: collected },
     ]);
-    saveDb();
-    res.json(getPublicContext());
+    db.khataEvents = db.khataEvents || [];
+    db.khataEvents.unshift({
+      id: `kht-${Date.now()}`,
+      customerId: cust.id,
+      customerName: cust.name,
+      eventKind: 'DUE_COLLECTION',
+      amountPaisa: collected,
+      method,
+      referenceNo: refNo,
+      authorizedBy: getCurrentUser()?.name ?? 'Cashier',
+      runningBalancePaisa: cust.currentDuePaisa,
+      createdAt: new Date().toISOString(),
+    });
+    if (sendWhatsAppReceipt) {
+      pushSendqonMessage({
+        recipientPhone: cust.phone,
+        recipientName: cust.name,
+        category: 'UDHAAR',
+        messageBody: `Khata Receipt (${refNo}) — Received Rs ${Math.round(collected / 100).toLocaleString()} via ${method} at ${db.branchName}. Remaining Khata balance: Rs ${Math.round(cust.currentDuePaisa / 100).toLocaleString()}.`,
+        status: 'QUEUED_LOCAL',
+      });
+    }
+    addAudit(
+      getCurrentUser()?.name ?? 'Cashier',
+      getCurrentUser()?.role ?? 'CASHIER',
+      'KHATA_DUE_COLLECTED',
+      `Collected Rs ${Math.round(collected / 100)} from ${cust.name} via ${method} (Ref ${refNo}, Remaining Rs ${Math.round(cust.currentDuePaisa / 100)}).`
+    );
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('KHATA_DUE_COLLECTED'));
+    res.json({
+      ...getPublicContext(),
+      collectionReceipt: {
+        refNo,
+        customerName: cust.name,
+        collectedPaisa: collected,
+        remainingDuePaisa: cust.currentDuePaisa,
+        method,
+      },
+    });
+  });
+
+  // CORE-05: Chronological Customer Khata Statement & Sendqon WhatsApp Reminder
+  app.get('/api/v1/customers/:id/khata-statement', (req, res) => {
+    const cust = db.customers.find((c) => c.id === req.params.id);
+    if (!cust) {
+      res.status(404).json({ error: 'CUSTOMER_NOT_FOUND', message: 'Customer not found.' });
+      return;
+    }
+    const statement = buildCustomerKhataStatement({
+      customer: cust,
+      orders: db.orders,
+      khataEvents: db.khataEvents || [],
+    });
+    res.json(statement);
+  });
+
+  app.post('/api/v1/customers/:id/khata-reminder', async (req, res) => {
+    const cust = db.customers.find((c) => c.id === req.params.id);
+    if (!cust) {
+      res.status(404).json({ error: 'CUSTOMER_NOT_FOUND', message: 'Customer not found.' });
+      return;
+    }
+    const msg = pushSendqonMessage({
+      recipientPhone: cust.phone,
+      recipientName: cust.name,
+      category: 'UDHAAR',
+      messageBody: `Assalam-o-Alaikum ${cust.name}, your current Khata balance at ${db.branchName} is Rs ${Math.round(cust.currentDuePaisa / 100).toLocaleString()} (Limit Rs ${Math.round(cust.creditLimitPaisa / 100).toLocaleString()}). Settle via Cash, Raast, or JazzCash at counter.`,
+      status: 'QUEUED_LOCAL',
+    });
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'KHATA_REMINDER_DISPATCHED',
+      `Queued Sendqon WhatsApp Khata reminder to ${cust.name} (${cust.phone}) for Rs ${Math.round(cust.currentDuePaisa / 100)}.`
+    );
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('KHATA_REMINDER'));
+    res.json({ message: msg, context: getPublicContext() });
+  });
+
+  // CORE-06: Chart of Accounts & Strict Balanced Manual Journal Entry Endpoint
+  app.get('/api/v1/accounting/coa', (_req, res) => {
+    res.json({
+      currency: db.currency,
+      minorUnitDecimals: db.currency === 'KWD' || db.currency === 'BHD' ? 3 : 2,
+      accounts: V31_COA_SEED,
+    });
+  });
+
+  app.post('/api/v1/accounting/manual-journal', async (req, res) => {
+    const { ref, description, sourceModule = 'Manual Journal', lines } = req.body as {
+      ref?: string;
+      description?: string;
+      sourceModule?: string;
+      lines?: Array<{ accountCode: string; accountName?: string; debitPaisa: number; creditPaisa: number }>;
+    };
+    if (!description?.trim() || !Array.isArray(lines) || lines.length < 2) {
+      res.status(400).json({
+        error: 'INVALID_MANUAL_JOURNAL',
+        message: 'Description and at least two journal lines are required.',
+      });
+      return;
+    }
+    const normalizedLines: JournalEntry['lines'] = [];
+    for (const l of lines) {
+      const code = String(l.accountCode || '').trim();
+      const debit = Math.round(Number(l.debitPaisa) || 0);
+      const credit = Math.round(Number(l.creditPaisa) || 0);
+      if (!code || debit < 0 || credit < 0 || (debit === 0 && credit === 0)) {
+        res.status(400).json({
+          error: 'INVALID_JOURNAL_LINE',
+          message: 'Every journal line must have an account code and a positive integer debit or credit.',
+        });
+        return;
+      }
+      const coaMatch = V31_COA_SEED.find((a) => a.accountCode === code);
+      normalizedLines.push({
+        accountCode: code,
+        accountName: l.accountName?.trim() || coaMatch?.accountName || `Account ${code}`,
+        debitPaisa: debit,
+        creditPaisa: credit,
+      });
+    }
+    const sumDebit = normalizedLines.reduce((s, l) => s + l.debitPaisa, 0);
+    const sumCredit = normalizedLines.reduce((s, l) => s + l.creditPaisa, 0);
+    if (sumDebit !== sumCredit || sumDebit <= 0) {
+      res.status(400).json({
+        error: 'UNBALANCED_JOURNAL',
+        message: `Journal entry is unbalanced: Debit ${sumDebit} != Credit ${sumCredit} (integer paisa).`,
+      });
+      return;
+    }
+    const cleanRef = (ref?.trim() || `MAN-${Date.now().toString().slice(-5)}`).toUpperCase();
+    const journal = addBalancedJournal(cleanRef, sourceModule, description.trim(), normalizedLines);
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'MANUAL_JOURNAL_POSTED',
+      `Posted balanced manual journal ${cleanRef} (${Math.round(sumDebit / 100)} ${db.currency}): ${description.trim()}`
+    );
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('MANUAL_JOURNAL_POSTED'));
+    res.json({ journal, context: getPublicContext() });
   });
 
   app.post('/api/v1/customers/corporate-invoice', requireModule('M-07'), (req, res) => {
@@ -4082,13 +4844,16 @@ async function startServer() {
           ? 'UNCONFIGURED'
           : 'FAILED';
 
-    pushSendqonMessage({
-      recipientPhone: phone?.trim() || '0300-4412980',
-      recipientName: recipient.trim(),
-      category: categoryMap[template] || 'RECEIPT',
-      messageBody: summary.trim(),
-      status: outboxStatus,
-    });
+    pushSendqonMessage(
+      {
+        recipientPhone: phone?.trim() || '0300-4412980',
+        recipientName: recipient.trim(),
+        category: categoryMap[template] || 'RECEIPT',
+        messageBody: summary.trim(),
+        status: outboxStatus,
+      },
+      { verifiedLiveDelivery: delivery.status === 'SENT' }
+    );
     addAudit(
       getCurrentUser()?.name ?? 'System',
       getCurrentUser()?.role ?? 'SYSTEM',
@@ -4137,13 +4902,16 @@ async function startServer() {
         : delivery.status === 'UNCONFIGURED'
           ? 'UNCONFIGURED'
           : 'FAILED';
-    pushSendqonMessage({
-      recipientPhone: orig.recipientPhone,
-      recipientName: orig.recipientName,
-      category: orig.category,
-      messageBody: `[Resent] ${orig.messageBody}`,
-      status: outboxStatus,
-    });
+    pushSendqonMessage(
+      {
+        recipientPhone: orig.recipientPhone,
+        recipientName: orig.recipientName,
+        category: orig.category,
+        messageBody: `[Resent] ${orig.messageBody}`,
+        status: outboxStatus,
+      },
+      { verifiedLiveDelivery: delivery.status === 'SENT' }
+    );
     addAudit(
       getCurrentUser()?.name ?? 'Manager',
       getCurrentUser()?.role ?? 'MANAGER',
@@ -4215,11 +4983,28 @@ async function startServer() {
     res.json(getPublicContext());
   });
 
-  app.post('/api/v1/operqon/toggle-module', (req, res) => {
-    const { moduleId, active, activateDependencies } = req.body as {
+  const resolveOperqonDependencies = (mod: ModuleManifest) => {
+    const hardDeps = new Set<ModuleId>(mod.dependencies || []);
+    if (mod.id === 'E-01' || mod.id === 'M-14') hardDeps.add('P-07');
+    const missingHard = Array.from(hardDeps).filter((d) => !isModuleActive(d));
+
+    const paymentPluginOptions: ModuleId[] = ['P-04', 'P-05', 'P-06'];
+    const needsPaymentPlugin =
+      (mod.id === 'M-09' || mod.id === 'M-11') && !paymentPluginOptions.some((pid) => isModuleActive(pid));
+
+    return {
+      missingHard,
+      needsPaymentPlugin,
+      paymentPluginOptions: needsPaymentPlugin ? paymentPluginOptions : [],
+    };
+  };
+
+  app.post('/api/v1/operqon/toggle-module', adminOnly, async (req, res) => {
+    const { moduleId, active, activateDependencies, selectedPaymentPluginId } = req.body as {
       moduleId: ModuleId;
       active: boolean;
       activateDependencies?: boolean;
+      selectedPaymentPluginId?: ModuleId;
     };
     const mod = db.modules.find((m) => m.id === moduleId);
     if (!mod) {
@@ -4227,32 +5012,47 @@ async function startServer() {
       return;
     }
 
-    if (active && mod.dependencies.length > 0) {
-      const missingDeps = mod.dependencies.filter((d) => !isModuleActive(d));
-      if (missingDeps.length > 0) {
+    if (active) {
+      const { missingHard, needsPaymentPlugin, paymentPluginOptions } = resolveOperqonDependencies(mod);
+      if (missingHard.length > 0 || needsPaymentPlugin) {
         if (!activateDependencies) {
           res.status(409).json({
             error: 'MISSING_DEPENDENCIES',
-            missingDependencies: missingDeps,
-            message: `${mod.name} requires ${missingDeps.join(', ')}.`,
+            missingDependencies: missingHard,
+            missingPaymentPlugins: paymentPluginOptions,
+            message:
+              needsPaymentPlugin && missingHard.length === 0
+                ? `${mod.name} requires at least one digital payment plugin (JazzCash P-04, EasyPaisa P-05, or Raast P-06).`
+                : `${mod.name} requires ${missingHard.join(', ')}.`,
           });
           return;
         }
-        for (const depId of missingDeps) {
+        for (const depId of missingHard) {
           const depMod = db.modules.find((m) => m.id === depId);
           if (depMod) depMod.active = true;
+        }
+        if (needsPaymentPlugin) {
+          const chosenPayId =
+            selectedPaymentPluginId && paymentPluginOptions.includes(selectedPaymentPluginId)
+              ? selectedPaymentPluginId
+              : 'P-06';
+          const payMod = db.modules.find((m) => m.id === chosenPayId);
+          if (payMod) payMod.active = true;
         }
       }
     }
 
     mod.active = active;
+    if (!active) {
+      mod.trialActive = false;
+    }
     addAudit(
-      getCurrentUser()?.name ?? 'Asad Ahmad',
+      getCurrentUser()?.name ?? 'Owner',
       getCurrentUser()?.role ?? 'OWNER',
       active ? 'OPERQON_MODULE_ACTIVATED' : 'OPERQON_MODULE_DISABLED',
       `${mod.id} (${mod.shortName}) ${active ? 'ACTIVATED' : 'DISABLED'} in Operqon App Store.`
     );
-    saveDb();
+    await saveDbAsync('OPERQON_MODULE_TOGGLED');
     res.json(getPublicContext());
   });
 
@@ -4460,39 +5260,50 @@ async function startServer() {
   app.post('/api/v1/plugins/simulate-ipn', handlePaymentIpnVerify);
   app.post('/api/v1/plugins/verify-ipn', handlePaymentIpnVerify);
 
-  app.post('/api/v1/operqon/start-trial', (req, res) => {
-    const { moduleId, activateDependencies } = req.body as {
+  app.post('/api/v1/operqon/start-trial', adminOnly, async (req, res) => {
+    const { moduleId, activateDependencies, selectedPaymentPluginId } = req.body as {
       moduleId: ModuleId;
       activateDependencies?: boolean;
+      selectedPaymentPluginId?: ModuleId;
     };
     const mod = db.modules.find((m) => m.id === moduleId);
     if (!mod) {
       res.status(404).json({ error: 'MODULE_NOT_FOUND' });
       return;
     }
-    if (mod.dependencies.length > 0) {
-      const missingDeps = mod.dependencies.filter((d) => !isModuleActive(d));
-      if (missingDeps.length > 0) {
-        if (!activateDependencies) {
-          res.status(409).json({
-            error: 'MISSING_DEPENDENCIES',
-            missingDependencies: missingDeps,
-            message: `${mod.name} requires ${missingDeps.join(', ')}.`,
-          });
-          return;
-        }
-        for (const depId of missingDeps) {
-          const depMod = db.modules.find((m) => m.id === depId);
-          if (depMod) depMod.active = true;
-        }
+    const { missingHard, needsPaymentPlugin, paymentPluginOptions } = resolveOperqonDependencies(mod);
+    if (missingHard.length > 0 || needsPaymentPlugin) {
+      if (!activateDependencies) {
+        res.status(409).json({
+          error: 'MISSING_DEPENDENCIES',
+          missingDependencies: missingHard,
+          missingPaymentPlugins: paymentPluginOptions,
+          message:
+            needsPaymentPlugin && missingHard.length === 0
+              ? `${mod.name} requires at least one digital payment plugin (JazzCash P-04, EasyPaisa P-05, or Raast P-06).`
+              : `${mod.name} requires ${missingHard.join(', ')}.`,
+        });
+        return;
+      }
+      for (const depId of missingHard) {
+        const depMod = db.modules.find((m) => m.id === depId);
+        if (depMod) depMod.active = true;
+      }
+      if (needsPaymentPlugin) {
+        const chosenPayId =
+          selectedPaymentPluginId && paymentPluginOptions.includes(selectedPaymentPluginId)
+            ? selectedPaymentPluginId
+            : 'P-06';
+        const payMod = db.modules.find((m) => m.id === chosenPayId);
+        if (payMod) payMod.active = true;
       }
     }
     mod.active = true;
     mod.trialActive = true;
     mod.trialDaysRemaining = 14;
     mod.trialExpiresAt = new Date(Date.now() + 14 * 86400000).toISOString();
-    addAudit(getCurrentUser()?.name ?? 'Asad Ahmad', 'OWNER', 'OPERQON_TRIAL_STARTED', `Started 14-day Free Trial of ${mod.id} (${mod.shortName}).`);
-    saveDb();
+    addAudit(getCurrentUser()?.name ?? 'Owner', getCurrentUser()?.role ?? 'OWNER', 'OPERQON_TRIAL_STARTED', `Started 14-day Free Trial of ${mod.id} (${mod.shortName}).`);
+    await saveDbAsync('OPERQON_TRIAL_STARTED');
     res.json(getPublicContext());
   });
 
@@ -5962,14 +6773,17 @@ async function startServer() {
           ? 'UNCONFIGURED'
           : 'FAILED';
 
-    const msg = pushSendqonMessage({
-      recipientPhone: recipientPhone.trim(),
-      recipientName: recipientName.trim(),
-      category: 'RECEIPT',
-      messageBody: bodyText,
-      status: outboxStatus,
-      visualChart,
-    });
+    const msg = pushSendqonMessage(
+      {
+        recipientPhone: recipientPhone.trim(),
+        recipientName: recipientName.trim(),
+        category: 'RECEIPT',
+        messageBody: bodyText,
+        status: outboxStatus,
+        visualChart,
+      },
+      { verifiedLiveDelivery: delivery.status === 'SENT' }
+    );
     addAudit(
       getCurrentUser()?.name ?? 'Owner',
       getCurrentUser()?.role ?? 'OWNER',
@@ -5982,12 +6796,20 @@ async function startServer() {
   });
 
   // 18. Operqon Multi-Tenant Platform Admin Console (Cloud SQL PostgreSQL)
-  app.get('/api/v1/platform/tenants', async (_req, res) => {
+  app.get('/api/v1/platform/tenants', requireRoles('PLATFORM_ADMIN'), async (req: AuthedRequest, res) => {
+    if (req.sessionUser?.isSandboxSession) {
+      res.status(403).json({ error: 'SANDBOX_SESSION_ISOLATED', message: 'Sandbox sessions cannot enumerate production tenants.' });
+      return;
+    }
     tenantsDirectory = await listTenantsFromSql();
     res.json({ activeTenantId: getActiveTenantId(), tenants: tenantsDirectory });
   });
 
-  app.post('/api/v1/platform/tenants', requireRoles('PLATFORM_ADMIN', 'OWNER'), async (req, res) => {
+  app.post('/api/v1/platform/tenants', requireRoles('PLATFORM_ADMIN'), async (req: AuthedRequest, res) => {
+    if (req.sessionUser?.isSandboxSession) {
+      res.status(403).json({ error: 'SANDBOX_SESSION_ISOLATED', message: 'Sandbox sessions cannot provision production tenants.' });
+      return;
+    }
     const { name, branchName, currency = 'PKR', packageTier = 'GROWTH' } = req.body as {
       name: string;
       branchName: string;
@@ -6028,8 +6850,17 @@ async function startServer() {
     }
   });
 
-  app.post('/api/v1/platform/switch-tenant', async (req: AuthedRequest, res) => {
+  app.post('/api/v1/platform/switch-tenant', requireRoles('OWNER', 'PLATFORM_ADMIN'), async (req: AuthedRequest, res) => {
     const { tenantId } = req.body as { tenantId: string };
+    const sessionUser = req.sessionUser;
+    if (sessionUser?.isSandboxSession || sessionUser?.tenantId === 'rektrs-sandbox') {
+      res.status(403).json({
+        error: 'SANDBOX_SESSION_ISOLATED',
+        message: 'Sandbox sessions cannot switch into production branches. Lock the terminal and sign in with production credentials.',
+      });
+      return;
+    }
+
     tenantsDirectory = await listTenantsFromSql();
     const target = tenantsDirectory.find((t) => t.id === tenantId);
     if (!target) {
@@ -6061,18 +6892,21 @@ async function startServer() {
 
     let sessionToken: string | undefined;
     if (actor) {
+      const nextRole = isTargetSandbox && actor.role === 'PLATFORM_ADMIN' ? ('OWNER' as const) : actor.role;
       const updatedUser: ScopedSessionUser = {
         ...actor,
+        role: nextRole,
         tenantId: target.id,
       };
       setCurrentUser(updatedUser);
       sessionToken = signSessionToken({
         id: updatedUser.id,
         name: updatedUser.name,
-        role: updatedUser.role,
+        role: nextRole,
         authMode: updatedUser.authMode || 'OIDC',
         tenantId: target.id,
         email: updatedUser.email,
+        isSandboxSession: isTargetSandbox,
       });
       setSessionCookies(req, res, sessionToken, target.id);
     }

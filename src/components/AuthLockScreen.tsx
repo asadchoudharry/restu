@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
-  Building2,
   Delete,
   FlaskConical,
   Globe,
@@ -316,23 +315,13 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
                     <KeyRound className="w-4 h-4" />
                     <span>Enter Sandbox as Owner</span>
                   </button>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => void onOidcLogin('MANAGER')}
-                      className="min-h-[42px] px-4 py-2 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 font-medium rounded-lg transition-colors cursor-pointer text-xs"
-                    >
-                      Sandbox Manager
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void onOidcLogin('PLATFORM_ADMIN')}
-                      className="min-h-[42px] px-4 py-2 bg-white hover:bg-emerald-50 text-emerald-900 border border-emerald-300 font-semibold rounded-lg flex items-center justify-center gap-1.5 transition-colors cursor-pointer text-xs"
-                    >
-                      <Building2 className="w-3.5 h-3.5 text-emerald-600" />
-                      <span>Platform Admin</span>
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void onOidcLogin('MANAGER')}
+                    className="w-full min-h-[42px] px-4 py-2 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 font-medium rounded-lg transition-colors cursor-pointer text-xs"
+                  >
+                    Enter Sandbox as Manager (Isolated Training Mode)
+                  </button>
                 </>
               ) : (
                 <form onSubmit={handleAdminPasscodeSubmit} className="pt-2 space-y-2.5 border-t border-slate-200">

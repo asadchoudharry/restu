@@ -1,0 +1,189 @@
+import { lazy, Suspense } from 'react';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { SiteLayout } from '@zb/components/SiteLayout';
+import { FeedbackProvider } from '@zb/components/ui/FeedbackProvider';
+import { PreviewModeBar } from '@zb/components/ui/PreviewModeBar';
+import { AuthProvider } from '@zb/context/AuthContext';
+import { useHostContext } from '@zb/lib/host';
+import HomePage from '@zb/pages/HomePage';
+
+/* ── Marketing Website Pages (zillbill.com / www.zillbill.com) ── */
+const PlatformPage = lazy(() => import('@zb/pages/PlatformPage'));
+const ProductsOverviewPage = lazy(() => import('@zb/pages/ProductsOverviewPage'));
+const PosProductPage = lazy(() => import('@zb/pages/products/PosProductPage'));
+const ConnectProductPage = lazy(() => import('@zb/pages/products/ConnectProductPage'));
+const PayProductPage = lazy(() => import('@zb/pages/products/PayProductPage'));
+const KitchenProductPage = lazy(() => import('@zb/pages/products/KitchenProductPage'));
+const InsightsProductPage = lazy(() => import('@zb/pages/products/InsightsProductPage'));
+const HowItWorksPage = lazy(() => import('@zb/pages/HowItWorksPage'));
+const ModulesPage = lazy(() => import('@zb/pages/ModulesPage'));
+const PricingPage = lazy(() => import('@zb/pages/PricingPage'));
+const IntegrationsPage = lazy(() => import('@zb/pages/IntegrationsPage'));
+const HardwarePage = lazy(() => import('@zb/pages/HardwarePage'));
+const EnterprisePage = lazy(() => import('@zb/pages/EnterprisePage'));
+const SolutionsOverviewPage = lazy(() => import('@zb/pages/SolutionsOverviewPage'));
+const SolutionDetailPage = lazy(() => import('@zb/pages/SolutionDetailPage'));
+const ResourcesPage = lazy(() => import('@zb/pages/ResourcesPage'));
+const ProductToursPage = lazy(() => import('@zb/pages/ProductToursPage'));
+const LiveSandboxPage = lazy(() => import('@zb/pages/LiveSandboxPage'));
+const HelpCenterPage = lazy(() => import('@zb/pages/HelpCenterPage'));
+const WhatsNewPage = lazy(() => import('@zb/pages/WhatsNewPage'));
+const NotFoundPage = lazy(() => import('@zb/pages/NotFoundPage'));
+
+const AboutPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.AboutPage })));
+const BookDemoPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.BookDemoPage })));
+const ContactPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.ContactPage })));
+const PartnersPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.PartnersPage })));
+const SupportPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.SupportPage })));
+const PrivacyPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.PrivacyPage })));
+const TermsPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.TermsPage })));
+
+/* ── Native Auth + App Pages (app.zillbill.com & single-host preview) ── */
+const NativeAuthPage = lazy(() =>
+  import('@zb/pages/auth/NativeAuthPage').then((m) => ({ default: m.NativeAuthPage }))
+);
+const OnboardingPage = lazy(() =>
+  import('@zb/pages/app/OnboardingPage').then((m) => ({ default: m.OnboardingPage }))
+);
+const CustomerDashboardPage = lazy(() =>
+  import('@zb/pages/app/CustomerDashboardPage').then((m) => ({ default: m.CustomerDashboardPage }))
+);
+const AdminOverviewPage = lazy(() =>
+  import('@zb/pages/admin/AdminOverviewPage').then((m) => ({ default: m.AdminOverviewPage }))
+);
+const AdminTenantsPage = lazy(() =>
+  import('@zb/pages/admin/AdminTenantsPage').then((m) => ({ default: m.AdminTenantsPage }))
+);
+const AdminInvoicesPage = lazy(() =>
+  import('@zb/pages/admin/AdminInvoicesPage').then((m) => ({ default: m.AdminInvoicesPage }))
+);
+const AdminDemoRequestsPage = lazy(() =>
+  import('@zb/pages/admin/AdminDemoRequestsPage').then((m) => ({ default: m.AdminDemoRequestsPage }))
+);
+const AdminPlansPage = lazy(() =>
+  import('@zb/pages/admin/AdminPlansPage').then((m) => ({ default: m.AdminPlansPage }))
+);
+
+/* ── Live Tenant Workspace & POS Runtime (<slug>.zillbill.com or /t/:slug/*) ── */
+const TenantHostRouter = lazy(() =>
+  import('@zb/pages/tenant/TenantHostRouter').then((m) => ({ default: m.TenantHostRouter }))
+);
+
+function RouteLoadingFallback() {
+  return (
+    <div className="min-h-[60vh] flex items-center justify-center p-8">
+      <div className="text-sm text-[#64748B]">Loading Zill Bill…</div>
+    </div>
+  );
+}
+
+function MarketingShell({ children }: { children: React.ReactNode }) {
+  return (
+    <SiteLayout>
+      <Suspense fallback={<RouteLoadingFallback />}>{children}</Suspense>
+    </SiteLayout>
+  );
+}
+
+function HostRouter() {
+  const host = useHostContext();
+
+  // Production app.zillbill.com dedicated host
+  if (host.isProductionDomain && host.kind === 'app') {
+    return (
+      <Suspense fallback={<RouteLoadingFallback />}>
+        <Routes>
+          <Route path="/" element={<Navigate to="/dashboard" replace />} />
+          <Route path="/login" element={<NativeAuthPage mode="login" />} />
+          <Route path="/signup" element={<NativeAuthPage mode="signup" />} />
+          <Route path="/get-started" element={<NativeAuthPage mode="signup" />} />
+          <Route path="/onboarding" element={<OnboardingPage />} />
+          <Route path="/dashboard" element={<CustomerDashboardPage />} />
+          <Route path="/admin" element={<AdminOverviewPage />} />
+          <Route path="/admin/tenants" element={<AdminTenantsPage />} />
+          <Route path="/admin/invoices" element={<AdminInvoicesPage />} />
+          <Route path="/admin/demo-requests" element={<AdminDemoRequestsPage />} />
+          <Route path="/admin/plans" element={<AdminPlansPage />} />
+          <Route path="/t/:slug/*" element={<TenantHostRouter />} />
+          <Route path="*" element={<Navigate to="/dashboard" replace />} />
+        </Routes>
+      </Suspense>
+    );
+  }
+
+  // Production <slug>.zillbill.com dedicated tenant host
+  if (host.isProductionDomain && host.kind === 'tenant') {
+    return (
+      <Suspense fallback={<RouteLoadingFallback />}>
+        <TenantHostRouter slug={host.tenantSlug || 'rektrs'} />
+      </Suspense>
+    );
+  }
+
+  // Unified router (zillbill.com marketing host + single-host preview with full SaaS + Live POS routes)
+  return (
+    <Suspense fallback={<RouteLoadingFallback />}>
+      <Routes>
+        {/* App / Auth / Onboarding / Customer Dashboard / Super Admin */}
+        <Route path="/login" element={<NativeAuthPage mode="login" />} />
+        <Route path="/signup" element={<NativeAuthPage mode="signup" />} />
+        <Route path="/get-started" element={<NativeAuthPage mode="signup" />} />
+        <Route path="/onboarding" element={<OnboardingPage />} />
+        <Route path="/dashboard" element={<CustomerDashboardPage />} />
+        <Route path="/admin" element={<AdminOverviewPage />} />
+        <Route path="/admin/tenants" element={<AdminTenantsPage />} />
+        <Route path="/admin/invoices" element={<AdminInvoicesPage />} />
+        <Route path="/admin/demo-requests" element={<AdminDemoRequestsPage />} />
+        <Route path="/admin/plans" element={<AdminPlansPage />} />
+
+        {/* Live Provisioned Restaurant Workspaces & POS (/t/:slug/*) */}
+        <Route path="/t/:slug/*" element={<TenantHostRouter />} />
+        <Route path="/t/:slug" element={<TenantHostRouter />} />
+
+        {/* Public Zill Bill Marketing Website */}
+        <Route path="/" element={<MarketingShell><HomePage /></MarketingShell>} />
+        <Route path="/platform" element={<MarketingShell><PlatformPage /></MarketingShell>} />
+        <Route path="/products" element={<MarketingShell><ProductsOverviewPage /></MarketingShell>} />
+        <Route path="/products/pos" element={<MarketingShell><PosProductPage /></MarketingShell>} />
+        <Route path="/products/connect" element={<MarketingShell><ConnectProductPage /></MarketingShell>} />
+        <Route path="/products/pay" element={<MarketingShell><PayProductPage /></MarketingShell>} />
+        <Route path="/products/kitchen" element={<MarketingShell><KitchenProductPage /></MarketingShell>} />
+        <Route path="/products/insights" element={<MarketingShell><InsightsProductPage /></MarketingShell>} />
+        <Route path="/how-it-works" element={<MarketingShell><HowItWorksPage /></MarketingShell>} />
+        <Route path="/modules" element={<MarketingShell><ModulesPage /></MarketingShell>} />
+        <Route path="/pricing" element={<MarketingShell><PricingPage /></MarketingShell>} />
+        <Route path="/integrations" element={<MarketingShell><IntegrationsPage /></MarketingShell>} />
+        <Route path="/hardware" element={<MarketingShell><HardwarePage /></MarketingShell>} />
+        <Route path="/enterprise" element={<MarketingShell><EnterprisePage /></MarketingShell>} />
+        <Route path="/solutions" element={<MarketingShell><SolutionsOverviewPage /></MarketingShell>} />
+        <Route path="/solutions/:slug" element={<MarketingShell><SolutionDetailPage /></MarketingShell>} />
+        <Route path="/resources" element={<MarketingShell><ResourcesPage /></MarketingShell>} />
+        <Route path="/product-tours" element={<MarketingShell><ProductToursPage /></MarketingShell>} />
+        <Route path="/live-sandbox" element={<MarketingShell><LiveSandboxPage /></MarketingShell>} />
+        <Route path="/help" element={<MarketingShell><HelpCenterPage /></MarketingShell>} />
+        <Route path="/whats-new" element={<MarketingShell><WhatsNewPage /></MarketingShell>} />
+        <Route path="/about" element={<MarketingShell><AboutPage /></MarketingShell>} />
+        <Route path="/book-demo" element={<MarketingShell><BookDemoPage /></MarketingShell>} />
+        <Route path="/contact" element={<MarketingShell><ContactPage /></MarketingShell>} />
+        <Route path="/partners" element={<MarketingShell><PartnersPage /></MarketingShell>} />
+        <Route path="/support" element={<MarketingShell><SupportPage /></MarketingShell>} />
+        <Route path="/privacy" element={<MarketingShell><PrivacyPage /></MarketingShell>} />
+        <Route path="/terms" element={<MarketingShell><TermsPage /></MarketingShell>} />
+        <Route path="*" element={<MarketingShell><NotFoundPage /></MarketingShell>} />
+      </Routes>
+    </Suspense>
+  );
+}
+
+export default function App() {
+  return (
+    <FeedbackProvider>
+      <AuthProvider>
+        <BrowserRouter>
+          <PreviewModeBar />
+          <HostRouter />
+        </BrowserRouter>
+      </AuthProvider>
+    </FeedbackProvider>
+  );
+}

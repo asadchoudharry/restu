@@ -32,84 +32,132 @@ export interface OnboardingRouterDeps {
 export function createOnboardingRouter(deps: OnboardingRouterDeps): Router {
   const router = Router();
 
+  // Per-IP rate limiter for self-service lock-screen onboarding (max 5 new branches / 15 min)
+  const onboardingAttempts = new Map<string, { count: number; resetAt: number }>();
+
   // Guided clean production branch onboarding wizard endpoint
-  router.post(
-    '/provision-branch',
-    requireRoles('OWNER', 'PLATFORM_ADMIN'),
-    async (req: AuthedRequest, res: Response) => {
-      const body = req.body as {
-        restaurantName?: string;
-        branchName?: string;
-        currency?: CurrencyCode;
-        taxRegime?: 'PRA_PK' | 'FBR_PK' | 'ZATCA_SA' | 'VAT_GCC';
-        packageTier?: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
-        ownerName?: string;
-        ownerEmail?: string;
-        ownerPin?: string;
-        staff?: OnboardingStaffInput[];
-        menuItems?: OnboardingMenuItemInput[];
-        menuCsv?: string;
-        printerIp?: string;
-      };
-
-      const restaurantName = (body.restaurantName || '').trim();
-      const branchName = (body.branchName || '').trim();
-      const ownerName = (body.ownerName || req.sessionUser?.name || '').trim();
-      const ownerPin = (body.ownerPin || '').trim();
-
-      if (!restaurantName || !branchName) {
-        res.status(400).json({
-          error: 'INVALID_BRANCH_INFO',
-          message: 'Restaurant name and branch name are required.',
+  router.post('/provision-branch', async (req: AuthedRequest, res: Response) => {
+    // If already signed in, enforce strict role + sandbox isolation
+    if (req.sessionUser) {
+      if (req.sessionUser.isSandboxSession || req.sessionUser.tenantId === 'rektrs-sandbox') {
+        res.status(403).json({
+          error: 'SANDBOX_SESSION_ISOLATED',
+          message: 'Exit Sandbox Training Mode to the lock screen before provisioning a production branch.',
         });
         return;
       }
-      if (!ownerName || !/^\d{4,6}$/.test(ownerPin)) {
-        res.status(400).json({
-          error: 'INVALID_OWNER_PIN',
-          message: 'Owner name and a custom 4 to 6 digit override PIN are required.',
+      if (req.sessionUser.role !== 'OWNER' && req.sessionUser.role !== 'PLATFORM_ADMIN') {
+        res.status(403).json({
+          error: 'FORBIDDEN',
+          message: 'Only branch Owners or Platform Admins can provision a new production branch.',
         });
         return;
       }
-
-      const staffList = Array.isArray(body.staff) ? body.staff : [];
-      for (const s of staffList) {
-        if (s.name?.trim() && !/^\d{4,6}$/.test((s.pin || '').trim())) {
-          res.status(400).json({
-            error: 'INVALID_STAFF_PIN',
-            message: `Staff member "${s.name}" needs a 4 to 6 digit numeric PIN.`,
-          });
-          return;
-        }
+    } else {
+      const ipKey = (req.ip || req.socket.remoteAddress || 'unknown').trim();
+      const now = Date.now();
+      const rec = onboardingAttempts.get(ipKey);
+      if (rec && rec.resetAt > now && rec.count >= 5) {
+        res.status(429).json({
+          error: 'RATE_LIMITED',
+          message: 'Too many branch setup attempts. Please wait a few minutes and try again.',
+        });
+        return;
       }
+      if (!rec || rec.resetAt <= now) {
+        onboardingAttempts.set(ipKey, { count: 1, resetAt: now + 15 * 60_000 });
+      } else {
+        rec.count += 1;
+      }
+    }
 
-      const parsedCsv = body.menuCsv?.trim() ? parseMenuCsv(body.menuCsv) : [];
-      const manualMenu: OnboardingMenuItemInput[] = Array.isArray(body.menuItems)
-        ? body.menuItems
-            .filter((m) => m.name?.trim() && Number(m.pricePaisa) > 0)
-            .map((m) => ({
-              name: m.name.trim(),
-              category: (m.category || 'Burgers') as MenuItem['category'],
-              pricePaisa: Math.round(Number(m.pricePaisa)),
-              station: m.station || 'Grill',
-              prepMinutes: m.prepMinutes || 10,
-            }))
-        : [];
-      const combinedMenu = [...manualMenu, ...parsedCsv];
+    const body = req.body as {
+      restaurantName?: string;
+      tenantName?: string;
+      branchName?: string;
+      currency?: CurrencyCode;
+      taxRegime?: 'PRA_PK' | 'FBR_PK' | 'ZATCA_SA' | 'VAT_GCC' | 'NONE';
+      packageTier?: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
+      ownerName?: string;
+      ownerEmail?: string;
+      ownerPin?: string;
+      staff?: Array<{ name?: string; role?: string; pin?: string }>;
+      menuItems?: OnboardingMenuItemInput[];
+      menuCsv?: string;
+      printerIp?: string;
+      printerHost?: string;
+    };
 
-      const cleanDb = createCleanProductionDatabase({
-        restaurantName,
-        branchName,
-        currency: body.currency || 'PKR',
-        taxRegime: body.taxRegime || 'PRA_PK',
-        packageTier: body.packageTier || 'GROWTH',
-        ownerName,
-        ownerEmail: body.ownerEmail || req.sessionUser?.email,
-        ownerPin,
-        staff: staffList,
-        menuItems: combinedMenu,
-        printerIp: body.printerIp?.trim(),
+    const restaurantName = (body.restaurantName || body.tenantName || '').trim();
+    const branchName = (body.branchName || '').trim();
+    const ownerName = (body.ownerName || req.sessionUser?.name || '').trim();
+    const ownerPin = (body.ownerPin || '').trim();
+
+    if (!restaurantName || !branchName) {
+      res.status(400).json({
+        error: 'INVALID_BRANCH_INFO',
+        message: 'Restaurant name and branch name are required.',
       });
+      return;
+    }
+    if (!ownerName || !/^\d{4,6}$/.test(ownerPin)) {
+      res.status(400).json({
+        error: 'INVALID_OWNER_PIN',
+        message: 'Owner name and a custom 4 to 6 digit override PIN are required.',
+      });
+      return;
+    }
+
+    const normalizeRole = (raw?: string): OnboardingStaffInput['role'] => {
+      const r = (raw || 'CASHIER').toUpperCase();
+      if (r === 'CHEF' || r === 'KITCHEN') return 'KITCHEN';
+      if (r === 'OWNER' || r === 'MANAGER' || r === 'CASHIER' || r === 'WAITER') return r;
+      return 'CASHIER';
+    };
+
+    const rawStaff = Array.isArray(body.staff) ? body.staff : [];
+    const staffList: OnboardingStaffInput[] = [];
+    for (const s of rawStaff) {
+      const name = (s.name || '').trim();
+      const pin = (s.pin || '').trim();
+      if (!name && !pin) continue;
+      if (!name || !/^\d{4,6}$/.test(pin)) {
+        res.status(400).json({
+          error: 'INVALID_STAFF_PIN',
+          message: `Staff member "${name || 'Unnamed'}" needs a 4 to 6 digit numeric PIN.`,
+        });
+        return;
+      }
+      staffList.push({ name, role: normalizeRole(s.role), pin });
+    }
+
+    const parsedCsv = body.menuCsv?.trim() ? parseMenuCsv(body.menuCsv) : [];
+    const manualMenu: OnboardingMenuItemInput[] = Array.isArray(body.menuItems)
+      ? body.menuItems
+          .filter((m) => m.name?.trim() && Number(m.pricePaisa) > 0)
+          .map((m) => ({
+            name: m.name.trim(),
+            category: (m.category || 'Burgers') as MenuItem['category'],
+            pricePaisa: Math.round(Number(m.pricePaisa)),
+            station: m.station || 'Grill',
+            prepMinutes: m.prepMinutes || 10,
+          }))
+      : [];
+    const combinedMenu = [...manualMenu, ...parsedCsv];
+
+    const cleanDb = createCleanProductionDatabase({
+      restaurantName,
+      branchName,
+      currency: body.currency || 'PKR',
+      taxRegime: body.taxRegime || 'PRA_PK',
+      packageTier: body.packageTier || 'GROWTH',
+      ownerName,
+      ownerEmail: body.ownerEmail || req.sessionUser?.email,
+      ownerPin,
+      staff: staffList,
+      menuItems: combinedMenu,
+      printerIp: (body.printerIp || body.printerHost || '').trim() || undefined,
+    });
 
       try {
         const created = await createTenantInSql({
@@ -139,6 +187,7 @@ export function createOnboardingRouter(deps: OnboardingRouterDeps): Router {
         const sessionToken = signSessionToken({
           ...ownerUser,
           tenantId: created.id,
+          isSandboxSession: false,
         });
         setSessionCookies(req, res, sessionToken, created.id);
 
@@ -157,7 +206,7 @@ export function createOnboardingRouter(deps: OnboardingRouterDeps): Router {
     }
   );
 
-  // Explicit Sandbox / Training Mode switch (isolated from production books)
+  // Explicit Sandbox / Training Mode switch (strictly isolated from production books)
   router.post(
     '/switch-sandbox',
     requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN', 'CASHIER', 'WAITER', 'KITCHEN'),
@@ -166,20 +215,30 @@ export function createOnboardingRouter(deps: OnboardingRouterDeps): Router {
         enableSandbox?: boolean;
         returnTenantId?: string;
       };
+      const current = req.sessionUser;
+
+      // Critical isolation rule: a session created inside Sandbox can NEVER transfer its auth token into a production branch!
+      if (!enableSandbox && (current?.isSandboxSession || current?.tenantId === 'rektrs-sandbox')) {
+        res.status(403).json({
+          error: 'SANDBOX_SESSION_ISOLATED',
+          message: 'Lock the terminal and sign in with production credentials to leave Sandbox Training Mode.',
+        });
+        return;
+      }
+
       const directory = await listTenantsFromSql();
       deps.setTenantsDirectory(directory);
 
       const targetTenant = enableSandbox
         ? directory.find((t) => t.isSandbox || t.id === 'rektrs-sandbox')
-        : directory.find((t) => t.id === returnTenantId && !t.isSandbox) ||
-          directory.find((t) => !t.isSandbox);
+        : directory.find((t) => t.id === (current?.role === 'PLATFORM_ADMIN' ? returnTenantId : current?.tenantId) && !t.isSandbox);
 
       if (!targetTenant) {
         res.status(404).json({
           error: 'TARGET_WORKSPACE_NOT_FOUND',
           message: enableSandbox
             ? 'Sandbox training branch is not available.'
-            : 'No production branch found to return to.',
+            : 'No authorized production branch found to return to.',
         });
         return;
       }
@@ -187,15 +246,18 @@ export function createOnboardingRouter(deps: OnboardingRouterDeps): Router {
       const loaded = await deps.ensureTenantLoadedForRequest(targetTenant.id);
       replaceScopedDb(loaded.db, targetTenant.id, Boolean(targetTenant.isSandbox));
 
-      const current = req.sessionUser;
+      // Entering sandbox downgrades role ceiling away from PLATFORM_ADMIN and tags session as sandbox-only
+      const sandboxRole =
+        targetTenant.isSandbox && current?.role === 'PLATFORM_ADMIN' ? ('OWNER' as const) : current?.role;
       const nextSessionUser = current
         ? {
             id: current.id,
             name: current.name,
-            role: current.role,
+            role: sandboxRole || current.role,
             authMode: current.authMode,
             tenantId: targetTenant.id,
             email: current.email,
+            isSandboxSession: Boolean(targetTenant.isSandbox),
           }
         : undefined;
 

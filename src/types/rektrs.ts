@@ -62,7 +62,7 @@ export interface SendqonMessage {
   recipientName: string;
   category: 'RECEIPT' | 'WAITLIST' | 'RIDER_PIN' | 'UDHAAR' | 'REVIEW' | 'SUPPLIER_PO' | 'PAYSLIP' | 'AI_BOT';
   messageBody: string;
-  status: 'SENT' | 'QUEUED' | 'UNCONFIGURED' | 'FAILED';
+  status: 'SENT' | 'QUEUED' | 'QUEUED_LOCAL' | 'UNCONFIGURED' | 'FAILED';
   createdAt: string;
   visualChart?: SendqonVisualChart;
 }
@@ -211,6 +211,7 @@ export interface AggregatorPayoutBatch {
 export interface StaffMember {
   id: string;
   name: string;
+  email?: string;
   role: UserRole;
   pin?: string;
   pinHash?: string;
@@ -374,11 +375,25 @@ export interface OrderItem {
   };
 }
 
+export interface TenderTaxAllocation {
+  tenderLineId: string;
+  method: TenderMethod;
+  tenderAmountPaisa: number;
+  taxableBasePaisa: number;
+  taxRateBps: number;
+  taxPaisa: number;
+  taxLiabilityAccount: '2210-CASH' | '2210-DIGITAL' | '2201';
+}
+
 export interface TenderLine {
   id: string;
   method: TenderMethod;
   amountPaisa: number;
   reference?: string;
+  taxRateBps?: number;
+  taxableBasePaisa?: number;
+  taxPaisa?: number;
+  taxLiabilityAccount?: '2210-CASH' | '2210-DIGITAL' | '2201';
 }
 
 export interface Order {
@@ -423,8 +438,15 @@ export interface Order {
   createdAt: string;
   paidAt?: string;
   voidReason?: string;
+  voidReasonCode?: string;
+  voidAuthMode?: 'OWNER_SESSION_OIDC' | 'MANAGER_PIN_OVERRIDE';
   refundReason?: string;
   refundedAt?: string;
+  refundedTotalPaisa?: number;
+  refundedLineQuantities?: Record<string, number>;
+  cashTaxPaisa?: number;
+  digitalTaxPaisa?: number;
+  tenderTaxAllocations?: TenderTaxAllocation[];
   virtualBrand?: string;
   loyaltyRedeemedPaisa?: number;
   aggregatorMeta?: AggregatorOrderMeta;
@@ -619,11 +641,74 @@ export interface CorporateAccount {
 
 export interface CashEvent {
   id: string;
-  type: 'PAY_IN' | 'PAY_OUT' | 'MANDI_BUY';
+  type: 'PAY_IN' | 'PAY_OUT' | 'MANDI_BUY' | 'NO_SALE';
   amountPaisa: number;
   reason: string;
+  reasonCode?: string;
+  authorizedBy?: string;
+  cctvBookmarkId?: string;
+  mandiPurchaseRef?: string;
   createdBy: string;
   createdAt: string;
+}
+
+export interface PreCloseBlocker {
+  code: string;
+  moduleId: string;
+  entityId: string;
+  entityName: string;
+  amountPaisa: number;
+  actionTarget: 'DELIVERY' | 'HELD' | 'KDS';
+  message: string;
+}
+
+export interface TenantTaxConfig {
+  cashTaxBps: number;
+  digitalTaxBps: number;
+  dualTaxEnabled: boolean;
+  taxAuthority: string;
+}
+
+export interface CoaAccountEntry {
+  accountCode: string;
+  accountName: string;
+  accountClass: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'REVENUE' | 'EXPENSE';
+  moduleScope: string;
+}
+
+export interface KhataCollectionEvent {
+  id: string;
+  customerId: string;
+  customerName: string;
+  eventKind: 'ORDER_DEBIT' | 'DUE_COLLECTION' | 'LIMIT_OVERRIDE' | 'REMINDER_SENT';
+  amountPaisa: number;
+  method?: 'CASH' | 'JAZZCASH' | 'RAAST' | 'EASYPAISA' | 'UDHAAR';
+  referenceNo?: string;
+  authorizedBy?: string;
+  runningBalancePaisa: number;
+  createdAt: string;
+}
+
+export interface KhataStatementRow {
+  id: string;
+  timestamp: string;
+  reference: string;
+  description: string;
+  debitPaisa: number;
+  creditPaisa: number;
+  runningBalancePaisa: number;
+}
+
+export interface KhataStatementPayload {
+  customerId: string;
+  customerName: string;
+  phone: string;
+  address: string;
+  creditLimitPaisa: number;
+  currentDuePaisa: number;
+  availablePaisa: number;
+  generatedAt: string;
+  rows: KhataStatementRow[];
 }
 
 export interface ShiftState {
@@ -811,6 +896,7 @@ export interface SystemContextPayload {
   } | null;
   shift: ShiftState | null;
   modules: ModuleManifest[];
+  active_modules?: string[];
   catalog: MenuItem[];
   orders: Order[];
   kdsTickets: KdsTicket[];
@@ -839,6 +925,10 @@ export interface SystemContextPayload {
   webhookEvents: WebhookEventSummary[];
   aggregatorItemMappings?: AggregatorItemMapping[];
   aggregatorPayoutBatches?: AggregatorPayoutBatch[];
+  taxConfig?: TenantTaxConfig;
+  coaAccounts?: CoaAccountEntry[];
+  khataEvents?: KhataCollectionEvent[];
+  offlineCreditBufferCapPaisa?: number;
 }
 
 export interface FiscalSyncEntry {

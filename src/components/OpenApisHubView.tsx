@@ -103,16 +103,20 @@ interface CacheStatEntry {
   expiresAt: string;
 }
 
+interface PresenceClientItem {
+  clientId: string;
+  surface: string;
+  role: string;
+  userName: string;
+  connectedAt: string;
+}
+
 interface PresenceSnapshot {
+  tenantId?: string;
   count: number;
   bySurface: Record<string, number>;
-  clients: Array<{
-    clientId: string;
-    surface: string;
-    role: string;
-    userName: string;
-    connectedAt: string;
-  }>;
+  terminals?: PresenceClientItem[];
+  clients?: PresenceClientItem[];
 }
 
 const FX_TARGETS = ['USD', 'AED', 'SAR', 'GBP', 'KWD', 'BHD', 'EUR', 'PKR'];
@@ -222,7 +226,8 @@ export const OpenApisHubView: React.FC<OpenApisHubViewProps> = ({ ctx, onRefresh
       if (res.ok) {
         const env = (await res.json()) as ApiEnvelope<DemoDish[]>;
         setDemoEnv(env);
-        setSelectedDishIds(env.data.slice(0, 3).map((d) => d.id));
+        const list = Array.isArray(env.data) ? env.data : [];
+        setSelectedDishIds(list.slice(0, 3).map((d) => d.id));
       }
     } finally {
       setDemoLoading(false);
@@ -308,7 +313,8 @@ export const OpenApisHubView: React.FC<OpenApisHubViewProps> = ({ ctx, onRefresh
       });
       if (res.ok) {
         onRefresh(await res.json());
-        showNotice(`Saved "${p.productName}" to live Menu Catalog with ${p.allergens.length} allergen tag(s).`);
+        const allergenCount = Array.isArray(p.allergens) ? p.allergens.length : 0;
+        showNotice(`Saved "${p.productName}" to live Menu Catalog with ${allergenCount} allergen tag(s).`);
       }
     } finally {
       setSavingBarcode(false);
@@ -354,13 +360,15 @@ export const OpenApisHubView: React.FC<OpenApisHubViewProps> = ({ ctx, onRefresh
   };
 
   const amountNum = Number(convertAmount) || 0;
-  const activeRate = fxEnv?.data.rates[convertTarget] ?? 0;
+  const activeRate = fxEnv?.data?.rates?.[convertTarget] ?? 0;
   const convertedVal = amountNum * activeRate;
 
-  const upcomingHolidays = (holidaysEnv?.data || [])
+  const upcomingHolidays = (Array.isArray(holidaysEnv?.data) ? holidaysEnv.data : [])
     .filter((h) => h.daysUntil >= -3)
     .sort((a, b) => a.daysUntil - b.daysUntil)
     .slice(0, 5);
+
+  const activeTerminals = presenceSnap?.terminals ?? presenceSnap?.clients ?? [];
 
   return (
     <div className="h-full overflow-y-auto bg-[#F8FAFC] p-5 sm:p-6">
@@ -453,7 +461,7 @@ export const OpenApisHubView: React.FC<OpenApisHubViewProps> = ({ ctx, onRefresh
               {/* Rate Table */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
                 {FX_TARGETS.filter((c) => c !== ctx.currency).map((code) => {
-                  const rate = fxEnv?.data.rates[code];
+                  const rate = fxEnv?.data?.rates?.[code];
                   const inverse = rate && rate > 0 ? 1 / rate : 0;
                   return (
                     <div key={code} className="rounded-lg border border-slate-100 bg-slate-50 px-3 py-2">
@@ -541,7 +549,7 @@ export const OpenApisHubView: React.FC<OpenApisHubViewProps> = ({ ctx, onRefresh
                         </div>
                         <div className="mt-1.5 text-xs font-semibold text-amber-800">
                           Allergens:{' '}
-                          {barcodeEnv.data.allergens.length > 0
+                          {Array.isArray(barcodeEnv.data.allergens) && barcodeEnv.data.allergens.length > 0
                             ? barcodeEnv.data.allergens.join(' · ')
                             : 'None detected'}
                         </div>
@@ -635,7 +643,7 @@ export const OpenApisHubView: React.FC<OpenApisHubViewProps> = ({ ctx, onRefresh
                 </div>
 
                 <ul className="space-y-1.5 text-xs text-slate-700">
-                  {weatherEnv.data.prepSuggestions.map((s) => (
+                  {(weatherEnv.data?.prepSuggestions || []).map((s) => (
                     <li key={s} className="flex items-center gap-2">
                       <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" />
                       <span>{s}</span>
@@ -793,7 +801,7 @@ export const OpenApisHubView: React.FC<OpenApisHubViewProps> = ({ ctx, onRefresh
                       <div className="mt-0.5 text-[11px] text-slate-500 font-mono-tabular">
                         {dish.category} · {dish.station} · {formatMoney(dish.pricePaisa)}
                       </div>
-                      {dish.allergens.length > 0 && (
+                      {Array.isArray(dish.allergens) && dish.allergens.length > 0 && (
                         <div className="mt-0.5 text-[11px] font-medium text-amber-700 truncate">
                           Allergens: {dish.allergens.join(', ')}
                         </div>
@@ -961,9 +969,9 @@ export const OpenApisHubView: React.FC<OpenApisHubViewProps> = ({ ctx, onRefresh
             <p className="text-xs text-slate-500">
               Real-time SSE clients synced across Till, Waiter Handheld, KDS, Admin, and Second-Screen Pole Display.
             </p>
-            {presenceSnap && presenceSnap.clients.length > 0 ? (
+            {activeTerminals.length > 0 ? (
               <div className="max-h-56 overflow-y-auto rounded-lg border border-slate-200 divide-y divide-slate-100">
-                {presenceSnap.clients.map((client) => (
+                {activeTerminals.map((client) => (
                   <div key={client.clientId} className="flex items-center justify-between gap-3 px-3 py-2 text-xs">
                     <div className="min-w-0">
                       <div className="font-semibold text-slate-900 truncate">

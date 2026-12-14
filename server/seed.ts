@@ -14,6 +14,7 @@ import type {
   IntercomPing,
   JournalEntry,
   KdsTicket,
+  KhataCollectionEvent,
   MenuItem,
   ModuleManifest,
   NvrWebhookConfig,
@@ -23,6 +24,7 @@ import type {
   StaffMember,
   StockLog,
   TableReservation,
+  TenantTaxConfig,
   WaitlistEntry,
   ZReportSnapshot,
 } from '../src/types/rektrs.ts';
@@ -59,6 +61,9 @@ export interface RektrsDatabase {
   aggregatorPayoutBatches?: AggregatorPayoutBatch[];
   nvrWebhook?: NvrWebhookConfig;
   fiscalOutbox?: FiscalSyncEntry[];
+  taxConfig?: TenantTaxConfig;
+  khataEvents?: KhataCollectionEvent[];
+  offlineCreditBufferCapPaisa?: number;
 }
 
 export function createInitialDatabase(): RektrsDatabase {

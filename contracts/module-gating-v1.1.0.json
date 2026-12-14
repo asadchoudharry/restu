@@ -1,0 +1,39 @@
+{
+  "contract": "rektrs.sys00.module-gating",
+  "version": "1.1.0",
+  "updatedAt": "2026-12-13",
+  "backwardCompatible": true,
+  "sessionContextAdditiveFields": {
+    "active_modules": {
+      "type": "string[]",
+      "description": "Always includes CORE-01..06 plus every tenant module where status IN ('ACTIVE','TRIAL') and (trial_ends_at IS NULL OR trial_ends_at > NOW())."
+    }
+  },
+  "errorContracts": {
+    "MODULE_NOT_ACTIVE": {
+      "httpStatus": 403,
+      "payload": {
+        "error": "MODULE_NOT_ACTIVE",
+        "module_id": "M-10",
+        "message": "Module M-10 is not active for this tenant. Activate it in the Operqon App Store."
+      }
+    },
+    "MISSING_DEPENDENCIES": {
+      "httpStatus": 409,
+      "payload": {
+        "error": "MISSING_DEPENDENCIES",
+        "module_id": "E-01",
+        "missing_hard_dependencies": ["P-07"],
+        "missing_any_of_groups": []
+      }
+    }
+  },
+  "dependencyRules": {
+    "E-01": { "hard": ["P-07"] },
+    "M-14": { "hard": ["P-07"] },
+    "M-03": { "hard": ["M-02"] },
+    "M-09": { "hard": ["M-02"], "anyOfGroups": [{ "group": "PAYMENT_GATEWAY", "options": ["P-04", "P-05", "P-06"] }] },
+    "M-11": { "hard": [], "anyOfGroups": [{ "group": "PAYMENT_GATEWAY", "options": ["P-04", "P-05", "P-06"] }] },
+    "E-02": { "hard": ["M-04"] }
+  }
+}

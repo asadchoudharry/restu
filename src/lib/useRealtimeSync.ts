@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { playKdsChime, playOrderBell } from '../utils/sound.ts';
+import { playKdsBumpBeep, playKdsChime, playOrderBell } from '../utils/sound.ts';
+import { getMemorySessionToken } from './firebase.ts';
 
 export interface LiveTerminalEntry {
   clientId: string;
@@ -25,6 +26,23 @@ export interface LastSyncPulse {
   timestamp: string;
 }
 
+export interface KdsDeltaEvent {
+  action: 'BUMP' | 'RECALL' | 'FIRE' | 'DIFF_ACK';
+  ticketId: string;
+  orderId?: string;
+  orderNumber?: string;
+  status?: 'ACTIVE' | 'BUMPED' | 'HOLD_FOR_RIDER' | 'HELD_COURSE';
+  channel?: string;
+  tableId?: string;
+  tableName?: string;
+  tableStatus?: 'FOOD_READY' | 'OCCUPIED';
+  bagChecklistVerified?: boolean;
+  courseNo?: number;
+  actor?: string;
+  seq?: number;
+  timestamp?: string;
+}
+
 const CLIENT_ID_STORAGE_KEY = 'rektrs_terminal_client_id';
 
 export function getTerminalClientId(): string {
@@ -47,6 +65,7 @@ interface UseRealtimeSyncOptions {
   surface: string;
   offlineMode: boolean;
   onRemoteSync: (pulse: LastSyncPulse) => void;
+  onKdsDelta?: (delta: KdsDeltaEvent) => void;
 }
 
 export function useRealtimeSync({
@@ -55,6 +74,7 @@ export function useRealtimeSync({
   surface,
   offlineMode,
   onRemoteSync,
+  onKdsDelta,
 }: UseRealtimeSyncOptions) {
   const [status, setStatus] = useState<SseConnectionState>('CONNECTING');
   const [presence, setPresence] = useState<LivePresenceState>({
@@ -67,12 +87,14 @@ export function useRealtimeSync({
 
   const clientIdRef = useRef<string>(getTerminalClientId());
   const onRemoteSyncRef = useRef(onRemoteSync);
+  const onKdsDeltaRef = useRef(onKdsDelta);
   const surfaceRef = useRef(surface);
   const lastSeqRef = useRef<number>(0);
   const hasConnectedOnceRef = useRef<boolean>(false);
   const debounceTimerRef = useRef<number | null>(null);
 
   onRemoteSyncRef.current = onRemoteSync;
+  onKdsDeltaRef.current = onKdsDelta;
   surfaceRef.current = surface;
 
   // Report surface switch to server so multi-device presence roster stays accurate
@@ -102,7 +124,14 @@ export function useRealtimeSync({
     }
 
     const clientId = clientIdRef.current;
-    const url = `/api/v1/events/stream?clientId=${encodeURIComponent(clientId)}&surface=${encodeURIComponent(surfaceRef.current)}`;
+    const params = new URLSearchParams({
+      clientId,
+      surface: surfaceRef.current,
+    });
+    if (tenantId) params.set('tenantId', tenantId);
+    const sessionToken = getMemorySessionToken();
+    if (sessionToken) params.set('token', sessionToken);
+    const url = `/api/v1/events/stream?${params.toString()}`;
     setStatus(hasConnectedOnceRef.current ? 'RECONNECTING' : 'CONNECTING');
 
     const es = new EventSource(url);
@@ -167,7 +196,8 @@ export function useRealtimeSync({
           (pulse.reason.includes('/orders') ||
             pulse.reason.includes('/waiter/') ||
             pulse.reason.includes('/delivery/call-intake') ||
-            pulse.reason.includes('/guest/'))
+            pulse.reason.includes('/guest/') ||
+            pulse.reason === 'ORDER_CREATED')
         ) {
           playOrderBell();
         }
@@ -181,6 +211,54 @@ export function useRealtimeSync({
         // ignore
       }
     });
+
+    const handleKdsDelta = (fallbackAction: KdsDeltaEvent['action']) => (ev: MessageEvent) => {
+      try {
+        const data = JSON.parse(ev.data) as KdsDeltaEvent;
+        if (!data?.ticketId) return;
+        const seq = typeof data.seq === 'number' ? data.seq : lastSeqRef.current + 1;
+        if (seq > lastSeqRef.current) {
+          lastSeqRef.current = seq;
+        }
+        const delta: KdsDeltaEvent = {
+          ...data,
+          action: data.action || fallbackAction,
+        };
+        setLastPulse({
+          seq,
+          reason: `KDS_${delta.action}`,
+          actor: delta.actor || 'Kitchen',
+          timestamp: delta.timestamp || new Date().toISOString(),
+        });
+
+        if (delta.action === 'BUMP' && (surfaceRef.current === 'WAITER' || surfaceRef.current === 'POS')) {
+          playKdsBumpBeep();
+        } else if (delta.action === 'FIRE' && surfaceRef.current === 'KDS') {
+          playKdsChime('rush');
+        }
+
+        // Immediate idempotent delta reconciliation across all surfaces (<50ms)
+        onKdsDeltaRef.current?.(delta);
+
+        // Follow up with authoritative server state pull coalesced cleanly
+        if (debounceTimerRef.current) window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = window.setTimeout(() => {
+          onRemoteSyncRef.current({
+            seq,
+            reason: `KDS_${delta.action}`,
+            actor: delta.actor || 'Kitchen',
+            timestamp: delta.timestamp || new Date().toISOString(),
+          });
+        }, 160);
+      } catch {
+        // ignore
+      }
+    };
+
+    es.addEventListener('kds:bump', handleKdsDelta('BUMP'));
+    es.addEventListener('kds:recall', handleKdsDelta('RECALL'));
+    es.addEventListener('kds:fire', handleKdsDelta('FIRE'));
+    es.addEventListener('kds:diff_ack', handleKdsDelta('DIFF_ACK'));
 
     es.addEventListener('intercom:ping', (ev: MessageEvent) => {
       try {

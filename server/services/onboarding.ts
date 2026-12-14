@@ -20,7 +20,7 @@ export interface ProvisionCleanBranchInput {
   restaurantName: string;
   branchName: string;
   currency: CurrencyCode;
-  taxRegime: 'PRA_PK' | 'FBR_PK' | 'ZATCA_SA' | 'VAT_GCC';
+  taxRegime: 'PRA_PK' | 'FBR_PK' | 'ZATCA_SA' | 'VAT_GCC' | 'NONE';
   packageTier: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
   ownerName: string;
   ownerEmail?: string;
@@ -103,9 +103,16 @@ export function createCleanProductionDatabase(input: ProvisionCleanBranchInput):
     ENTERPRISE: base.modules.map((m) => m.id),
   };
   const activeSet = new Set<ModuleId>(sets[input.packageTier] || sets.GROWTH);
-  if (input.taxRegime === 'PRA_PK') activeSet.add('P-01');
-  if (input.taxRegime === 'FBR_PK') activeSet.add('P-02');
-  if (input.taxRegime === 'ZATCA_SA') activeSet.add('P-09');
+  if (input.taxRegime === 'NONE') {
+    activeSet.delete('P-01');
+    activeSet.delete('P-02');
+    activeSet.delete('P-03');
+    activeSet.delete('P-09');
+  } else {
+    if (input.taxRegime === 'PRA_PK') activeSet.add('P-01');
+    if (input.taxRegime === 'FBR_PK') activeSet.add('P-02');
+    if (input.taxRegime === 'ZATCA_SA') activeSet.add('P-09');
+  }
 
   const modules = base.modules.map((m) => ({
     ...m,

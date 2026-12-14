@@ -1,5 +1,5 @@
-import { relations } from 'drizzle-orm';
-import { boolean, integer, jsonb, pgTable, serial, text, timestamp } from 'drizzle-orm/pg-core';
+import { relations, sql } from 'drizzle-orm';
+import { bigint, boolean, integer, jsonb, pgTable, serial, text, timestamp, uniqueIndex } from 'drizzle-orm/pg-core';
 
 export const tenants = pgTable('tenants', {
   id: text('id').primaryKey(),
@@ -275,3 +275,99 @@ export const appUsersRelations = relations(appUsers, ({ one }) => ({
     references: [tenants.id],
   }),
 }));
+
+/* ── Zill Bill SaaS Control-Plane Engine Tables (ported from zillbill-engine) ── */
+
+export const zillbillControlState = pgTable('zillbill_control_state', {
+  id: text('id').primaryKey(),
+  stateJson: jsonb('state_json').notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const zbAccounts = pgTable('zb_accounts', {
+  id: text('id').primaryKey(),
+  email: text('email').notNull().unique(),
+  ownerName: text('owner_name').notNull().default(''),
+  restaurantName: text('restaurant_name').notNull().default(''),
+  slug: text('slug').unique(),
+  authProvider: text('auth_provider').notNull().default('password'),
+  passwordHash: text('password_hash').notNull().default(''),
+  masterAdmin: boolean('master_admin').notNull().default(false),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const zbSubscriptions = pgTable('zb_subscriptions', {
+  id: text('id').primaryKey(),
+  accountId: text('account_id')
+    .notNull()
+    .references(() => zbAccounts.id, { onDelete: 'cascade' }),
+  planId: text('plan_id').notNull().default('growth'),
+  status: text('status').notNull().default('trial'),
+  sendqonAddon: boolean('sendqon_addon').notNull().default(false),
+  monthlyPaisa: bigint('monthly_paisa', { mode: 'number' }).notNull(),
+  trialEndsAt: timestamp('trial_ends_at', { withTimezone: true }).notNull(),
+  currentPeriodEnd: timestamp('current_period_end', { withTimezone: true }).notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const zbInvoices = pgTable(
+  'zb_invoices',
+  {
+    id: text('id').primaryKey(),
+    accountId: text('account_id')
+      .notNull()
+      .references(() => zbAccounts.id, { onDelete: 'cascade' }),
+    amountPaisa: bigint('amount_paisa', { mode: 'number' }).notNull(),
+    status: text('status').notNull().default('unpaid'),
+    kind: text('kind').notNull().default('initial'),
+    periodStart: timestamp('period_start', { withTimezone: true }).notNull(),
+    periodEnd: timestamp('period_end', { withTimezone: true }).notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    paidAt: timestamp('paid_at', { withTimezone: true }),
+  },
+  (table) => [
+    uniqueIndex('zb_invoices_renewal_once_idx')
+      .on(table.accountId, table.periodEnd)
+      .where(sql`kind = 'renewal'`),
+  ]
+);
+
+export const zbTenants = pgTable('zb_tenants', {
+  id: text('id').primaryKey(),
+  accountId: text('account_id')
+    .notNull()
+    .references(() => zbAccounts.id, { onDelete: 'cascade' }),
+  slug: text('slug').notNull().unique(),
+  status: text('status').notNull().default('provisioned'),
+  branchName: text('branch_name').notNull(),
+  tablesCount: integer('tables_count').notNull().default(0),
+  menuItems: jsonb('menu_items').notNull().default(sql`'[]'::jsonb`),
+  staffPinHash: text('staff_pin_hash').notNull().default(''),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const zbDemoRequests = pgTable('zb_demo_requests', {
+  id: text('id').primaryKey(),
+  fullName: text('full_name').notNull(),
+  businessEmail: text('business_email').notNull(),
+  phone: text('phone').notNull(),
+  restaurantName: text('restaurant_name').notNull(),
+  businessType: text('business_type').notNull().default(''),
+  locations: integer('locations').notNull().default(1),
+  country: text('country').notNull().default(''),
+  message: text('message').notNull().default(''),
+  status: text('status').notNull().default('new'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const zbReminders = pgTable('zb_reminders', {
+  id: text('id').primaryKey(),
+  accountId: text('account_id')
+    .notNull()
+    .references(() => zbAccounts.id, { onDelete: 'cascade' }),
+  invoiceId: text('invoice_id').notNull().default(''),
+  kind: text('kind').notNull(),
+  dedupeKey: text('dedupe_key').notNull().unique(),
+  status: text('status').notNull().default('queued'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+});

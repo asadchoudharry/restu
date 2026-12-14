@@ -38,6 +38,9 @@ import {
   Printer,
   Upload,
   Square,
+  Tv,
+  QrCode,
+  Monitor,
 } from 'lucide-react';
 import type { MenuItem, ModifierGroup, ModuleId, ModuleManifest, StaffMember, SystemContextPayload, UserRole } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
@@ -77,8 +80,14 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
   const [aiForecastMeta, setAiForecastMeta] = useState<{ summary: string; warning: string } | null>(null);
 
   // Operqon Marketplace state
-  const [storeFilter, setStoreFilter] = useState<'ALL' | 'OPERATIONAL' | 'PLUGIN' | 'ENTERPRISE'>('ALL');
-  const [depPrompt, setDepPrompt] = useState<{ mod: ModuleManifest; missing: ModuleId[]; isTrial?: boolean } | null>(null);
+  const [storeFilter, setStoreFilter] = useState<'ALL' | 'OPERATIONAL' | 'PLUGIN' | 'ENTERPRISE' | 'ACTIVE'>('ALL');
+  const [depPrompt, setDepPrompt] = useState<{
+    mod: ModuleManifest;
+    missing: ModuleId[];
+    missingPaymentPlugins?: ModuleId[];
+    selectedPaymentPluginId?: ModuleId;
+    isTrial?: boolean;
+  } | null>(null);
   const [wizardMod, setWizardMod] = useState<ModuleManifest | null>(null);
   const [wizardStep, setWizardStep] = useState<1 | 2 | 3>(1);
   const [wizardMerchantId, setWizardMerchantId] = useState('');
@@ -159,8 +168,10 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
   const [menuBranchOverridePkr, setMenuBranchOverridePkr] = useState('');
   const [menuBarcode, setMenuBarcode] = useState('');
   const [menuBrandName, setMenuBrandName] = useState('');
+  const [menuThumbnailUrl, setMenuThumbnailUrl] = useState('');
   const [menuAllergens, setMenuAllergens] = useState<string[]>([]);
   const [barcodeLookupBusy, setBarcodeLookupBusy] = useState(false);
+  const [toggling86Id, setToggling86Id] = useState<string | null>(null);
   const [modModalItem, setModModalItem] = useState<MenuItem | null>(null);
   const [modDraftGroups, setModDraftGroups] = useState<ModifierGroup[]>([]);
 
@@ -1067,7 +1078,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
               {/* Open Food Facts Barcode Auto-Fill */}
               <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
                 <label className="block text-[11px] font-semibold text-slate-600">
-                  Open Food Facts Barcode &amp; Allergen Auto-Fill
+                  Open Food Facts Barcode &amp; Allergen Auto-Fill (30-Day Cache)
                 </label>
                 <div className="flex gap-1.5">
                   <input
@@ -1083,34 +1094,53 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                     onClick={async () => {
                       setBarcodeLookupBusy(true);
                       try {
-                        const res = await fetch(`/api/v1/open-apis/barcode/${encodeURIComponent(menuBarcode.trim())}`);
+                        const res = await fetch(`/api/v1/catalog/barcode-lookup/${encodeURIComponent(menuBarcode.trim())}`);
                         const env = await res.json();
+                        if (res.status === 404 || !env.found) {
+                          notify(env.message || 'Product not found in Open Food Facts — enter details manually.');
+                          return;
+                        }
                         if (!res.ok) {
-                          notify(env.message || 'Invalid barcode');
+                          notify(env.message || 'Invalid barcode format');
                           return;
                         }
-                        if (!env.data?.found) {
-                          notify('Barcode not found in Open Food Facts — enter details manually.');
-                          return;
-                        }
-                        setMenuName(env.data.productName);
-                        setMenuBrandName(env.data.brand || '');
-                        setMenuCategory(env.data.categoryHint || 'Sides');
-                        setMenuStation(env.data.categoryHint === 'Drinks' ? 'Drinks' : 'Fryer');
-                        setMenuAllergens(Array.isArray(env.data.allergens) ? env.data.allergens : []);
-                        notify(`Auto-filled "${env.data.productName}" (${(env.data.allergens || []).length} allergen tags)`);
+                        setMenuName(env.productName || '');
+                        setMenuBrandName(env.brand || '');
+                        setMenuThumbnailUrl(env.thumbnailUrl || '');
+                        setMenuAllergens(Array.isArray(env.allergens) ? env.allergens : []);
+                        notify(
+                          `Fetched "${env.productName}"${env.fromCache ? ' (30d cache)' : ''} · ${(env.allergens || []).length} allergen tag(s)`
+                        );
+                      } catch {
+                        notify('Offline or Open Food Facts timeout (2s) — enter product details manually.');
                       } finally {
                         setBarcodeLookupBusy(false);
                       }
                     }}
-                    className="h-9 px-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-[11px] font-semibold rounded-md flex items-center gap-1 cursor-pointer shrink-0"
+                    className="h-9 px-3 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-[11px] font-semibold rounded-md flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
                   >
                     <Barcode className="w-3.5 h-3.5" />
-                    <span>{barcodeLookupBusy ? '...' : 'Auto-Fill'}</span>
+                    <span>{barcodeLookupBusy ? 'Fetching...' : 'Fetch Product Info'}</span>
                   </button>
                 </div>
-                {menuBrandName && (
-                  <p className="text-[11px] text-slate-500">Brand: {menuBrandName}</p>
+                {(menuBrandName || menuThumbnailUrl) && (
+                  <div className="flex items-center gap-2.5 pt-1">
+                    {menuThumbnailUrl && (
+                      <img
+                        src={menuThumbnailUrl}
+                        alt={menuName || 'Product thumbnail'}
+                        className="w-10 h-10 rounded-md object-cover border border-slate-200 bg-white shrink-0"
+                      />
+                    )}
+                    <div className="min-w-0 text-[11px] text-slate-600">
+                      {menuBrandName && <p className="font-semibold text-slate-800 truncate">Brand: {menuBrandName}</p>}
+                      {menuAllergens.length > 0 && (
+                        <p className="text-[10px] text-purple-700 truncate">
+                          Allergens: {menuAllergens.join(', ')}
+                        </p>
+                      )}
+                    </div>
+                  </div>
                 )}
               </div>
 
@@ -1201,11 +1231,13 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                 </div>
               </div>
 
-              {/* Allergen Tag Selector (KDS & Kiosk Alerts) */}
+              {/* Allergen Tag Selector (KDS Purple Tags & QR Menu Warnings) */}
               <div className="space-y-1.5">
-                <p className="text-[11px] font-medium text-slate-500">Allergens (shown on KDS, Kiosk &amp; QR Menu)</p>
+                <p className="text-[11px] font-medium text-slate-500">
+                  Allergens (feeds KDS purple allergy tags &amp; QR Menu warnings)
+                </p>
                 <div className="flex flex-wrap gap-1.5">
-                  {(['Gluten', 'Dairy', 'Nuts', 'Peanuts', 'Soy', 'Eggs', 'Sesame'] as const).map((alg) => {
+                  {(['Gluten', 'Dairy', 'Nuts', 'Soy', 'Eggs', 'Peanuts', 'Sesame'] as const).map((alg) => {
                     const active = menuAllergens.includes(alg);
                     return (
                       <button
@@ -1216,9 +1248,9 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                             prev.includes(alg) ? prev.filter((a) => a !== alg) : [...prev, alg]
                           )
                         }
-                        className={`px-2 py-1 rounded text-[11px] font-semibold border cursor-pointer ${
+                        className={`px-2.5 py-1 rounded text-[11px] font-semibold border cursor-pointer transition-colors ${
                           active
-                            ? 'bg-amber-100 border-amber-400 text-amber-900'
+                            ? 'bg-purple-100 border-purple-400 text-purple-900'
                             : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
                         }`}
                       >
@@ -1348,22 +1380,49 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                 <table className="w-full text-sm">
                   <thead className="bg-slate-50 text-xs text-slate-500 border-b border-slate-200">
                     <tr>
-                      <th className="text-left px-4 py-3 font-semibold">Item</th>
+                      <th className="text-left px-4 py-3 font-semibold">Item &amp; Multi-Surface Sync</th>
                       <th className="text-left px-4 py-3 font-semibold">Station</th>
                       <th className="text-right px-4 py-3 font-semibold">POS Price</th>
-                      <th className="text-right px-4 py-3 font-semibold">Happy Hour</th>
                       <th className="text-right px-4 py-3 font-semibold">Foodpanda</th>
+                      <th className="text-center px-3 py-3 font-semibold">86 Sold-Out</th>
                       <th className="text-right px-4 py-3 font-semibold">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 font-mono-tabular">
                     {ctx.catalog.map((item) => {
                       const branchPrice = item.branchPrices?.[ctx.branchName];
+                      const m10Active = ctx.modules.some((m) => m.id === 'M-10' && m.active);
+                      const m11Active = ctx.modules.some((m) => m.id === 'M-11' && m.active);
+                      const m13Active = ctx.modules.some((m) => m.id === 'M-13' && m.active);
+                      const aggMapped = (ctx.aggregatorItemMappings || []).some((m) => m.internalItemId === item.id);
                       return (
-                      <tr key={item.id} className="hover:bg-slate-50/70">
+                      <tr key={item.id} className={item.soldOut86 ? 'bg-red-50/40' : 'hover:bg-slate-50/70'}>
                         <td className="px-4 py-3 font-sans">
-                          <p className="font-semibold text-slate-900">{item.name}</p>
+                          <div className="flex items-center gap-2">
+                            <p className={`font-semibold ${item.soldOut86 ? 'text-red-800 line-through' : 'text-slate-900'}`}>
+                              {item.name}
+                            </p>
+                            {item.allergens && item.allergens.length > 0 && (
+                              <span className="text-[10px] font-semibold text-purple-700">
+                                ({item.allergens.slice(0, 3).join(', ')})
+                              </span>
+                            )}
+                          </div>
                           <p className="text-xs text-slate-500">{item.category} · {item.urduName || '—'}</p>
+                          <div className="mt-1 flex items-center gap-2.5 text-[10px] font-medium text-slate-500">
+                            <span className={`inline-flex items-center gap-0.5 ${item.soldOut86 ? 'text-red-600' : 'text-emerald-700'}`} title="POS Till Live Status">
+                              <Monitor className="w-3 h-3" /> Till
+                            </span>
+                            <span className={`inline-flex items-center gap-0.5 ${m11Active ? (item.soldOut86 ? 'text-red-600' : 'text-emerald-700') : 'text-slate-300'}`} title="M-11 QR & Direct Webstore">
+                              <QrCode className="w-3 h-3" /> QR
+                            </span>
+                            <span className={`inline-flex items-center gap-0.5 ${m13Active ? (item.soldOut86 ? 'text-red-600' : 'text-emerald-700') : 'text-slate-300'}`} title="M-13 Digital Menu Board TV">
+                              <Tv className="w-3 h-3" /> TV
+                            </span>
+                            <span className={`inline-flex items-center gap-0.5 ${m10Active && aggMapped ? (item.soldOut86 ? 'text-red-600' : 'text-emerald-700') : 'text-slate-300'}`} title="M-10 Aggregator Hub (Foodpanda / Careem)">
+                              <Store className="w-3 h-3" /> Aggregators
+                            </span>
+                          </div>
                         </td>
                         <td className="px-4 py-3 font-sans text-xs text-slate-600">
                           {item.station} ({item.prepMinutes}m)
@@ -1372,15 +1431,43 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                           <span className="font-bold block">{formatPKR(branchPrice ?? item.pricePaisa)}</span>
                           {branchPrice && branchPrice !== item.pricePaisa && (
                             <span className="text-[10px] font-sans font-semibold text-blue-700">
-                              Branch Override (Base {formatPKR(item.pricePaisa)})
+                              Branch Override
                             </span>
                           )}
                         </td>
-                        <td className="px-4 py-3 text-right text-amber-700">
-                          {item.happyHourPricePaisa ? formatPKR(item.happyHourPricePaisa) : '—'}
-                        </td>
                         <td className="px-4 py-3 text-right text-slate-600">
                           {formatPKR(item.channelPrices?.FOODPANDA || item.pricePaisa)}
+                        </td>
+                        <td className="px-3 py-3 text-center font-sans">
+                          <button
+                            type="button"
+                            disabled={toggling86Id === item.id}
+                            onClick={async () => {
+                              setToggling86Id(item.id);
+                              try {
+                                const res = await fetch('/api/v1/catalog/toggle-86', {
+                                  method: 'POST',
+                                  headers: { 'Content-Type': 'application/json' },
+                                  body: JSON.stringify({ itemId: item.id }),
+                                });
+                                const data = await res.json();
+                                if (!res.ok) return notify(data.message || 'Failed to update 86 status');
+                                onRefresh(data);
+                                notify(
+                                  `${item.name} ${!item.soldOut86 ? 'marked 86 Sold-Out' : 'restored Available'} across Till, QR, TV & Aggregators`
+                                );
+                              } finally {
+                                setToggling86Id(null);
+                              }
+                            }}
+                            className={`px-2.5 py-1.5 rounded-md text-[11px] font-bold border cursor-pointer whitespace-nowrap transition-colors ${
+                              item.soldOut86
+                                ? 'bg-red-600 text-white border-red-600 hover:bg-red-700'
+                                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            {toggling86Id === item.id ? '...' : item.soldOut86 ? '86 Sold-Out' : 'In Stock'}
+                          </button>
                         </td>
                         <td className="px-4 py-3 text-right">
                           <div className="inline-flex items-center gap-1.5">
@@ -1707,13 +1794,17 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
 
   // Screen 21: Operqon À La Carte App Store & Guided Plugin Wizard
   if (mode === 'OPERQON') {
-    const filteredMods = ctx.modules.filter((m) => storeFilter === 'ALL' || m.layer === storeFilter);
+    const filteredMods = ctx.modules.filter((m) => {
+      if (storeFilter === 'ALL') return true;
+      if (storeFilter === 'ACTIVE') return m.active;
+      return m.layer === storeFilter;
+    });
     const activePaidMods = ctx.modules.filter((m) => m.active && m.pricePkr > 0);
     const grossActivePkr = activePaidMods.reduce((s, m) => s + m.pricePkr, 0);
     const starterCreditPkr = activePaidMods.length > 0 ? Math.min(2000, activePaidMods[0].pricePkr) : 0;
     const netActiveMonthlyPkr = Math.max(0, grossActivePkr - starterCreditPkr);
 
-    const toggleModule = async (mod: ModuleManifest, activateDeps = false) => {
+    const toggleModule = async (mod: ModuleManifest, activateDeps = false, selectedPaymentPluginId?: ModuleId) => {
       const res = await fetch('/api/v1/operqon/toggle-module', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1721,11 +1812,19 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
           moduleId: mod.id,
           active: !mod.active,
           activateDependencies: activateDeps,
+          selectedPaymentPluginId,
         }),
       });
       const data = await res.json();
       if (res.status === 409 && data.error === 'MISSING_DEPENDENCIES') {
-        setDepPrompt({ mod, missing: data.missingDependencies, isTrial: false });
+        const payOpts: ModuleId[] = Array.isArray(data.missingPaymentPlugins) ? data.missingPaymentPlugins : [];
+        setDepPrompt({
+          mod,
+          missing: Array.isArray(data.missingDependencies) ? data.missingDependencies : [],
+          missingPaymentPlugins: payOpts,
+          selectedPaymentPluginId: payOpts[0],
+          isTrial: false,
+        });
         return;
       }
       if (res.ok) {
@@ -1735,18 +1834,26 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
       }
     };
 
-    const startModuleTrial = async (mod: ModuleManifest, activateDeps = false) => {
+    const startModuleTrial = async (mod: ModuleManifest, activateDeps = false, selectedPaymentPluginId?: ModuleId) => {
       const res = await fetch('/api/v1/operqon/start-trial', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           moduleId: mod.id,
           activateDependencies: activateDeps,
+          selectedPaymentPluginId,
         }),
       });
       const data = await res.json();
       if (res.status === 409 && data.error === 'MISSING_DEPENDENCIES') {
-        setDepPrompt({ mod, missing: data.missingDependencies, isTrial: true });
+        const payOpts: ModuleId[] = Array.isArray(data.missingPaymentPlugins) ? data.missingPaymentPlugins : [];
+        setDepPrompt({
+          mod,
+          missing: Array.isArray(data.missingDependencies) ? data.missingDependencies : [],
+          missingPaymentPlugins: payOpts,
+          selectedPaymentPluginId: payOpts[0],
+          isTrial: true,
+        });
         return;
       }
       if (res.ok) {
@@ -1757,7 +1864,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
     };
 
     return (
-      <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
+      <div className="h-full overflow-y-auto bg-[#F8F9FB] p-6">
         {toast && (
           <div className="fixed bottom-5 right-5 z-50 px-4 py-3 bg-emerald-900 text-white text-sm font-medium rounded-lg shadow-lg">
             {toast}
@@ -1861,19 +1968,20 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             ))}
           </div>
 
-          <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg w-fit">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-white border border-[#E5E7EB] rounded-lg w-fit">
             {[
-              { id: 'ALL', label: 'All Modules (31)' },
+              { id: 'ALL', label: 'All' },
               { id: 'OPERATIONAL', label: 'Operations M-01..14' },
-              { id: 'PLUGIN', label: 'Tax & Payments P-01..09' },
+              { id: 'PLUGIN', label: 'Fiscal & Payments P-01..09' },
               { id: 'ENTERPRISE', label: 'Enterprise E-01..08' },
+              { id: 'ACTIVE', label: `Active (${ctx.modules.filter((m) => m.active).length})` },
             ].map((tab) => (
               <button
                 key={tab.id}
                 type="button"
                 onClick={() => setStoreFilter(tab.id as typeof storeFilter)}
-                className={`px-3.5 py-2 text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap ${
-                  storeFilter === tab.id ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                className={`min-h-[44px] px-3.5 py-2 text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap transition-colors ${
+                  storeFilter === tab.id ? 'bg-[#4338CA] text-white' : 'text-[#374151] hover:bg-[#F8F9FB]'
                 }`}
               >
                 {tab.label}
@@ -1983,18 +2091,53 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
 
         {/* Dependency Bundle Prompt */}
         {depPrompt && (
-          <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-            <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-              <h3 className="text-lg font-bold text-slate-900">Dependency Bundle Required</h3>
-              <p className="text-sm text-slate-600">
-                Activating <span className="font-semibold">{depPrompt.mod.name}</span> requires{' '}
-                <span className="font-semibold">{depPrompt.missing.join(', ')}</span>. Activate both together?
+          <div className="fixed inset-0 z-50 bg-[#111827]/50 flex items-center justify-center p-4">
+            <div className="w-full max-w-md bg-white border border-[#E5E7EB] rounded-xl p-6 space-y-4">
+              <div>
+                <p className="text-xs font-semibold text-[#4338CA]">Dependency Auto-Bundle</p>
+                <h3 className="text-lg font-bold text-[#111827]">Dependency Bundle Required</h3>
+              </div>
+              <p className="text-sm text-[#374151]">
+                Activating <span className="font-semibold text-[#111827]">{depPrompt.mod.name}</span> requires the companion module(s) below.
               </p>
+              {depPrompt.missing.length > 0 && (
+                <div className="rounded-lg border border-[#E5E7EB] bg-[#F8F9FB] p-3 text-xs text-[#111827]">
+                  <span className="font-semibold">Required companion plugin(s): </span>
+                  <span className="font-mono-tabular font-bold text-[#4338CA]">{depPrompt.missing.join(', ')}</span>
+                </div>
+              )}
+              {depPrompt.missingPaymentPlugins && depPrompt.missingPaymentPlugins.length > 0 && (
+                <div className="rounded-lg border border-[#E5E7EB] bg-[#F8F9FB] p-3 space-y-2 text-xs">
+                  <p className="font-semibold text-[#111827]">
+                    Select at least one digital payment plugin to bundle:
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {depPrompt.missingPaymentPlugins.map((pid) => {
+                      const label = pid === 'P-04' ? 'P-04 JazzCash' : pid === 'P-05' ? 'P-05 EasyPaisa' : 'P-06 Raast QR';
+                      const selected = depPrompt.selectedPaymentPluginId === pid;
+                      return (
+                        <button
+                          key={pid}
+                          type="button"
+                          onClick={() => setDepPrompt({ ...depPrompt, selectedPaymentPluginId: pid })}
+                          className={`min-h-[44px] px-3 py-2 rounded-lg border text-xs font-semibold cursor-pointer ${
+                            selected
+                              ? 'border-[#4338CA] bg-[#EEF2FF] text-[#4338CA]'
+                              : 'border-[#E5E7EB] bg-white text-[#374151]'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setDepPrompt(null)}
-                  className="px-4 py-2 border border-slate-200 rounded-lg text-sm cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 border border-[#E5E7EB] rounded-lg text-sm text-[#374151] cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -2002,10 +2145,10 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                   type="button"
                   onClick={() =>
                     depPrompt.isTrial
-                      ? void startModuleTrial(depPrompt.mod, true)
-                      : void toggleModule(depPrompt.mod, true)
+                      ? void startModuleTrial(depPrompt.mod, true, depPrompt.selectedPaymentPluginId)
+                      : void toggleModule(depPrompt.mod, true, depPrompt.selectedPaymentPluginId)
                   }
-                  className="px-4 py-2 bg-emerald-600 text-white text-sm font-semibold rounded-lg cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 bg-[#059669] hover:bg-[#047857] text-white text-sm font-semibold rounded-lg cursor-pointer"
                 >
                   Activate Bundle
                 </button>

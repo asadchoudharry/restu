@@ -18,15 +18,16 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'Rektrs Restaurant POS & ERP',
-          short_name: 'Rektrs POS',
-          description: 'Modular multi-tenant restaurant POS, Waiter Handheld, KDS, and ERP built for Pakistan & GCC.',
+          name: 'Zill Bill — Unified Restaurant Operating System',
+          short_name: 'Zill Bill',
+          description:
+            'Unified Restaurant POS, Kitchen Display System, Connected Ordering, Payments, and Multi-Branch Restaurant ERP.',
           start_url: '/',
           scope: '/',
           display: 'standalone',
           orientation: 'any',
-          theme_color: '#0F172A',
-          background_color: '#F8FAFC',
+          theme_color: '#101820',
+          background_color: '#F7F8F3',
           icons: [
             {
               src: 'pwa-192x192.png',
@@ -50,7 +51,7 @@ export default defineConfig(() => {
         },
         workbox: {
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,jpg,jpeg,woff2}'],
+          globPatterns: ['**/*.{js,css,html,ico,png,svg,webp,jpg,jpeg,woff2}'],
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {
@@ -89,6 +90,7 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
+        '@zb': path.resolve(__dirname, 'src/zb-site'),
         '@': path.resolve(__dirname, '.'),
       },
     },

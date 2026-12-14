@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 658 172" width="1600" height="418">
+  
+  <g transform="translate(40, 36)">
+    <path d="M 2 0 H 78 V 18 L 28 82 H 78 V 100 H 0 V 82 L 50 18 H 2 Z" fill="#101820"/>
+    <path d="M 92 0 H 111 V 18 H 92 Z" fill="#101820"/>
+    <path d="M 92 27 H 111 V 100 H 92 Z" fill="#101820"/>
+    <path d="M 125 0 H 144 V 100 H 125 Z" fill="#101820"/>
+    <path d="M 158 0 H 177 V 100 H 158 Z" fill="#101820"/>
+    <path d="M 212 0 H 262 C 281 0 291 10 291 25 C 291 37 284 44 274 47 C 287 50 295 59 295 73 C 295 90 283 100 263 100 H 212 V 65 H 231 V 83 H 261 C 271 83 276 78 276 71 C 276 63 270 58 260 58 H 241 V 42 H 258 C 267 42 272 37 272 29 C 272 21 267 17 258 17 H 231 V 35 H 212 Z" fill="#101820"/>
+    <rect x="187" y="42" width="54" height="16" rx="1.5" fill="#C8F546"/>
+    <path d="M 310 0 H 329 V 18 H 310 Z" fill="#101820"/>
+    <path d="M 310 27 H 329 V 100 H 310 Z" fill="#101820"/>
+    <path d="M 343 0 H 362 V 100 H 343 Z" fill="#101820"/>
+    <path d="M 376 0 H 395 V 100 H 376 Z" fill="#101820"/>
+    <text x="421" y="98" font-family="Noto Sans, Google Sans, Liberation Sans, sans-serif" font-size="82" font-weight="300" letter-spacing="-1.5" fill="#64748B">Pay</text>
+    
+  </g>
+</svg>

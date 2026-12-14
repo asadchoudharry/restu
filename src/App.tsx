@@ -66,6 +66,7 @@ import {
 } from './lib/firebase.ts';
 
 type TopSurface = 'POS' | 'WAITER' | 'KDS' | 'ADMIN' | 'GUEST';
+type PosRoute = 'TILL' | 'HELD' | 'TABLES' | 'DELIVERY' | 'AGGREGATORS' | 'MANDI' | 'CASH_DRAWER' | 'CLOSE_Z';
 type AdminRoute =
   | 'PULSE'
   | 'CONSOLIDATED_PNL'
@@ -87,18 +88,45 @@ type AdminRoute =
   | 'PLATFORM_ADMIN';
 type GuestRoute = 'QR_GUEST' | 'WEBSTORE' | 'MENU_TV' | 'KIOSK' | 'FEEDBACK';
 
+export interface LivePosEmbedProps {
+  embeddedTenantSlug?: string;
+  embeddedTenantName?: string;
+  embeddedPlanName?: string;
+  initialSurface?: TopSurface;
+  initialPosRoute?: PosRoute;
+  isMasterAdmin?: boolean;
+  onNavigateHub?: () => void;
+  onNavigateDashboard?: () => void;
+  onNavigateAdmin?: () => void;
+  onSessionLocked?: () => void;
+}
+
 const OFFLINE_OUTBOX_KEY = 'rektrs_edge_outbox_v31';
 
-export default function App() {
+export default function App(props: LivePosEmbedProps = {}) {
+  const {
+    embeddedTenantSlug,
+    embeddedTenantName,
+    embeddedPlanName,
+    initialSurface,
+    initialPosRoute,
+    isMasterAdmin,
+    onNavigateHub,
+    onNavigateDashboard,
+    onNavigateAdmin,
+    onSessionLocked,
+  } = props;
+  const isEmbedded = Boolean(embeddedTenantSlug);
+
   const isStandalonePoleDisplay =
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('view') === 'pole-display';
   const [ctx, setCtx] = useState<SystemContextPayload | null>(null);
   const [loading, setLoading] = useState(true);
-  const [surface, setSurface] = useState<TopSurface>('POS');
+  const [surface, setSurface] = useState<TopSurface>(initialSurface || 'POS');
 
   // POS Rail navigation
-  const [posRoute, setPosRoute] = useState<'TILL' | 'HELD' | 'TABLES' | 'DELIVERY' | 'AGGREGATORS' | 'MANDI' | 'CASH_DRAWER' | 'CLOSE_Z'>('TILL');
+  const [posRoute, setPosRoute] = useState<PosRoute>(initialPosRoute || 'TILL');
   const [preselectedTableId, setPreselectedTableId] = useState<string | null>(null);
   const [preselectSplit, setPreselectSplit] = useState(false);
 
@@ -142,14 +170,72 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (initialSurface) setSurface(initialSurface);
+  }, [initialSurface]);
+
+  useEffect(() => {
+    if (initialPosRoute) setPosRoute(initialPosRoute);
+  }, [initialPosRoute]);
+
+  useEffect(() => {
+    if (embeddedTenantSlug) {
+      setActiveTenantHeader(embeddedTenantSlug);
+    }
     void fetchContext();
-  }, [fetchContext]);
+  }, [embeddedTenantSlug, fetchContext]);
 
   const { sseStatus, presence } = useRealtimeSync({
     enabled: Boolean(ctx?.user),
     tenantId: ctx?.tenantId,
     surface,
     offlineMode,
+    onKdsDelta: (delta) => {
+      setCtx((prev) => {
+        if (!prev) return prev;
+        const nextTickets = prev.kdsTickets.map((t) => {
+          if (t.id !== delta.ticketId) return t;
+          if (delta.action === 'DIFF_ACK') {
+            return {
+              ...t,
+              items: t.items.map((it) =>
+                it.modifiedDiff ? { ...it, modifiedDiff: { ...it.modifiedDiff, acknowledged: true } } : it
+              ),
+            };
+          }
+          return {
+            ...t,
+            status: delta.status || (delta.action === 'BUMP' ? 'BUMPED' : 'ACTIVE'),
+            bagChecklistVerified:
+              typeof delta.bagChecklistVerified === 'boolean'
+                ? delta.bagChecklistVerified
+                : t.bagChecklistVerified,
+          };
+        });
+        const nextTables =
+          delta.tableId && delta.tableStatus
+            ? prev.tables.map((tbl) =>
+                tbl.id === delta.tableId ? { ...tbl, status: delta.tableStatus! } : tbl
+              )
+            : prev.tables;
+        return {
+          ...prev,
+          kdsTickets: nextTickets,
+          tables: nextTables,
+        };
+      });
+
+      if (delta.action === 'BUMP' && delta.orderNumber) {
+        const dest = delta.tableName ? ` (${delta.tableName} ready at Expo)` : ' (Ready for pickup)';
+        setSyncNotice(`Kitchen bumped ${delta.orderNumber}${dest}.`);
+        setTimeout(() => setSyncNotice(null), 4500);
+      } else if (delta.action === 'RECALL' && delta.orderNumber) {
+        setSyncNotice(`Kitchen recalled ${delta.orderNumber} back to active stations.`);
+        setTimeout(() => setSyncNotice(null), 4500);
+      } else if (delta.action === 'FIRE' && delta.orderNumber) {
+        setSyncNotice(`Kitchen fired ${delta.orderNumber} to active stations.`);
+        setTimeout(() => setSyncNotice(null), 4000);
+      }
+    },
     onRemoteSync: () => {
       void fetchContext();
     },
@@ -252,10 +338,32 @@ export default function App() {
     setSandboxBusy(true);
     try {
       const targetTenantId = enterSandbox ? 'rektrs-sandbox' : 'rektrs-flagship';
+      // Leaving sandbox or toggling on lock screen clears any sandbox token and loads the target lock screen cleanly.
+      if (!ctx?.user || !enterSandbox) {
+        if (ctx?.user) {
+          await fetch('/api/v1/auth/lock', { method: 'POST' }).catch(() => {});
+          setMemorySessionToken(null);
+        }
+        setActiveTenantHeader(targetTenantId);
+        const res = await fetch('/api/v1/session/context');
+        if (res.ok) {
+          const nextCtx = (await res.json()) as SystemContextPayload;
+          setActiveCurrency(nextCtx.currency);
+          setCtx(nextCtx);
+        }
+        setSyncNotice(
+          enterSandbox
+            ? 'Switched to isolated Training Sandbox lock screen.'
+            : 'Returned to Production lock screen — sign in with production credentials.'
+        );
+        setTimeout(() => setSyncNotice(null), 4500);
+        return;
+      }
+
       const res = await fetch('/api/v1/onboarding/switch-sandbox', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enterSandbox, targetTenantId }),
+        body: JSON.stringify({ enableSandbox: true, returnTenantId: ctx.tenantId }),
       });
       if (res.ok) {
         const data = await res.json();
@@ -265,11 +373,7 @@ export default function App() {
           setActiveCurrency(data.context.currency);
           setCtx(data.context);
         }
-        setSyncNotice(
-          enterSandbox
-            ? 'Training Sandbox activated — practice freely without affecting production ledgers.'
-            : 'Returned to Production Branch workspace.'
-        );
+        setSyncNotice('Training Sandbox activated — practice freely without affecting production ledgers.');
         setTimeout(() => setSyncNotice(null), 4500);
       }
     } finally {
@@ -357,7 +461,7 @@ export default function App() {
               const res = await fetch('/api/v1/auth/firebase-login', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ idToken, rolePreference: 'OWNER' }),
+                body: JSON.stringify({ idToken }),
               });
               const data = await res.json();
               if (!res.ok) return { ok: false, message: data.message || 'Firebase authentication failed.' };
@@ -365,7 +469,7 @@ export default function App() {
               if (data.context?.tenantId) setActiveTenantHeader(data.context.tenantId);
               setCtx(data.context);
               setSurface('ADMIN');
-              setAdminRoute('PULSE');
+              setAdminRoute(data.user?.role === 'PLATFORM_ADMIN' ? 'PLATFORM_ADMIN' : 'PULSE');
               return { ok: true };
             } catch (err) {
               const msg = err instanceof Error ? err.message : 'Google Sign-In was cancelled or blocked.';
@@ -393,7 +497,11 @@ export default function App() {
     );
   }
 
-  const isActive = (id: ModuleId) => ctx.modules.some((m) => m.id === id && m.active);
+  const activeModulesSet = new Set(ctx.active_modules || []);
+  const isActive = (id: ModuleId) =>
+    activeModulesSet.size > 0
+      ? activeModulesSet.has(id)
+      : ctx.modules.some((m) => m.id === id && m.active);
   const kdsActive = isActive('M-01');
   const tablesActive = isActive('M-02');
   const mandiActive = isActive('M-04');
@@ -429,7 +537,7 @@ export default function App() {
   const canUseWaiter = tablesActive && (role === 'OWNER' || role === 'MANAGER' || role === 'WAITER' || role === 'PLATFORM_ADMIN');
   const canUseKds = kdsActive && (role === 'OWNER' || role === 'MANAGER' || role === 'KITCHEN' || role === 'PLATFORM_ADMIN');
   const canUseAdmin = role === 'OWNER' || role === 'MANAGER' || role === 'PLATFORM_ADMIN';
-  const canUsePlatform = role === 'OWNER' || role === 'PLATFORM_ADMIN';
+  const canUsePlatform = !isEmbedded && (role === 'OWNER' || role === 'PLATFORM_ADMIN');
   const canUseGuest = role !== 'KITCHEN';
 
   const activeSurface: TopSurface =
@@ -463,9 +571,64 @@ export default function App() {
           ? 'bg-[#0B1120] text-white'
           : nightShift
           ? 'night-shift bg-[#0B1120] text-slate-100'
-          : 'bg-[#F8FAFC] text-[#0F172A]'
+          : 'bg-[#F8F9FB] text-[#111827]'
       }`}
     >
+      {isEmbedded && (
+        <div className="h-10 px-4 bg-[#101820] text-[#F7F8F3] border-b border-white/10 flex items-center justify-between gap-3 shrink-0 text-xs">
+          <div className="flex items-center gap-3 min-w-0">
+            <img
+              src="/assets/brand/logos/zill_bill_logo_reversed_white.svg"
+              alt="Zill Bill"
+              className="h-5 w-auto shrink-0 select-none"
+            />
+            <span className="text-white/30" aria-hidden="true">|</span>
+            <span className="font-mono-tabular text-[#C8F546] font-semibold truncate">
+              {embeddedTenantSlug}.zillbill.com
+            </span>
+            {embeddedTenantName && (
+              <span className="hidden md:inline text-[#F7F8F3]/75 truncate">
+                {embeddedTenantName}
+              </span>
+            )}
+            {embeddedPlanName && (
+              <span className="hidden lg:inline text-[#F7F8F3]/55">
+                · {embeddedPlanName} Plan
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {onNavigateHub && (
+              <button
+                type="button"
+                onClick={onNavigateHub}
+                className="h-7 px-2.5 rounded-md border border-white/15 text-[11px] font-semibold text-[#F7F8F3] hover:bg-white/10 cursor-pointer whitespace-nowrap"
+              >
+                Role Hub
+              </button>
+            )}
+            {onNavigateDashboard && (
+              <button
+                type="button"
+                onClick={onNavigateDashboard}
+                className="h-7 px-2.5 rounded-md bg-[#C8F546] text-[11px] font-bold text-[#101820] hover:bg-[#B8E635] cursor-pointer whitespace-nowrap"
+              >
+                Tenant Dashboard
+              </button>
+            )}
+            {isMasterAdmin && onNavigateAdmin && (
+              <button
+                type="button"
+                onClick={onNavigateAdmin}
+                className="h-7 px-2.5 rounded-md border border-[#C8F546]/50 text-[11px] font-semibold text-[#C8F546] hover:bg-white/10 cursor-pointer whitespace-nowrap"
+              >
+                Super Admin
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Persistent Top System Bar */}
       <header
         className={`h-14 px-4 border-b flex items-center justify-between gap-4 shrink-0 ${
@@ -474,9 +637,21 @@ export default function App() {
       >
         {/* Brand + Role-Scoped Surface Switcher */}
         <div className="flex items-center gap-4 min-w-0">
-          <span className={`text-lg font-extrabold tracking-tight whitespace-nowrap shrink-0 ${isDarkSurface ? 'text-white' : 'text-slate-900'}`}>
-            Rektrs
-          </span>
+          {isEmbedded ? (
+            <img
+              src={
+                effectiveDark
+                  ? '/assets/brand/logos/zill_bill_logo_reversed_white.svg'
+                  : '/assets/brand/logos/zill_bill_logo_primary.svg'
+              }
+              alt="Zill Bill"
+              className="h-6 w-auto shrink-0 select-none"
+            />
+          ) : (
+            <span className={`text-lg font-extrabold tracking-tight whitespace-nowrap shrink-0 ${isDarkSurface ? 'text-white' : 'text-slate-900'}`}>
+              Rektrs
+            </span>
+          )}
 
           <nav className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-slate-800 overflow-x-auto">
             {canUsePos && (
@@ -563,33 +738,37 @@ export default function App() {
         {/* System Utility Controls (Branch, Sync, Fiscal, Theme, Quick Lock) */}
         <div className="flex items-center gap-2 shrink-0">
           <div
-            className={`hidden md:flex items-center gap-1.5 h-8 px-2 rounded-md border text-xs ${
+            className={`hidden md:flex items-center gap-1.5 h-8 px-2.5 rounded-md border text-xs ${
               effectiveDark ? 'bg-slate-800 border-slate-700 text-slate-200' : 'bg-slate-50 border-slate-200 text-slate-700'
             }`}
           >
             <Building2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-            <select
-              aria-label="Active Branch"
-              value={ctx.branchName}
-              onChange={async (e) => {
-                const nextBranch = e.target.value;
-                const res = await fetch('/api/v1/system/branch', {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ branchName: nextBranch }),
-                });
-                if (res.ok) {
-                  setCtx(await res.json());
-                  setSyncNotice(`Switched active outlet to ${nextBranch} — branch price overrides applied.`);
-                  setTimeout(() => setSyncNotice(null), 4000);
-                }
-              }}
-              className="bg-transparent text-xs font-semibold focus:outline-none cursor-pointer pr-1"
-            >
-              <option value="Gulberg III Flagship" className="text-slate-900">Gulberg III Flagship</option>
-              <option value="DHA Phase 5 Express" className="text-slate-900">DHA Phase 5 Express</option>
-              <option value="Johar Town Franchise" className="text-slate-900">Johar Town Franchise</option>
-            </select>
+            {isEmbedded ? (
+              <span className="text-xs font-semibold truncate max-w-[180px]">{ctx.branchName}</span>
+            ) : (
+              <select
+                aria-label="Active Branch"
+                value={ctx.branchName}
+                onChange={async (e) => {
+                  const nextBranch = e.target.value;
+                  const res = await fetch('/api/v1/system/branch', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ branchName: nextBranch }),
+                  });
+                  if (res.ok) {
+                    setCtx(await res.json());
+                    setSyncNotice(`Switched active outlet to ${nextBranch} — branch price overrides applied.`);
+                    setTimeout(() => setSyncNotice(null), 4000);
+                  }
+                }}
+                className="bg-transparent text-xs font-semibold focus:outline-none cursor-pointer pr-1"
+              >
+                <option value="Gulberg III Flagship" className="text-slate-900">Gulberg III Flagship</option>
+                <option value="DHA Phase 5 Express" className="text-slate-900">DHA Phase 5 Express</option>
+                <option value="Johar Town Franchise" className="text-slate-900">Johar Town Franchise</option>
+              </select>
+            )}
           </div>
 
           <button
@@ -666,6 +845,7 @@ export default function App() {
                 // ignore
               }
               setCtx((prev) => (prev ? { ...prev, user: null } : prev));
+              if (onSessionLocked) onSessionLocked();
             }}
             className={`h-8 px-3 rounded-md border text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap cursor-pointer ${
               effectiveDark
@@ -822,6 +1002,7 @@ export default function App() {
                     : 'TILL'
                 }
                 setActiveSubPanel={(sub) => setPosRoute(sub)}
+                onNavigatePosRoute={(route) => setPosRoute(route)}
               />
             )}
           </main>

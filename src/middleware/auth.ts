@@ -1,6 +1,5 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
-import { adminAuth } from '../lib/firebase-admin.ts';
 import type { UserRole } from '../types/rektrs.ts';
 
 const SESSION_SECRET =
@@ -17,6 +16,7 @@ export interface VerifiedSessionUser {
   authMode: 'PIN' | 'OIDC' | 'FIREBASE';
   tenantId: string;
   email?: string;
+  isSandboxSession?: boolean;
 }
 
 export interface AuthedRequest extends Request {
@@ -76,6 +76,7 @@ export function verifySignedSessionToken(token: string): VerifiedSessionUser | n
       authMode: parsed.authMode,
       tenantId: parsed.tenantId,
       email: parsed.email,
+      isSandboxSession: Boolean(parsed.isSandboxSession || parsed.tenantId === 'rektrs-sandbox'),
     };
   } catch {
     return null;
@@ -121,6 +122,7 @@ export function clearSessionCookies(req: Request, res: Response): void {
 
 /**
  * Resolves verified user identity & strictly enforces multi-tenant ownership.
+ * Sandbox sessions are strictly isolated to 'rektrs-sandbox'.
  * Non-PLATFORM_ADMIN users cannot hijack another branch via x-rektrs-tenant headers.
  */
 export function resolveAuthorizedTenantId(
@@ -135,8 +137,21 @@ export function resolveAuthorizedTenantId(
     };
   }
 
-  // Platform admins and multi-branch owners can switch explicitly via authorized switch-tenant flow,
-  // while signed session tokens bind normal branch staff strictly to their issued tenantId.
+  // Sandbox sessions are strictly quarantined inside 'rektrs-sandbox' and can NEVER cross into production branches.
+  if (sessionUser.isSandboxSession || sessionUser.tenantId === 'rektrs-sandbox') {
+    if (requestedTenantId && requestedTenantId !== 'rektrs-sandbox') {
+      return {
+        tenantId: 'rektrs-sandbox',
+        crossTenantBlocked: true,
+      };
+    }
+    return {
+      tenantId: 'rektrs-sandbox',
+      crossTenantBlocked: false,
+    };
+  }
+
+  // Only verified non-sandbox Platform Admins can access arbitrary tenant headers.
   if (sessionUser.role === 'PLATFORM_ADMIN') {
     return {
       tenantId: requestedTenantId || sessionUser.tenantId || defaultTenantId,
@@ -162,11 +177,17 @@ export async function attachSessionUser(
   _res: Response,
   next: NextFunction
 ): Promise<void> {
+  const isSseStream = req.method === 'GET' && req.path === '/events/stream';
+  const queryTenant =
+    isSseStream && typeof req.query?.tenantId === 'string' ? req.query.tenantId.trim() : '';
+  const queryToken =
+    isSseStream && typeof req.query?.token === 'string' ? req.query.token.trim() : '';
+
   const cookies = parseCookies(req.headers.cookie);
   const tenantHeader =
     typeof req.headers['x-rektrs-tenant'] === 'string'
       ? req.headers['x-rektrs-tenant'].trim()
-      : (cookies['rektrs_tenant'] || '').trim();
+      : queryTenant || (cookies['rektrs_tenant'] || '').trim();
   const validRequestedTenant = tenantHeader && /^[a-z0-9-]+$/i.test(tenantHeader) ? tenantHeader : undefined;
   req.requestedTenantId = validRequestedTenant;
 
@@ -176,6 +197,8 @@ export async function attachSessionUser(
     token = authHeader.slice('Bearer '.length).trim();
   } else if (cookies['rektrs_session']) {
     token = cookies['rektrs_session'].trim();
+  } else if (queryToken) {
+    token = queryToken;
   }
 
   if (!token) {
@@ -184,6 +207,8 @@ export async function attachSessionUser(
     return;
   }
 
+  // Only accept server-issued HMAC-signed session tokens (Firebase ID tokens must be exchanged via /api/v1/auth/firebase-login
+  // where server-side allowlists and database role bindings are enforced).
   const signed = verifySignedSessionToken(token);
   if (signed) {
     req.sessionUser = signed;
@@ -194,21 +219,7 @@ export async function attachSessionUser(
     return;
   }
 
-  try {
-    const decoded = await adminAuth.verifyIdToken(token);
-    req.sessionUser = {
-      id: decoded.uid,
-      name: decoded.name || decoded.email?.split('@')[0] || 'Tenant Owner',
-      role: 'OWNER',
-      authMode: 'FIREBASE',
-      tenantId: validRequestedTenant || 'rektrs-flagship',
-      email: decoded.email,
-    };
-    req.activeTenantId = req.sessionUser.tenantId;
-  } catch {
-    // Invalid token ignored here; protected middleware enforces 401/403
-    req.activeTenantId = validRequestedTenant;
-  }
+  req.activeTenantId = validRequestedTenant;
   next();
 }
 

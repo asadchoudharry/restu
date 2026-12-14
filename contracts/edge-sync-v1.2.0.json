@@ -1,0 +1,31 @@
+{
+  "contract": "edge-sync-protocol",
+  "version": "1.2.0",
+  "module": "EDGE-01",
+  "date": "2026-12-13",
+  "causalReplayOrder": [
+    { "rank": 1, "stage": "SHIFT_OPEN", "description": "Open cash register shift & opening float before dependent orders" },
+    { "rank": 2, "stage": "ORDER_CREATE", "description": "Persist offline orders with deterministic idempotency keys" },
+    { "rank": 3, "stage": "PAYMENT_CAPTURE", "description": "Attach cash, manual-slip digital fallback, or Udhaar tender settlements" },
+    { "rank": 4, "stage": "STOCK_DEPLETION", "description": "Deplete recipes & packaging non-blocking; flag negative inventory as STOCK_NEGATIVE_SYNC" },
+    { "rank": 5, "stage": "CLOSE_Z", "description": "Seal blind cash reconciliation Z-report only after all prior shift mutations replay" }
+  ],
+  "offlineGuardrails": {
+    "failClosedOnlineTenders": ["CARD", "JAZZCASH", "EASYPAISA", "RAAST"],
+    "manualSlipFallbackRequiresReference": true,
+    "defaultOfflineCreditBufferCapPaisa": 500000
+  },
+  "conflictCodes": [
+    "STOCK_NEGATIVE_SYNC",
+    "CREDIT_LIMIT_EXCEEDED",
+    "CORPORATE_LIMIT_EXCEEDED",
+    "OFFLINE_TENDER_MANUAL_SLIP",
+    "GIFT_CARD_OVERDRAWN",
+    "LOYALTY_MISMATCH"
+  ],
+  "hardwareSpoolerHooks": [
+    "USB_FOOT_PEDAL_KDS_BUMP",
+    "BT_USB_KITCHEN_SCALE_E06",
+    "SERIAL_CALLER_ID_M06"
+  ]
+}

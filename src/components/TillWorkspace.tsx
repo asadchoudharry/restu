@@ -37,6 +37,8 @@ import {
   StickyNote,
   UserPlus,
   Users,
+  Wallet,
+  BookOpen,
 } from 'lucide-react';
 import type {
   CartLineModifier,
@@ -45,6 +47,7 @@ import type {
   Order,
   OrderChannel,
   OrderItem,
+  PreCloseBlocker,
   SystemContextPayload,
   TenderLine,
   TenderMethod,
@@ -56,6 +59,9 @@ import { broadcastPoleDisplayState, mapCartItemsForPole } from '../lib/pole-disp
 import { DailyZReportModal } from './DailyZReportModal.tsx';
 import { BarcodeScannerModal } from './BarcodeScannerModal.tsx';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
+import { CashEventsSlideOverDrawer } from './CashEventsSlideOverDrawer.tsx';
+import { StandaloneDueCollectionModal, CustomerKhataLedgerDrawer } from './CustomerKhataDrawers.tsx';
+import { ManagerVoidConfirmationModal, PartialLineItemRefundDrawer } from './VoidAndPartialRefundDrawers.tsx';
 
 interface TillWorkspaceProps {
   ctx: SystemContextPayload;
@@ -67,6 +73,7 @@ interface TillWorkspaceProps {
   onClearPreselectedTable?: () => void;
   activeSubPanel: 'TILL' | 'HELD' | 'CASH_DRAWER' | 'CLOSE_Z';
   setActiveSubPanel: (p: 'TILL' | 'HELD' | 'CASH_DRAWER' | 'CLOSE_Z') => void;
+  onNavigatePosRoute?: (route: 'TILL' | 'HELD' | 'TABLES' | 'DELIVERY' | 'MANDI' | 'AGGREGATORS' | 'CASH_DRAWER' | 'CLOSE_Z') => void;
 }
 
 const CATEGORIES: Array<'All' | 'Popular' | MenuItem['category']> = [
@@ -112,6 +119,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   onClearPreselectedTable,
   activeSubPanel,
   setActiveSubPanel,
+  onNavigatePosRoute,
 }) => {
   const isActive = (id: ModuleId) => ctx.modules.some((m) => m.id === id && m.active);
   const kdsActive = isActive('M-01');
@@ -250,16 +258,20 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
 
   // Void & Amend Diff Modal state
   const [voidTargetOrder, setVoidTargetOrder] = useState<Order | null>(null);
-  const [voidPin, setVoidPin] = useState('');
-  const [voidReason, setVoidReason] = useState('Customer Changed Mind');
   const [amendTargetOrder, setAmendTargetOrder] = useState<Order | null>(null);
   const [amendNote, setAmendNote] = useState('TEZ MIRCH + EXTRA GARLIC');
 
   // Orders history filter (Held/Open vs Paid Reprint & Refund)
   const [ordersTab, setOrdersTab] = useState<'OPEN' | 'PAID'>('OPEN');
   const [refundTargetOrder, setRefundTargetOrder] = useState<Order | null>(null);
-  const [refundPin, setRefundPin] = useState('');
-  const [refundReason, setRefundReason] = useState('Customer Quality Recovery');
+
+  // CORE-01 / CORE-05 Drawers, Udhaar Override & Close-Z Blockers
+  const [cashEventsDrawerOpen, setCashEventsDrawerOpen] = useState(false);
+  const [khataCollectOpen, setKhataCollectOpen] = useState(false);
+  const [khataCollectCustomerId, setKhataCollectCustomerId] = useState<string>('');
+  const [khataLedgerCustomerId, setKhataLedgerCustomerId] = useState<string | null>(null);
+  const [udhaarOverridePin, setUdhaarOverridePin] = useState('');
+  const [closeZBlockers, setCloseZBlockers] = useState<PreCloseBlocker[]>([]);
 
   // Thermal Receipt, Daily Z-Report Quick Preview & Customer Pole Display Modals
   const [receiptOrder, setReceiptOrder] = useState<Order | null>(null);
@@ -629,21 +641,34 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       ? tenderLines
       : [{ method: selectedMethod, amountPaisa: netSubtotalPaisa }];
 
-  const { taxPaisa: checkoutTaxPaisa, taxRateLabel: checkoutTaxLabel } = computeDualTax(
+  const checkoutTaxBreakdown = computeDualTax(
     netSubtotalPaisa,
     previewTenders,
     dualTaxActive,
     zatcaActive,
-    effectiveTaxExempt
+    effectiveTaxExempt,
+    ctx.taxConfig
   );
+  const checkoutTaxPaisa = checkoutTaxBreakdown.taxPaisa;
+  const checkoutTaxLabel = checkoutTaxBreakdown.taxRateLabel;
   const cashTaxCompare = computeDualTax(
     netSubtotalPaisa,
     [{ method: 'CASH', amountPaisa: netSubtotalPaisa }],
     dualTaxActive,
     zatcaActive,
-    effectiveTaxExempt
+    effectiveTaxExempt,
+    ctx.taxConfig
+  ).taxPaisa;
+  const digitalTaxCompare = computeDualTax(
+    netSubtotalPaisa,
+    [{ method: 'RAAST', amountPaisa: netSubtotalPaisa }],
+    dualTaxActive,
+    zatcaActive,
+    effectiveTaxExempt,
+    ctx.taxConfig
   ).taxPaisa;
   const digitalSavingsPaisa = Math.max(0, cashTaxCompare - checkoutTaxPaisa);
+  const potentialDigitalSavingsPaisa = Math.max(0, cashTaxCompare - digitalTaxCompare);
   const checkoutTotalPaisa = netSubtotalPaisa + checkoutTaxPaisa + serviceChargePaisa + deliveryFeePaisa + checkoutTipPaisa;
   const paidSoFarPaisa = tenderLines.reduce((s, t) => s + t.amountPaisa, 0);
   const remainingDuePaisa = Math.max(0, checkoutTotalPaisa - paidSoFarPaisa);
@@ -741,9 +766,10 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       tenders: overrideTenders || tenderLines,
       mode,
       virtualBrand: darkKitchenActive ? activeVirtualBrand : undefined,
+      udhaarOverridePin: udhaarOverridePin.trim() || undefined,
     };
 
-    // Offline Edge Bridge execution (Section 6 of PRD)
+    // Offline Edge Bridge execution (Section 6 of PRD + EDGE-01 / CORE-05 buffer cap)
     if (offlineMode) {
       const hasOnlineOnly = (overrideTenders || tenderLines).some(
         (t) => (t.method === 'JAZZCASH' || t.method === 'EASYPAISA' || t.method === 'RAAST') && !t.reference
@@ -753,12 +779,13 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         showToast('err', 'Offline Guardrail: Online wallet push disabled offline unless manual reference ID is entered.');
         return;
       }
+      const offlineCap = ctx.offlineCreditBufferCapPaisa || 500000;
       const udhaarAmt = (overrideTenders || tenderLines)
         .filter((t) => t.method === 'UDHAAR')
         .reduce((s, t) => s + t.amountPaisa, 0);
-      if (udhaarAmt > 500000) {
+      if (udhaarAmt > offlineCap) {
         setSubmitting(false);
-        showToast('err', 'Offline Credit Buffer Cap (Rs 5,000) exceeded while offline.');
+        showToast('err', `Offline Credit Buffer Cap (${formatPKR(offlineCap)}) exceeded while offline.`);
         return;
       }
 
@@ -770,6 +797,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       setOrderNote('');
       setOrderNoteOpen(false);
       setTenderLines([]);
+      setUdhaarOverridePin('');
       setApplyTillCashback(false);
       setCheckoutTipMode('NONE');
       setCheckoutOpen(false);
@@ -797,6 +825,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 taxExempt: effectiveTaxExempt,
                 customerId: selectedCustomerId || undefined,
                 corporateId: selectedCorporateId || undefined,
+                udhaarOverridePin: udhaarOverridePin.trim() || undefined,
               }
             : payload
         ),
@@ -816,6 +845,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       setOrderNote('');
       setOrderNoteOpen(false);
       setTenderLines([]);
+      setUdhaarOverridePin('');
       setApplyTillCashback(false);
       setCheckoutTipMode('NONE');
       setCheckoutOpen(false);
@@ -1004,6 +1034,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   ]);
 
   const handleCloseZ = async () => {
+    setCloseZBlockers([]);
     const countedCashPaisa = DENOMINATIONS.reduce(
       (sum, d) => sum + (denomCounts[d.valuePaisa] || 0) * d.valuePaisa,
       0
@@ -1015,9 +1046,30 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
     });
     const data = await res.json();
     if (!res.ok) {
+      if (Array.isArray(data.blockers) && data.blockers.length > 0) {
+        setCloseZBlockers(data.blockers);
+      } else if (data.error) {
+        setCloseZBlockers([
+          {
+            code: data.error,
+            moduleId: data.error === 'UNSETTLED_RIDER_FLOAT' ? 'M-06' : 'CORE-01',
+            entityId: ctx.shift?.id || 'shift',
+            entityName: `Shift #${ctx.shift?.shiftNumber ?? ''}`.trim(),
+            amountPaisa: 0,
+            message: data.message || 'Close-Z pre-check blocked shift closure.',
+            actionTarget:
+              data.error === 'UNSETTLED_RIDER_FLOAT'
+                ? 'DELIVERY'
+                : data.error === 'OPEN_ORDERS_EXIST'
+                ? 'HELD'
+                : 'KDS',
+          },
+        ]);
+      }
       showToast('err', data.message || 'Close-Z rejected');
       return;
     }
+    setCloseZBlockers([]);
     setZResult({
       expected: data.zReport.expectedCashPaisa,
       counted: data.zReport.countedCashPaisa,
@@ -1331,18 +1383,27 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       {activeSubPanel === 'CASH_DRAWER' && (
         <div className="flex-1 overflow-y-auto p-6">
           <div className="max-w-3xl mx-auto space-y-6">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-xl font-bold text-slate-900">Cash Drawer Operations</h2>
                 <p className="text-sm text-slate-500">Pay-In, Petty-Cash Pay-Out, and Audited No-Sale Drawer Kicks</p>
               </div>
-              <button
-                type="button"
-                onClick={() => setActiveSubPanel('TILL')}
-                className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                Back to Till
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setCashEventsDrawerOpen(true)}
+                  className="px-4 py-2 bg-slate-900 text-white rounded-lg text-sm font-semibold hover:bg-slate-800 cursor-pointer"
+                >
+                  Open Touch Drawer Sheet
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveSubPanel('TILL')}
+                  className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Back to Till
+                </button>
+              </div>
             </div>
 
             <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
@@ -1590,92 +1651,144 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             )}
 
             <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-4">
-              <div>
-                <h2 className="text-xl font-bold text-slate-900">Blind Close-Z & Denomination Count</h2>
-                <p className="text-sm text-slate-500">
-                  Shift #{ctx.shift.shiftNumber} · Expected cash is hidden by blind-close policy (R-19/R-27)
-                </p>
+              <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+                <div>
+                  <p className="text-xs font-semibold text-slate-500">Step 1 — Blind PKR Denomination Grid · Step 2 — Variance & Pre-Close Checks</p>
+                  <h2 className="text-xl font-bold text-slate-900">Blind Close-Z &amp; Denomination Count</h2>
+                  <p className="text-sm text-slate-500">
+                    Shift #{ctx.shift.shiftNumber} · Expected cash is strictly hidden until sealed (R-19/R-27)
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveSubPanel('TILL')}
+                  className="px-4 py-2 border border-slate-200 rounded-lg text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
               </div>
+
+              {closeZBlockers.length > 0 && (
+                <div className="rounded-xl border border-red-200 bg-red-50 p-4 space-y-2.5">
+                  <div className="flex items-center gap-2 text-red-900 font-bold text-sm">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>Pre-Close Checks Blocked Shift Seal ({closeZBlockers.length})</span>
+                  </div>
+                  <div className="space-y-2">
+                    {closeZBlockers.map((blocker, idx) => (
+                      <div
+                        key={`${blocker.code}-${idx}`}
+                        className="flex flex-wrap items-center justify-between gap-2 bg-white border border-red-200 rounded-lg px-3.5 py-2.5"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-red-800 font-mono-tabular">
+                            {blocker.code} · {blocker.moduleId}
+                          </p>
+                          <p className="text-xs text-slate-700 mt-0.5">{blocker.message}</p>
+                        </div>
+                        {blocker.actionTarget === 'DELIVERY' && onNavigatePosRoute && (
+                          <button
+                            type="button"
+                            onClick={() => onNavigatePosRoute('DELIVERY')}
+                            className="px-3 py-1.5 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                          >
+                            Settle Rider Float →
+                          </button>
+                        )}
+                        {blocker.actionTarget === 'HELD' && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveSubPanel('HELD')}
+                            className="px-3 py-1.5 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+                          >
+                            Resolve Open Orders →
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {DENOMINATIONS.map((d) => {
+                  const count = denomCounts[d.valuePaisa] || 0;
+                  return (
+                    <div key={d.valuePaisa} className="flex items-center justify-between p-3 border border-slate-200 rounded-lg">
+                      <div>
+                        <p className="text-sm font-semibold text-slate-900">{d.label}</p>
+                        <p className="text-xs text-slate-500 font-mono-tabular">{formatPKR(count * d.valuePaisa)}</p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setDenomCounts((p) => ({ ...p, [d.valuePaisa]: Math.max(0, (p[d.valuePaisa] || 0) - 1) }))}
+                          className="w-12 h-12 rounded-lg border border-slate-200 flex items-center justify-center hover:bg-slate-50 cursor-pointer"
+                        >
+                          <Minus className="w-4 h-4" />
+                        </button>
+                        <input
+                          type="number"
+                          value={count}
+                          onChange={(e) => setDenomCounts((p) => ({ ...p, [d.valuePaisa]: Math.max(0, Number(e.target.value)) }))}
+                          className="w-16 h-12 text-center border border-slate-200 rounded-lg font-mono-tabular text-sm font-bold"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setDenomCounts((p) => ({ ...p, [d.valuePaisa]: (p[d.valuePaisa] || 0) + 1 }))}
+                          className="w-12 h-12 rounded-lg border border-slate-200 flex items-center justify-center hover:bg-slate-50 cursor-pointer"
+                        >
+                          <Plus className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between">
+                <div>
+                  <span className="text-sm font-medium text-slate-700 block">Total Physical Cash Counted</span>
+                  <span className="text-xs text-slate-500">Expected balance reveals only after sealing</span>
+                </div>
+                <span className="text-2xl font-bold text-slate-900 font-mono-tabular">
+                  {formatPKR(DENOMINATIONS.reduce((s, d) => s + (denomCounts[d.valuePaisa] || 0) * d.valuePaisa, 0))}
+                </span>
+              </div>
+
+              <div>
+                <p className="text-xs font-medium text-slate-600 mb-2">Step 2: Structured Variance Reason (Required if variance exists)</p>
+                <div className="flex flex-wrap gap-2">
+                  {[
+                    'Exact Match / No Variance',
+                    'Mandi Petty Cash Unlogged',
+                    'Change Error',
+                    'Rider Float Pending',
+                    'Shortage — Manager Review',
+                  ].map((reason) => (
+                    <button
+                      key={reason}
+                      type="button"
+                      onClick={() => setVarianceReason(reason)}
+                      className={`min-h-[40px] px-3.5 py-2 rounded-lg text-xs font-medium border cursor-pointer ${
+                        varianceReason === reason
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {reason}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <button
                 type="button"
-                onClick={() => setActiveSubPanel('TILL')}
-                className="px-4 py-2 border border-slate-200 rounded-lg text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+                onClick={() => void handleCloseZ()}
+                className="w-full min-h-[52px] bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg transition-colors cursor-pointer"
               >
-                Cancel
+                Seal Shift #{ctx.shift.shiftNumber} &amp; Post Balanced Z-Journal
               </button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {DENOMINATIONS.map((d) => {
-                const count = denomCounts[d.valuePaisa] || 0;
-                return (
-                  <div key={d.valuePaisa} className="flex items-center justify-between p-3 border border-slate-200 rounded-lg">
-                    <div>
-                      <p className="text-sm font-semibold text-slate-900">{d.label}</p>
-                      <p className="text-xs text-slate-500 tabular-nums">{formatPKR(count * d.valuePaisa)}</p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setDenomCounts((p) => ({ ...p, [d.valuePaisa]: Math.max(0, (p[d.valuePaisa] || 0) - 1) }))}
-                        className="w-10 h-10 rounded-lg border border-slate-200 flex items-center justify-center hover:bg-slate-50 cursor-pointer"
-                      >
-                        <Minus className="w-4 h-4" />
-                      </button>
-                      <input
-                        type="number"
-                        value={count}
-                        onChange={(e) => setDenomCounts((p) => ({ ...p, [d.valuePaisa]: Math.max(0, Number(e.target.value)) }))}
-                        className="w-14 h-10 text-center border border-slate-200 rounded-lg font-mono-tabular text-sm"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setDenomCounts((p) => ({ ...p, [d.valuePaisa]: (p[d.valuePaisa] || 0) + 1 }))}
-                        className="w-10 h-10 rounded-lg border border-slate-200 flex items-center justify-center hover:bg-slate-50 cursor-pointer"
-                      >
-                        <Plus className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between">
-              <span className="text-sm font-medium text-slate-700">Total Physical Cash Counted</span>
-              <span className="text-2xl font-bold text-slate-900 font-mono-tabular">
-                {formatPKR(DENOMINATIONS.reduce((s, d) => s + (denomCounts[d.valuePaisa] || 0) * d.valuePaisa, 0))}
-              </span>
-            </div>
-
-            <div>
-              <p className="text-xs font-medium text-slate-600 mb-2">Variance Reason Tag (Required if variance exists)</p>
-              <div className="flex flex-wrap gap-2">
-                {['Exact Match / No Variance', 'Mandi Petty Cash Unlogged', 'Change Error', 'Shortage — Manager Review'].map((reason) => (
-                  <button
-                    key={reason}
-                    type="button"
-                    onClick={() => setVarianceReason(reason)}
-                    className={`px-3 py-2 rounded-lg text-xs font-medium border cursor-pointer ${
-                      varianceReason === reason
-                        ? 'bg-slate-900 text-white border-slate-900'
-                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    {reason}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => void handleCloseZ()}
-              className="w-full min-h-[52px] bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg transition-colors cursor-pointer"
-            >
-              Seal Shift #{ctx.shift.shiftNumber} & Post Balanced Z-Journal
-            </button>
             </div>
           </div>
         </div>
@@ -1810,6 +1923,29 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   <span className="hidden md:inline">Last Receipt</span>
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={() => setCashEventsDrawerOpen(true)}
+                title="Pay-In, Pay-Out, or Audited No-Sale Drawer Kick"
+                className="h-11 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Banknote className="w-3.5 h-3.5 text-slate-600" />
+                <span className="hidden xl:inline">Cash Events</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setKhataCollectCustomerId(selectedCustomerId || ctx.customers.find((c) => c.currentDuePaisa > 0)?.id || ctx.customers[0]?.id || '');
+                  setKhataCollectOpen(true);
+                }}
+                title="Collect Standalone Udhaar / Khata Due"
+                className="h-11 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Wallet className="w-3.5 h-3.5 text-amber-600" />
+                <span className="hidden xl:inline">Collect Khata</span>
+              </button>
 
               <button
                 type="button"
@@ -2313,6 +2449,58 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* CORE-05 Live Customer Khata Credit Headroom Indicator */}
+              {activeCheckoutCustomer && (
+                (() => {
+                  const availableKhata = Math.max(
+                    0,
+                    activeCheckoutCustomer.creditLimitPaisa - activeCheckoutCustomer.currentDuePaisa
+                  );
+                  const tight = availableKhata < checkoutTotalPaisa;
+                  return (
+                    <div
+                      className={`px-2.5 py-2 rounded-lg border flex items-center justify-between gap-2 text-xs ${
+                        tight
+                          ? 'bg-amber-50 border-amber-200 text-amber-900'
+                          : 'bg-slate-50 border-slate-200 text-slate-700'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-semibold truncate">
+                          Available Khata:{' '}
+                          <span className="font-mono-tabular font-bold text-slate-900">
+                            {formatPKR(availableKhata)}
+                          </span>{' '}
+                          / <span className="font-mono-tabular">{formatPKR(activeCheckoutCustomer.creditLimitPaisa)}</span>
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        {activeCheckoutCustomer.currentDuePaisa > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setKhataCollectCustomerId(activeCheckoutCustomer.id);
+                              setKhataCollectOpen(true);
+                            }}
+                            className="px-2 py-1 rounded bg-white border border-slate-200 hover:bg-emerald-50 hover:border-emerald-300 text-[10px] font-semibold text-emerald-800 cursor-pointer"
+                          >
+                            Collect Due
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setKhataLedgerCustomerId(activeCheckoutCustomer.id)}
+                          className="px-2 py-1 rounded bg-white border border-slate-200 hover:bg-slate-100 text-[10px] font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <BookOpen className="w-3 h-3" />
+                          <span>Ledger</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()
+              )}
 
               {/* Customer Phone Lookup & Order Note Strip */}
               <div className="flex items-center gap-1.5">
@@ -3652,7 +3840,9 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             <div className="px-6 py-4 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <p className="text-xs font-semibold text-slate-500">
-                  {dualTaxActive ? 'PRA e-IMS Dual-Tax Engine (16% Cash / 8% Digital)' : 'Standard Tax Checkout'}
+                  {dualTaxActive
+                    ? `PRA e-IMS Dual-Tax Engine (${((ctx.taxConfig?.cashTaxBps ?? 1600) / 100).toFixed(0)}% Cash / ${((ctx.taxConfig?.digitalTaxBps ?? 800) / 100).toFixed(0)}% Digital)`
+                    : 'Standard Tax Checkout'}
                 </p>
                 <div className="flex items-baseline gap-3 mt-0.5">
                   <span className="text-2xl font-bold text-slate-900 font-mono-tabular">
@@ -3662,10 +3852,16 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 </div>
               </div>
               <div className="flex items-center gap-3">
-                {digitalSavingsPaisa > 0 && (
-                  <span className="px-3 py-1.5 bg-emerald-100 text-emerald-800 rounded-lg text-xs font-semibold tabular-nums">
-                    Saved {formatPKR(digitalSavingsPaisa)} via Digital Payment
-                  </span>
+                {dualTaxActive && !zatcaActive && !effectiveTaxExempt && (
+                  digitalSavingsPaisa > 0 ? (
+                    <span className="px-3 py-1.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg text-xs font-semibold font-mono-tabular">
+                      Digital Tax {((ctx.taxConfig?.digitalTaxBps ?? 800) / 100).toFixed(0)}% applied — Saved {formatPKR(digitalSavingsPaisa)}
+                    </span>
+                  ) : potentialDigitalSavingsPaisa > 0 ? (
+                    <span className="px-3 py-1.5 bg-blue-50 border border-blue-200 text-blue-800 rounded-lg text-xs font-semibold font-mono-tabular">
+                      Pay Card / Raast ({((ctx.taxConfig?.digitalTaxBps ?? 800) / 100).toFixed(0)}%) to save {formatPKR(potentialDigitalSavingsPaisa)}
+                    </span>
+                  ) : null
                 )}
                 <button
                   type="button"
@@ -3807,18 +4003,55 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 )}
 
                 {selectedMethod === 'UDHAAR' && (
-                  <select
-                    value={selectedCustomerId}
-                    onChange={(e) => setSelectedCustomerId(e.target.value)}
-                    className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm"
-                  >
-                    <option value="">Select Customer Account...</option>
-                    {ctx.customers.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} · Limit {formatPKR(c.creditLimitPaisa)} (Used {formatPKR(c.currentDuePaisa)})
-                      </option>
-                    ))}
-                  </select>
+                  <div className="space-y-2">
+                    <select
+                      value={selectedCustomerId}
+                      onChange={(e) => setSelectedCustomerId(e.target.value)}
+                      className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm"
+                    >
+                      <option value="">Select Customer Account...</option>
+                      {ctx.customers.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} · Limit {formatPKR(c.creditLimitPaisa)} (Used {formatPKR(c.currentDuePaisa)})
+                        </option>
+                      ))}
+                    </select>
+                    {selectedCustomerId && (() => {
+                      const cust = ctx.customers.find((c) => c.id === selectedCustomerId);
+                      if (!cust) return null;
+                      const avail = Math.max(0, cust.creditLimitPaisa - cust.currentDuePaisa);
+                      const udhaarPlanned =
+                        tenderLines.filter((t) => t.method === 'UDHAAR').reduce((s, t) => s + t.amountPaisa, 0) +
+                        (tenderLines.length === 0 ? checkoutTotalPaisa : remainingDuePaisa);
+                      const overLimit = udhaarPlanned > avail;
+                      return (
+                        <div className={`p-3 rounded-lg border text-xs space-y-2 ${overLimit ? 'bg-amber-50 border-amber-200' : 'bg-slate-50 border-slate-200'}`}>
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold text-slate-700">Available Khata Headroom</span>
+                            <span className={`font-mono-tabular font-bold ${overLimit ? 'text-amber-800' : 'text-emerald-700'}`}>
+                              {formatPKR(avail)} / {formatPKR(cust.creditLimitPaisa)}
+                            </span>
+                          </div>
+                          {overLimit && !offlineMode && (
+                            <div className="space-y-1.5 pt-1 border-t border-amber-200">
+                              <p className="text-[11px] font-semibold text-amber-900">
+                                Exceeds credit limit by {formatPKR(udhaarPlanned - avail)}. Enter Manager PIN for one-time override (audited):
+                              </p>
+                              <input
+                                type="password"
+                                inputMode="numeric"
+                                maxLength={6}
+                                placeholder="Manager PIN (UDHAAR_LIMIT_OVERRIDE)"
+                                value={udhaarOverridePin}
+                                onChange={(e) => setUdhaarOverridePin(e.target.value)}
+                                className="w-full h-9 px-2.5 bg-white border border-amber-300 rounded-md text-xs font-mono-tabular"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+                  </div>
                 )}
 
                 {selectedMethod === 'CORPORATE_KHATA' && (
@@ -4135,29 +4368,46 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   </button>
                 </div>
 
-                {/* Applied Tender Lines */}
+                {/* Applied Tender Lines & Live Proportional Dual-Tax Split */}
                 <div className="border border-slate-200 rounded-lg p-3 space-y-2 min-h-[96px]">
-                  <p className="text-xs font-medium text-slate-500">Applied Payments</p>
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-medium text-slate-500">Applied Payments</p>
+                    {dualTaxActive && !zatcaActive && !effectiveTaxExempt && (
+                      <span className="text-[11px] font-mono-tabular text-slate-500">
+                        2210-CASH: {formatPKR(checkoutTaxBreakdown.cashTaxPaisa)} · 2210-DIGITAL: {formatPKR(checkoutTaxBreakdown.digitalTaxPaisa)}
+                      </span>
+                    )}
+                  </div>
                   {tenderLines.length === 0 ? (
                     <p className="text-xs text-slate-400">Tap Exact or a PKR note chip above to apply tender.</p>
                   ) : (
-                    tenderLines.map((t) => (
-                      <div key={t.id} className="flex items-center justify-between text-sm">
-                        <span className="font-medium text-slate-800">
-                          {t.method} {t.reference ? `(${t.reference})` : ''}
-                        </span>
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono-tabular font-semibold">{formatPKR(t.amountPaisa)}</span>
-                          <button
-                            type="button"
-                            onClick={() => setTenderLines((prev) => prev.filter((x) => x.id !== t.id))}
-                            className="text-slate-400 hover:text-red-600 cursor-pointer"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
+                    tenderLines.map((t, idx) => {
+                      const alloc = checkoutTaxBreakdown.allocations[idx];
+                      return (
+                        <div key={t.id} className="flex items-center justify-between text-sm">
+                          <div className="min-w-0">
+                            <span className="font-medium text-slate-800">
+                              {t.method} {t.reference ? `(${t.reference})` : ''}
+                            </span>
+                            {alloc && dualTaxActive && !effectiveTaxExempt && (
+                              <span className="ml-2 text-[11px] font-mono-tabular text-slate-500">
+                                {(alloc.taxRateBps / 100).toFixed(0)}% tax: {formatPKR(alloc.taxPaisa)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono-tabular font-semibold">{formatPKR(t.amountPaisa)}</span>
+                            <button
+                              type="button"
+                              onClick={() => setTenderLines((prev) => prev.filter((x) => x.id !== t.id))}
+                              className="text-slate-400 hover:text-red-600 cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
 
@@ -4191,60 +4441,15 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         </div>
       )}
 
-      {/* Manager-PIN Void Modal */}
+      {/* CORE-03 Live Owner-Session & Manager-PIN Void Confirmation Modal */}
       {voidTargetOrder && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-            <h3 className="text-lg font-bold text-slate-900">
-              Manager Void Approval ({voidTargetOrder.orderNumber})
-            </h3>
-            <p className="text-xs text-slate-600">
-              High-value voids emit an Owner Pulse alert &amp; CCTV bookmark. Enter Manager PIN:
-            </p>
-            <input
-              type="password"
-              placeholder="Manager PIN"
-              value={voidPin}
-              onChange={(e) => setVoidPin(e.target.value)}
-              className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
-            />
-            <input
-              type="text"
-              placeholder="Void Reason"
-              value={voidReason}
-              onChange={(e) => setVoidReason(e.target.value)}
-              className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm"
-            />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setVoidTargetOrder(null)}
-                className="px-4 py-2 border border-slate-200 rounded-lg text-sm cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const res = await fetch(`/api/v1/orders/${voidTargetOrder.id}/void`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ managerPin: voidPin, reason: voidReason }),
-                  });
-                  const data = await res.json();
-                  if (!res.ok) return showToast('err', data.message);
-                  onRefresh(data);
-                  setVoidTargetOrder(null);
-                  setVoidPin('');
-                  showToast('ok', `Order ${voidTargetOrder.orderNumber} voided & audited`);
-                }}
-                className="px-4 py-2 bg-red-600 text-white text-sm font-semibold rounded-lg cursor-pointer"
-              >
-                Confirm Void
-              </button>
-            </div>
-          </div>
-        </div>
+        <ManagerVoidConfirmationModal
+          ctx={ctx}
+          order={voidTargetOrder}
+          onClose={() => setVoidTargetOrder(null)}
+          onRefresh={onRefresh}
+          onNotify={(kind, msg) => showToast(kind, msg)}
+        />
       )}
 
       {/* KDS Diff-Highlight Order Amendment Modal */}
@@ -4551,61 +4756,50 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         </div>
       )}
 
-      {/* Manager-PIN Full Order Refund Modal */}
+      {/* CORE-03 Partial Line-Item & Full Refund Drawer */}
       {refundTargetOrder && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="w-full max-w-sm bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-            <h3 className="text-lg font-bold text-slate-900">
-              Refund Settled Order ({refundTargetOrder.orderNumber})
-            </h3>
-            <p className="text-xs text-slate-600">
-              Posts balanced ledger reversal &amp; idempotent digital refund for {formatPKR(refundTargetOrder.totalPaisa)}. Enter Manager PIN:
-            </p>
-            <input
-              type="password"
-              placeholder="Manager PIN"
-              value={refundPin}
-              onChange={(e) => setRefundPin(e.target.value)}
-              className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
-            />
-            <input
-              type="text"
-              placeholder="Refund Reason"
-              value={refundReason}
-              onChange={(e) => setRefundReason(e.target.value)}
-              className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm"
-            />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setRefundTargetOrder(null)}
-                className="px-4 py-2 border border-slate-200 rounded-lg text-sm cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const res = await fetch(`/api/v1/orders/${refundTargetOrder.id}/refund`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ managerPin: refundPin, reason: refundReason }),
-                  });
-                  const data = await res.json();
-                  if (!res.ok) return showToast('err', data.message || 'Refund rejected');
-                  onRefresh(data.context);
-                  setRefundTargetOrder(null);
-                  setRefundPin('');
-                  showToast('ok', `Refunded ${data.order.orderNumber} & posted reversal journal`);
-                }}
-                className="px-4 py-2 bg-red-600 text-white text-sm font-semibold rounded-lg cursor-pointer"
-              >
-                Confirm Refund
-              </button>
-            </div>
-          </div>
-        </div>
+        <PartialLineItemRefundDrawer
+          ctx={ctx}
+          order={refundTargetOrder}
+          onClose={() => setRefundTargetOrder(null)}
+          onRefresh={onRefresh}
+          onNotify={(kind, msg) => showToast(kind, msg)}
+        />
       )}
+
+      {/* CORE-01 Slide-Over Cash Events Drawer */}
+      <CashEventsSlideOverDrawer
+        ctx={ctx}
+        open={cashEventsDrawerOpen}
+        onClose={() => setCashEventsDrawerOpen(false)}
+        onRefresh={onRefresh}
+        onNotify={(kind, msg) => showToast(kind, msg)}
+      />
+
+      {/* CORE-05 Standalone Udhaar Due Collection Modal */}
+      <StandaloneDueCollectionModal
+        ctx={ctx}
+        open={khataCollectOpen}
+        initialCustomerId={khataCollectCustomerId}
+        onClose={() => setKhataCollectOpen(false)}
+        onRefresh={onRefresh}
+        onNotify={(kind, msg) => showToast(kind, msg)}
+      />
+
+      {/* CORE-05 Customer Khata Ledger & Statement Drawer */}
+      <CustomerKhataLedgerDrawer
+        customer={ctx.customers.find((c) => c.id === khataLedgerCustomerId) || null}
+        branchName={ctx.branchName}
+        open={Boolean(khataLedgerCustomerId)}
+        onClose={() => setKhataLedgerCustomerId(null)}
+        onRefresh={onRefresh}
+        onOpenCollectDue={(cid) => {
+          setKhataLedgerCustomerId(null);
+          setKhataCollectCustomerId(cid);
+          setKhataCollectOpen(true);
+        }}
+        onNotify={(kind, msg) => showToast(kind, msg)}
+      />
 
       {/* Secondary Customer Pole Display Modal (M-05) */}
       {customerDisplayOpen && (

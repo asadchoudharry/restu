@@ -6,6 +6,29 @@ declare global {
   var _postgresPool: Pool | undefined;
 }
 
+const TRANSIENT_IDLE_CODES = new Set([
+  '57P01', // terminating connection due to administrator command (scale-to-zero / restart)
+  '57P02', // terminating connection due to crash of another server process
+  '57P03', // cannot connect now (recovery / startup)
+  '08001',
+  '08003',
+  '08006',
+  'ECONNRESET',
+  'EPIPE',
+  'ETIMEDOUT',
+]);
+
+function isTransientIdleDisconnect(err: Error & { code?: string }): boolean {
+  if (err.code && TRANSIENT_IDLE_CODES.has(err.code)) return true;
+  const msg = (err.message || '').toLowerCase();
+  return (
+    msg.includes('connection terminated unexpectedly') ||
+    msg.includes('connection ended unexpectedly') ||
+    msg.includes('terminating connection due to administrator command') ||
+    msg.includes('econnreset')
+  );
+}
+
 export const createPool = () => {
   if (!global._postgresPool) {
     global._postgresPool = new Pool({
@@ -14,12 +37,28 @@ export const createPool = () => {
       password: process.env['SQL_PASSWORD'],
       database: process.env['SQL_DB_NAME'],
       max: 10,
-      idleTimeoutMillis: 15000,
+      idleTimeoutMillis: 10000,
       connectionTimeoutMillis: 15000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10000,
+      allowExitOnIdle: true,
     });
 
-    global._postgresPool.on('error', (err) => {
-      console.error('Unexpected error on idle SQL pool client:', err);
+    global._postgresPool.on('error', (err: Error & { code?: string }) => {
+      // Scale-to-zero Cloud SQL instances routinely close idle TCP connections;
+      // pg.Pool automatically evicts the dead client and opens a fresh one on the next query.
+      if (isTransientIdleDisconnect(err)) {
+        return;
+      }
+      console.warn(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          level: 'WARN',
+          event: 'sql_pool_idle_error',
+          code: err.code || 'UNKNOWN',
+          message: err.message || 'Idle SQL pool client error',
+        })
+      );
     });
   }
   return global._postgresPool;

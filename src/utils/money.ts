@@ -1,4 +1,4 @@
-import type { TenderLine, TenderMethod } from '../types/rektrs.ts';
+import type { TenderLine, TenderMethod, TenderTaxAllocation } from '../types/rektrs.ts';
 
 export const DIGITAL_TENDERS: TenderMethod[] = ['CARD', 'JAZZCASH', 'EASYPAISA', 'RAAST'];
 
@@ -84,75 +84,245 @@ export function generateZatcaTlvBase64(
   return typeof btoa === 'function' ? btoa(binary) : Buffer.from(bytes).toString('base64');
 }
 
+export interface DualTaxComputationResult {
+  taxPaisa: number;
+  cashTaxPaisa: number;
+  digitalTaxPaisa: number;
+  savingsVsCashPaisa: number;
+  taxRateLabel: string;
+  digitalSharePct: number;
+  allocations: TenderTaxAllocation[];
+}
+
+export interface DualTaxRatesBps {
+  cashTaxBps?: number;
+  digitalTaxBps?: number;
+  zatcaTaxBps?: number;
+}
+
 /**
- * PRA Dual-Tax Engine (P-01):
- * - Cash / Udhaar / Corporate / Gift Card portion -> 16% tax
- * - Digital (Card / JazzCash / Easypaisa / Raast) portion -> 8% tax
- * - Mixed split payments allocate tax proportionally across cash & digital portions.
+ * PRA Dual-Tax Engine (CORE-03 / P-01):
+ * - Reads configurable tenant/branch tax bps (default 1600 = 16% Cash, 800 = 8% Digital; never hardcoded).
+ * - Mixed split payments proportionally allocate net taxable base across tender lines in integer paisa,
+ *   assigning any 1-paisa remainder deterministically to the first tender line.
+ * - Produces exact per-tender allocations separating 2210-CASH vs 2210-DIGITAL tax liabilities.
  */
 export function computeDualTax(
   netSubtotalPaisa: number,
-  tenders: Pick<TenderLine, 'method' | 'amountPaisa'>[],
+  tenders: Array<Pick<TenderLine, 'method' | 'amountPaisa'> & { id?: string }>,
   dualTaxEnabled: boolean = true,
   zatcaEnabled: boolean = false,
-  taxExempt: boolean = false
-): { taxPaisa: number; taxRateLabel: string; digitalSharePct: number } {
+  taxExempt: boolean = false,
+  ratesBps?: DualTaxRatesBps
+): DualTaxComputationResult {
+  const cashBps = Math.max(0, Math.round(ratesBps?.cashTaxBps ?? 1600));
+  const digitalBps = Math.max(0, Math.round(ratesBps?.digitalTaxBps ?? 800));
+  const zatcaBps = Math.max(0, Math.round(ratesBps?.zatcaTaxBps ?? 1500));
+
   if (taxExempt) {
-    return { taxPaisa: 0, taxRateLabel: 'Tax Exempt (0%)', digitalSharePct: 0 };
+    return {
+      taxPaisa: 0,
+      cashTaxPaisa: 0,
+      digitalTaxPaisa: 0,
+      savingsVsCashPaisa: 0,
+      taxRateLabel: 'Tax Exempt (0%)',
+      digitalSharePct: 0,
+      allocations: [],
+    };
   }
 
   if (netSubtotalPaisa <= 0) {
-    return { taxPaisa: 0, taxRateLabel: '0% Exempt', digitalSharePct: 0 };
+    return {
+      taxPaisa: 0,
+      cashTaxPaisa: 0,
+      digitalTaxPaisa: 0,
+      savingsVsCashPaisa: 0,
+      taxRateLabel: '0% Exempt',
+      digitalSharePct: 0,
+      allocations: [],
+    };
   }
+
+  const netBase = Math.round(netSubtotalPaisa);
 
   if (zatcaEnabled) {
-    const taxPaisa = Math.round(netSubtotalPaisa * 0.15);
-    return { taxPaisa, taxRateLabel: '15% ZATCA VAT', digitalSharePct: 0 };
+    const taxPaisa = Math.round((netBase * zatcaBps) / 10000);
+    return {
+      taxPaisa,
+      cashTaxPaisa: taxPaisa,
+      digitalTaxPaisa: 0,
+      savingsVsCashPaisa: 0,
+      taxRateLabel: `${(zatcaBps / 100).toFixed(0)}% ZATCA VAT`,
+      digitalSharePct: 0,
+      allocations: [
+        {
+          tenderLineId: tenders[0]?.id || 'zatca-base',
+          method: tenders[0]?.method || 'CASH',
+          tenderAmountPaisa: tenders[0]?.amountPaisa || netBase + taxPaisa,
+          taxableBasePaisa: netBase,
+          taxRateBps: zatcaBps,
+          taxPaisa,
+          taxLiabilityAccount: '2201',
+        },
+      ],
+    };
   }
+
+  const allCashTax = Math.round((netBase * cashBps) / 10000);
 
   if (!dualTaxEnabled) {
-    const taxPaisa = Math.round(netSubtotalPaisa * 0.16);
-    return { taxPaisa, taxRateLabel: '16% Standard Tax', digitalSharePct: 0 };
+    return {
+      taxPaisa: allCashTax,
+      cashTaxPaisa: allCashTax,
+      digitalTaxPaisa: 0,
+      savingsVsCashPaisa: 0,
+      taxRateLabel: `${(cashBps / 100).toFixed(0)}% Standard Tax`,
+      digitalSharePct: 0,
+      allocations: [
+        {
+          tenderLineId: tenders[0]?.id || 'std-base',
+          method: tenders[0]?.method || 'CASH',
+          tenderAmountPaisa: tenders[0]?.amountPaisa || netBase + allCashTax,
+          taxableBasePaisa: netBase,
+          taxRateBps: cashBps,
+          taxPaisa: allCashTax,
+          taxLiabilityAccount: '2210-CASH',
+        },
+      ],
+    };
   }
 
-  if (tenders.length === 0) {
-    const taxPaisa = Math.round(netSubtotalPaisa * 0.16);
-    return { taxPaisa, taxRateLabel: '16% Est. (Cash Rate)', digitalSharePct: 0 };
+  const activeTenders = tenders.filter((t) => Math.round(t.amountPaisa) > 0);
+  if (activeTenders.length === 0) {
+    return {
+      taxPaisa: allCashTax,
+      cashTaxPaisa: allCashTax,
+      digitalTaxPaisa: 0,
+      savingsVsCashPaisa: 0,
+      taxRateLabel: `${(cashBps / 100).toFixed(0)}% Est. (Cash Rate)`,
+      digitalSharePct: 0,
+      allocations: [],
+    };
   }
 
-  let digitalTotal = 0;
-  let cashTotal = 0;
-  for (const t of tenders) {
-    if (t.amountPaisa <= 0) continue;
-    if (isDigitalTender(t.method)) {
-      digitalTotal += t.amountPaisa;
+  const tenderSum = activeTenders.reduce((sum, t) => sum + Math.round(t.amountPaisa), 0);
+  let digitalTenderSum = 0;
+  let allocatedBase = 0;
+
+  const allocations: TenderTaxAllocation[] = activeTenders.map((t, idx) => {
+    const amt = Math.round(t.amountPaisa);
+    const isDig = isDigitalTender(t.method);
+    if (isDig) digitalTenderSum += amt;
+    const baseShare = Math.floor((netBase * amt) / tenderSum);
+    allocatedBase += baseShare;
+    return {
+      tenderLineId: t.id || `tl-${idx + 1}`,
+      method: t.method,
+      tenderAmountPaisa: amt,
+      taxableBasePaisa: baseShare,
+      taxRateBps: isDig ? digitalBps : cashBps,
+      taxPaisa: 0,
+      taxLiabilityAccount: isDig ? '2210-DIGITAL' : '2210-CASH',
+    };
+  });
+
+  // Deterministic 1-paisa (or remainder) allocation to the first tender line
+  const remainder = netBase - allocatedBase;
+  if (remainder !== 0 && allocations.length > 0) {
+    allocations[0].taxableBasePaisa += remainder;
+  }
+
+  let cashTaxPaisa = 0;
+  let digitalTaxPaisa = 0;
+  for (const a of allocations) {
+    a.taxPaisa = Math.round((a.taxableBasePaisa * a.taxRateBps) / 10000);
+    if (a.taxLiabilityAccount === '2210-DIGITAL') {
+      digitalTaxPaisa += a.taxPaisa;
     } else {
-      cashTotal += t.amountPaisa;
+      cashTaxPaisa += a.taxPaisa;
     }
   }
 
-  const tenderSum = digitalTotal + cashTotal;
-  if (tenderSum === 0) {
-    return { taxPaisa: Math.round(netSubtotalPaisa * 0.16), taxRateLabel: '16% PRA Cash', digitalSharePct: 0 };
-  }
+  const taxPaisa = cashTaxPaisa + digitalTaxPaisa;
+  const savingsVsCashPaisa = Math.max(0, allCashTax - taxPaisa);
+  const digitalSharePct = Math.round((digitalTenderSum / tenderSum) * 100);
 
-  const digitalRatio = digitalTotal / tenderSum;
-  const digitalSubtotal = Math.round(netSubtotalPaisa * digitalRatio);
-  const cashSubtotal = netSubtotalPaisa - digitalSubtotal;
-
-  const digitalTax = Math.round(digitalSubtotal * 0.08);
-  const cashTax = Math.round(cashSubtotal * 0.16);
-  const taxPaisa = digitalTax + cashTax;
-
-  const digitalSharePct = Math.round(digitalRatio * 100);
-  let taxRateLabel = '16% PRA Cash';
+  const cashPctLabel = `${(cashBps / 100).toFixed(0)}%`;
+  const digPctLabel = `${(digitalBps / 100).toFixed(0)}%`;
+  let taxRateLabel = `${cashPctLabel} PRA Cash`;
   if (digitalSharePct === 100) {
-    taxRateLabel = '8% PRA Digital';
+    taxRateLabel = `${digPctLabel} PRA Digital`;
   } else if (digitalSharePct > 0) {
-    taxRateLabel = `Mixed (${100 - digitalSharePct}% @ 16% / ${digitalSharePct}% @ 8%)`;
+    taxRateLabel = `Mixed (${100 - digitalSharePct}% @ ${cashPctLabel} / ${digitalSharePct}% @ ${digPctLabel})`;
   }
 
-  return { taxPaisa, taxRateLabel, digitalSharePct };
+  return {
+    taxPaisa,
+    cashTaxPaisa,
+    digitalTaxPaisa,
+    savingsVsCashPaisa,
+    taxRateLabel,
+    digitalSharePct,
+    allocations,
+  };
+}
+
+/**
+ * Computes exact tax reversal for full or partial refunds using the original
+ * per-tender taxRateBps recorded when the order was settled.
+ */
+export function computeRefundTaxReversal(
+  originalAllocations: TenderTaxAllocation[],
+  refundBasePaisa: number
+): { cashTaxReversalPaisa: number; digitalTaxReversalPaisa: number; totalTaxReversalPaisa: number } {
+  const cleanRefundBase = Math.max(0, Math.round(refundBasePaisa));
+  if (cleanRefundBase === 0 || originalAllocations.length === 0) {
+    return { cashTaxReversalPaisa: 0, digitalTaxReversalPaisa: 0, totalTaxReversalPaisa: 0 };
+  }
+
+  const origBaseTotal = originalAllocations.reduce((s, a) => s + a.taxableBasePaisa, 0);
+  if (origBaseTotal <= 0) {
+    return { cashTaxReversalPaisa: 0, digitalTaxReversalPaisa: 0, totalTaxReversalPaisa: 0 };
+  }
+
+  if (cleanRefundBase >= origBaseTotal) {
+    let cashTaxReversalPaisa = 0;
+    let digitalTaxReversalPaisa = 0;
+    for (const a of originalAllocations) {
+      if (a.taxLiabilityAccount === '2210-DIGITAL') digitalTaxReversalPaisa += a.taxPaisa;
+      else cashTaxReversalPaisa += a.taxPaisa;
+    }
+    return {
+      cashTaxReversalPaisa,
+      digitalTaxReversalPaisa,
+      totalTaxReversalPaisa: cashTaxReversalPaisa + digitalTaxReversalPaisa,
+    };
+  }
+
+  let assigned = 0;
+  const shares = originalAllocations.map((a) => {
+    const s = Math.floor((cleanRefundBase * a.taxableBasePaisa) / origBaseTotal);
+    assigned += s;
+    return s;
+  });
+  const rem = cleanRefundBase - assigned;
+  if (rem !== 0 && shares.length > 0) {
+    shares[0] += rem;
+  }
+
+  let cashTaxReversalPaisa = 0;
+  let digitalTaxReversalPaisa = 0;
+  originalAllocations.forEach((a, idx) => {
+    const rev = Math.round((shares[idx] * a.taxRateBps) / 10000);
+    if (a.taxLiabilityAccount === '2210-DIGITAL') digitalTaxReversalPaisa += rev;
+    else cashTaxReversalPaisa += rev;
+  });
+
+  return {
+    cashTaxReversalPaisa,
+    digitalTaxReversalPaisa,
+    totalTaxReversalPaisa: cashTaxReversalPaisa + digitalTaxReversalPaisa,
+  };
 }
 
 /**

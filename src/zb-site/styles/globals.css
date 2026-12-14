@@ -1,0 +1,227 @@
+@import "tailwindcss";
+
+/* Zill Bill — Approved Brand Design System Tokens v1.0 */
+:root {
+  /* Approved Core Brand Palette */
+  --zb-midnight-ink: #101820;
+  --zb-midnight-elevated: #17222D;
+  --zb-midnight-border: #243342;
+  --zb-electric-lime: #C8F546;
+  --zb-electric-lime-hover: #D4FA63;
+  --zb-soft-ivory: #F7F8F3;
+  --zb-surface-white: #FFFFFF;
+  --zb-surface-subtle: #EFF1E9;
+  --zb-slate-grey: #64748B;
+  --zb-slate-dark: #475569;
+  --zb-hairline: rgba(16, 24, 32, 0.09);
+  --zb-hairline-strong: rgba(16, 24, 32, 0.16);
+
+  /* Preserved Software Operational Accent References (informational / diagrams only) */
+  --zb-ops-daylight: #F8FAFC;
+  --zb-ops-emerald: #059669;
+  --zb-ops-kds-dark: #0B1120;
+
+  /* Typography */
+  --zb-font-display: 'Manrope', 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+  --zb-font-sans: 'Plus Jakarta Sans', 'Manrope', -apple-system, BlinkMacSystemFont, sans-serif;
+  --zb-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Motion */
+  --zb-ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --zb-duration-fast: 180ms;
+  --zb-duration-base: 220ms;
+}
+
+@layer base {
+  html {
+    font-family: var(--zb-font-sans);
+    background-color: var(--zb-soft-ivory);
+    color: var(--zb-midnight-ink);
+    scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--zb-font-display);
+    text-wrap: balance;
+    letter-spacing: -0.025em;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--zb-midnight-ink);
+    outline-offset: 3px;
+  }
+
+  .dark-surface :focus-visible {
+    outline-color: var(--zb-electric-lime);
+  }
+}
+
+/* Fluid Editorial Display Type Scale */
+.text-hero-display {
+  font-size: clamp(2.5rem, 5.4vw, 4.75rem);
+  line-height: 1.03;
+  letter-spacing: -0.035em;
+  font-weight: 700;
+}
+
+.text-page-display {
+  font-size: clamp(2.15rem, 4.2vw, 3.75rem);
+  line-height: 1.07;
+  letter-spacing: -0.03em;
+  font-weight: 700;
+}
+
+.text-section-display {
+  font-size: clamp(1.75rem, 3.1vw, 2.85rem);
+  line-height: 1.12;
+  letter-spacing: -0.025em;
+  font-weight: 700;
+}
+
+.text-subsection-display {
+  font-size: clamp(1.35rem, 2vw, 1.875rem);
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  font-weight: 600;
+}
+
+/* Tabular Numbers & Monospace Identifiers */
+.font-mono-tabular {
+  font-family: var(--zb-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Editorial Container */
+.zb-container {
+  width: 100%;
+  max-width: 1344px;
+  margin-inline: auto;
+  padding-inline: 1.25rem;
+}
+
+@media (min-width: 768px) {
+  .zb-container {
+    padding-inline: 2rem;
+  }
+}
+
+@media (min-width: 1280px) {
+  .zb-container {
+    padding-inline: 2.5rem;
+  }
+}
+
+/* Editorial Section Vertical Rhythm */
+.zb-section {
+  padding-block: 4rem;
+}
+
+@media (min-width: 768px) {
+  .zb-section {
+    padding-block: 5.5rem;
+  }
+}
+
+@media (min-width: 1024px) {
+  .zb-section {
+    padding-block: 7rem;
+  }
+}
+
+/* Controlled Hardware Presentation */
+.zb-device-shadow {
+  filter: drop-shadow(0 28px 44px rgba(16, 24, 32, 0.12)) drop-shadow(0 8px 16px rgba(16, 24, 32, 0.06));
+}
+
+.zb-device-shadow-dark {
+  filter: drop-shadow(0 30px 54px rgba(0, 0, 0, 0.45));
+}
+
+/* Subtle Architectural Surface Grids & Executive Elevation */
+.zb-hero-backdrop {
+  background-color: var(--zb-soft-ivory);
+  background-image:
+    radial-gradient(circle at 50% -10%, rgba(200, 245, 70, 0.18), transparent 52%),
+    linear-gradient(to right, rgba(16, 24, 32, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(16, 24, 32, 0.03) 1px, transparent 1px);
+  background-size: 100% 100%, 48px 48px, 48px 48px;
+}
+
+.zb-dark-architectural {
+  background-color: var(--zb-midnight-ink);
+  background-image:
+    radial-gradient(circle at 82% 8%, rgba(200, 245, 70, 0.09), transparent 44%),
+    linear-gradient(to right, rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 100% 100%, 56px 56px, 56px 56px;
+}
+
+.zb-card-lift {
+  transition: transform 200ms var(--zb-ease), border-color 200ms var(--zb-ease), box-shadow 200ms var(--zb-ease);
+}
+
+.zb-card-lift:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 14px 30px rgba(16, 24, 32, 0.07);
+}
+
+/* Subtle Hero Entrance */
+@keyframes zb-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.zb-enter {
+  animation: zb-fade-up 420ms var(--zb-ease) both;
+}
+
+.zb-enter-delay-1 {
+  animation: zb-fade-up 460ms var(--zb-ease) 70ms both;
+}
+
+.zb-enter-delay-2 {
+  animation: zb-fade-up 520ms var(--zb-ease) 140ms both;
+}
+
+/* Refined Compositor-Only Scroll Choreography */
+.zb-reveal {
+  opacity: 0;
+  transform: translate3d(0, 18px, 0);
+  transition: opacity 420ms var(--zb-ease), transform 460ms var(--zb-ease);
+  will-change: opacity, transform;
+}
+
+.zb-reveal-visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  will-change: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .zb-reveal {
+    opacity: 1;
+    transform: none;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

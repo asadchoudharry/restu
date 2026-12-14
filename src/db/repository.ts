@@ -629,6 +629,17 @@ export async function getAppUserByUid(uid: string): Promise<{
   }
 }
 
+export async function countAppUsersForTenant(tenantId: string): Promise<number> {
+  try {
+    const rows = await withTransientSqlRetry(() =>
+      sqlDb.select({ uid: appUsers.uid }).from(appUsers).where(eq(appUsers.tenantId, tenantId))
+    );
+    return rows.length;
+  } catch {
+    return 1; // Fail-closed: never auto-claim on DB read errors
+  }
+}
+
 export async function listSendqonOutboxFromSql(tenantId: string): Promise<SendqonMessage[]> {
   try {
     const rows = await withTransientSqlRetry(() =>

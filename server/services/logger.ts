@@ -59,7 +59,7 @@ export function requestCorrelationMiddleware(req: Request, res: Response, next: 
     logJson(level, 'http_request', {
       requestId,
       method: req.method,
-      path: req.originalUrl || req.path,
+      path: req.path,
       statusCode: res.statusCode,
       durationMs,
       tenantId: authed.activeTenantId,

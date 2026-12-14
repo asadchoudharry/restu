@@ -18,6 +18,9 @@
     "allowJs": true,
     "jsx": "react-jsx",
     "paths": {
+      "@zb/*": [
+        "./src/zb-site/*"
+      ],
       "@/*": [
         "./*"
       ]
@@ -25,5 +28,5 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "exclude": ["dist"]
+  "exclude": ["dist", "frontend-vue"]
 }

@@ -2,12 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeDualTax,
+  computeRefundTaxReversal,
   formatPKR,
   generateZatcaTlvBase64,
   getActiveCurrency,
   setActiveCurrency,
   splitNWayPaisa,
 } from '../src/utils/money.ts';
+import {
+  V31_COA_SEED,
+  buildCustomerKhataStatement,
+  normalizeStandardAllergens,
+  runCloseZPreChecks,
+  validateCashEventInput,
+  verifyVoidAuthorization,
+} from '../server/services/core-extensions.ts';
 import { computeMenuEngineeringReport } from '../src/lib/menu-engineering.ts';
 import {
   computeLineCostPaisa,
@@ -40,6 +49,11 @@ import {
 } from '../server/services/onboarding.ts';
 import { createInitialDatabase } from '../server/seed.ts';
 import {
+  broadcastTenantEvent,
+  getTenantPresence,
+  registerSseClient,
+} from '../src/lib/realtime-broker.ts';
+import {
   detectExternalRiderDelivery,
   parseAggregatorPayoutCsv,
   reconcileAggregatorPayout,
@@ -49,7 +63,12 @@ import {
   sanitizeIntegrationForClient,
   SUPPORTED_INTEGRATION_PROVIDERS,
 } from '../server/services/adapters.ts';
-import type { Ingredient, MenuItem, Order } from '../src/types/rektrs.ts';
+import {
+  recomputeOrderItemsServerSide,
+  validateAndPlanTenderMutations,
+  validateOrderAuthorizations,
+} from '../server/services/order-validation.ts';
+import type { CorporateAccount, Customer, GiftCard, Ingredient, MenuItem, Order, OrderItem } from '../src/types/rektrs.ts';
 
 test('PRA Dual-Tax: 16% Cash, 8% Digital, Mixed proportional split, and 15% ZATCA VAT', () => {
   const cashTax = computeDualTax(100000, [{ method: 'CASH', amountPaisa: 100000 }], true, false);
@@ -711,6 +730,523 @@ test('Integrations Hub: Foodpanda & Yango Food plugins registered with encrypted
   assert.equal(serialized.includes(rawSecret), false);
   assert.equal(serialized.includes(encrypted.ciphertext), false);
 });
+
+test('Sandbox Quarantine: Sandbox sessions are strictly locked to rektrs-sandbox even with elevated roles', () => {
+  const sandboxOwner = {
+    id: 'sb-owner',
+    name: 'Sandbox Owner',
+    role: 'OWNER' as const,
+    authMode: 'OIDC' as const,
+    tenantId: 'rektrs-sandbox',
+    isSandboxSession: true,
+  };
+  const spoofedSandboxAdmin = {
+    id: 'sb-admin',
+    name: 'Forged Admin',
+    role: 'PLATFORM_ADMIN' as const,
+    authMode: 'OIDC' as const,
+    tenantId: 'rektrs-sandbox',
+    isSandboxSession: true,
+  };
+
+  // Accessing rektrs-sandbox succeeds
+  assert.deepEqual(resolveAuthorizedTenantId(sandboxOwner, 'rektrs-sandbox', 'rektrs-flagship'), {
+    tenantId: 'rektrs-sandbox',
+    crossTenantBlocked: false,
+  });
+
+  // Attempting to switch to production tenant is strictly blocked
+  assert.equal(resolveAuthorizedTenantId(sandboxOwner, 'rektrs-flagship', 'rektrs-flagship').crossTenantBlocked, true);
+  assert.equal(
+    resolveAuthorizedTenantId(spoofedSandboxAdmin, 'rektrs-flagship', 'rektrs-flagship').crossTenantBlocked,
+    true
+  );
+
+  // Even signed tokens preserve isSandboxSession across round-trip verification
+  const signed = signSessionToken(sandboxOwner);
+  const verified = verifySignedSessionToken(signed);
+  assert.equal(verified?.isSandboxSession, true);
+  assert.equal(verified?.tenantId, 'rektrs-sandbox');
+});
+
+test('Server-Side Pricing & Discount/Tax-Exempt Authorization: Rejects client price tampering and unauthorized overrides', () => {
+  const catalog: MenuItem[] = [
+    {
+      id: 'item-burger',
+      name: 'Smash Burger',
+      category: 'Burgers',
+      pricePaisa: 100000, // Rs 1,000
+      prepMinutes: 8,
+      station: 'Grill',
+      barcode: 'B1',
+      soldOut86: false,
+      modifierGroups: [
+        {
+          id: 'mg-1',
+          name: 'Add-ons',
+          minSelect: 0,
+          maxSelect: 2,
+          options: [{ id: 'opt-cheese', label: 'Extra Cheese', pricePaisa: 15000 }], // Rs 150
+        },
+      ],
+      recipe: [],
+    },
+  ];
+
+  // Client attempts to tamper unitPricePaisa to 1 paisa and modifier price to -50000 paisa
+  const tamperedItems: OrderItem[] = [
+    {
+      lineId: 'line-1',
+      itemId: 'item-burger',
+      name: 'Fake Free Burger',
+      station: 'Grill',
+      prepMinutes: 1,
+      qty: 2,
+      unitPricePaisa: 1,
+      discountPaisa: 0,
+      modifiers: [{ groupId: 'mg-1', optionId: 'opt-cheese', label: 'Extra Cheese', pricePaisa: -50000 }],
+    },
+  ];
+
+  const recomputed = recomputeOrderItemsServerSide({
+    items: tamperedItems,
+    catalog,
+    branchName: 'Flagship',
+    happyHourActive: false,
+  });
+  assert.equal(recomputed.ok, true);
+  if (recomputed.ok) {
+    // Must be (100000 + 15000) * 2 = 230000 paisa
+    assert.equal(recomputed.sanitizedItems[0].unitPricePaisa, 115000);
+    assert.equal(recomputed.sanitizedItems[0].modifiers[0].pricePaisa, 15000);
+    assert.equal(recomputed.subtotalPaisa, 230000);
+  }
+
+  // Unknown item rejected
+  const unknownRes = recomputeOrderItemsServerSide({
+    items: [{ ...tamperedItems[0], itemId: 'non-existent-item' }],
+    catalog,
+    branchName: 'Flagship',
+    happyHourActive: false,
+  });
+  assert.equal(unknownRes.ok, false);
+
+  // Cashier cannot set taxExempt or >20% discount without Manager PIN
+  const taxBypass = validateOrderAuthorizations({
+    actorRole: 'CASHIER',
+    hasValidManagerPin: false,
+    taxExempt: true,
+    subtotalPaisa: 100000,
+    discountPaisa: 0,
+  });
+  assert.equal(taxBypass.ok, false);
+
+  const bigDiscount = validateOrderAuthorizations({
+    actorRole: 'CASHIER',
+    hasValidManagerPin: false,
+    taxExempt: false,
+    subtotalPaisa: 100000,
+    discountPaisa: 25000, // 25% > 20%
+  });
+  assert.equal(bigDiscount.ok, false);
+
+  // Valid Manager PIN authorizes both
+  const managerOverride = validateOrderAuthorizations({
+    actorRole: 'CASHIER',
+    hasValidManagerPin: true,
+    taxExempt: true,
+    subtotalPaisa: 100000,
+    discountPaisa: 50000,
+  });
+  assert.equal(managerOverride.ok, true);
+});
+
+test('Two-Phase Atomic Tenders: Zero balance mutation on rejected orders and blocks split Gift Card double-spend', () => {
+  const customers: Customer[] = [
+    {
+      id: 'cust-1',
+      name: 'Ahmed Raza',
+      phone: '03001234567',
+      address: 'DHA Phase 6, Lahore',
+      loyaltyCashbackPaisa: 20000, // Rs 200
+      creditLimitPaisa: 50000, // Rs 500 limit
+      currentDuePaisa: 40000, // Rs 400 already due (only Rs 100 remaining)
+    },
+  ];
+  const giftCards: GiftCard[] = [
+    { code: 'REK-GC-1000', balancePaisa: 100000, issuedTo: 'Ahmed Raza' },
+  ];
+  const corporates: CorporateAccount[] = [];
+
+  // Scenario 1: Valid Gift Card + valid Loyalty + Udhaar exceeding credit limit => must reject AND leave Gift Card & Loyalty untouched!
+  const failedPlan = validateAndPlanTenderMutations({
+    tenders: [
+      { id: 't1', method: 'GIFT_CARD', amountPaisa: 50000, reference: 'REK-GC-1000' },
+      { id: 't2', method: 'UDHAAR', amountPaisa: 30000 }, // exceeds Rs 100 remaining limit
+    ],
+    totalPaisa: 80000,
+    appliedLoyalty: 10000,
+    customerId: 'cust-1',
+    customers,
+    giftCards,
+    corporates,
+    m07Active: true,
+  });
+  assert.equal(failedPlan.ok, false);
+  assert.equal(giftCards[0].balancePaisa, 100000);
+  assert.equal(customers[0].loyaltyCashbackPaisa, 20000);
+  assert.equal(customers[0].currentDuePaisa, 40000);
+
+  // Scenario 2: Same Gift Card split across two tender lines summing > balance (double-spend attempt)
+  const doubleSpendPlan = validateAndPlanTenderMutations({
+    tenders: [
+      { id: 't1', method: 'GIFT_CARD', amountPaisa: 60000, reference: 'REK-GC-1000' },
+      { id: 't2', method: 'GIFT_CARD', amountPaisa: 60000, reference: 'rek-gc-1000' },
+    ],
+    totalPaisa: 120000,
+    appliedLoyalty: 0,
+    customers,
+    giftCards,
+    corporates,
+    m07Active: true,
+  });
+  assert.equal(doubleSpendPlan.ok, false);
+  assert.equal(giftCards[0].balancePaisa, 100000);
+
+  // Scenario 3: Valid payment plan commits cleanly
+  const validPlan = validateAndPlanTenderMutations({
+    tenders: [
+      { id: 't1', method: 'GIFT_CARD', amountPaisa: 60000, reference: 'REK-GC-1000' },
+      { id: 't2', method: 'UDHAAR', amountPaisa: 10000 },
+    ],
+    totalPaisa: 70000,
+    appliedLoyalty: 5000,
+    customerId: 'cust-1',
+    customers,
+    giftCards,
+    corporates,
+    m07Active: true,
+  });
+  assert.equal(validPlan.ok, true);
+  if (validPlan.ok) {
+    validPlan.commit();
+    assert.equal(giftCards[0].balancePaisa, 40000);
+    assert.equal(customers[0].loyaltyCashbackPaisa, 15000);
+    assert.equal(customers[0].currentDuePaisa, 50000);
+  }
+});
+
+test('Real-Time KDS Bump Sync: Tenant-isolated SSE kds:bump and kds:recall delivery across POS, Waiter, and Expo terminals', () => {
+  const makeMockRes = () => {
+    const frames: string[] = [];
+    return {
+      frames,
+      writableEnded: false,
+      destroyed: false,
+      status() {
+        return this;
+      },
+      setHeader() {
+        return this;
+      },
+      flushHeaders() {},
+      write(chunk: string) {
+        frames.push(chunk);
+        return true;
+      },
+    };
+  };
+
+  const kdsRes = makeMockRes();
+  const posRes = makeMockRes();
+  const otherTenantRes = makeMockRes();
+
+  const cleanupKds = registerSseClient({
+    tenantId: 'branch-kds-test',
+    clientId: 'term-kds-1',
+    surface: 'KDS',
+    role: 'KITCHEN',
+    userName: 'Chef Bilal',
+    res: kdsRes as never,
+  });
+  const cleanupPos = registerSseClient({
+    tenantId: 'branch-kds-test',
+    clientId: 'term-pos-1',
+    surface: 'POS',
+    role: 'CASHIER',
+    userName: 'Cashier Sara',
+    res: posRes as never,
+  });
+  const cleanupOther = registerSseClient({
+    tenantId: 'branch-other-tenant',
+    clientId: 'term-other-1',
+    surface: 'KDS',
+    role: 'KITCHEN',
+    userName: 'Other Chef',
+    res: otherTenantRes as never,
+  });
+
+  try {
+    const presence = getTenantPresence('branch-kds-test');
+    assert.equal(presence.count, 2);
+    assert.equal(presence.bySurface.KDS, 1);
+    assert.equal(presence.bySurface.POS, 1);
+
+    const bumpSeq = broadcastTenantEvent(
+      'branch-kds-test',
+      'kds:bump',
+      {
+        action: 'BUMP',
+        ticketId: 'kds-1001',
+        orderNumber: '#1001',
+        status: 'BUMPED',
+        tableId: 'tbl-2',
+        tableStatus: 'FOOD_READY',
+        actor: 'Chef Bilal',
+      },
+      'term-kds-1'
+    );
+
+    const posBumpFrame = posRes.frames.find((f) => f.includes('event: kds:bump'));
+    assert.ok(posBumpFrame, 'POS terminal in same branch must receive kds:bump frame');
+    assert.ok(posBumpFrame.includes('"ticketId":"kds-1001"'));
+    assert.ok(posBumpFrame.includes('"tableStatus":"FOOD_READY"'));
+
+    // Originating KDS terminal is excluded from echo; other tenant is strictly isolated
+    assert.equal(kdsRes.frames.some((f) => f.includes('event: kds:bump')), false);
+    assert.equal(otherTenantRes.frames.some((f) => f.includes('event: kds:bump')), false);
+
+    const recallSeq = broadcastTenantEvent(
+      'branch-kds-test',
+      'kds:recall',
+      {
+        action: 'RECALL',
+        ticketId: 'kds-1001',
+        orderNumber: '#1001',
+        status: 'ACTIVE',
+        tableId: 'tbl-2',
+        tableStatus: 'OCCUPIED',
+        actor: 'Chef Bilal',
+      },
+      'term-kds-1'
+    );
+    assert.ok(recallSeq > bumpSeq, 'Monotonic SSE sequence must advance on recall');
+    assert.ok(posRes.frames.some((f) => f.includes('event: kds:recall') && f.includes('"tableStatus":"OCCUPIED"')));
+  } finally {
+    cleanupKds();
+    cleanupPos();
+    cleanupOther();
+  }
+});
+
+test('CORE-01: Close-Z PreCloseCheck blocks unsettled M-06 in-house rider float & validates Cash Events', () => {
+  const db = createInitialDatabase();
+  const riders = [
+    {
+      id: 'rid-inhouse-1',
+      name: 'Imran Rider',
+      phone: '0300-1112233',
+      status: 'ON_DELIVERY' as const,
+      openingFloatPaisa: 200000,
+      codCollectedPaisa: 450000,
+      assignedOrderIds: ['ord-del-1'],
+    },
+  ];
+  const blockers = runCloseZPreChecks({
+    m06Active: true,
+    riders,
+    orders: db.orders,
+    shiftId: 'shift-1',
+  });
+  assert.equal(blockers.length, 1);
+  assert.equal(blockers[0].code, 'UNSETTLED_RIDER_FLOAT');
+  assert.equal(blockers[0].moduleId, 'M-06');
+
+  // Settling rider float clears the blocker
+  riders[0].openingFloatPaisa = 0;
+  riders[0].codCollectedPaisa = 0;
+  riders[0].assignedOrderIds = [];
+  assert.equal(
+    runCloseZPreChecks({ m06Active: true, riders, orders: db.orders, shiftId: 'shift-1' }).length,
+    0
+  );
+
+  // Cash Events require Manager PIN for cashier NO_SALE & large PAY_OUT
+  const cashierNoSaleFail = validateCashEventInput({
+    type: 'NO_SALE',
+    amountPaisa: 0,
+    reasonCode: 'MAKE_CHANGE',
+    reason: 'Making change',
+    actorRole: 'CASHIER',
+    managerPinVerified: false,
+  });
+  assert.equal(cashierNoSaleFail.ok, false);
+
+  const cashierNoSalePass = validateCashEventInput({
+    type: 'NO_SALE',
+    amountPaisa: 0,
+    reasonCode: 'MAKE_CHANGE',
+    reason: 'Making change',
+    actorRole: 'CASHIER',
+    managerPinVerified: true,
+  });
+  assert.equal(cashierNoSalePass.ok, true);
+});
+
+test('CORE-03: Proportional Mixed-Tender Dual-Tax (deterministic 1-paisa remainder), exact Refund Tax Reversal & Void Proof', () => {
+  // Odd subtotal (10001 paisa) split across 3 tenders: 2-paisa remainder goes deterministically to tender[0]
+  const split = computeDualTax(
+    10001,
+    [
+      { method: 'CASH', amountPaisa: 10000 },
+      { method: 'CARD', amountPaisa: 10000 },
+      { method: 'RAAST', amountPaisa: 10000 },
+    ],
+    true,
+    false,
+    false,
+    { cashTaxBps: 1600, digitalTaxBps: 800 }
+  );
+  assert.equal(split.allocations.length, 3);
+  const sumBases = split.allocations.reduce((s, a) => s + a.taxableBasePaisa, 0);
+  assert.equal(sumBases, 10001);
+  assert.equal(split.allocations[0].taxableBasePaisa, 3335);
+  assert.equal(split.allocations[1].taxableBasePaisa, 3333);
+  assert.equal(split.allocations[2].taxableBasePaisa, 3333);
+  assert.equal(split.cashTaxPaisa + split.digitalTaxPaisa, split.taxPaisa);
+  assert.ok(split.savingsVsCashPaisa > 0);
+
+  // Exact refund tax reversal preserves original cash vs digital tax split
+  const fullRev = computeRefundTaxReversal(split.allocations, 10001);
+  assert.equal(fullRev.cashTaxReversalPaisa, split.cashTaxPaisa);
+  assert.equal(fullRev.digitalTaxReversalPaisa, split.digitalTaxPaisa);
+  assert.equal(fullRev.totalTaxReversalPaisa, split.taxPaisa);
+
+  // Live Owner-Session Void Proof vs Cashier requiring Manager PIN
+  const ownerProof = verifyVoidAuthorization({
+    actorRole: 'OWNER',
+    actorName: 'Hamza Owner',
+    ownerSessionConfirmed: true,
+    managerPinSigner: null,
+    reasonCode: 'CUSTOMER_CHANGED_MIND',
+    reason: 'Cancelled before cooking',
+  });
+  assert.equal(ownerProof.ok, true);
+  if (ownerProof.ok) {
+    assert.equal(ownerProof.authMode, 'OWNER_SESSION_OIDC');
+  }
+
+  const cashierDenied = verifyVoidAuthorization({
+    actorRole: 'CASHIER',
+    actorName: 'Ali Cashier',
+    ownerSessionConfirmed: true,
+    managerPinSigner: null,
+    reasonCode: 'CUSTOMER_CHANGED_MIND',
+    reason: 'Cancelled',
+  });
+  assert.equal(cashierDenied.ok, false);
+});
+
+test('CORE-04: Open Food Facts allergen tags normalize cleanly to standardized KDS / QR tags', () => {
+  const normalized = normalizeStandardAllergens([
+    'en:gluten',
+    'en:milk',
+    'en:tree-nuts',
+    'en:soybeans',
+    'en:eggs',
+    'en:wheat',
+  ]);
+  assert.deepEqual(normalized, ['Gluten', 'Dairy', 'Nuts', 'Soy', 'Eggs']);
+});
+
+test('CORE-05: Manager PIN Udhaar Limit Override & chronological Khata Statement running balance', () => {
+  const customers: Customer[] = [
+    {
+      id: 'cust-1',
+      name: 'Tariq Traders',
+      phone: '0300-9998877',
+      address: 'Gulberg III, Lahore',
+      creditLimitPaisa: 100000,
+      currentDuePaisa: 80000,
+      loyaltyCashbackPaisa: 0,
+    },
+  ];
+  const denied = validateAndPlanTenderMutations({
+    tenders: [{ id: 't1', method: 'UDHAAR', amountPaisa: 50000 }],
+    totalPaisa: 50000,
+    appliedLoyalty: 0,
+    m07Active: false,
+    customerId: 'cust-1',
+    customers,
+    corporates: [],
+    giftCards: [],
+  });
+  assert.equal(denied.ok, false);
+
+  const overridden = validateAndPlanTenderMutations({
+    tenders: [{ id: 't1', method: 'UDHAAR', amountPaisa: 50000 }],
+    totalPaisa: 50000,
+    appliedLoyalty: 0,
+    m07Active: false,
+    customerId: 'cust-1',
+    customers,
+    corporates: [],
+    giftCards: [],
+    udhaarManagerOverride: {
+      verified: true,
+      managerName: 'Bilal Manager',
+    },
+  });
+  assert.equal(overridden.ok, true);
+  if (overridden.ok) {
+    assert.ok(overridden.udhaarOverrideAudit?.includes('Udhaar limit override'));
+  }
+
+  // Khata Statement running balance calculation
+  const db = createInitialDatabase();
+  const targetCust = db.customers[0];
+  const khataEvents = [
+    {
+      id: 'ke-1',
+      customerId: targetCust.id,
+      customerName: targetCust.name,
+      eventKind: 'DUE_COLLECTION' as const,
+      amountPaisa: 50000,
+      runningBalancePaisa: Math.max(0, targetCust.currentDuePaisa - 50000),
+      method: 'RAAST' as const,
+      createdAt: new Date().toISOString(),
+      authorizedBy: 'Cashier',
+    },
+  ];
+  const stmt = buildCustomerKhataStatement({
+    customer: targetCust,
+    orders: db.orders,
+    khataEvents,
+  });
+  assert.equal(stmt.customerId, targetCust.id);
+  assert.ok(stmt.rows.some((r) => r.creditPaisa === 50000));
+});
+
+test('CORE-06: Additive v3.1 Chart of Accounts seed includes all 10 required accounts', () => {
+  const codes = new Set(V31_COA_SEED.map((a) => a.accountCode));
+  for (const requiredCode of [
+    '1205',
+    '1402',
+    '1405',
+    '2205',
+    '2210-CASH',
+    '2210-DIGITAL',
+    '5101',
+    '5102',
+    '5201',
+    '5205',
+  ]) {
+    assert.ok(codes.has(requiredCode), `Missing required v3.1 COA account ${requiredCode}`);
+  }
+});
+
+
+
 
 
 
