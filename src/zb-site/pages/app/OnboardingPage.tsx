@@ -31,6 +31,37 @@ interface MenuDraftRow {
 
 const STEP_LABELS = ['Choose Plan', 'Restaurant & Branch', 'Starter Menu', 'Staff PIN & Launch'] as const;
 
+const SAMPLE_MENU_TEMPLATES: Record<string, Array<{ name: string; pricePkr: string }>> = {
+  'Desi BBQ & Karahi': [
+    { name: 'Charcoal Chicken Karahi (Full)', pricePkr: '2450' },
+    { name: 'Mutton Shinwari Handi', pricePkr: '3200' },
+    { name: 'Malai Boti Platter (8 pcs)', pricePkr: '1350' },
+    { name: 'Garlic Naan', pricePkr: '140' },
+    { name: 'Fresh Mint Margarita', pricePkr: '420' },
+  ],
+  'Fast Food & Burger': [
+    { name: 'Double Smash Beef Burger', pricePkr: '1190' },
+    { name: 'Crispy Zinger Fillet Burger', pricePkr: '790' },
+    { name: 'Loaded Cheese Fries', pricePkr: '550' },
+    { name: 'Crispy Broast (Quarter)', pricePkr: '680' },
+    { name: 'Soft Drink (345ml)', pricePkr: '180' },
+  ],
+  'Cafe & Bakery': [
+    { name: 'Iced Spanish Latte', pricePkr: '720' },
+    { name: 'Flat White (Double Shot)', pricePkr: '590' },
+    { name: 'Butter Croissant', pricePkr: '480' },
+    { name: 'Belgian Chocolate Fudge Cake', pricePkr: '650' },
+    { name: 'Club Sandwich with Fries', pricePkr: '950' },
+  ],
+  'Pizza & Pasta': [
+    { name: 'Wood-Fired Margherita (12")', pricePkr: '1550' },
+    { name: 'Chicken Fajita Supreme (14")', pricePkr: '2150' },
+    { name: 'Fettuccine Alfredo Pasta', pricePkr: '1380' },
+    { name: 'Garlic Bread with Cheese', pricePkr: '520' },
+    { name: 'Peach Iced Tea', pricePkr: '390' },
+  ],
+};
+
 export function OnboardingPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -471,6 +502,34 @@ export function OnboardingPage() {
                   <Plus className="w-4 h-4" aria-hidden="true" />
                   <span>Add Item</span>
                 </button>
+              </div>
+
+              {/* 1-Click Sample Menu Templates */}
+              <div className="p-3.5 rounded-xl bg-[#F7F8F3] border border-[#101820]/10 space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
+                  Quick-Load 1-Click Sample Menu Template
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {Object.entries(SAMPLE_MENU_TEMPLATES).map(([tplName, items]) => (
+                    <button
+                      key={tplName}
+                      type="button"
+                      onClick={() => {
+                        setMenuRows(
+                          items.map((item, idx) => ({
+                            id: `tpl-${idx}-${Date.now()}`,
+                            name: item.name,
+                            pricePkr: item.pricePkr,
+                          }))
+                        );
+                        toast.success(`Loaded "${tplName}" starter menu (${items.length} items).`);
+                      }}
+                      className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-[#101820] bg-white hover:bg-[#C8F546]/40 border border-[#101820]/15 rounded-lg cursor-pointer"
+                    >
+                      {tplName}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div className="space-y-2.5">

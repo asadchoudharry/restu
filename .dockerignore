@@ -1,0 +1,14 @@
+.git
+.github
+.playwright-cli
+.aistudio
+node_modules
+dist
+dev-dist
+data
+frontend-vue
+backend
+.env
+.env.*
+!.env.example
+*.log

@@ -1,7 +1,9 @@
 import { useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
+  Activity,
   ArrowRight,
+  Bell,
   Building2,
   CreditCard,
   Inbox,
@@ -11,6 +13,7 @@ import {
   LogOut,
   Menu,
   Receipt,
+  Shield,
   ShieldAlert,
   X,
 } from 'lucide-react';
@@ -21,8 +24,11 @@ import { useFeedback } from '@zb/components/ui/FeedbackProvider';
 const ADMIN_NAV_ITEMS = [
   { to: '/admin', label: 'Overview', icon: LayoutDashboard },
   { to: '/admin/tenants', label: 'Tenants', icon: Building2 },
-  { to: '/admin/invoices', label: 'Invoices', icon: Receipt },
-  { to: '/admin/demo-requests', label: 'Demo Requests', icon: Inbox },
+  { to: '/admin/invoices', label: 'Invoices & Slips', icon: Receipt },
+  { to: '/admin/reminders', label: 'Reminders & Runs', icon: Bell },
+  { to: '/admin/demo-requests', label: 'Demo CRM', icon: Inbox },
+  { to: '/admin/health', label: 'Fleet Health & Audit', icon: Activity },
+  { to: '/admin/team', label: 'Admin Team RBAC', icon: Shield },
   { to: '/admin/plans', label: 'Plans', icon: Layers },
 ] as const;
 
@@ -125,17 +131,17 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
   }
 
   return (
-    <div className="min-h-screen bg-[#F7F8F3] text-[#101820] flex pb-16 lg:pb-0">
+    <div className="min-h-[calc(100vh-44px)] bg-[#F7F8F3] text-[#101820] flex pb-16 lg:pb-0">
       {/* Desktop Midnight Ink Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-[252px] lg:shrink-0 bg-[#101820] text-white border-r border-white/10">
-        <div className="h-[68px] px-6 flex items-center justify-between border-b border-white/10">
+      <aside className="hidden lg:flex lg:flex-col lg:w-[252px] lg:shrink-0 lg:sticky lg:top-0 lg:h-[calc(100vh-44px)] bg-[#101820] text-white border-r border-white/10">
+        <div className="h-[60px] px-5 flex items-center justify-between border-b border-white/10 shrink-0">
           <Link to="/admin" aria-label="Zill Bill Super Admin Home" className="inline-flex items-center">
             <img src={BRAND_ASSETS.logoReversedWhite} alt="Zill Bill" className="h-6 w-auto" />
           </Link>
           <span className="text-[11px] font-mono-tabular text-[#C8F546]">Admin</span>
         </div>
 
-        <nav aria-label="Super Admin navigation" className="flex-1 px-3 py-5 space-y-1">
+        <nav aria-label="Super Admin navigation" className="flex-1 overflow-y-auto px-3 py-3 space-y-0.5">
           {ADMIN_NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active =
@@ -144,7 +150,7 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
               <Link
                 key={item.to}
                 to={item.to}
-                className={`min-h-[44px] flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors ${
+                className={`min-h-[40px] flex items-center gap-3 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors ${
                   active
                     ? 'bg-white/10 text-[#C8F546]'
                     : 'text-slate-300 hover:bg-white/5 hover:text-white'
@@ -156,10 +162,10 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
             );
           })}
 
-          <div className="pt-4 mt-4 border-t border-white/10">
+          <div className="pt-3 mt-3 border-t border-white/10">
             <Link
               to="/dashboard"
-              className="min-h-[44px] flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium text-slate-300 hover:bg-white/5 hover:text-white transition-colors"
+              className="min-h-[40px] flex items-center gap-3 px-3.5 py-2 rounded-lg text-sm font-medium text-slate-300 hover:bg-white/5 hover:text-white transition-colors"
             >
               <CreditCard className="w-4 h-4 shrink-0" aria-hidden="true" />
               <span>Customer Dashboard</span>
@@ -167,15 +173,20 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
           </div>
         </nav>
 
-        <div className="p-4 border-t border-white/10 space-y-3">
-          <div className="px-2 space-y-0.5">
-            <div className="text-xs font-semibold text-white truncate">{session.name || 'Master Admin'}</div>
+        <div className="p-3.5 border-t border-white/10 space-y-2.5 shrink-0">
+          <div className="px-2 space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-white truncate">{session.name || 'Master Admin'}</div>
+              <span className="text-[10px] font-mono-tabular px-1.5 py-0.5 rounded bg-[#C8F546]/15 text-[#C8F546] shrink-0">
+                {session.admin_role || 'MASTER_ADMIN'}
+              </span>
+            </div>
             <div className="text-[11px] text-slate-400 truncate">{session.email}</div>
           </div>
           <button
             type="button"
             onClick={() => void handleLogout()}
-            className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 transition-colors cursor-pointer"
+            className="w-full min-h-[40px] inline-flex items-center justify-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold text-slate-200 bg-white/5 hover:bg-white/10 border border-white/10 transition-colors cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Log out</span>
@@ -185,8 +196,8 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
 
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="sticky top-0 z-30 h-[68px] bg-white/95 backdrop-blur-sm border-b border-[#101820]/10 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="sticky top-0 z-30 min-h-[64px] bg-white/95 backdrop-blur-sm border-b border-[#101820]/10 px-4 sm:px-6 lg:px-8 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-3 min-w-[140px] flex-1">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
@@ -196,17 +207,17 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
               <Menu className="w-5 h-5" aria-hidden="true" />
             </button>
             <div className="min-w-0">
-              <div className="text-[11px] text-[#64748B]">Super Admin / {title}</div>
+              <div className="text-[11px] text-[#64748B] truncate">Super Admin / {title}</div>
               <h1 className="text-base sm:text-lg font-bold text-[#101820] truncate">{title}</h1>
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="w-full sm:w-auto flex flex-wrap items-center justify-end gap-2 shrink-0">
             {action}
             <button
               type="button"
               onClick={() => void handleLogout()}
-              className="hidden sm:inline-flex items-center gap-1.5 min-h-[44px] px-3 py-2 text-xs font-semibold text-[#101820] hover:bg-[#101820]/5 rounded-lg cursor-pointer whitespace-nowrap"
+              className="hidden sm:inline-flex items-center gap-1.5 min-h-[40px] px-3 py-2 text-xs font-semibold text-[#101820] hover:bg-[#101820]/5 rounded-lg cursor-pointer whitespace-nowrap"
             >
               <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
               <span>Log out</span>
@@ -220,12 +231,12 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
         </main>
       </div>
 
-      {/* Mobile Bottom Nav */}
+      {/* Mobile Bottom Nav (Primary 5 items; full list in Mobile Drawer) */}
       <nav
         aria-label="Mobile admin navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#101820] border-t border-white/10 grid grid-cols-5"
       >
-        {ADMIN_NAV_ITEMS.map((item) => {
+        {ADMIN_NAV_ITEMS.slice(0, 5).map((item) => {
           const Icon = item.icon;
           const active = item.to === '/admin' ? pathname === '/admin' : pathname.startsWith(item.to);
           return (

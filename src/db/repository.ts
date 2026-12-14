@@ -1,5 +1,6 @@
 import { and, desc, eq, sql } from 'drizzle-orm';
-import { sqlDb } from './index.ts';
+import { isSqlConfigured, sqlDb } from './index.ts';
+import { getLocalPosStore, markLocalPosStoreDirty } from './local-fallback-store.ts';
 import {
   aggregatorConnections,
   aggregatorItemMappings,
@@ -97,15 +98,24 @@ function safeTimestamp(value?: string): Date {
 /**
  * Live readiness probe for /api/ready — runs SELECT 1 against Cloud SQL PostgreSQL.
  */
-export async function checkDatabaseHealth(): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
+export async function checkDatabaseHealth(): Promise<{
+  ok: boolean;
+  latencyMs: number;
+  mode?: 'postgresql' | 'local-file-store';
+  error?: string;
+}> {
+  if (!isSqlConfigured()) {
+    return { ok: true, latencyMs: 0, mode: 'local-file-store' };
+  }
   const startedAt = Date.now();
   try {
     await withTransientSqlRetry(() => sqlDb.execute(sql`SELECT 1`));
-    return { ok: true, latencyMs: Date.now() - startedAt };
+    return { ok: true, latencyMs: Date.now() - startedAt, mode: 'postgresql' };
   } catch (error) {
     return {
       ok: false,
       latencyMs: Date.now() - startedAt,
+      mode: 'postgresql',
       error: error instanceof Error ? error.message : 'Database unreachable',
     };
   }
@@ -121,6 +131,98 @@ export async function ensureTenantsSeeded(
     isSandbox?: boolean;
   }) => RektrsDatabase
 ): Promise<void> {
+  if (!isSqlConfigured()) {
+    const store = getLocalPosStore();
+    const nowIso = new Date().toISOString();
+    const defaults: Array<{
+      id: string;
+      slug: string;
+      name: string;
+      branchName: string;
+      currency: CurrencyCode;
+      packageTier: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
+      isSandbox: boolean;
+      monthlyMrrPkr: number;
+    }> = [
+      {
+        id: 'rektrs-flagship',
+        slug: 'rektrs-flagship',
+        name: 'Rektrs Flagship BBQ & Burgers',
+        branchName: 'Gulberg III Flagship',
+        currency: 'PKR',
+        packageTier: 'SCALE',
+        isSandbox: false,
+        monthlyMrrPkr: 18500,
+      },
+      {
+        id: 'karachi-chai-co',
+        slug: 'karachi-chai-co',
+        name: 'Karachi Chai & Paratha Co.',
+        branchName: 'Clifton Block 4',
+        currency: 'PKR',
+        packageTier: 'GROWTH',
+        isSandbox: false,
+        monthlyMrrPkr: 9500,
+      },
+      {
+        id: 'riyadh-najd-ksa',
+        slug: 'riyadh-najd-ksa',
+        name: 'Riyadh Najd Grill (KSA)',
+        branchName: 'Olaya District Riyadh',
+        currency: 'SAR',
+        packageTier: 'ENTERPRISE',
+        isSandbox: false,
+        monthlyMrrPkr: 34000,
+      },
+      {
+        id: 'rektrs-sandbox',
+        slug: 'rektrs-sandbox',
+        name: 'Rektrs Training Sandbox',
+        branchName: 'Sandbox Training Branch',
+        currency: 'PKR',
+        packageTier: 'ENTERPRISE',
+        isSandbox: true,
+        monthlyMrrPkr: 0,
+      },
+    ];
+    let mutated = false;
+    const hasAny = Object.keys(store.tenants).length > 0;
+    const toEnsure = hasAny ? defaults.filter((d) => d.id === 'rektrs-sandbox') : defaults;
+    for (const t of toEnsure) {
+      if (!store.tenants[t.id]) {
+        store.tenants[t.id] = {
+          id: t.id,
+          slug: t.slug,
+          name: t.name,
+          branchName: t.branchName,
+          currency: t.currency,
+          packageTier: t.packageTier,
+          status: 'ACTIVE',
+          isSandbox: t.isSandbox,
+          onboarded: true,
+          monthlyMrrPkr: t.monthlyMrrPkr,
+          createdAt: nowIso,
+        };
+        mutated = true;
+      }
+      if (!store.snapshots[t.id]) {
+        const seedState = createSeedForTenant({
+          tenantId: t.id,
+          tenantName: t.name,
+          branchName: t.branchName,
+          currency: t.currency,
+          packageTier: t.packageTier,
+          isSandbox: t.isSandbox,
+        });
+        store.snapshots[t.id] = { version: 1, state: seedState, updatedAt: nowIso };
+        tenantSnapshotVersions.set(t.id, 1);
+        mutated = true;
+      }
+    }
+    if (mutated) markLocalPosStoreDirty();
+    return;
+  }
+
   try {
     const existing = await withTransientSqlRetry(() =>
       sqlDb.select({ id: tenants.id }).from(tenants).limit(1)
@@ -271,6 +373,10 @@ export async function ensureTenantsSeeded(
 }
 
 export async function listTenantsFromSql(): Promise<TenantSummary[]> {
+  if (!isSqlConfigured()) {
+    const store = getLocalPosStore();
+    return Object.values(store.tenants).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
   try {
     const rows = await withTransientSqlRetry(() =>
       sqlDb.select().from(tenants).orderBy(tenants.createdAt)
@@ -297,6 +403,10 @@ export async function listTenantsFromSql(): Promise<TenantSummary[]> {
 export async function loadTenantSnapshotFromSql(
   tenantId: string
 ): Promise<{ state: RektrsDatabase; version: number } | null> {
+  if (!isSqlConfigured()) {
+    const entry = getLocalPosStore().snapshots[tenantId];
+    return entry ? { state: entry.state, version: entry.version } : null;
+  }
   try {
     const rows = await withTransientSqlRetry(() =>
       sqlDb
@@ -372,6 +482,33 @@ async function persistTenantSnapshotOnce(tenantId: string, state: RektrsDatabase
 }
 
 export async function saveTenantSnapshotToSql(tenantId: string, state: RektrsDatabase): Promise<number> {
+  if (!isSqlConfigured()) {
+    const store = getLocalPosStore();
+    const prevVersion = store.snapshots[tenantId]?.version || tenantSnapshotVersions.get(tenantId) || 0;
+    const nextVersion = prevVersion + 1;
+    store.snapshots[tenantId] = {
+      version: nextVersion,
+      state,
+      updatedAt: new Date().toISOString(),
+    };
+    const existingTenant = store.tenants[tenantId];
+    if (existingTenant) {
+      const activePaid = state.modules.filter((m) => m.active && m.pricePkr > 0);
+      const grossMrr = activePaid.reduce((s, m) => s + m.pricePkr, 0);
+      const netMrr =
+        activePaid.length > 0 ? Math.max(0, grossMrr - Math.min(2000, activePaid[0].pricePkr)) : 0;
+      store.tenants[tenantId] = {
+        ...existingTenant,
+        branchName: state.branchName,
+        currency: state.currency as CurrencyCode,
+        monthlyMrrPkr: existingTenant.isSandbox ? 0 : netMrr,
+      };
+    }
+    tenantSnapshotVersions.set(tenantId, nextVersion);
+    markLocalPosStoreDirty();
+    return nextVersion;
+  }
+
   queuedTenantSnapshots.set(tenantId, state);
   const inFlight = activeTenantSaves.get(tenantId);
   if (inFlight) {
@@ -499,18 +636,41 @@ export async function createTenantInSql(params: {
   onboarded?: boolean;
   seedState: RektrsDatabase;
 }): Promise<TenantSummary> {
-  try {
-    const slugBase =
-      params.name
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .slice(0, 28) || 'tenant';
-    const id = `${slugBase}-${Date.now().toString(36).slice(-4)}`;
-    const activePaid = params.seedState.modules.filter((m) => m.active && m.pricePkr > 0);
-    const grossMrr = activePaid.reduce((s, m) => s + m.pricePkr, 0);
-    const netMrr = activePaid.length > 0 ? Math.max(0, grossMrr - Math.min(2000, activePaid[0].pricePkr)) : 0;
+  const slugBase =
+    params.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 28) || 'tenant';
+  const id = `${slugBase}-${Date.now().toString(36).slice(-4)}`;
+  const activePaid = params.seedState.modules.filter((m) => m.active && m.pricePkr > 0);
+  const grossMrr = activePaid.reduce((s, m) => s + m.pricePkr, 0);
+  const netMrr = activePaid.length > 0 ? Math.max(0, grossMrr - Math.min(2000, activePaid[0].pricePkr)) : 0;
 
+  if (!isSqlConfigured()) {
+    const store = getLocalPosStore();
+    const nowIso = new Date().toISOString();
+    const summary: TenantSummary = {
+      id,
+      slug: id,
+      name: params.name.trim(),
+      branchName: params.branchName.trim(),
+      currency: params.currency,
+      packageTier: params.packageTier,
+      status: 'ACTIVE',
+      isSandbox: Boolean(params.isSandbox),
+      onboarded: params.onboarded ?? true,
+      monthlyMrrPkr: params.isSandbox ? 0 : netMrr,
+      createdAt: nowIso,
+    };
+    store.tenants[id] = summary;
+    store.snapshots[id] = { version: 1, state: params.seedState, updatedAt: nowIso };
+    tenantSnapshotVersions.set(id, 1);
+    markLocalPosStoreDirty();
+    return summary;
+  }
+
+  try {
     const inserted = await withTransientSqlRetry(() =>
       sqlDb.transaction(async (tx) => {
         const [row] = await tx
@@ -562,6 +722,15 @@ export async function createTenantInSql(params: {
 }
 
 export async function setTenantStatusInSql(tenantId: string, status: 'ACTIVE' | 'SUSPENDED'): Promise<void> {
+  if (!isSqlConfigured()) {
+    const store = getLocalPosStore();
+    const existing = store.tenants[tenantId];
+    if (existing) {
+      store.tenants[tenantId] = { ...existing, status };
+      markLocalPosStoreDirty();
+    }
+    return;
+  }
   try {
     await withTransientSqlRetry(() =>
       sqlDb.update(tenants).set({ status }).where(eq(tenants.id, tenantId))
@@ -579,6 +748,19 @@ export async function upsertFirebaseUserInSql(params: {
   tenantId: string;
   role: string;
 }): Promise<void> {
+  if (!isSqlConfigured()) {
+    const store = getLocalPosStore();
+    const existing = store.appUsers[params.uid];
+    store.appUsers[params.uid] = {
+      uid: params.uid,
+      email: params.email,
+      name: params.name,
+      tenantId: params.tenantId,
+      role: existing?.role || params.role,
+    };
+    markLocalPosStoreDirty();
+    return;
+  }
   try {
     await withTransientSqlRetry(() =>
       sqlDb
@@ -612,6 +794,9 @@ export async function getAppUserByUid(uid: string): Promise<{
   tenantId: string;
   role: string;
 } | null> {
+  if (!isSqlConfigured()) {
+    return getLocalPosStore().appUsers[uid] ?? null;
+  }
   try {
     const rows = await withTransientSqlRetry(() =>
       sqlDb.select().from(appUsers).where(eq(appUsers.uid, uid)).limit(1)
@@ -630,6 +815,9 @@ export async function getAppUserByUid(uid: string): Promise<{
 }
 
 export async function countAppUsersForTenant(tenantId: string): Promise<number> {
+  if (!isSqlConfigured()) {
+    return Object.values(getLocalPosStore().appUsers).filter((u) => u.tenantId === tenantId).length;
+  }
   try {
     const rows = await withTransientSqlRetry(() =>
       sqlDb.select({ uid: appUsers.uid }).from(appUsers).where(eq(appUsers.tenantId, tenantId))
@@ -641,6 +829,9 @@ export async function countAppUsersForTenant(tenantId: string): Promise<number> 
 }
 
 export async function listSendqonOutboxFromSql(tenantId: string): Promise<SendqonMessage[]> {
+  if (!isSqlConfigured()) {
+    return (getLocalPosStore().sendqonOutbox[tenantId] || []).slice(0, 80);
+  }
   try {
     const rows = await withTransientSqlRetry(() =>
       sqlDb
@@ -671,6 +862,18 @@ export async function logSendqonMessageToSql(
 ): Promise<SendqonMessage> {
   const id = `sq-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   const now = new Date();
+  const record: SendqonMessage = {
+    id,
+    ...msg,
+    createdAt: now.toISOString(),
+  };
+  if (!isSqlConfigured()) {
+    const store = getLocalPosStore();
+    const list = store.sendqonOutbox[tenantId] || [];
+    store.sendqonOutbox[tenantId] = [record, ...list].slice(0, 120);
+    markLocalPosStoreDirty();
+    return record;
+  }
   try {
     await withTransientSqlRetry(() =>
       sqlDb.insert(sendqonOutbox).values({
@@ -687,11 +890,7 @@ export async function logSendqonMessageToSql(
   } catch (error) {
     console.error('Failed logging Sendqon message:', error);
   }
-  return {
-    id,
-    ...msg,
-    createdAt: now.toISOString(),
-  };
+  return record;
 }
 
 // Durable Idempotency Keys (Cloud SQL backed)
@@ -700,6 +899,9 @@ export async function getIdempotencyRecordFromSql(
   key: string
 ): Promise<{ statusCode: number; responseJson: unknown } | null> {
   const rowId = `${tenantId}:${key}`;
+  if (!isSqlConfigured()) {
+    return getLocalPosStore().idempotency[rowId] ?? null;
+  }
   try {
     const rows = await withTransientSqlRetry(() =>
       sqlDb
@@ -722,6 +924,17 @@ export async function saveIdempotencyRecordToSql(params: {
   responseJson: unknown;
 }): Promise<void> {
   const rowId = `${params.tenantId}:${params.key}`;
+  if (!isSqlConfigured()) {
+    const store = getLocalPosStore();
+    if (!store.idempotency[rowId]) {
+      store.idempotency[rowId] = {
+        statusCode: params.statusCode,
+        responseJson: params.responseJson,
+      };
+      markLocalPosStoreDirty();
+    }
+    return;
+  }
   try {
     await withTransientSqlRetry(() =>
       sqlDb
@@ -747,6 +960,10 @@ export async function hasWebhookEventInSql(
   provider: string,
   externalEventId: string
 ): Promise<boolean> {
+  if (!isSqlConfigured()) {
+    const list = getLocalPosStore().webhookEvents[tenantId] || [];
+    return list.some((e) => e.provider === provider && e.externalEventId === externalEventId);
+  }
   try {
     const rows = await withTransientSqlRetry(() =>
       sqlDb
@@ -778,6 +995,22 @@ export async function recordWebhookEventToSql(params: {
 }): Promise<WebhookEventSummary> {
   const id = `wh-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const now = new Date();
+  const summary: WebhookEventSummary = {
+    id,
+    provider: params.provider,
+    externalEventId: params.externalEventId,
+    signatureVerified: params.signatureVerified,
+    status: params.status,
+    errorMessage: params.errorMessage ?? null,
+    receivedAt: now.toISOString(),
+  };
+  if (!isSqlConfigured()) {
+    const store = getLocalPosStore();
+    const list = store.webhookEvents[params.tenantId] || [];
+    store.webhookEvents[params.tenantId] = [summary, ...list].slice(0, 60);
+    markLocalPosStoreDirty();
+    return summary;
+  }
   try {
     await withTransientSqlRetry(() =>
       sqlDb.insert(webhookEvents).values({
@@ -795,18 +1028,13 @@ export async function recordWebhookEventToSql(params: {
   } catch (error) {
     console.error('Failed recording webhook event:', error);
   }
-  return {
-    id,
-    provider: params.provider,
-    externalEventId: params.externalEventId,
-    signatureVerified: params.signatureVerified,
-    status: params.status,
-    errorMessage: params.errorMessage ?? null,
-    receivedAt: now.toISOString(),
-  };
+  return summary;
 }
 
 export async function listWebhookEventsFromSql(tenantId: string): Promise<WebhookEventSummary[]> {
+  if (!isSqlConfigured()) {
+    return (getLocalPosStore().webhookEvents[tenantId] || []).slice(0, 30);
+  }
   try {
     const rows = await withTransientSqlRetry(() =>
       sqlDb
@@ -838,6 +1066,10 @@ export interface StoredBranchIntegrationRow extends BranchIntegrationConfig {
 export async function listBranchIntegrationsFromSql(
   tenantId: string
 ): Promise<StoredBranchIntegrationRow[]> {
+  if (!isSqlConfigured()) {
+    const map = getLocalPosStore().branchIntegrations[tenantId] || {};
+    return Object.values(map).sort((a, b) => a.providerId.localeCompare(b.providerId));
+  }
   try {
     const rows = await withTransientSqlRetry(() =>
       sqlDb
@@ -879,6 +1111,30 @@ export async function upsertBranchIntegrationToSql(params: {
 }): Promise<void> {
   const id = `${params.tenantId}:${params.providerId}`;
   const now = new Date();
+  if (!isSqlConfigured()) {
+    const store = getLocalPosStore();
+    const map = store.branchIntegrations[params.tenantId] || {};
+    const existing = map[params.providerId];
+    map[params.providerId] = {
+      id,
+      providerId: params.providerId,
+      category: params.category,
+      endpointUrl: params.endpointUrl,
+      merchantId: params.merchantId,
+      encryptedSecretJson:
+        params.encryptedSecretJson !== undefined
+          ? params.encryptedSecretJson
+          : (existing?.encryptedSecretJson ?? null),
+      enabled: params.enabled,
+      status: params.status,
+      lastHttpStatus: params.lastHttpStatus ?? null,
+      lastError: params.lastError ?? null,
+      lastTestedAt: params.lastTestedAt ? params.lastTestedAt.toISOString() : null,
+    };
+    store.branchIntegrations[params.tenantId] = map;
+    markLocalPosStoreDirty();
+    return;
+  }
   await withTransientSqlRetry(() =>
     sqlDb
       .insert(branchIntegrations)
@@ -925,6 +1181,7 @@ export async function upsertAggregatorOrderToSql(params: {
   posOrderId: string;
   meta: AggregatorOrderMeta;
 }): Promise<void> {
+  if (!isSqlConfigured()) return;
   const rowId = `${params.tenantId}:${params.meta.platform}:${params.meta.aggregatorOrderId}`;
   const now = new Date();
   try {
@@ -987,6 +1244,7 @@ export async function upsertAggregatorItemMappingToSql(
   tenantId: string,
   mapping: AggregatorItemMapping
 ): Promise<void> {
+  if (!isSqlConfigured()) return;
   const rowId = `${tenantId}:${mapping.platform}:${mapping.externalSku}`;
   try {
     await withTransientSqlRetry(() =>
@@ -1025,6 +1283,7 @@ export async function saveAggregatorPayoutBatchToSql(
   tenantId: string,
   batch: AggregatorPayoutBatch
 ): Promise<void> {
+  if (!isSqlConfigured()) return;
   try {
     await withTransientSqlRetry(() =>
       sqlDb.transaction(async (tx) => {
@@ -1092,6 +1351,7 @@ export async function upsertAggregatorConnectionToSql(params: {
   storePaused: boolean;
   defaultPrepMinutes: number;
 }): Promise<void> {
+  if (!isSqlConfigured()) return;
   const rowId = `${params.tenantId}:${params.platform}`;
   try {
     await withTransientSqlRetry(() =>

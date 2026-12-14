@@ -378,7 +378,12 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
       if (action === 'bumpOldest') {
         const nextActive = activeTickets.find((t) => t.status === 'ACTIVE');
         if (nextActive) {
-          void bumpTicket(nextActive, pedalConfig.rushBypassBagModal);
+          const isAgg =
+            Boolean(nextActive.aggregatorMeta) ||
+            nextActive.channel === 'FOODPANDA' ||
+            nextActive.channel === 'YANGO_FOOD' ||
+            nextActive.channel === 'KRAVE_MART';
+          void bumpTicket(nextActive, !isAgg && pedalConfig.rushBypassBagModal);
         }
       } else if (action === 'recallLast' && undoTicket) {
         void recallLast();

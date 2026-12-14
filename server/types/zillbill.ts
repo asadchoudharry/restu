@@ -2,7 +2,7 @@ export type PlanId = 'starter' | 'growth' | 'pro';
 export type SubscriptionStatus = 'trial' | 'active' | 'expired' | 'suspended';
 export type TenantStatus = 'provisioned' | 'suspended';
 export type InvoiceStatus = 'unpaid' | 'paid' | 'void';
-export type InvoiceKind = 'initial' | 'renewal';
+export type InvoiceKind = 'initial' | 'renewal' | 'upgrade' | 'custom';
 export type DemoRequestStatus = 'new' | 'contacted' | 'closed';
 export type SurfaceId = 'pos' | 'kitchen' | 'waiter' | 'pay' | 'owner';
 
@@ -41,6 +41,7 @@ export interface AuthSession {
   email?: string;
   name?: string;
   master_admin?: boolean;
+  admin_role?: 'MASTER_ADMIN' | 'BILLING_OPS' | 'SALES_REP' | 'SUPPORT_ENGINEER';
   expires_at?: string;
 }
 
@@ -84,10 +85,13 @@ export interface InvoiceRecord {
   amount_paisa: number;
   status: InvoiceStatus;
   kind: InvoiceKind;
+  description?: string;
   period_start: string;
   period_end: string;
   created_at: string;
   paid_at?: string;
+  voided_at?: string;
+  void_reason?: string;
 }
 
 export interface DashboardSurface {
@@ -104,6 +108,7 @@ export interface DashboardResponse {
     email: string;
     name: string;
     master_admin: boolean;
+    admin_role?: 'MASTER_ADMIN' | 'BILLING_OPS' | 'SALES_REP' | 'SUPPORT_ENGINEER';
   };
   onboarded: boolean;
   existed?: boolean;
@@ -111,6 +116,7 @@ export interface DashboardResponse {
   tenant?: TenantRecord;
   subscription?: SubscriptionRecord;
   invoice?: InvoiceRecord;
+  invoices?: InvoiceRecord[];
   plan?: PlanDefinition;
   trial_days_left?: number;
   tenant_url?: string;
@@ -153,6 +159,20 @@ export interface AdminStats {
   paid_paisa: number;
   demo_requests_pending: number;
   demo_requests_total: number;
+  pending_slips_count?: number;
+  abandoned_signups_count?: number;
+  aging_receivables?: {
+    d0_7_paisa: number;
+    d8_14_paisa: number;
+    d15_plus_paisa: number;
+    total_unpaid_paisa: number;
+    overdue_count: number;
+  };
+  cohorts?: {
+    trial_to_paid_rate_pct: number;
+    active_by_plan: Record<PlanId, number>;
+    mrr_by_plan_paisa: Record<PlanId, number>;
+  };
 }
 
 export interface AdminTenantView {
@@ -177,6 +197,17 @@ export interface AdminTenantView {
   invoice_status?: InvoiceStatus;
   invoice_amount_paisa?: number;
   created_at: string;
+  health_score?: number;
+  health_tier?: 'HEALTHY' | 'WATCH' | 'AT_RISK';
+  health_factors?: string[];
+  branches_count?: number;
+  enterprise_overrides?: {
+    custom_branches_limit?: number;
+    custom_users_limit?: number;
+    custom_monthly_paisa?: number;
+    module_overrides?: Record<string, boolean>;
+    province?: 'PUNJAB' | 'SINDH' | 'KP' | 'ICT';
+  };
 }
 
 export interface AdminInvoiceView extends InvoiceRecord {
@@ -199,6 +230,10 @@ export interface AdminDemoRequestView {
   message?: string;
   status: DemoRequestStatus;
   created_at: string;
+  call_notes?: string;
+  follow_up_at?: string;
+  assigned_to?: string;
+  provisioned_tenant_slug?: string;
 }
 
 export interface BillingRunResult {
@@ -206,4 +241,6 @@ export interface BillingRunResult {
   renewal_invoices: number;
   reminders_queued: number;
   tenants_suspended: number;
+  dry_run?: boolean;
+  preview_tenants?: Array<{ slug: string; restaurant_name: string; action: string; amount_paisa: number }>;
 }

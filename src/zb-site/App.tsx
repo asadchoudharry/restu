@@ -63,6 +63,15 @@ const AdminDemoRequestsPage = lazy(() =>
 const AdminPlansPage = lazy(() =>
   import('@zb/pages/admin/AdminPlansPage').then((m) => ({ default: m.AdminPlansPage }))
 );
+const AdminRemindersAndBillingPage = lazy(() =>
+  import('@zb/pages/admin/AdminRemindersAndBillingPage').then((m) => ({ default: m.AdminRemindersAndBillingPage }))
+);
+const AdminPlatformHealthPage = lazy(() =>
+  import('@zb/pages/admin/AdminPlatformHealthPage').then((m) => ({ default: m.AdminPlatformHealthPage }))
+);
+const AdminTeamRolesPage = lazy(() =>
+  import('@zb/pages/admin/AdminTeamRolesPage').then((m) => ({ default: m.AdminTeamRolesPage }))
+);
 
 /* ── Live Tenant Workspace & POS Runtime (<slug>.zillbill.com or /t/:slug/*) ── */
 const TenantHostRouter = lazy(() =>
@@ -102,7 +111,10 @@ function HostRouter() {
           <Route path="/admin" element={<AdminOverviewPage />} />
           <Route path="/admin/tenants" element={<AdminTenantsPage />} />
           <Route path="/admin/invoices" element={<AdminInvoicesPage />} />
+          <Route path="/admin/reminders" element={<AdminRemindersAndBillingPage />} />
           <Route path="/admin/demo-requests" element={<AdminDemoRequestsPage />} />
+          <Route path="/admin/health" element={<AdminPlatformHealthPage />} />
+          <Route path="/admin/team" element={<AdminTeamRolesPage />} />
           <Route path="/admin/plans" element={<AdminPlansPage />} />
           <Route path="/t/:slug/*" element={<TenantHostRouter />} />
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
@@ -133,7 +145,10 @@ function HostRouter() {
         <Route path="/admin" element={<AdminOverviewPage />} />
         <Route path="/admin/tenants" element={<AdminTenantsPage />} />
         <Route path="/admin/invoices" element={<AdminInvoicesPage />} />
+        <Route path="/admin/reminders" element={<AdminRemindersAndBillingPage />} />
         <Route path="/admin/demo-requests" element={<AdminDemoRequestsPage />} />
+        <Route path="/admin/health" element={<AdminPlatformHealthPage />} />
+        <Route path="/admin/team" element={<AdminTeamRolesPage />} />
         <Route path="/admin/plans" element={<AdminPlansPage />} />
 
         {/* Live Provisioned Restaurant Workspaces & POS (/t/:slug/*) */}

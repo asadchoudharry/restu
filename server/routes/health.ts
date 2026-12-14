@@ -39,7 +39,7 @@ export function createHealthRouter(): Router {
 
     res.json({
       status: 'ready',
-      database: 'connected',
+      database: dbCheck.mode === 'local-file-store' ? 'local-file-store' : 'connected',
       latencyMs: dbCheck.latencyMs,
       timestamp: new Date().toISOString(),
     });

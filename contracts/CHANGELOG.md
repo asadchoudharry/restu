@@ -2,6 +2,31 @@
 
 All schema, API contract, and event-bus additions follow strict additive backward-compatibility rules.
 
+## [1.8.0] - 2026-12-14 — Phase 5 Sendqon 50-Workflow Automation & Dynamic Coupon Engine
+### Added
+- **SQL Migration (`migrations/009_phase5_sendqon_automation_coupons.sql`):** `automation_workflows`, `automation_runs`, `dynamic_coupons`, `coupon_redemptions`, and `customer_marketing_optouts`.
+- **50 Pre-Seeded Customizable Workflows across 10 Categories:** Bilingual EN/UR WhatsApp/SMS workflows covering Acquisition, Churn Win-Back, VIP Loyalty, Feedback, Transactional Lifecycle, Slow-Hour Traffic, Menu Upsell, Pakistan Festivals, Khata B2B, and Aggregator-to-Direct Conversion.
+- **6 Mandatory Profit-Protection Guardrails:** No Double Discounting, Monthly Workflow Budget Caps, Mandatory `maxDiscountPaisa` Cap, 7-Day Per-Customer Promo Cooldown, PKT Quiet Hours (`11:00 PM–10:00 AM` UTC+5 deferred to `10:05 AM PKT`), and `STOP`/`بند` opt-out compliance.
+- **Phone-Locked Single-Use Atomic Coupons (`REK-XXXX-XXXX`):** `GET/PATCH /api/v1/automations/workflows`, `/api/v1/automations/analytics`, `/api/v1/automations/runs`, `/api/v1/automations/test-trigger`, `/api/v1/coupons/validate`, `/api/v1/coupons/:id/revoke`, `/api/v1/webhooks/sendqon/inbound`, and atomic coupon redemption inside `POST /api/v1/orders`.
+
+## [1.7.0] - 2026-12-14 — Phase 4 Complete BYOC Integrations & Aggregator Hub
+### Added
+- **SQL Migration (`migrations/008_phase4_outbox_fiscal_aggregators.sql`):** `integration_outbox_jobs`, `fiscal_usin_records`, `payment_gateway_txns`, and `aggregator_catalog_sync_logs`.
+- **Foodpanda OAuth2 & Sync APIs:** `/v2/login` cached token manager, `POST /api/v1/aggregators/catalog/push` (integer paisa -> fixed decimal), `POST /api/v1/webhooks/aggregators/:platform/menu-import-callback`, `POST /api/v1/aggregators/hours/sync`, and server-side `409 BAG_CHECKLIST_REQUIRED` gate on aggregator KDS bump.
+- **Fiscal Non-Blocking USIN & Payment Gateways:** `GET /api/v1/integrations/outbox`, `POST /api/v1/integrations/outbox/:id/retry`, PRA `localhost:8524` local IMS fallback + thermal QR payloads, `POST /api/v1/payments/initiate` (JazzCash/Easypaisa/Raast dynamic QR + Pole Display SSE), signed fail-closed IPN (`POST /api/v1/webhooks/payments/:provider/ipn`) posting balanced `1020` clearing journals, bounded gateway refunds, and Sendqon R-47 `sms.canceled` handling.
+
+## [1.6.0] - 2026-12-14 — Phase 3 Super Admin Control Plane Upgrades
+### Added
+- Scoped Internal Admin RBAC (`MASTER_ADMIN`, `BILLING_OPS`, `SALES_REP`, `SUPPORT_ENGINEER`), Immutable Platform Audit Log, Cohort Conversion & Aging Receivables KPIs, Non-Mutating Billing Dry-Run Preview, IBFT/Raast Slip Verification Queue, Tenant Health Score & Operqon Override Drawer, Audited 15-Minute Read-Only Support Impersonation, Demo Request CRM & 1-Click Trial Provisioning, and Province-Targeted Announcements.
+
+## [1.5.0] - 2026-12-14 — Phase 2 Customer/Owner Portal & Live RMS Console
+### Added
+- Live Setup Checklist & Surface QR Codes, Self-Service Plan Upgrades (prorated delta) & Add-Branch Quota Gate, IBFT/Raast Payment Slip Upload & PDF Receipt Export, Staff Lifecycle & Active Device Session Revocation (`StaffAndDevicesPanel`), Business/Receipt Profile Editor, and 1-Click CSV/JSON Data Export Center (`OwnerBusinessAndExportsView`).
+
+## [1.4.0] - 2026-12-14 — Phase 1 Critical Security Hardening & Cloud Portability
+### Added
+- Blocked `/owner` privilege escalation on `POST /api/v1/tenant/pin` (`403 OWNER_LOGIN_REQUIRED`), unified 4–6 digit individual employee scrypt PINs with Surface-to-Role Authorization, per-staff + per-IP R-35 lockout, fail-closed aggregator webhooks + Foodpanda HS512 JWT verification, hardened CSRF/SSRF guards, and cross-account GCP Cloud Run deployment toolkit (`scripts/deploy-gcp.sh`, `docs/DEPLOY_CROSS_ACCOUNT_GCP.md`).
+
 ## [1.3.0] - 2026-12-13 — CORE-01, CORE-03, CORE-04, CORE-05 & CORE-06 Production Extensions
 
 ### Added

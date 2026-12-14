@@ -14,8 +14,17 @@ import {
   Smartphone,
 } from 'lucide-react';
 import { AppShell } from './AppShell';
+import { BillingAndSlipsPanel } from '@zb/components/dashboard/BillingAndSlipsPanel';
+import { SetupQrAndChecklistCard } from '@zb/components/dashboard/SetupQrAndChecklistCard';
 import { useFeedback } from '@zb/components/ui/FeedbackProvider';
-import { ApiError, getDashboard, type DashboardResponse, type DashboardSurface } from '@zb/lib/api';
+import {
+  ApiError,
+  getAccountAnnouncements,
+  getDashboard,
+  type DashboardResponse,
+  type DashboardSurface,
+  type PlatformAnnouncementRecord,
+} from '@zb/lib/api';
 import { getTenantHref } from '@zb/lib/host';
 import { formatDateShort, formatMonthlyPaisa, formatPaisa } from '@zb/lib/money';
 
@@ -73,18 +82,23 @@ export function CustomerDashboardPage() {
   const [authRequired, setAuthRequired] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [announcements, setAnnouncements] = useState<PlatformAnnouncementRecord[]>([]);
 
   const loadDashboard = useCallback(async () => {
     setLoading(true);
     setError(null);
     setAuthRequired(false);
     try {
-      const res = await getDashboard();
+      const [res, annRes] = await Promise.all([
+        getDashboard(),
+        getAccountAnnouncements().catch(() => ({ announcements: [] })),
+      ]);
       if (!res.onboarded) {
         navigate('/onboarding', { replace: true });
         return;
       }
       setData(res);
+      setAnnouncements(annRes.announcements || []);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         setAuthRequired(true);
@@ -178,6 +192,30 @@ export function CustomerDashboardPage() {
         </div>
       ) : data ? (
         <div className="space-y-8">
+          {/* Active Province / Tax Advisories */}
+          {announcements.length > 0 && (
+            <div className="space-y-2">
+              {announcements.map((ann) => (
+                <div
+                  key={ann.id}
+                  className={`rounded-xl px-4 py-3 text-xs sm:text-sm border flex items-start gap-2.5 ${
+                    ann.severity === 'CRITICAL'
+                      ? 'bg-red-50 border-red-200 text-red-950'
+                      : ann.severity === 'WARNING'
+                        ? 'bg-amber-50 border-amber-200 text-amber-950'
+                        : 'bg-[#101820]/5 border-[#101820]/15 text-[#101820]'
+                  }`}
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div>
+                    <span className="font-bold">{ann.title}: </span>
+                    <span>{ann.body}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* Top KPI Summary Grid */}
           <section aria-label="Account and billing summary" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="rounded-xl bg-white border border-[#101820]/10 p-5 space-y-1.5">
@@ -347,6 +385,12 @@ export function CustomerDashboardPage() {
               </div>
             )}
           </section>
+
+          {/* Phase 2: Trial Activation Checklist, Setup QR Codes, Multi-Branch Manager & WhatsApp Support */}
+          <SetupQrAndChecklistCard dashboard={data} />
+
+          {/* Phase 2: Invoice History, IBFT/Raast Slip Uploader, Printable A4 Receipt & Self-Serve Plan Upgrade */}
+          <BillingAndSlipsPanel dashboard={data} onRefresh={loadDashboard} />
         </div>
       ) : null}
     </AppShell>

@@ -4,233 +4,292 @@ import net from 'net';
 import type { NextFunction, Request, Response } from 'express';
 
 /**
- * Security headers compatible with embedded preview iframes (no X-Frame-Options DENY).
+ * Security Hardening Utilities:
+ * 1. Security response headers (X-Content-Type-Options, Referrer-Policy, Permissions-Policy, HSTS)
+ * 2. In-memory sliding-window rate limiting for auth, webhooks, and public ordering endpoints
+ * 3. Strict CSRF Origin + Referer verification for cookie-authenticated mutations (rektrs_session & zillbill_session)
+ * 4. Outbound SSRF protection for BYOC integration endpoints (blocks private/loopback/link-local/GCP metadata IPs + DNS resolution check)
+ * 5. Constant-time HMAC-SHA256 webhook verification & plain-text sanitizer
  */
-export function securityHeadersMiddleware(_req: Request, res: Response, next: NextFunction): void {
+
+export function securityHeadersMiddleware(req: Request, res: Response, next: NextFunction) {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=(self), usb=(self), serial=(self)');
   res.setHeader('X-XSS-Protection', '0');
+  res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=(self)');
+  if (req.secure || req.headers['x-forwarded-proto'] === 'https') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   next();
 }
 
-/**
- * Sliding-window in-memory rate limiter for auth and privileged PIN override endpoints.
- */
 interface RateBucket {
-  timestamps: number[];
+  count: number;
+  resetAt: number;
 }
 
 export function createRateLimiter(options: {
   windowMs: number;
   maxRequests: number;
-  keyFn?: (req: Request) => string;
+  keyPrefix?: string;
+  message?: string;
   errorMessage?: string;
 }) {
   const buckets = new Map<string, RateBucket>();
+  const prefix = options.keyPrefix || 'rl';
+  const msg = options.message || options.errorMessage;
 
-  // Periodic pruning so long-running processes never leak memory
-  const pruneTimer = setInterval(() => {
-    const cutoff = Date.now() - options.windowMs;
-    for (const [key, bucket] of buckets.entries()) {
-      bucket.timestamps = bucket.timestamps.filter((t) => t > cutoff);
-      if (bucket.timestamps.length === 0) buckets.delete(key);
-    }
-  }, Math.max(30_000, options.windowMs));
-  pruneTimer.unref();
-
-  return (req: Request, res: Response, next: NextFunction): void => {
+  setInterval(() => {
     const now = Date.now();
-    const cutoff = now - options.windowMs;
-    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
-      .split(',')[0]
-      .trim();
-    const key = options.keyFn ? options.keyFn(req) : `${ip}:${req.path}`;
-    const bucket = buckets.get(key) || { timestamps: [] };
-    bucket.timestamps = bucket.timestamps.filter((t) => t > cutoff);
+    for (const [key, b] of buckets.entries()) {
+      if (b.resetAt <= now) buckets.delete(key);
+    }
+  }, Math.max(30_000, options.windowMs)).unref();
 
-    if (bucket.timestamps.length >= options.maxRequests) {
-      const retryAfterSec = Math.max(1, Math.ceil((bucket.timestamps[0] + options.windowMs - now) / 1000));
+  return (req: Request, res: Response, next: NextFunction) => {
+    const ip =
+      (typeof req.headers['x-forwarded-for'] === 'string'
+        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
+        : undefined) ||
+      req.ip ||
+      req.socket?.remoteAddress ||
+      'unknown';
+    const key = `${prefix}:${ip}`;
+    const now = Date.now();
+    const existing = buckets.get(key);
+
+    if (!existing || existing.resetAt <= now) {
+      buckets.set(key, { count: 1, resetAt: now + options.windowMs });
+      next();
+      return;
+    }
+
+    existing.count += 1;
+    if (existing.count > options.maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
       res.setHeader('Retry-After', String(retryAfterSec));
       res.status(429).json({
-        error: 'RATE_LIMITED',
+        error: 'RATE_LIMIT_EXCEEDED',
         retryAfterSec,
-        message: options.errorMessage || 'Too many attempts. Please wait a moment and try again.',
+        message: msg || `Too many requests. Please wait ${retryAfterSec} seconds and try again.`,
       });
       return;
     }
 
-    bucket.timestamps.push(now);
-    buckets.set(key, bucket);
     next();
   };
 }
 
-/**
- * CSRF protection for cookie-authenticated state-changing API calls.
- * Allows Bearer-token calls, inbound signed webhooks, and same-origin / custom-header SPA requests.
- */
-export function csrfOriginGuard(req: Request, res: Response, next: NextFunction): void {
-  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
-    next();
-    return;
-  }
-  // Inbound third-party webhooks are authenticated via HMAC signature rather than browser cookies
-  if (req.path.startsWith('/webhooks/')) {
-    next();
-    return;
-  }
-  // Requests with Authorization Bearer or explicit SPA client header are immune to naive cross-site form CSRF
-  if (req.headers.authorization?.startsWith('Bearer ') || req.headers['x-rektrs-client-id'] || req.headers['x-requested-with']) {
-    next();
-    return;
-  }
-  // If no session cookie is sent, no ambient cookie credentials can be abused
-  if (!req.headers.cookie?.includes('rektrs_session=')) {
-    next();
-    return;
-  }
-
-  const origin = req.headers.origin;
-  const host = req.headers['x-forwarded-host'] || req.headers.host;
-  if (!origin || !host) {
-    next();
-    return;
-  }
+function extractHostFromHeader(headerValue: string | undefined): string | null {
+  if (!headerValue) return null;
   try {
-    const originHost = new URL(origin).host;
-    const expectedHost = String(host).split(',')[0].trim();
-    if (originHost !== expectedHost) {
-      res.status(403).json({
-        error: 'CSRF_ORIGIN_MISMATCH',
-        message: 'Cross-origin state-changing request rejected.',
-      });
-      return;
-    }
+    return new URL(headerValue).host.toLowerCase();
   } catch {
-    res.status(403).json({
-      error: 'CSRF_INVALID_ORIGIN',
-      message: 'Malformed Origin header.',
-    });
-    return;
+    return null;
   }
-  next();
 }
 
 /**
- * Checks whether an IPv4 or IPv6 address belongs to loopback, link-local, metadata, or private ranges.
+ * Hardened CSRF Origin/Referer check for cookie-authenticated mutations.
+ * - Covers BOTH `rektrs_session=` and `zillbill_session=` cookies.
+ * - Requires exact host match via `Origin` or `Referer` fallback when cookie-authenticated without Bearer.
+ * - Explicitly blocks cross-subdomain mutations (e.g. `<tenant>.zillbill.com` -> `app.zillbill.com/api/v1/admin/*`).
  */
-export function isPrivateOrReservedIp(ip: string): boolean {
-  const clean = ip.trim().toLowerCase();
-  if (!clean) return true;
-
-  if (clean === '::1' || clean === '::' || clean.startsWith('fe80:') || clean.startsWith('fc') || clean.startsWith('fd')) {
-    return true;
+export function csrfOriginGuard(req: Request, res: Response, next: NextFunction) {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    next();
+    return;
   }
 
-  const mappedV4 = clean.startsWith('::ffff:') ? clean.slice(7) : clean;
-  if (net.isIPv4(mappedV4)) {
-    const parts = mappedV4.split('.').map(Number);
-    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
-    const [a, b] = parts;
-    if (a === 0) return true; // 0.0.0.0/8
-    if (a === 10) return true; // 10.0.0.0/8
-    if (a === 127) return true; // 127.0.0.0/8 loopback
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 cloud metadata / link-local
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16
-    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-    if (a >= 224) return true; // Multicast / reserved
+  // Webhooks are authenticated by provider signatures (HS512 JWT / HMAC), never session cookies
+  if (req.path.startsWith('/api/v1/webhooks/') || req.path.startsWith('/webhooks/')) {
+    next();
+    return;
+  }
+
+  const cookieHeader = req.headers.cookie || '';
+  const hasSessionCookie =
+    cookieHeader.includes('rektrs_session=') || cookieHeader.includes('zillbill_session=');
+  const hasBearer = Boolean(req.headers.authorization?.startsWith('Bearer '));
+  if (!hasSessionCookie || hasBearer) {
+    next();
+    return;
+  }
+
+  const expectedHost = (
+    (typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0]?.trim()
+      : undefined) ||
+    req.headers.host ||
+    ''
+  ).toLowerCase();
+
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  const refererHeader = typeof req.headers.referer === 'string' ? req.headers.referer : undefined;
+  const candidateHost = extractHostFromHeader(originHeader) || extractHostFromHeader(refererHeader);
+
+  if (!candidateHost) {
+    res.status(403).json({
+      error: 'CSRF_ORIGIN_MISSING',
+      message: 'Cookie-authenticated mutations require a valid same-origin Origin or Referer header.',
+    });
+    return;
+  }
+
+  if (expectedHost && candidateHost !== expectedHost) {
+    res.status(403).json({
+      error: 'CSRF_ORIGIN_MISMATCH',
+      message: `Cross-origin request blocked (${candidateHost} != ${expectedHost}).`,
+    });
+    return;
+  }
+
+  next();
+}
+
+export function isPrivateOrReservedIp(ip: string, allowLocalhost = false): boolean {
+  const cleaned = (ip || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!cleaned) return true;
+
+  // Unwrap IPv4-mapped IPv6 literals like ::ffff:127.0.0.1 or ::ffff:169.254.169.254
+  const ipv4Mapped = cleaned.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+  const effective = ipv4Mapped ? ipv4Mapped[1] : cleaned;
+
+  if (effective === '::1' || effective === '127.0.0.1') {
+    return !allowLocalhost;
+  }
+  if (effective === '::' || effective === '0.0.0.0') return true;
+
+  const ipv4Match = effective.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (a === 10) return true;
+    if (a === 127) return !allowLocalhost;
+    if (a === 169 && b === 254) return true; // Link-local & cloud metadata (169.254.169.254)
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a === 0 || a >= 224) return true;
     return false;
+  }
+
+  if (
+    effective.startsWith('fc') ||
+    effective.startsWith('fd') ||
+    effective.startsWith('fe80') ||
+    effective.startsWith('::ffff:')
+  ) {
+    return true;
   }
 
   return false;
 }
 
-/**
- * Validates outbound HTTP/HTTPS integration URLs and blocks private, loopback, or cloud metadata hosts.
- */
+function isBlockedHostname(hostname: string, allowLocalhost: boolean): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+
+  if (
+    lower === '169.254.169.254' ||
+    lower === 'metadata.google.internal' ||
+    lower === 'metadata.goog' ||
+    lower === 'metadata' ||
+    lower.endsWith('.internal') ||
+    lower.endsWith('.local')
+  ) {
+    return true;
+  }
+
+  if (lower === 'localhost') {
+    return !allowLocalhost;
+  }
+
+  if (net.isIP(lower) || lower.startsWith('::ffff:')) {
+    return isPrivateOrReservedIp(lower, allowLocalhost);
+  }
+
+  return false;
+}
+
 export async function validateOutboundHttpUrl(
   rawUrl: string,
-  options?: { allowLocalhost?: boolean }
-): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
-  const trimmed = rawUrl.trim();
+  options: { allowLocalhost?: boolean; requireHttpsInProd?: boolean; skipDnsLookup?: boolean } = {}
+): Promise<{ ok: true; url: URL } | { ok: false; error: string; reason: string }> {
+  const fail = (msg: string): { ok: false; error: string; reason: string } => ({
+    ok: false,
+    error: msg,
+    reason: msg,
+  });
+
+  const trimmed = (rawUrl || '').trim();
   if (!trimmed) {
-    return { ok: false, reason: 'Destination URL is required.' };
+    return fail('Endpoint URL is required.');
   }
 
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return { ok: false, reason: 'Invalid URL format. Include https:// or http://.' };
+    return fail('Invalid URL format. Must start with https:// (or http:// for local IMS).');
   }
 
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    return { ok: false, reason: 'Only https:// and http:// destination URLs are permitted.' };
+    return fail('Only http:// and https:// endpoints are supported.');
   }
 
   if (parsed.username || parsed.password) {
-    return { ok: false, reason: 'Credentials embedded inside URLs are not permitted.' };
+    return fail('Embedded credentials in URLs are not allowed. Use the Secret Key field.');
   }
 
-  const hostname = parsed.hostname.toLowerCase();
-  if (!hostname) {
-    return { ok: false, reason: 'Destination hostname is missing.' };
+  const allowLocalhost = Boolean(options.allowLocalhost);
+  if (isBlockedHostname(parsed.hostname, allowLocalhost)) {
+    return fail(`Blocked private, metadata, or internal address "${parsed.hostname}" (SSRF protection).`);
   }
 
-  if (!options?.allowLocalhost) {
-    if (
-      hostname === 'localhost' ||
-      hostname.endsWith('.local') ||
-      hostname.endsWith('.internal') ||
-      hostname === 'metadata.google.internal'
-    ) {
-      return { ok: false, reason: 'Internal or loopback hostnames are blocked for outbound webhooks.' };
-    }
+  const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  if (options.requireHttpsInProd && process.env.NODE_ENV === 'production' && !isLocal && parsed.protocol !== 'https:') {
+    return fail('Production external integration endpoints must use HTTPS.');
+  }
 
-    if (net.isIP(hostname) && isPrivateOrReservedIp(hostname)) {
-      return { ok: false, reason: 'Private, loopback, or metadata IP addresses are blocked.' };
-    }
-
-    if (!net.isIP(hostname)) {
-      try {
-        const resolved = await dns.lookup(hostname, { all: true });
-        if (resolved.length === 0) {
-          return { ok: false, reason: 'Destination hostname did not resolve.' };
+  // Optional DNS resolution check to catch DNS rebinding to private/metadata IPs
+  if (!options.skipDnsLookup && !isLocal && !net.isIP(parsed.hostname)) {
+    try {
+      const records = await dns.lookup(parsed.hostname, { all: true });
+      for (const rec of records) {
+        if (isPrivateOrReservedIp(rec.address, allowLocalhost)) {
+          return fail(`Blocked hostname "${parsed.hostname}" resolving to private IP ${rec.address} (SSRF protection).`);
         }
-        for (const entry of resolved) {
-          if (isPrivateOrReservedIp(entry.address)) {
-            return { ok: false, reason: 'Destination hostname resolves to a restricted internal network address.' };
-          }
-        }
-      } catch {
-        // Allow unresolved URL to fail cleanly on actual fetch if DNS is momentarily unavailable,
-        // unless it matched a blocked literal above.
       }
+    } catch {
+      // Allow unresolved hostnames during offline/dev tests; HTTP client will fail cleanly if unreachable
     }
   }
 
   return { ok: true, url: parsed };
 }
 
-/**
- * Constant-time HMAC-SHA256 verification for inbound payment/messaging webhooks.
- */
-export function computeHmacSha256Hex(secret: string, payload: string | Buffer): string {
-  return crypto.createHmac('sha256', secret).update(payload).digest('hex');
+export const validateOutboundUrl = validateOutboundHttpUrl;
+
+export function computeHmacSha256Hex(secret: string, payload: string): string {
+  return crypto.createHmac('sha256', secret).update(payload, 'utf8').digest('hex');
 }
 
-export function verifyHmacSha256Signature(
-  secret: string,
-  payload: string | Buffer,
-  providedSignature: string
-): boolean {
-  if (!secret || !providedSignature) return false;
-  const normalized = providedSignature.trim().replace(/^sha256=/i, '');
-  const expected = computeHmacSha256Hex(secret, payload);
-  const a = Buffer.from(normalized, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
+export function verifyHmacSha256Signature(secret: string, payload: string, signatureHeader: string): boolean {
+  const cleanSig = (signatureHeader || '').trim().replace(/^sha256=/i, '');
+  if (!cleanSig || !secret) return false;
+  const expectedHex = computeHmacSha256Hex(secret, payload);
+  const a = Buffer.from(cleanSig, 'utf8');
+  const b = Buffer.from(expectedHex, 'utf8');
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
+}
+
+export function sanitizePlainText(input: unknown, maxLen = 160): string {
+  if (typeof input !== 'string') return '';
+  return input
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
 }

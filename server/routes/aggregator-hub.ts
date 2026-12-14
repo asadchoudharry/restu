@@ -17,8 +17,17 @@ import {
 } from '../../src/db/repository.ts';
 import crypto from 'crypto';
 import { verifyHmacSha256Signature } from '../services/security.ts';
+import {
+  acquireFoodpandaOAuthToken,
+  buildFoodpandaCatalogPushPayload,
+  buildOpeningHoursSyncPayload,
+  listAggregatorCatalogSyncLogs,
+  parseFoodpandaMenuImportCallback,
+  recordAggregatorCatalogSync,
+} from '../services/foodpanda-auth.ts';
+import { enqueueIntegrationOutboxJob } from '../services/fiscal-outbox.ts';
 import { decryptByocSecret } from '../../src/lib/crypto-vault.ts';
-import type { AuthedRequest } from '../../src/middleware/auth.ts';
+import { requireRoles, type AuthedRequest } from '../../src/middleware/auth.ts';
 import type { RektrsDatabase } from '../seed.ts';
 import type {
   AggregatorItemMapping,
@@ -111,13 +120,69 @@ function constantTimeTokenMatch(expected: string, provided: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-function verifyAggregatorInboundAuth(
+/**
+ * Verifies Foodpanda / Delivery Hero HS512 JWT signed with the tenant's webhook secret.
+ * Validates header.alg === 'HS512', constant-time HMAC-SHA512 signature, and optional `exp` claim.
+ */
+export function verifyHs512Jwt(token: string, secret: string): { valid: boolean; payload?: Record<string, unknown> } {
+  const parts = token.split('.');
+  if (parts.length !== 3) return { valid: false };
+  const [headerB64, payloadB64, sigB64] = parts;
+  try {
+    const pad = (s: string) => s + (s.length % 4 === 0 ? '' : '='.repeat(4 - (s.length % 4)));
+    const headerJson = Buffer.from(pad(headerB64).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+    const header = JSON.parse(headerJson) as { alg?: string };
+    if (header.alg !== 'HS512') return { valid: false };
+
+    const expectedSig = crypto
+      .createHmac('sha512', secret)
+      .update(`${headerB64}.${payloadB64}`)
+      .digest('base64')
+      .replace(/=/g, '')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_');
+
+    const a = Buffer.from(sigB64);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return { valid: false };
+    }
+
+    const payloadJson = Buffer.from(pad(payloadB64).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+    const payload = JSON.parse(payloadJson) as Record<string, unknown>;
+    if (typeof payload.exp === 'number' && payload.exp < Math.floor(Date.now() / 1000)) {
+      return { valid: false };
+    }
+    return { valid: true, payload };
+  } catch {
+    return { valid: false };
+  }
+}
+
+export function verifyAggregatorInboundAuth(
   req: AuthedRequest,
   rawBody: string,
   secret: string | null
-): { ok: boolean; verified: boolean } {
-  if (req.sessionUser) return { ok: true, verified: true };
-  if (!secret) return { ok: true, verified: false };
+): { ok: boolean; verified: boolean; reason?: string } {
+  // Authenticated internal POS Owner/Manager triggering simulation or test dispatch
+  if (req.sessionUser) {
+    if (
+      req.sessionUser.role === 'OWNER' ||
+      req.sessionUser.role === 'MANAGER' ||
+      req.sessionUser.role === 'PLATFORM_ADMIN'
+    ) {
+      return { ok: true, verified: true };
+    }
+    return { ok: false, verified: false, reason: 'FORBIDDEN_ROLE' };
+  }
+
+  // Fail closed when no webhook secret is configured for this tenant/platform
+  if (!secret) {
+    if (process.env.NODE_ENV !== 'production' && process.env.ALLOW_UNSIGNED_DEV_WEBHOOKS === 'true') {
+      return { ok: true, verified: false };
+    }
+    return { ok: false, verified: false, reason: 'WEBHOOK_SECRET_NOT_CONFIGURED' };
+  }
 
   const sigHeader = String(
     req.header('x-signature-256') ||
@@ -133,12 +198,17 @@ function verifyAggregatorInboundAuth(
   const authHeader = String(req.header('authorization') || '').trim();
   if (authHeader.toLowerCase().startsWith('bearer ')) {
     const token = authHeader.slice(7).trim();
+    // 1. Foodpanda / Delivery Hero HS512 JWT verification
+    if (token.split('.').length === 3 && verifyHs512Jwt(token, secret).valid) {
+      return { ok: true, verified: true };
+    }
+    // 2. Direct shared bearer secret fallback (Yango / Krave Mart)
     if (constantTimeTokenMatch(secret, token)) {
       return { ok: true, verified: true };
     }
   }
 
-  return { ok: false, verified: false };
+  return { ok: false, verified: false, reason: 'INVALID_WEBHOOK_SIGNATURE' };
 }
 
 export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
@@ -847,10 +917,14 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
     });
   });
 
+  const kdsOrAdminRoles = requireRoles('KITCHEN', 'CASHIER', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
+  const managerOrOwnerRoles = requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN');
+  const financeReadRoles = requireRoles('OWNER', 'MANAGER', 'ACCOUNTANT', 'PLATFORM_ADMIN');
+
   // ===========================================================================
   // 3. KDS COOKING STARTED & PREP-TIME DELAY ADJUSTMENT
   // ===========================================================================
-  router.post('/aggregators/orders/:orderId/start-cooking', async (req: AuthedRequest, res) => {
+  router.post('/aggregators/orders/:orderId/start-cooking', kdsOrAdminRoles, async (req: AuthedRequest, res) => {
     const db = deps.getDb();
     const order = db.orders.find((o) => o.id === req.params.orderId);
     if (!order || !order.aggregatorMeta) {
@@ -880,7 +954,7 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
     res.json({ ok: true, meta: order.aggregatorMeta, context: deps.getPublicContext() });
   });
 
-  router.post('/aggregators/orders/:orderId/prep-delay', async (req: AuthedRequest, res) => {
+  router.post('/aggregators/orders/:orderId/prep-delay', kdsOrAdminRoles, async (req: AuthedRequest, res) => {
     const db = deps.getDb();
     const order = db.orders.find((o) => o.id === req.params.orderId);
     if (!order || !order.aggregatorMeta) {
@@ -927,7 +1001,7 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
   // ===========================================================================
   // 4. SKU MARKUP MAPPINGS (Decoupled from Dine-In POS Menu Pricing)
   // ===========================================================================
-  router.post('/aggregators/mappings', async (req: AuthedRequest, res) => {
+  router.post('/aggregators/mappings', managerOrOwnerRoles, async (req: AuthedRequest, res) => {
     const db = deps.getDb();
     const mappings = ensureMappingsInitialized(db);
     const body = req.body as Partial<AggregatorItemMapping>;
@@ -974,7 +1048,7 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
   // ===========================================================================
   // 5. WEEKLY / BI-WEEKLY PAYOUT CSV RECONCILIATION & BALANCED JOURNAL POSTER
   // ===========================================================================
-  router.post('/aggregators/payouts/preview', (req: AuthedRequest, res) => {
+  router.post('/aggregators/payouts/preview', financeReadRoles, (req: AuthedRequest, res) => {
     const db = deps.getDb();
     const body = req.body as {
       platform?: string;
@@ -1018,7 +1092,7 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
     res.json({ ok: true, preview });
   });
 
-  router.post('/aggregators/payouts/post-journal', async (req: AuthedRequest, res) => {
+  router.post('/aggregators/payouts/post-journal', managerOrOwnerRoles, async (req: AuthedRequest, res) => {
     const db = deps.getDb();
     const body = req.body as {
       platform?: string;
@@ -1098,6 +1172,228 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
       batch,
       journal,
       context: deps.getPublicContext(),
+    });
+  });
+
+  // ===========================================================================
+  // 6. PHASE 4: FOODPANDA OAUTH2 CATALOG PUSH, MENU IMPORT CALLBACK & BUSY HOURS
+  // ===========================================================================
+  router.post('/aggregators/catalog/push', managerOrOwnerRoles, async (req: AuthedRequest, res) => {
+    const db = deps.getDb();
+    const tenantId = deps.getActiveTenantId();
+    const body = (req.body || {}) as { platform?: string; vendorCode?: string; callbackUrl?: string };
+    const platform = normalizeAggregatorPlatform(body.platform || 'FOODPANDA');
+    if (!platform) {
+      res.status(400).json({ error: 'UNSUPPORTED_PLATFORM' });
+      return;
+    }
+
+    const integrations = deps.getTenantIntegrations(tenantId);
+    const cfg = integrations.find((i) => i.providerId.toUpperCase() === platform);
+    const vendorCode = (body.vendorCode || cfg?.merchantId || `${tenantId}-${platform}`).trim();
+    const callbackUrl =
+      (body.callbackUrl || '').trim() ||
+      `${req.protocol}://${req.get('host') || 'localhost:3000'}/api/v1/webhooks/aggregators/${platform.toLowerCase()}/menu-import-callback`;
+
+    const payload = buildFoodpandaCatalogPushPayload({
+      vendorCode,
+      platform,
+      catalog: db.catalog,
+      callbackUrl,
+    });
+
+    let oauthStatus: 'AUTHENTICATED' | 'QUEUED_OUTBOX' = 'QUEUED_OUTBOX';
+    let oauthNote = 'Queued in non-blocking outbox (configure partner API base URL & OAuth credentials to transmit live).';
+
+    if (platform === 'FOODPANDA' && cfg?.enabled && cfg.endpointUrl) {
+      const secret = resolveAggregatorCredentialSecret(platform, integrations);
+      if (secret) {
+        const tokenRes = await acquireFoodpandaOAuthToken({
+          tenantId,
+          vendorCode,
+          baseUrl: cfg.endpointUrl,
+          clientId: vendorCode,
+          clientSecret: secret,
+        });
+        if (tokenRes.ok) {
+          oauthStatus = 'AUTHENTICATED';
+          oauthNote = `OAuth2 /v2/login token acquired (${tokenRes.cached ? 'cached' : 'fresh'}). Catalog payload staged (${payload.itemsCount} items).`;
+        } else {
+          oauthNote = `OAuth /v2/login deferred to outbox: ${tokenRes.error || 'upstream unavailable'}`;
+        }
+      }
+    }
+
+    const outboxJob = enqueueIntegrationOutboxJob({
+      tenantId,
+      providerId: platform,
+      jobType: 'AGGREGATOR_CATALOG_PUSH',
+      referenceId: `${platform}:CAT:${Date.now()}`,
+      payload: {
+        vendorCode,
+        itemsCount: payload.itemsCount,
+        callbackUrl,
+        oauthStatus,
+      },
+    });
+
+    const syncLog = recordAggregatorCatalogSync(tenantId, {
+      platform,
+      syncKind: 'CATALOG_PUSH',
+      itemsCount: payload.itemsCount,
+      status: oauthStatus === 'AUTHENTICATED' ? 'DELIVERED' : 'QUEUED_OUTBOX',
+      detail: oauthNote,
+    });
+
+    deps.addAudit(
+      deps.getCurrentUser()?.name || 'Owner',
+      deps.getCurrentUser()?.role || 'OWNER',
+      'AGGREGATOR_CATALOG_PUSHED',
+      `Triggered ${getPlatformBrandName(platform)} catalog push (${payload.itemsCount} items, vendor ${vendorCode}) -> ${syncLog.status}.`
+    );
+    deps.saveDb('AGGREGATOR_CATALOG_PUSHED');
+
+    res.json({
+      ok: true,
+      platform,
+      vendorCode,
+      itemsCount: payload.itemsCount,
+      oauthStatus,
+      syncLog,
+      outboxJob,
+      previewPayload: payload,
+      context: deps.getPublicContext(),
+    });
+  });
+
+  router.post('/webhooks/aggregators/:platform/menu-import-callback', async (req: AuthedRequest, res) => {
+    const platform = normalizeAggregatorPlatform(req.params.platform);
+    if (!platform) {
+      res.status(400).json({ error: 'UNSUPPORTED_PLATFORM' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const tenantId =
+      req.sessionUser?.tenantId ||
+      String(req.header('x-tenant-id') || req.query.tenantId || body.tenantId || deps.getActiveTenantId() || 'rektrs-flagship');
+
+    const db = req.sessionUser ? deps.getDb() : await deps.loadTenantForWebhook(tenantId);
+    if (!db) {
+      res.status(404).json({ error: 'TENANT_NOT_FOUND' });
+      return;
+    }
+
+    const branchSecret = resolveAggregatorCredentialSecret(platform, deps.getTenantIntegrations(tenantId));
+    const rawPayload = (req as AuthedRequest & { rawBody?: string | Buffer }).rawBody;
+    const rawBodyStr = typeof rawPayload === 'string' ? rawPayload : rawPayload ? rawPayload.toString('utf8') : JSON.stringify(body);
+    const authCheck = verifyAggregatorInboundAuth(req, rawBodyStr, branchSecret);
+    if (!authCheck.ok) {
+      res.status(401).json({ error: 'INVALID_WEBHOOK_SIGNATURE', message: 'Menu import callback authentication failed.' });
+      return;
+    }
+
+    const parsed = parseFoodpandaMenuImportCallback(body);
+    const syncLog = recordAggregatorCatalogSync(tenantId, {
+      platform,
+      syncKind: 'MENU_IMPORT_CALLBACK',
+      itemsCount: db.catalog.length,
+      status: parsed.status === 'FAILED' ? 'FAILED' : 'CALLBACK_RECEIVED',
+      externalImportId: parsed.importId,
+      detail: parsed.details,
+    });
+
+    await recordWebhookEventToSql({
+      tenantId,
+      provider: platform,
+      externalEventId: `menu-import:${parsed.importId}`,
+      signatureVerified: authCheck.verified,
+      payloadJson: body,
+      status: parsed.status === 'FAILED' ? 'ERROR' : 'PROCESSED',
+    });
+
+    deps.addAudit(
+      getPlatformBrandName(platform),
+      'SYSTEM',
+      'AGGREGATOR_MENU_IMPORT_CALLBACK',
+      `${getPlatformBrandName(platform)} menu import callback (${parsed.importId}): ${parsed.status} — ${parsed.details}.`,
+      parsed.status === 'FAILED' ? 'WARNING' : 'INFO'
+    );
+    if (req.sessionUser) deps.saveDb('AGGREGATOR_MENU_IMPORT_CALLBACK');
+    else await deps.persistTenantAfterWebhook(tenantId, db, 'AGGREGATOR_MENU_IMPORT_CALLBACK');
+
+    res.json({ ok: true, importResult: parsed, syncLog });
+  });
+
+  router.post('/aggregators/hours/sync', managerOrOwnerRoles, (req: AuthedRequest, res) => {
+    const db = deps.getDb();
+    const tenantId = deps.getActiveTenantId();
+    const body = (req.body || {}) as {
+      platform?: string;
+      paused?: boolean;
+      busyModeMinutes?: number;
+      schedule?: Array<{ day: string; open: string; close: string }>;
+    };
+    const platform = normalizeAggregatorPlatform(body.platform || 'FOODPANDA');
+    if (!platform) {
+      res.status(400).json({ error: 'UNSUPPORTED_PLATFORM' });
+      return;
+    }
+
+    const integrations = deps.getTenantIntegrations(tenantId);
+    const cfg = integrations.find((i) => i.providerId.toUpperCase() === platform);
+    const vendorCode = cfg?.merchantId || `${tenantId}-${platform}`;
+    const paused = Boolean(body.paused);
+    const payload = buildOpeningHoursSyncPayload({
+      vendorCode,
+      paused,
+      busyModeMinutes: body.busyModeMinutes,
+      schedule: body.schedule,
+    });
+
+    const channel = db.aggregators.find((a) => a.id === platform);
+    if (channel) {
+      channel.paused = paused;
+    }
+
+    const outboxJob = enqueueIntegrationOutboxJob({
+      tenantId,
+      providerId: platform,
+      jobType: 'AGGREGATOR_HOURS_SYNC',
+      referenceId: `${platform}:HOURS:${Date.now()}`,
+      payload: payload as unknown as Record<string, unknown>,
+    });
+
+    const syncLog = recordAggregatorCatalogSync(tenantId, {
+      platform,
+      syncKind: 'OPENING_HOURS_BUSY',
+      itemsCount: payload.schedule.length,
+      status: 'QUEUED_OUTBOX',
+      detail: `Availability=${payload.availabilityState}, BusyDelay=${payload.busyDelayMinutes}m`,
+    });
+
+    deps.addAudit(
+      deps.getCurrentUser()?.name || 'Owner',
+      deps.getCurrentUser()?.role || 'OWNER',
+      'AGGREGATOR_HOURS_SYNCED',
+      `Updated ${getPlatformBrandName(platform)} availability to ${payload.availabilityState} (busy delay ${payload.busyDelayMinutes}m).`
+    );
+    deps.saveDb('AGGREGATOR_HOURS_SYNCED');
+
+    res.json({
+      ok: true,
+      platform,
+      hoursPayload: payload,
+      syncLog,
+      outboxJob,
+      context: deps.getPublicContext(),
+    });
+  });
+
+  router.get('/aggregators/sync-logs', financeReadRoles, (_req: AuthedRequest, res) => {
+    res.json({
+      ok: true,
+      logs: listAggregatorCatalogSyncLogs(deps.getActiveTenantId()),
     });
   });
 

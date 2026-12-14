@@ -1,19 +1,56 @@
 import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  Clock,
   Copy,
   ExternalLink,
   KeyRound,
+  QrCode,
   RefreshCw,
+  Send,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Store,
+  Upload,
   Webhook,
   Wifi,
   XCircle,
 } from 'lucide-react';
 import type { BranchIntegrationConfig, SystemContextPayload, WebhookEventSummary } from '../types/rektrs';
+
+interface OutboxJobItem {
+  id: string;
+  providerId: string;
+  jobType: string;
+  referenceId: string;
+  status: 'PENDING' | 'RETRYING' | 'SUCCEEDED' | 'DEAD_LETTER';
+  attempts: number;
+  maxAttempts: number;
+  lastError?: string | null;
+  updatedAt: string;
+}
+
+interface FiscalUsinItem {
+  id: string;
+  orderNumber: string;
+  authority: string;
+  usin: string;
+  endpointMode: string;
+  status: string;
+  totalPaisa: number;
+  qrPayload: string;
+}
+
+interface PaymentTxnPreview {
+  id: string;
+  provider: string;
+  mode: string;
+  merchantTxnRef: string;
+  amountPaisa: number;
+  status: string;
+  qrPayload: string;
+}
 
 interface ProviderSpec {
   providerId: string;
@@ -79,16 +116,32 @@ export const IntegrationsHubView: React.FC<Props> = ({
   const [testingId, setTestingId] = useState<string | null>(null);
   const [verifyingHmacId, setVerifyingHmacId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [outboxJobs, setOutboxJobs] = useState<OutboxJobItem[]>([]);
+  const [fiscalRecords, setFiscalRecords] = useState<FiscalUsinItem[]>([]);
+  const [paymentTxns, setPaymentTxns] = useState<PaymentTxnPreview[]>([]);
+  const [opsBusy, setOpsBusy] = useState<string | null>(null);
+  const [qrProvider, setQrProvider] = useState<'RAAST' | 'JAZZCASH' | 'EASYPAISA'>('RAAST');
+  const [qrAmountPkr, setQrAmountPkr] = useState('1500');
+  const [lastQrTxn, setLastQrTxn] = useState<PaymentTxnPreview | null>(null);
 
   const loadIntegrations = async () => {
     setLoading(true);
     try {
-      const res = await apiFetch('/api/v1/integrations');
+      const [res, outboxRes] = await Promise.all([
+        apiFetch('/api/v1/integrations'),
+        apiFetch('/api/v1/integrations/outbox'),
+      ]);
       if (res.ok) {
         const data = await res.json();
         setProviders(data.providers || []);
         setIntegrations(data.integrations || []);
         setWebhookEvents(data.webhookEvents || []);
+      }
+      if (outboxRes.ok) {
+        const ob = await outboxRes.json();
+        setOutboxJobs(ob.outboxJobs || []);
+        setFiscalRecords(ob.fiscalRecords || []);
+        setPaymentTxns(ob.paymentTxns || []);
       }
     } finally {
       setLoading(false);
@@ -98,6 +151,108 @@ export const IntegrationsHubView: React.FC<Props> = ({
   useEffect(() => {
     void loadIntegrations();
   }, [ctx.tenantId]);
+
+  const handleCatalogPush = async (platform: 'FOODPANDA' | 'YANGO_FOOD' | 'KRAVE_MART') => {
+    setOpsBusy(`push-${platform}`);
+    try {
+      const res = await apiFetch('/api/v1/aggregators/catalog/push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ platform }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        onNotify(data.message || 'Catalog push failed.', 'error');
+        return;
+      }
+      if (data.context) onContextUpdated(data.context);
+      await loadIntegrations();
+      onNotify(`${platform} catalog pushed (${data.itemsCount} items · ${data.oauthStatus}).`, 'success');
+    } catch {
+      onNotify('Network error pushing aggregator catalog.', 'error');
+    } finally {
+      setOpsBusy(null);
+    }
+  };
+
+  const handleBusyModeSync = async (platform: 'FOODPANDA' | 'YANGO_FOOD', busyModeMinutes: number, paused = false) => {
+    setOpsBusy(`busy-${platform}`);
+    try {
+      const res = await apiFetch('/api/v1/aggregators/hours/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ platform, paused, busyModeMinutes }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        onNotify(data.message || 'Opening hours sync failed.', 'error');
+        return;
+      }
+      if (data.context) onContextUpdated(data.context);
+      await loadIntegrations();
+      onNotify(
+        `${platform} synced: ${data.hoursPayload?.availabilityState || 'UPDATED'} (${busyModeMinutes}m delay).`,
+        'success'
+      );
+    } catch {
+      onNotify('Network error syncing busy mode.', 'error');
+    } finally {
+      setOpsBusy(null);
+    }
+  };
+
+  const handleGeneratePaymentQr = async () => {
+    const pkr = Number(qrAmountPkr);
+    if (!Number.isFinite(pkr) || pkr < 1) {
+      onNotify('Enter a valid amount in PKR (>= Rs 1).', 'error');
+      return;
+    }
+    setOpsBusy('payment-qr');
+    try {
+      const res = await apiFetch('/api/v1/payments/initiate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: qrProvider,
+          mode: 'DYNAMIC_QR',
+          amountPaisa: Math.round(pkr * 100),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        onNotify(data.message || 'Failed to generate dynamic QR.', 'error');
+        return;
+      }
+      setLastQrTxn(data.txn);
+      await loadIntegrations();
+      onNotify(`${qrProvider} Dynamic QR broadcast to Customer Pole Display (${data.txn.merchantTxnRef}).`, 'success');
+    } catch {
+      onNotify('Network error initiating dynamic payment QR.', 'error');
+    } finally {
+      setOpsBusy(null);
+    }
+  };
+
+  const handleRetryOutboxJob = async (jobId: string) => {
+    setOpsBusy(`retry-${jobId}`);
+    try {
+      const res = await apiFetch(`/api/v1/integrations/outbox/${jobId}/retry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        if (data.context) onContextUpdated(data.context);
+        await loadIntegrations();
+        onNotify(`Outbox job ${jobId} retried -> ${data.job?.status || 'UPDATED'}.`, 'success');
+      } else {
+        onNotify(data.error || 'Failed to retry outbox job.', 'error');
+      }
+    } finally {
+      setOpsBusy(null);
+    }
+  };
 
   const openEditor = (spec: ProviderSpec) => {
     const existing = integrations.find((i) => i.providerId === spec.providerId);
@@ -702,6 +857,169 @@ export const IntegrationsHubView: React.FC<Props> = ({
                     <td className="px-4 py-2.5 font-medium text-slate-700">{ev.status}</td>
                     <td className="px-4 py-2.5 font-mono text-slate-500 tabular-nums">
                       {new Date(ev.receivedAt).toLocaleString()}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Phase 4: Aggregator Catalog Push, Payment Dynamic QR & Non-Blocking Outbox Queue */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Aggregator Operations */}
+        <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-1.5">
+              <Upload className="w-4 h-4 text-emerald-600" />
+              Aggregator Catalog Push &amp; Busy Mode Sync
+            </h3>
+            <span className="text-[10px] font-mono text-slate-500">OAuth2 /v2/login</span>
+          </div>
+          <p className="text-xs text-slate-500">
+            Push current POS menu pricing (integer paisa formatted) or broadcast +20m kitchen rush busy mode to Foodpanda &amp; Yango Food.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={opsBusy === 'push-FOODPANDA'}
+              onClick={() => void handleCatalogPush('FOODPANDA')}
+              className="px-3 py-2 text-xs font-semibold rounded-lg bg-[#D70F64] text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              {opsBusy === 'push-FOODPANDA' ? 'Pushing...' : 'Push Foodpanda Menu'}
+            </button>
+            <button
+              type="button"
+              disabled={opsBusy === 'push-YANGO_FOOD'}
+              onClick={() => void handleCatalogPush('YANGO_FOOD')}
+              className="px-3 py-2 text-xs font-semibold rounded-lg bg-[#FACC15] text-slate-950 hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            >
+              {opsBusy === 'push-YANGO_FOOD' ? 'Pushing...' : 'Push Yango Menu'}
+            </button>
+            <button
+              type="button"
+              disabled={opsBusy === 'busy-FOODPANDA'}
+              onClick={() => void handleBusyModeSync('FOODPANDA', 20, false)}
+              className="inline-flex items-center gap-1 px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 text-slate-800 hover:bg-slate-50 cursor-pointer"
+            >
+              <Clock className="w-3.5 h-3.5" />
+              Foodpanda Busy (+20m)
+            </button>
+          </div>
+        </div>
+
+        {/* Dynamic Payment QR Test */}
+        <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800 flex items-center gap-1.5">
+              <QrCode className="w-4 h-4 text-slate-700" />
+              Dynamic Payment QR &amp; Pole Display Test (P-04..P-06)
+            </h3>
+            <span className="text-[10px] font-mono text-slate-500">Acct 1020 Clearing</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Payment Gateway Provider"
+              value={qrProvider}
+              onChange={(e) => setQrProvider(e.target.value as 'RAAST' | 'JAZZCASH' | 'EASYPAISA')}
+              className="px-2.5 py-2 text-xs font-semibold border border-slate-300 rounded-lg bg-white text-slate-900"
+            >
+              <option value="RAAST">Raast Dynamic QR (P-06)</option>
+              <option value="JAZZCASH">JazzCash QR (P-04)</option>
+              <option value="EASYPAISA">Easypaisa QR (P-05)</option>
+            </select>
+            <input
+              type="number"
+              min={1}
+              value={qrAmountPkr}
+              onChange={(e) => setQrAmountPkr(e.target.value)}
+              placeholder="Amount PKR"
+              className="w-28 px-2.5 py-2 text-xs font-mono border border-slate-300 rounded-lg tabular-nums"
+            />
+            <button
+              type="button"
+              disabled={opsBusy === 'payment-qr'}
+              onClick={() => void handleGeneratePaymentQr()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-slate-950 text-white hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" />
+              {opsBusy === 'payment-qr' ? 'Sending...' : 'Generate & Broadcast QR'}
+            </button>
+          </div>
+          {lastQrTxn && (
+            <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-bold text-slate-900">
+                  {lastQrTxn.provider} · {lastQrTxn.merchantTxnRef}
+                </span>
+                <span className="font-mono text-emerald-700 font-semibold tabular-nums">
+                  Rs {(lastQrTxn.amountPaisa / 100).toFixed(2)} · {lastQrTxn.status}
+                </span>
+              </div>
+              <div className="font-mono text-[10px] text-slate-600 break-all">{lastQrTxn.qrPayload}</div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Non-Blocking Integration Outbox & Fiscal USIN Queue */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+          <h3 className="text-xs font-bold uppercase tracking-wider text-slate-800">
+            Non-Blocking Integration Outbox &amp; Fiscal USIN Queue ({outboxJobs.length} jobs · {fiscalRecords.length} USIN · {paymentTxns.length} Payment Txns)
+          </h3>
+        </div>
+        {outboxJobs.length === 0 ? (
+          <div className="p-5 text-center text-xs text-slate-500">
+            Outbox queue is empty. Fiscal receipts (FBR/PRA localhost:8524), Aggregator 86/Catalog syncs, and Gateway refunds appear here with exponential backoff retry controls.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
+                <tr>
+                  <th className="px-4 py-2">Provider</th>
+                  <th className="px-4 py-2">Job Type</th>
+                  <th className="px-4 py-2">Reference</th>
+                  <th className="px-4 py-2">Status</th>
+                  <th className="px-4 py-2">Attempts</th>
+                  <th className="px-4 py-2 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {outboxJobs.slice(0, 15).map((job) => (
+                  <tr key={job.id} className="hover:bg-slate-50/70">
+                    <td className="px-4 py-2 font-semibold text-slate-900">{job.providerId}</td>
+                    <td className="px-4 py-2 font-mono text-[11px] text-slate-700">{job.jobType}</td>
+                    <td className="px-4 py-2 font-mono text-[11px] text-slate-600">{job.referenceId}</td>
+                    <td className="px-4 py-2">
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                          job.status === 'SUCCEEDED'
+                            ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                            : job.status === 'DEAD_LETTER'
+                              ? 'bg-rose-50 text-rose-800 border border-rose-200'
+                              : 'bg-amber-50 text-amber-800 border border-amber-200'
+                        }`}
+                      >
+                        {job.status}
+                      </span>
+                    </td>
+                    <td className="px-4 py-2 font-mono tabular-nums text-slate-600">
+                      {job.attempts} / {job.maxAttempts}
+                    </td>
+                    <td className="px-4 py-2 text-right">
+                      {job.status !== 'SUCCEEDED' && (
+                        <button
+                          type="button"
+                          disabled={opsBusy === `retry-${job.id}`}
+                          onClick={() => void handleRetryOutboxJob(job.id)}
+                          className="px-2.5 py-1 text-[11px] font-semibold rounded bg-slate-900 text-white hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
+                        >
+                          {opsBusy === `retry-${job.id}` ? 'Retrying...' : 'Retry Now'}
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}

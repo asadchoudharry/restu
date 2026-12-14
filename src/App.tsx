@@ -57,6 +57,7 @@ import { OpenApisHubView } from './components/OpenApisHubView.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { BranchOnboardingWizard } from './components/BranchOnboardingWizard.tsx';
 import { IntegrationsHubView } from './components/IntegrationsHubView.tsx';
+import { SendqonAutomationConsole } from './components/SendqonAutomationConsole.tsx';
 import { useRealtimeSync } from './lib/useRealtimeSync.ts';
 import {
   logOutFirebase,
@@ -79,8 +80,11 @@ type AdminRoute =
   | 'AGGREGATORS'
   | 'WORKFORCE'
   | 'TEAM_PINS'
+  | 'BUSINESS_PROFILE'
+  | 'EXPORT_CENTER'
   | 'ENTERPRISE'
   | 'INTEGRATIONS'
+  | 'AUTOMATIONS'
   | 'HARDWARE_HUB'
   | 'OPEN_APIS'
   | 'OPERQON'
@@ -536,12 +540,14 @@ export default function App(props: LivePosEmbedProps = {}) {
   const canUsePos = role === 'OWNER' || role === 'MANAGER' || role === 'CASHIER' || role === 'PLATFORM_ADMIN';
   const canUseWaiter = tablesActive && (role === 'OWNER' || role === 'MANAGER' || role === 'WAITER' || role === 'PLATFORM_ADMIN');
   const canUseKds = kdsActive && (role === 'OWNER' || role === 'MANAGER' || role === 'KITCHEN' || role === 'PLATFORM_ADMIN');
-  const canUseAdmin = role === 'OWNER' || role === 'MANAGER' || role === 'PLATFORM_ADMIN';
+  const canUseAdmin = role === 'OWNER' || role === 'MANAGER' || role === 'ACCOUNTANT' || role === 'PLATFORM_ADMIN';
   const canUsePlatform = !isEmbedded && (role === 'OWNER' || role === 'PLATFORM_ADMIN');
-  const canUseGuest = role !== 'KITCHEN';
+  const canUseGuest = role !== 'KITCHEN' && role !== 'ACCOUNTANT';
 
   const activeSurface: TopSurface =
-    surface === 'ADMIN' && !canUseAdmin
+    role === 'ACCOUNTANT'
+      ? 'ADMIN'
+      : surface === 'ADMIN' && !canUseAdmin
       ? role === 'KITCHEN'
         ? 'KDS'
         : role === 'WAITER'
@@ -915,6 +921,20 @@ export default function App(props: LivePosEmbedProps = {}) {
         </div>
       )}
 
+      {ctx.isSupportReadOnly && (
+        <div className="px-4 py-2 bg-amber-400 text-slate-950 text-xs font-bold text-center shrink-0 border-b border-amber-500">
+          {ctx.supportImpersonationNotice
+            ? `READ-ONLY SUPPORT VIEW (${ctx.supportImpersonationNotice.adminEmail}) — ${ctx.supportImpersonationNotice.reason} · All write actions blocked.`
+            : 'READ-ONLY SUPPORT VIEW ACTIVE — All destructive or write mutations are blocked for 15 minutes.'}
+        </div>
+      )}
+
+      {role === 'ACCOUNTANT' && !ctx.isSupportReadOnly && (
+        <div className="px-4 py-1.5 bg-sky-900 text-sky-100 text-xs font-semibold text-center shrink-0">
+          Accountant Read-Only Mode — Full access to Journals, Dual-Tax Reports, Consolidated P&amp;L &amp; CSV/JSON Export Center.
+        </div>
+      )}
+
       {syncNotice && (
         <div className="px-4 py-2 bg-emerald-600 text-white text-xs font-semibold text-center shrink-0">
           {syncNotice}
@@ -1084,7 +1104,9 @@ export default function App(props: LivePosEmbedProps = {}) {
                   Team & Enterprise
                 </p>
                 <div className="space-y-0.5">
-                  <SidebarBtn active={adminRoute === 'TEAM_PINS'} onClick={() => setAdminRoute('TEAM_PINS')} icon={CreditCard} label="Staff, Roles & PINs" />
+                  <SidebarBtn active={adminRoute === 'TEAM_PINS'} onClick={() => setAdminRoute('TEAM_PINS')} icon={CreditCard} label="Staff, PINs & Devices" />
+                  <SidebarBtn active={adminRoute === 'BUSINESS_PROFILE'} onClick={() => setAdminRoute('BUSINESS_PROFILE')} icon={Building2} label="Business & Receipt Profile" />
+                  <SidebarBtn active={adminRoute === 'EXPORT_CENTER'} onClick={() => setAdminRoute('EXPORT_CENTER')} icon={BookOpen} label="Data Export Center" />
                   {workforceActive && (
                     <SidebarBtn active={adminRoute === 'WORKFORCE'} onClick={() => setAdminRoute('WORKFORCE')} icon={Users} label="Roster & Peshgi" />
                   )}
@@ -1100,6 +1122,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                 </p>
                 <div className="space-y-0.5">
                   <SidebarBtn active={adminRoute === 'INTEGRATIONS'} onClick={() => setAdminRoute('INTEGRATIONS')} icon={Webhook} label="Live Integrations & Webhooks" />
+                  <SidebarBtn active={adminRoute === 'AUTOMATIONS'} onClick={() => setAdminRoute('AUTOMATIONS')} icon={MessageSquare} label="Sendqon 50 Automations & Coupons" />
                   <SidebarBtn active={adminRoute === 'HARDWARE_HUB'} onClick={() => setAdminRoute('HARDWARE_HUB')} icon={Cpu} label="Hardware & Peripherals" />
                   <SidebarBtn active={adminRoute === 'OPEN_APIS'} onClick={() => setAdminRoute('OPEN_APIS')} icon={Globe} label="Open APIs & FX Hub" />
                   <SidebarBtn active={adminRoute === 'OPERQON'} onClick={() => setAdminRoute('OPERQON')} icon={Layers} label="Modules & Plugins" />
@@ -1125,6 +1148,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                 { id: 'PULSE' as const, label: pulseActive ? 'Dashboard & Pulse' : 'Dashboard', show: true },
                 { id: 'CONSOLIDATED_PNL' as const, label: 'Consolidated P&L', show: true },
                 { id: 'INTEGRATIONS' as const, label: 'Integrations', show: true },
+                { id: 'AUTOMATIONS' as const, label: '50 Automations', show: true },
                 { id: 'OPERQON' as const, label: 'Operqon Store', show: true },
                 { id: 'OPEN_APIS' as const, label: 'Open APIs & FX', show: true },
                 { id: 'HARDWARE_HUB' as const, label: 'Hardware Hub', show: true },
@@ -1135,7 +1159,9 @@ export default function App(props: LivePosEmbedProps = {}) {
                 { id: 'DELIVERY' as const, label: 'Riders', show: deliveryActive },
                 { id: 'CUSTOMERS' as const, label: 'Khata', show: true },
                 { id: 'AGGREGATORS' as const, label: 'Aggregators', show: aggActive },
-                { id: 'TEAM_PINS' as const, label: 'Staff & PINs', show: true },
+                { id: 'TEAM_PINS' as const, label: 'Staff & Devices', show: true },
+                { id: 'BUSINESS_PROFILE' as const, label: 'Business Profile', show: true },
+                { id: 'EXPORT_CENTER' as const, label: 'Export Center', show: true },
                 { id: 'WORKFORCE' as const, label: 'Payroll', show: workforceActive },
                 { id: 'ENTERPRISE' as const, label: 'Enterprise AI', show: enterpriseActive },
                 { id: 'SENDQON_OUTBOX' as const, label: 'Sendqon WA', show: true },
@@ -1169,6 +1195,14 @@ export default function App(props: LivePosEmbedProps = {}) {
                     }}
                   />
                 </div>
+              ) : adminRoute === 'AUTOMATIONS' ? (
+                <SendqonAutomationConsole
+                  ctx={ctx}
+                  onNotify={(msg) => {
+                    setSyncNotice(msg);
+                    setTimeout(() => setSyncNotice(null), 4500);
+                  }}
+                />
               ) : adminRoute === 'CONSOLIDATED_PNL' ? (
                 <ConsolidatedPnlView />
               ) : adminRoute === 'MENU_ENGINEERING' ? (
@@ -1193,6 +1227,8 @@ export default function App(props: LivePosEmbedProps = {}) {
                     adminRoute === 'AGGREGATORS' ||
                     adminRoute === 'WORKFORCE' ||
                     adminRoute === 'TEAM_PINS' ||
+                    adminRoute === 'BUSINESS_PROFILE' ||
+                    adminRoute === 'EXPORT_CENTER' ||
                     adminRoute === 'ENTERPRISE' ||
                     adminRoute === 'SENDQON_OUTBOX' ||
                     (adminRoute === 'PLATFORM_ADMIN' && canUsePlatform)

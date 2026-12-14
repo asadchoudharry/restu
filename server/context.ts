@@ -6,7 +6,7 @@ export interface ScopedSessionUser {
   id: string;
   name: string;
   role: UserRole;
-  authMode?: 'PIN' | 'OIDC' | 'FIREBASE';
+  authMode?: 'PIN' | 'OIDC' | 'FIREBASE' | 'FIREBASE_GOOGLE' | 'SUPPORT_VIEW';
   email?: string;
   tenantId?: string;
 }

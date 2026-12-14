@@ -5,6 +5,7 @@ export interface AuthSession {
   email?: string;
   name?: string;
   master_admin?: boolean;
+  admin_role?: 'MASTER_ADMIN' | 'BILLING_OPS' | 'SALES_REP' | 'SUPPORT_ENGINEER' | null;
 }
 
 export interface AuthResult extends AuthSession {
@@ -16,7 +17,12 @@ async function parseAuthResponse(res: Response): Promise<AuthResult> {
     authenticated?: boolean;
     onboarded?: boolean;
     error?: string;
-    user?: { email?: string; name?: string; master_admin?: boolean };
+    user?: {
+      email?: string;
+      name?: string;
+      master_admin?: boolean;
+      admin_role?: AuthSession['admin_role'];
+    };
   };
 
   if (!res.ok) {
@@ -33,6 +39,7 @@ async function parseAuthResponse(res: Response): Promise<AuthResult> {
     email: data.user.email,
     name: data.user.name || data.user.email,
     master_admin: Boolean(data.user.master_admin),
+    admin_role: data.user.admin_role ?? null,
   };
 }
 
@@ -46,7 +53,12 @@ export async function fetchSessionMe(): Promise<AuthSession> {
     if (!res.ok) return { authenticated: false };
     const data = (await res.json()) as {
       authenticated?: boolean;
-      user?: { email?: string; name?: string; master_admin?: boolean };
+      user?: {
+        email?: string;
+        name?: string;
+        master_admin?: boolean;
+        admin_role?: AuthSession['admin_role'];
+      };
     };
     if (!data.authenticated || !data.user?.email) {
       return { authenticated: false };
@@ -56,6 +68,7 @@ export async function fetchSessionMe(): Promise<AuthSession> {
       email: data.user.email,
       name: data.user.name || data.user.email,
       master_admin: Boolean(data.user.master_admin),
+      admin_role: data.user.admin_role ?? null,
     };
   } catch {
     return { authenticated: false };

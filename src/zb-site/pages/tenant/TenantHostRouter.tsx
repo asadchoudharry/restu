@@ -1,4 +1,4 @@
-import React, { Suspense, useCallback, useEffect, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertCircle,
@@ -133,7 +133,7 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
   const [pinSubmitting, setPinSubmitting] = useState(false);
 
   const [posSessionReady, setPosSessionReady] = useState(false);
-  const [autoUnlockAttempted, setAutoUnlockAttempted] = useState(false);
+  const autoUnlockKeyRef = useRef<string | null>(null);
   const [autoUnlockBusy, setAutoUnlockBusy] = useState(false);
   const [activePlanName, setActivePlanName] = useState<string | undefined>(undefined);
   const [activeRestaurantName, setActiveRestaurantName] = useState<string | undefined>(undefined);
@@ -141,7 +141,8 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
   // Reset POS bridge state whenever switching tenants
   useEffect(() => {
     setPosSessionReady(false);
-    setAutoUnlockAttempted(false);
+    autoUnlockKeyRef.current = null;
+    setAutoUnlockBusy(false);
     setPinError(null);
     setPinValue('');
   }, [slug]);
@@ -172,19 +173,17 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
 
   // Auto-unlock live POS when logged-in Owner or Master Admin enters a surface
   useEffect(() => {
-    if (
-      !activeSurfaceId ||
-      !tenant ||
-      !access?.allowed ||
-      posSessionReady ||
-      autoUnlockAttempted ||
-      !authenticated
-    ) {
+    if (!activeSurfaceId || !tenant || !access?.allowed || posSessionReady || !authenticated) {
+      return;
+    }
+
+    const attemptKey = `${slug}:${activeSurfaceId}`;
+    if (autoUnlockKeyRef.current === attemptKey || autoUnlockKeyRef.current === 'LOCKED') {
       return;
     }
 
     let cancelled = false;
-    setAutoUnlockAttempted(true);
+    autoUnlockKeyRef.current = attemptKey;
     setAutoUnlockBusy(true);
 
     void enterTenantAsOwner(slug, activeSurfaceId)
@@ -206,13 +205,13 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
         // Not the owner or Master Admin — fall through smoothly to floor Staff PIN prompt
       })
       .finally(() => {
-        if (!cancelled) setAutoUnlockBusy(false);
+        setAutoUnlockBusy(false);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [activeSurfaceId, tenant, access, posSessionReady, autoUnlockAttempted, authenticated, slug]);
+  }, [activeSurfaceId, tenant, access, posSessionReady, authenticated, slug]);
 
   const goSurface = (surfacePath: string) => {
     const dest = getTenantHref(slug, surfacePath);
@@ -242,6 +241,11 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
     setPinError(null);
     try {
       const targetSurface = activeSurfaceId || 'pos';
+      if (targetSurface === 'owner') {
+        setPinError('Owner Console requires an authenticated Owner or Manager account sign-in (Staff PIN is disabled on /owner).');
+        setPinSubmitting(false);
+        return;
+      }
       const res = await submitTenantPin(pinValue, slug, targetSurface);
       setActiveTenantHeader(slug);
       if (res.sessionToken) {
@@ -287,7 +291,7 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
           onNavigateAdmin={() => goApp('/admin')}
           onSessionLocked={() => {
             setPosSessionReady(false);
-            setAutoUnlockAttempted(true);
+            autoUnlockKeyRef.current = 'LOCKED';
             toast.info('Terminal locked. Enter Staff PIN to resume.');
           }}
         />
@@ -474,73 +478,100 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
                 </div>
               </div>
 
-              {/* Direct Staff PIN Unlock Form */}
-              <form
-                onSubmit={handlePinSubmit}
-                className={`p-5 rounded-xl border space-y-4 ${
-                  isKitchenDark ? 'bg-white/5 border-white/12' : 'bg-[#F7F8F3] border-[#101820]/10'
-                }`}
-              >
-                <div className="space-y-1">
-                  <h2 className="text-sm font-bold">Unlock Live {activeSurface.product} Terminal</h2>
-                  <p className={`text-xs leading-relaxed ${isKitchenDark ? 'text-slate-300' : 'text-[#475569]'}`}>
-                    Enter this branch&apos;s 4–6 digit Staff PIN to open the live POS workspace, or log in as the restaurant owner to auto-unlock.
-                    {slug === 'rektrs' && (
-                      <>
-                        {' '}
-                        Demo Restaurant Staff PIN:{' '}
-                        <span className="font-mono-tabular font-semibold">1234</span>.
-                      </>
-                    )}
-                  </p>
+              {/* Owner Console strictly requires authenticated Owner/Manager account session (no Staff PIN bypass) */}
+              {activeSurface.id === 'owner' ? (
+                <div className="p-5 rounded-xl border bg-[#F7F8F3] border-[#101820]/12 space-y-4">
+                  <div className="space-y-1">
+                    <h2 className="text-sm font-bold text-[#101820]">Owner &amp; Manager Account Sign-In Required</h2>
+                    <p className="text-xs text-[#475569] leading-relaxed">
+                      For security, the Restaurant Admin ERP &amp; Owner Console cannot be unlocked with a branch Staff PIN. Sign in with your verified Owner or Manager account to continue.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-3">
+                    <button
+                      type="button"
+                      onClick={() => goApp('/login')}
+                      className="min-h-[46px] px-5 py-2.5 text-sm font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] rounded-lg border border-[#101820]/15 cursor-pointer"
+                    >
+                      Sign In as Owner / Manager
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => goApp('/dashboard')}
+                      className="min-h-[46px] px-4 py-2.5 text-sm font-semibold text-[#101820] bg-white hover:bg-[#F7F8F3] rounded-lg border border-[#101820]/15 cursor-pointer"
+                    >
+                      Open Customer Dashboard
+                    </button>
+                  </div>
                 </div>
+              ) : (
+                <form
+                  onSubmit={handlePinSubmit}
+                  className={`p-5 rounded-xl border space-y-4 ${
+                    isKitchenDark ? 'bg-white/5 border-white/12' : 'bg-[#F7F8F3] border-[#101820]/10'
+                  }`}
+                >
+                  <div className="space-y-1">
+                    <h2 className="text-sm font-bold">Unlock Live {activeSurface.product} Terminal</h2>
+                    <p className={`text-xs leading-relaxed ${isKitchenDark ? 'text-slate-300' : 'text-[#475569]'}`}>
+                      Enter your 4–6 digit employee Staff PIN assigned for {activeSurface.product}, or log in as the restaurant owner to auto-unlock.
+                      {slug === 'rektrs' && (
+                        <>
+                          {' '}
+                          Demo Restaurant Staff PIN:{' '}
+                          <span className="font-mono-tabular font-semibold">1234</span>.
+                        </>
+                      )}
+                    </p>
+                  </div>
 
-                <div className="flex flex-col sm:flex-row gap-3 max-w-md">
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    maxLength={6}
-                    autoFocus
-                    value={pinValue}
-                    onChange={(e) => {
-                      setPinError(null);
-                      setPinValue(e.target.value.replace(/\D/g, '').slice(0, 6));
-                    }}
-                    placeholder="••••"
-                    aria-label="Branch Staff PIN"
-                    className={`flex-1 min-h-[46px] px-4 py-2 text-center text-lg font-mono-tabular tracking-[0.35em] rounded-lg border ${
-                      isKitchenDark
-                        ? 'bg-[#070B14] text-white border-white/20'
-                        : 'bg-white text-[#101820] border-[#101820]/18'
-                    }`}
-                  />
-                  <button
-                    type="submit"
-                    disabled={pinSubmitting}
-                    className="min-h-[46px] px-5 py-2.5 text-sm font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] rounded-lg border border-[#101820]/15 disabled:opacity-60 cursor-pointer whitespace-nowrap"
-                  >
-                    {pinSubmitting ? 'Unlocking…' : `Launch ${activeSurface.product}`}
-                  </button>
-                </div>
+                  <div className="flex flex-col sm:flex-row gap-3 max-w-md">
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      autoFocus
+                      value={pinValue}
+                      onChange={(e) => {
+                        setPinError(null);
+                        setPinValue(e.target.value.replace(/\D/g, '').slice(0, 6));
+                      }}
+                      placeholder="••••"
+                      aria-label="Branch Staff PIN"
+                      className={`flex-1 min-h-[46px] px-4 py-2 text-center text-lg font-mono-tabular tracking-[0.35em] rounded-lg border ${
+                        isKitchenDark
+                          ? 'bg-[#070B14] text-white border-white/20'
+                          : 'bg-white text-[#101820] border-[#101820]/18'
+                      }`}
+                    />
+                    <button
+                      type="submit"
+                      disabled={pinSubmitting}
+                      className="min-h-[46px] px-5 py-2.5 text-sm font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] rounded-lg border border-[#101820]/15 disabled:opacity-60 cursor-pointer whitespace-nowrap"
+                    >
+                      {pinSubmitting ? 'Unlocking…' : `Launch ${activeSurface.product}`}
+                    </button>
+                  </div>
 
-                {slug === 'rektrs' && (
-                  <button
-                    type="button"
-                    onClick={() => setPinValue('1234')}
-                    className={`text-xs font-semibold underline cursor-pointer ${
-                      isKitchenDark ? 'text-[#C8F546]' : 'text-[#101820]'
-                    }`}
-                  >
-                    Fill Demo Staff PIN (1234)
-                  </button>
-                )}
+                  {slug === 'rektrs' && (
+                    <button
+                      type="button"
+                      onClick={() => setPinValue('1234')}
+                      className={`text-xs font-semibold underline cursor-pointer ${
+                        isKitchenDark ? 'text-[#C8F546]' : 'text-[#101820]'
+                      }`}
+                    >
+                      Fill Demo Staff PIN (1234)
+                    </button>
+                  )}
 
-                {pinError && (
-                  <p role="alert" className="text-xs text-red-500 font-medium">
-                    {pinError}
-                  </p>
-                )}
-              </form>
+                  {pinError && (
+                    <p role="alert" className="text-xs text-red-500 font-medium">
+                      {pinError}
+                    </p>
+                  )}
+                </form>
+              )}
 
               {tenant.menu_items && tenant.menu_items.length > 0 && (
                 <div className="space-y-2.5 pt-2 border-t border-current/10">

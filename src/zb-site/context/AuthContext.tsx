@@ -44,6 +44,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       email: result.email,
       name: result.name,
       master_admin: result.master_admin,
+      admin_role: result.admin_role ?? null,
     });
     return result;
   }, []);
@@ -55,6 +56,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       email: result.email,
       name: result.name,
       master_admin: result.master_admin,
+      admin_role: result.admin_role ?? null,
     });
     return result;
   }, []);
@@ -66,6 +68,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       email: result.email,
       name: result.name,
       master_admin: result.master_admin,
+      admin_role: result.admin_role ?? null,
     });
     return result;
   }, []);

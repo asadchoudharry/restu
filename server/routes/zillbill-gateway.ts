@@ -26,6 +26,37 @@ import {
   type NormalizedSyncPayload,
   type ProvisionPosTenantInput,
 } from '../services/zillbill-control-plane.ts';
+import { getUnifiedSessionSecret } from '../../src/middleware/auth.ts';
+import { isValidStaffPin, validateSurfaceRoleAccess } from '../services/rbac-policy.ts';
+import { checkPinLockout, clearPinLockout, recordFailedPinAttempt } from '../services/device-sessions.ts';
+import {
+  buildWhatsAppDeepLink,
+  computeAgingReceivables,
+  computeProratedUpgradeDeltaPaisa,
+  computeTenantHealthScore,
+  hasAdminPermission,
+  PLAN_BRANCH_QUOTAS,
+  type AdminPlatformRole,
+  type AdminTeamMember,
+  type BillingRunHistoryEntry,
+  type DemoCrmExtension,
+  type PaymentSlipRecord,
+  type PlatformAnnouncementRecord,
+  type PlatformAuditLogEntry,
+  type SupportImpersonationRecord,
+  type TenantBranchRecord,
+  type TenantEnterpriseOverride,
+} from '../services/saas-control-extensions.ts';
+
+export interface StaffPinLookupResult {
+  matched: boolean;
+  disabled?: boolean;
+  staffId?: string;
+  staffName?: string;
+  role?: UserRole;
+  assignedBranchIds?: string[];
+  hasIndividualStaffPins: boolean;
+}
 
 export interface ZillBillPosBridge {
   provisionLiveTenant: (
@@ -35,6 +66,24 @@ export interface ZillBillPosBridge {
     }
   ) => Promise<void>;
   syncTenantStatus: (slug: string, status: 'ACTIVE' | 'SUSPENDED') => Promise<void>;
+  syncTenantPlanModules?: (
+    slug: string,
+    plan: PlanId,
+    moduleOverrides?: Record<string, boolean>
+  ) => Promise<void>;
+  getFleetHealthSummary?: () => Promise<
+    Array<{
+      slug: string;
+      branchName: string;
+      activeSessions: number;
+      fiscalQueuePending: number;
+      fiscalQueueFailed: number;
+      configuredIntegrations: number;
+      webhookErrors: number;
+      edgeBridgeOnline: boolean;
+    }>
+  >;
+  lookupStaffByPin?: (slug: string, pin: string) => Promise<StaffPinLookupResult>;
   issuePosSessionForTenant: (
     req: Request,
     res: Response,
@@ -42,10 +91,17 @@ export interface ZillBillPosBridge {
       slug: string;
       role: UserRole;
       name: string;
+      staffId?: string;
+      surface?: string;
+      assignedBranchIds?: string[];
       email?: string;
-      authMode: 'OIDC' | 'PIN';
+      authMode: 'OIDC' | 'PIN' | 'SUPPORT_VIEW';
+      isSupportReadOnly?: boolean;
+      supportReason?: string;
+      supportAdminEmail?: string;
+      ttlSeconds?: number;
     }
-  ) => Promise<{ sessionToken: string }>;
+  ) => Promise<{ sessionToken: string; deviceSessionId?: string }>;
 }
 
 const MARKETING_SITEMAP_PATHS = [
@@ -204,11 +260,10 @@ function getPlan(id: string): PlanDefinition | undefined {
   return PLANS.find((p) => p.id === id);
 }
 
-// Signing secret kept exclusively in server memory / env
-const SESSION_SECRET =
-  process.env.ZILLBILL_SESSION_SECRET ||
-  process.env.REKTRS_SESSION_SECRET ||
-  crypto.randomBytes(32).toString('hex');
+// Unified session signing secret shared with src/middleware/auth.ts (fail-closed in production)
+function getSessionSecret(): string {
+  return getUnifiedSessionSecret();
+}
 
 const DEFAULT_MASTER_ADMIN_EMAILS = [
   'admin@zillbill.com',
@@ -251,7 +306,7 @@ interface SessionTokenPayload {
 
 function signCookiePayload(payload: object): string {
   const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
+  const sig = crypto.createHmac('sha256', getSessionSecret()).update(body).digest('base64url');
   return `${body}.${sig}`;
 }
 
@@ -259,7 +314,7 @@ function verifyCookiePayload<T>(raw?: string): T | null {
   if (!raw || !raw.includes('.')) return null;
   const [body, sig] = raw.split('.');
   if (!body || !sig) return null;
-  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
+  const expected = crypto.createHmac('sha256', getSessionSecret()).update(body).digest('base64url');
   const sigBuf = Buffer.from(sig);
   const expBuf = Buffer.from(expected);
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) return null;
@@ -479,9 +534,42 @@ export class ZillBillEngineStore {
   demoRequests: AdminDemoRequestView[] = [];
   reminders: ReminderRecord[] = [];
   private reminderKeys = new Set<string>();
+  paymentSlips: PaymentSlipRecord[] = [];
+  tenantBranches: TenantBranchRecord[] = [];
+  adminTeam: AdminTeamMember[] = [];
+  platformAuditLog: PlatformAuditLogEntry[] = [];
+  billingRuns: BillingRunHistoryEntry[] = [];
+  announcements: PlatformAnnouncementRecord[] = [];
+  supportImpersonations: SupportImpersonationRecord[] = [];
+  demoCrmById: Record<string, DemoCrmExtension> = {};
+  tenantOverridesBySlug: Record<string, TenantEnterpriseOverride> = {};
 
   constructor() {
     this.seedInitialData();
+  }
+
+  getAdminRole(email: string): AdminPlatformRole | null {
+    const normalized = email.trim().toLowerCase();
+    if (!normalized) return null;
+    if (isMasterAdminEmail(normalized)) return 'MASTER_ADMIN';
+    const member = this.adminTeam.find((m) => m.active && m.email.toLowerCase() === normalized);
+    if (member) return member.admin_role;
+    const user = this.usersByEmail.get(normalized);
+    if (user?.master_admin) return 'MASTER_ADMIN';
+    return null;
+  }
+
+  recordPlatformAudit(entry: Omit<PlatformAuditLogEntry, 'id' | 'created_at'>): PlatformAuditLogEntry {
+    const rec: PlatformAuditLogEntry = {
+      ...entry,
+      id: `aud_${crypto.randomBytes(5).toString('hex')}`,
+      created_at: new Date().toISOString(),
+    };
+    this.platformAuditLog.unshift(rec);
+    if (this.platformAuditLog.length > 500) {
+      this.platformAuditLog.length = 500;
+    }
+    return rec;
   }
 
   exportSnapshot(): NormalizedSyncPayload {
@@ -537,35 +625,50 @@ export class ZillBillEngineStore {
 
   private ensureSeededAuthUsers(): void {
     const now = new Date().toISOString();
+    const allowDemoSeeds =
+      process.env.NODE_ENV !== 'production' || process.env.ALLOW_DEMO_SEEDS === 'true';
+
     const defaults: Array<{
       id: string;
       email: string;
       name: string;
       password: string;
       master_admin: boolean;
-    }> = [
-      {
-        id: 'usr_master_admin',
-        email: 'admin@zillbill.com',
-        name: 'Zill Bill Master Admin',
-        password: process.env.ZILLBILL_ADMIN_SEED_PASSWORD || 'Admin@1234',
-        master_admin: true,
-      },
-      {
-        id: 'acc_rektrs_demo',
-        email: 'demo@rektrs.com',
-        name: 'Rektrs Demo Operator',
-        password: process.env.ZILLBILL_DEMO_SEED_PASSWORD || 'Demo@1234',
-        master_admin: false,
-      },
-      {
-        id: 'acc_sample_lahore',
-        email: 'owner@samplebistro.pk',
-        name: 'Bilal Tariq (Sample)',
-        password: 'Owner@1234',
-        master_admin: false,
-      },
-    ];
+    }> = allowDemoSeeds
+      ? [
+          {
+            id: 'usr_master_admin',
+            email: 'admin@zillbill.com',
+            name: 'Zill Bill Master Admin',
+            password: process.env.ZILLBILL_ADMIN_SEED_PASSWORD || 'Admin@1234',
+            master_admin: true,
+          },
+          {
+            id: 'acc_rektrs_demo',
+            email: 'demo@rektrs.com',
+            name: 'Rektrs Demo Operator',
+            password: process.env.ZILLBILL_DEMO_SEED_PASSWORD || 'Demo@1234',
+            master_admin: false,
+          },
+          {
+            id: 'acc_sample_lahore',
+            email: 'owner@samplebistro.pk',
+            name: 'Bilal Tariq (Sample)',
+            password: process.env.ZILLBILL_SAMPLE_SEED_PASSWORD || 'Owner@1234',
+            master_admin: false,
+          },
+        ]
+      : process.env.ZILLBILL_ADMIN_SEED_PASSWORD
+      ? [
+          {
+            id: 'usr_master_admin',
+            email: 'admin@zillbill.com',
+            name: 'Zill Bill Master Admin',
+            password: process.env.ZILLBILL_ADMIN_SEED_PASSWORD,
+            master_admin: true,
+          },
+        ]
+      : [];
 
     for (const item of defaults) {
       if (!this.usersByEmail.has(item.email)) {
@@ -768,6 +871,82 @@ export class ZillBillEngineStore {
         created_at: addDaysIso(now, -3),
       },
     ];
+
+    this.adminTeam = [
+      {
+        id: 'adm_master_001',
+        email: 'admin@zillbill.com',
+        name: 'Zill Bill Master Admin',
+        admin_role: 'MASTER_ADMIN',
+        active: true,
+        created_by: 'system',
+        created_at: created20DaysAgo,
+      },
+    ];
+
+    this.tenantBranches = [
+      {
+        id: 'br_rektrs_main',
+        tenant_slug: 'rektrs',
+        name: 'Gulberg Flagship Branch',
+        city: 'Lahore',
+        address: 'MM Alam Road, Gulberg III, Lahore',
+        phone: '+92 42 35750011',
+        tax_authority: 'PRA',
+        active: true,
+        created_at: created20DaysAgo,
+      },
+      {
+        id: 'br_copper_main',
+        tenant_slug: 'sample-copper-bistro',
+        name: 'DHA Phase 5 Dining Room',
+        city: 'Lahore',
+        address: 'Sector K Commercial, DHA Phase 5, Lahore',
+        phone: '+92 42 37184422',
+        tax_authority: 'PRA',
+        active: true,
+        created_at: trialCreated,
+      },
+      {
+        id: 'br_roast_main',
+        tenant_slug: 'sample-roast-collective',
+        name: 'F-7 Markaz Flagship',
+        city: 'Islamabad',
+        address: 'Jinnah Super Market, F-7 Markaz, Islamabad',
+        phone: '+92 51 2653399',
+        tax_authority: 'FBR',
+        active: true,
+        created_at: expCreated,
+      },
+    ];
+
+    this.paymentSlips = [
+      {
+        id: 'slip_sample_001',
+        tenant_slug: 'sample-copper-bistro',
+        restaurant_name: 'Sample Copper Bistro',
+        invoice_id: 'inv_sample_001',
+        bank_name: 'Meezan Bank (Raast IBFT)',
+        transfer_ref: 'RAAST-2026-884921',
+        amount_paisa: 1200000,
+        paid_at: addDaysIso(now, -1),
+        status: 'PENDING_VERIFICATION',
+        created_at: addDaysIso(now, -1),
+      },
+    ];
+
+    this.announcements = [
+      {
+        id: 'ann_pra_dual_tax',
+        title: 'PRA Punjab Dual-Tax Advisory (16% Cash / 5% Digital)',
+        body: 'Verify your PRA IMS POS Registration ID under Business Profile so digital card/QR payments apply the reduced 5% sales tax rate automatically.',
+        severity: 'INFO',
+        target_provinces: ['PUNJAB', 'ALL'],
+        active: true,
+        created_by: 'admin@zillbill.com',
+        created_at: created20DaysAgo,
+      },
+    ];
   }
 
   private queueReminder(
@@ -795,6 +974,25 @@ export class ZillBillEngineStore {
   toAdminTenantView(bundle: StoredTenantBundle): AdminTenantView {
     const plan = getPlan(bundle.subscription.plan_id) || PLANS[1];
     const latestInvoice = bundle.invoices[bundle.invoices.length - 1];
+    const nowMs = Date.now();
+    const unpaidInvoices = bundle.invoices.filter((i) => i.status === 'unpaid');
+    const overdueInvoices = unpaidInvoices.filter(
+      (i) => new Date(bundle.subscription.trial_ends_at || i.period_end).getTime() < nowMs
+    );
+    const health = computeTenantHealthScore({
+      tenantStatus: bundle.tenant.status,
+      subscriptionStatus: bundle.subscription.status,
+      staffPinSet: bundle.tenant.staff_pin_set,
+      menuItemsCount: bundle.tenant.menu_items.length,
+      unpaidInvoicesCount: unpaidInvoices.length,
+      overdueInvoicesCount: overdueInvoices.length,
+      sendqonEnabled: bundle.subscription.sendqon_addon,
+    });
+    const branchesCount = Math.max(
+      1,
+      this.tenantBranches.filter((b) => b.tenant_slug === bundle.tenant.slug && b.active).length
+    );
+    const overrides = this.tenantOverridesBySlug[bundle.tenant.slug];
     return {
       restaurant_name: bundle.account.restaurant_name,
       slug: bundle.tenant.slug,
@@ -809,7 +1007,7 @@ export class ZillBillEngineStore {
       tenant_status: bundle.tenant.status,
       plan_id: bundle.subscription.plan_id,
       plan_name: plan.name,
-      monthly_paisa: bundle.subscription.monthly_paisa,
+      monthly_paisa: overrides?.custom_monthly_paisa ?? bundle.subscription.monthly_paisa,
       subscription_status: bundle.subscription.status,
       trial_ends_at: bundle.subscription.trial_ends_at,
       current_period_end: bundle.subscription.current_period_end,
@@ -817,6 +1015,11 @@ export class ZillBillEngineStore {
       invoice_status: latestInvoice?.status,
       invoice_amount_paisa: latestInvoice?.amount_paisa,
       created_at: bundle.account.created_at,
+      health_score: health.score,
+      health_tier: health.tier,
+      health_factors: health.factors,
+      branches_count: branchesCount,
+      enterprise_overrides: overrides,
     };
   }
 
@@ -837,6 +1040,40 @@ export class ZillBillEngineStore {
     return list.sort((a, b) => b.created_at.localeCompare(a.created_at));
   }
 
+  getAbandonedSignups(): Array<{
+    id: string;
+    email: string;
+    name: string;
+    auth_provider: string;
+    created_at: string;
+    hours_since_signup: number;
+  }> {
+    const nowMs = Date.now();
+    const out: Array<{
+      id: string;
+      email: string;
+      name: string;
+      auth_provider: string;
+      created_at: string;
+      hours_since_signup: number;
+    }> = [];
+    for (const u of this.usersByEmail.values()) {
+      if (u.master_admin || this.getAdminRole(u.email)) continue;
+      if (this.slugByEmail.has(u.email.toLowerCase())) continue;
+      const createdMs = new Date(u.created_at).getTime();
+      const hours = Number.isFinite(createdMs) ? Math.max(0, Math.round((nowMs - createdMs) / 3600000)) : 0;
+      out.push({
+        id: u.id,
+        email: u.email,
+        name: u.name,
+        auth_provider: u.auth_provider,
+        created_at: u.created_at,
+        hours_since_signup: hours,
+      });
+    }
+    return out.sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }
+
   computeStats(): AdminStats {
     const bundles = Array.from(this.bundlesBySlug.values());
     const invoices = this.toAdminInvoices();
@@ -845,14 +1082,19 @@ export class ZillBillEngineStore {
     let expired = 0;
     let suspended = 0;
     let expectedMonthly = 0;
+    const activeByPlan: Record<PlanId, number> = { starter: 0, growth: 0, pro: 0 };
+    const mrrByPlan: Record<PlanId, number> = { starter: 0, growth: 0, pro: 0 };
 
     for (const b of bundles) {
+      const effectiveMonthly = this.tenantOverridesBySlug[b.tenant.slug]?.custom_monthly_paisa ?? b.subscription.monthly_paisa;
       if (b.subscription.status === 'trial') trial += 1;
       if (b.subscription.status === 'active') active += 1;
       if (b.subscription.status === 'expired') expired += 1;
       if (b.subscription.status === 'suspended' || b.tenant.status === 'suspended') suspended += 1;
       if (b.subscription.status === 'active' || b.subscription.status === 'trial') {
-        expectedMonthly += b.subscription.monthly_paisa;
+        expectedMonthly += effectiveMonthly;
+        activeByPlan[b.subscription.plan_id] = (activeByPlan[b.subscription.plan_id] || 0) + 1;
+        mrrByPlan[b.subscription.plan_id] = (mrrByPlan[b.subscription.plan_id] || 0) + effectiveMonthly;
       }
     }
 
@@ -869,6 +1111,12 @@ export class ZillBillEngineStore {
     }
 
     const pendingDemos = this.demoRequests.filter((d) => d.status === 'new').length;
+    const pendingSlips = this.paymentSlips.filter((s) => s.status === 'PENDING_VERIFICATION').length;
+    const abandonedCount = this.getAbandonedSignups().length;
+    const aging = computeAgingReceivables(invoices);
+    const convertedDenom = Math.max(1, active + trial + expired);
+    const trialToPaidPct = Math.round((active / convertedDenom) * 100);
+
     return {
       tenants_total: bundles.length,
       trial,
@@ -881,17 +1129,27 @@ export class ZillBillEngineStore {
       paid_paisa: paidPaisa,
       demo_requests_pending: pendingDemos,
       demo_requests_total: this.demoRequests.length,
+      pending_slips_count: pendingSlips,
+      abandoned_signups_count: abandonedCount,
+      aging_receivables: aging,
+      cohorts: {
+        trial_to_paid_rate_pct: trialToPaidPct,
+        active_by_plan: activeByPlan,
+        mrr_by_plan_paisa: mrrByPlan,
+      },
     };
   }
 
   buildDashboardForUser(user: SessionTokenPayload, req: Request, existed?: boolean): DashboardResponse {
     const slug = this.slugByEmail.get(user.email.toLowerCase());
+    const adminRole = this.getAdminRole(user.email) || undefined;
     const base: DashboardResponse = {
       authenticated: true,
       user: {
         email: user.email,
         name: user.name,
-        master_admin: user.master_admin,
+        master_admin: Boolean(user.master_admin || adminRole !== undefined),
+        admin_role: adminRole,
       },
       onboarded: false,
     };
@@ -899,7 +1157,8 @@ export class ZillBillEngineStore {
     const bundle = this.bundlesBySlug.get(slug);
     if (!bundle) return base;
     const plan = getPlan(bundle.subscription.plan_id) || PLANS[1];
-    const latestInvoice = bundle.invoices[bundle.invoices.length - 1];
+    const sortedInvoices = [...bundle.invoices].sort((a, b) => b.created_at.localeCompare(a.created_at));
+    const latestInvoice = sortedInvoices[0];
     const prod = isProductionZillBillHost(req);
     return {
       authenticated: true,
@@ -910,12 +1169,66 @@ export class ZillBillEngineStore {
       tenant: bundle.tenant,
       subscription: bundle.subscription,
       invoice: latestInvoice,
+      invoices: sortedInvoices,
       plan,
       trial_days_left: computeTrialDaysLeft(bundle.subscription),
       tenant_url: prod
         ? `https://${bundle.tenant.slug}.zillbill.com`
         : `${req.protocol}://${req.get('host')}/t/${bundle.tenant.slug}`,
       surfaces: buildSurfaces(bundle.tenant.slug, req),
+    };
+  }
+
+  runBillingCycleDryRun(nowDate: Date = new Date()): BillingRunResult {
+    const nowMs = nowDate.getTime();
+    const twentyFourHoursMs = 24 * 60 * 60 * 1000;
+    let expired = 0;
+    let renewalInvoices = 0;
+    let remindersQueued = 0;
+    let tenantsSuspended = 0;
+    const previewTenants: Array<{ slug: string; restaurant_name: string; action: string; amount_paisa: number }> = [];
+
+    for (const bundle of this.bundlesBySlug.values()) {
+      const sub = bundle.subscription;
+      if (sub.status !== 'trial' && sub.status !== 'active') continue;
+      const deadlineIso = sub.status === 'trial' ? sub.trial_ends_at : sub.current_period_end;
+      const deadlineMs = new Date(deadlineIso).getTime();
+      if (nowMs < deadlineMs) {
+        if (deadlineMs - nowMs <= twentyFourHoursMs) {
+          remindersQueued += 1;
+          previewTenants.push({
+            slug: bundle.tenant.slug,
+            restaurant_name: bundle.account.restaurant_name,
+            action: sub.status === 'trial' ? 'QUEUE_TRIAL_ENDING_REMINDER' : 'QUEUE_PERIOD_ENDING_REMINDER',
+            amount_paisa: sub.monthly_paisa,
+          });
+        }
+        continue;
+      }
+      expired += 1;
+      if (bundle.tenant.status !== 'suspended') tenantsSuspended += 1;
+      const existingRenewal = bundle.invoices.find(
+        (i) => i.kind === 'renewal' && i.period_end === deadlineIso
+      );
+      if (!existingRenewal) {
+        renewalInvoices += 1;
+        remindersQueued += 1;
+      }
+      previewTenants.push({
+        slug: bundle.tenant.slug,
+        restaurant_name: bundle.account.restaurant_name,
+        action: 'EXPIRE_AND_SUSPEND_WITH_RENEWAL_INVOICE',
+        amount_paisa: sub.monthly_paisa,
+      });
+    }
+
+    return {
+      expired,
+      renewal_invoices: renewalInvoices,
+      reminders_queued: remindersQueued,
+      tenants_suspended: tenantsSuspended,
+      dry_run: true,
+      preview_tenants: previewTenants,
     };
   }
 
@@ -1149,22 +1462,50 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       next();
       return;
     }
-    const origin = req.headers.origin;
-    if (origin) {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const referer = typeof req.headers.referer === 'string' ? req.headers.referer : undefined;
+    const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim().toLowerCase();
+    const isAdminOrAuthRoute = req.path.startsWith('/v1/admin/') || req.path.startsWith('/v1/auth/');
+    const cookieHeader = req.headers.cookie || '';
+    const hasSessionCookie =
+      cookieHeader.includes('zillbill_session=') || cookieHeader.includes('rektrs_session=');
+
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      res.status(403).json({
+        error: 'CSRF_FETCH_SITE_BLOCKED',
+        message: 'Cross-site mutation blocked by Fetch Metadata policy.',
+      });
+      return;
+    }
+
+    const isLoopbackHost = host.startsWith('127.0.0.1') || host.startsWith('localhost');
+    const checkHeader = origin || referer;
+    if (checkHeader) {
       try {
-        const parsed = new URL(origin);
-        const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().toLowerCase();
+        const parsed = new URL(checkHeader);
         const originHost = parsed.host.toLowerCase();
-        const isAllowedZillBill =
-          originHost === 'zillbill.com' || originHost.endsWith('.zillbill.com');
-        if (originHost !== host && !isAllowedZillBill) {
-          res.status(403).json({ error: 'Cross-origin request blocked.' });
+        // Admin and Auth routes require exact host match (prevent <tenant>.zillbill.com -> app.zillbill.com CSRF)
+        const isAllowedControlPlaneHost =
+          originHost === host ||
+          (!isAdminOrAuthRoute &&
+            (originHost === 'zillbill.com' ||
+              originHost === 'www.zillbill.com' ||
+              originHost === 'app.zillbill.com'));
+        if (!isAllowedControlPlaneHost) {
+          res.status(403).json({ error: 'CSRF_ORIGIN_MISMATCH', message: 'Cross-origin request blocked.' });
           return;
         }
       } catch {
         res.status(403).json({ error: 'Invalid Origin header.' });
         return;
       }
+    } else if (hasSessionCookie && !req.headers.authorization?.startsWith('Bearer ') && !isLoopbackHost) {
+      res.status(403).json({
+        error: 'CSRF_ORIGIN_MISSING',
+        message: 'Cookie-authenticated mutations require a same-origin Origin or Referer header.',
+      });
+      return;
     }
     next();
   });
@@ -1236,10 +1577,11 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
   }
 
   function issueSessionCookie(req: Request, res: Response, user: NativeAuthUser): SessionTokenPayload {
+    const adminRole = store.getAdminRole(user.email);
     const sessionPayload: SessionTokenPayload = {
       email: user.email,
       name: user.name,
-      master_admin: Boolean(user.master_admin || isMasterAdminEmail(user.email)),
+      master_admin: Boolean(user.master_admin || isMasterAdminEmail(user.email) || adminRole !== null),
       exp: Date.now() + 8 * 60 * 60 * 1000, // 8-hour TTL
     };
     setZillBillCookie(req, res, 'zillbill_session', signCookiePayload(sessionPayload), 8 * 60 * 60);
@@ -1387,12 +1729,14 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       res.json({ authenticated: false });
       return;
     }
+    const adminRole = store.getAdminRole(session.email) || undefined;
     res.json({
       authenticated: true,
       user: {
         email: session.email,
         name: session.name,
-        master_admin: session.master_admin,
+        master_admin: Boolean(session.master_admin || adminRole !== undefined),
+        admin_role: adminRole,
       },
     });
   });
@@ -1685,9 +2029,302 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
 
     store.bundlesBySlug.set(slug, bundle);
     store.slugByEmail.set(session.email.toLowerCase(), slug);
+    store.tenantBranches.push({
+      id: `br_${crypto.randomBytes(4).toString('hex')}`,
+      tenant_slug: slug,
+      name: branchName,
+      city: 'Lahore',
+      address: `${branchName}`,
+      phone: '',
+      tax_authority: 'PRA',
+      active: true,
+      created_at: now.toISOString(),
+    });
     await ensureLiveTenantSynced(bundle, staffPin);
     persistControlState();
     res.status(201).json(store.buildDashboardForUser(session, req, false));
+  });
+
+  // --------------------------------------------------------------------------
+  // 6b. Phase 2 Customer Portal Endpoints (Slips, Receipts, Plan Upgrade, Branches, Checklist)
+  // --------------------------------------------------------------------------
+  function getAuthedCustomerBundle(req: Request, res: Response): { session: SessionTokenPayload; bundle: StoredTenantBundle } | null {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return null;
+    }
+    const slug = store.slugByEmail.get(session.email.toLowerCase());
+    const bundle = slug ? store.bundlesBySlug.get(slug) : undefined;
+    if (!bundle) {
+      res.status(404).json({ error: 'Workspace not onboarded yet.' });
+      return null;
+    }
+    return { session, bundle };
+  }
+
+  router.get('/api/v1/account/slips', (req: Request, res: Response) => {
+    const ctx = getAuthedCustomerBundle(req, res);
+    if (!ctx) return;
+    const slips = store.paymentSlips.filter((s) => s.tenant_slug === ctx.bundle.tenant.slug);
+    res.json({ slips });
+  });
+
+  router.post('/api/v1/account/invoices/:id/submit-slip', (req: Request, res: Response) => {
+    const ctx = getAuthedCustomerBundle(req, res);
+    if (!ctx) return;
+    const invoiceId = String(req.params.id || '');
+    const inv = ctx.bundle.invoices.find((i) => i.id === invoiceId);
+    if (!inv) {
+      res.status(404).json({ error: 'Invoice not found for your workspace.' });
+      return;
+    }
+    if (inv.status === 'paid' || inv.status === 'void') {
+      res.status(400).json({ error: `Invoice is already ${inv.status}.` });
+      return;
+    }
+    const b = (req.body || {}) as {
+      bank_name?: string;
+      transfer_ref?: string;
+      amount_paisa?: number;
+      paid_at?: string;
+      slip_data_url?: string;
+      slip_mime?: string;
+    };
+    const bankName = String(b.bank_name || '').trim();
+    const transferRef = String(b.transfer_ref || '').trim();
+    if (bankName.length < 2 || transferRef.length < 3) {
+      res.status(400).json({ error: 'Bank name and IBFT/Raast transaction reference are required.' });
+      return;
+    }
+    const slipDataUrl = typeof b.slip_data_url === 'string' ? b.slip_data_url.trim() : undefined;
+    if (slipDataUrl && slipDataUrl.length > 2_800_000) {
+      res.status(400).json({ error: 'Payment slip file must be under 2 MB.' });
+      return;
+    }
+    const amountPaisa =
+      typeof b.amount_paisa === 'number' && Number.isFinite(b.amount_paisa) && b.amount_paisa > 0
+        ? Math.round(b.amount_paisa)
+        : inv.amount_paisa;
+
+    const slip: PaymentSlipRecord = {
+      id: `slip_${crypto.randomBytes(5).toString('hex')}`,
+      tenant_slug: ctx.bundle.tenant.slug,
+      restaurant_name: ctx.bundle.account.restaurant_name,
+      invoice_id: inv.id,
+      bank_name: bankName,
+      transfer_ref: transferRef,
+      amount_paisa: amountPaisa,
+      paid_at: b.paid_at && !Number.isNaN(new Date(b.paid_at).getTime()) ? new Date(b.paid_at).toISOString() : new Date().toISOString(),
+      slip_mime: b.slip_mime || (slipDataUrl?.startsWith('data:application/pdf') ? 'application/pdf' : 'image/png'),
+      slip_data_url: slipDataUrl,
+      status: 'PENDING_VERIFICATION',
+      created_at: new Date().toISOString(),
+    };
+    store.paymentSlips.unshift(slip);
+    persistControlState();
+    res.status(201).json({ slip });
+  });
+
+  router.get('/api/v1/account/invoices/:id/receipt', (req: Request, res: Response) => {
+    const ctx = getAuthedCustomerBundle(req, res);
+    if (!ctx) return;
+    const inv = ctx.bundle.invoices.find((i) => i.id === String(req.params.id || ''));
+    if (!inv) {
+      res.status(404).json({ error: 'Invoice not found.' });
+      return;
+    }
+    const plan = getPlan(ctx.bundle.subscription.plan_id) || PLANS[1];
+    res.json({
+      receipt: {
+        receipt_number: `ZB-RCPT-${inv.id.toUpperCase()}`,
+        invoice: inv,
+        issuer: {
+          legal_name: 'Zill Bill / Rektrs Technologies (Pvt.) Ltd.',
+          ntn: 'NTN-9041822-7',
+          address: 'Arfa Software Technology Park, Ferozepur Road, Lahore, Pakistan',
+          support_email: publicContactEmail,
+          ibft_bank: 'Meezan Bank Ltd. · Raast ID 03001234567',
+        },
+        customer: {
+          restaurant_name: ctx.bundle.account.restaurant_name,
+          owner_name: ctx.bundle.account.owner_name,
+          email: ctx.bundle.account.email,
+          slug: ctx.bundle.tenant.slug,
+          plan_name: plan.name,
+        },
+      },
+    });
+  });
+
+  router.post('/api/v1/account/subscription/upgrade', async (req: Request, res: Response) => {
+    const ctx = getAuthedCustomerBundle(req, res);
+    if (!ctx) return;
+    const targetPlanId = String((req.body as { target_plan_id?: string })?.target_plan_id || '').toLowerCase() as PlanId;
+    const targetPlan = getPlan(targetPlanId);
+    if (!targetPlan) {
+      res.status(400).json({ error: 'Select a valid plan: starter, growth, or pro.' });
+      return;
+    }
+    const currentPlan = getPlan(ctx.bundle.subscription.plan_id) || PLANS[1];
+    if (targetPlan.id === currentPlan.id) {
+      res.status(400).json({ error: `Your workspace is already on the ${currentPlan.name} plan.` });
+      return;
+    }
+    const deltaPaisa = computeProratedUpgradeDeltaPaisa({
+      currentMonthlyPaisa: ctx.bundle.subscription.monthly_paisa,
+      targetMonthlyPaisa: targetPlan.monthly_paisa,
+      daysRemainingInCycle: 30,
+    });
+    const now = new Date();
+    ctx.bundle.subscription.plan_id = targetPlan.id;
+    ctx.bundle.subscription.monthly_paisa = targetPlan.monthly_paisa;
+    let createdInvoice: InvoiceRecord | null = null;
+    if (deltaPaisa > 0) {
+      createdInvoice = {
+        id: `inv_upg_${crypto.randomBytes(4).toString('hex')}`,
+        amount_paisa: deltaPaisa,
+        status: 'unpaid',
+        kind: 'upgrade',
+        description: `Plan upgrade: ${currentPlan.name} → ${targetPlan.name}`,
+        period_start: now.toISOString(),
+        period_end: ctx.bundle.subscription.current_period_end,
+        created_at: now.toISOString(),
+      };
+      ctx.bundle.invoices.push(createdInvoice);
+    }
+    if (posBridge?.syncTenantPlanModules) {
+      const overrides = store.tenantOverridesBySlug[ctx.bundle.tenant.slug]?.module_overrides;
+      await posBridge.syncTenantPlanModules(ctx.bundle.tenant.slug, targetPlan.id, overrides);
+    }
+    persistControlState();
+    res.json({
+      upgraded: true,
+      plan: targetPlan,
+      delta_paisa: deltaPaisa,
+      invoice: createdInvoice,
+      dashboard: store.buildDashboardForUser(ctx.session, req),
+    });
+  });
+
+  router.get('/api/v1/account/onboarding-progress', (req: Request, res: Response) => {
+    const ctx = getAuthedCustomerBundle(req, res);
+    if (!ctx) return;
+    const slips = store.paymentSlips.filter((s) => s.tenant_slug === ctx.bundle.tenant.slug);
+    const hasPaidOrSlip =
+      ctx.bundle.subscription.status === 'active' ||
+      slips.some((s) => s.status === 'PENDING_VERIFICATION' || s.status === 'APPROVED');
+    const items = [
+      {
+        id: 'workspace',
+        label: 'Workspace & Subdomain Provisioned',
+        done: ctx.bundle.tenant.status === 'provisioned',
+        action_hint: `${ctx.bundle.tenant.slug}.zillbill.com`,
+      },
+      {
+        id: 'menu',
+        label: 'Menu Items Added (3+ items recommended)',
+        done: ctx.bundle.tenant.menu_items.length >= 3,
+        action_hint: `${ctx.bundle.tenant.menu_items.length} items configured`,
+      },
+      {
+        id: 'pin',
+        label: 'Staff 4–6 Digit Terminal PIN Configured',
+        done: ctx.bundle.tenant.staff_pin_set,
+        action_hint: 'Ready for POS, Kitchen & Waiter tablets',
+      },
+      {
+        id: 'tables',
+        label: 'Dining Tables & Floor Configured',
+        done: ctx.bundle.tenant.tables_count > 0,
+        action_hint: `${ctx.bundle.tenant.tables_count} tables active`,
+      },
+      {
+        id: 'billing',
+        label: 'Submit IBFT/Raast Payment Slip or Activate Plan',
+        done: hasPaidOrSlip,
+        action_hint: hasPaidOrSlip ? 'Payment submitted / active' : `${computeTrialDaysLeft(ctx.bundle.subscription)} day(s) left in trial`,
+      },
+    ];
+    const completed = items.filter((i) => i.done).length;
+    res.json({
+      completed,
+      total: items.length,
+      percent: Math.round((completed / items.length) * 100),
+      trial_days_left: computeTrialDaysLeft(ctx.bundle.subscription),
+      items,
+      surfaces: buildSurfaces(ctx.bundle.tenant.slug, req),
+    });
+  });
+
+  router.get('/api/v1/account/branches', (req: Request, res: Response) => {
+    const ctx = getAuthedCustomerBundle(req, res);
+    if (!ctx) return;
+    const branches = store.tenantBranches.filter((b) => b.tenant_slug === ctx.bundle.tenant.slug);
+    const overrides = store.tenantOverridesBySlug[ctx.bundle.tenant.slug];
+    const quota = overrides?.custom_branches_limit ?? PLAN_BRANCH_QUOTAS[ctx.bundle.subscription.plan_id] ?? 1;
+    res.json({ branches, quota, plan_id: ctx.bundle.subscription.plan_id });
+  });
+
+  router.post('/api/v1/account/branches', (req: Request, res: Response) => {
+    const ctx = getAuthedCustomerBundle(req, res);
+    if (!ctx) return;
+    const existing = store.tenantBranches.filter((b) => b.tenant_slug === ctx.bundle.tenant.slug && b.active);
+    const overrides = store.tenantOverridesBySlug[ctx.bundle.tenant.slug];
+    const quota = overrides?.custom_branches_limit ?? PLAN_BRANCH_QUOTAS[ctx.bundle.subscription.plan_id] ?? 1;
+    if (existing.length >= quota) {
+      res.status(403).json({
+        error: 'BRANCH_QUOTA_REACHED',
+        message: `Your ${ctx.bundle.subscription.plan_id.toUpperCase()} plan allows up to ${quota} active branch(es). Upgrade to Pro to add more locations.`,
+        quota,
+      });
+      return;
+    }
+    const b = (req.body || {}) as {
+      name?: string;
+      city?: string;
+      address?: string;
+      phone?: string;
+      tax_authority?: 'PRA' | 'FBR' | 'SRB' | 'KPRA';
+    };
+    const name = String(b.name || '').trim();
+    const city = String(b.city || '').trim();
+    if (name.length < 2 || city.length < 2) {
+      res.status(400).json({ error: 'Branch name and city are required.' });
+      return;
+    }
+    const taxAuthority = (['PRA', 'FBR', 'SRB', 'KPRA'].includes(String(b.tax_authority || ''))
+      ? b.tax_authority
+      : 'PRA') as 'PRA' | 'FBR' | 'SRB' | 'KPRA';
+    const branch: TenantBranchRecord = {
+      id: `br_${crypto.randomBytes(5).toString('hex')}`,
+      tenant_slug: ctx.bundle.tenant.slug,
+      name,
+      city,
+      address: String(b.address || '').trim(),
+      phone: String(b.phone || '').trim(),
+      tax_authority: taxAuthority,
+      active: true,
+      created_at: new Date().toISOString(),
+    };
+    store.tenantBranches.push(branch);
+    persistControlState();
+    res.status(201).json({ branch, quota });
+  });
+
+  router.get('/api/v1/account/announcements', (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    const slug = session ? store.slugByEmail.get(session.email.toLowerCase()) : undefined;
+    const province = slug ? store.tenantOverridesBySlug[slug]?.province : undefined;
+    const nowMs = Date.now();
+    const active = store.announcements.filter((a) => {
+      if (!a.active) return false;
+      if (a.expires_at && new Date(a.expires_at).getTime() < nowMs) return false;
+      if (a.target_provinces.includes('ALL')) return true;
+      if (!province) return true;
+      return a.target_provinces.includes(province);
+    });
+    res.json({ announcements: active });
   });
 
   // --------------------------------------------------------------------------
@@ -1786,6 +2423,16 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     const pin = String(b.pin || '').trim();
     const slug = String(b.slug || '').trim().toLowerCase() || resolveSlugFromHost(req) || '';
     const surface = String(b.surface || 'pos').trim().toLowerCase();
+
+    // P0 Security Fix (SEC-01): Strictly forbid unlocking /owner via Staff PIN
+    if (surface === 'owner') {
+      res.status(403).json({
+        error: 'OWNER_LOGIN_REQUIRED',
+        message: 'Owner Console cannot be unlocked with a Staff PIN. Please sign in with your Owner or Manager account.',
+      });
+      return;
+    }
+
     const bundle = store.bundlesBySlug.get(slug);
     if (!bundle) {
       res.status(404).json({ error: 'Tenant not found.' });
@@ -1798,43 +2445,142 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       res.status(403).json({ error: 'Workspace access is currently suspended or expired.' });
       return;
     }
-    if (!bundle.tenant.staff_pin_set || !bundle.staffPinHash) {
-      res.status(403).json({ error: 'Staff PIN has not been set for this restaurant yet.' });
+
+    const clientIp =
+      (typeof req.headers['x-forwarded-for'] === 'string'
+        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
+        : undefined) ||
+      req.ip ||
+      req.socket?.remoteAddress ||
+      'unknown';
+    const terminalId = typeof req.headers['x-rektrs-client-id'] === 'string' ? req.headers['x-rektrs-client-id'] : undefined;
+
+    // R-35 per-terminal/IP lockout check before verifying PIN
+    const preLock = checkPinLockout({ tenantId: bundle.tenant.slug, ipAddress: clientIp, terminalId });
+    if (preLock.locked) {
+      res.status(429).json({
+        error: 'PIN_LOCKED',
+        remainingAttempts: 0,
+        lockedUntil: preLock.lockedUntil,
+        message: 'Too many failed PIN attempts. Terminal PIN pad is locked for 15 minutes.',
+      });
       return;
     }
-    if (!/^\d{4,6}$/.test(pin) || !verifySecretScrypt(pin, bundle.staffPinHash)) {
-      res.status(401).json({ error: 'Incorrect staff PIN.' });
+
+    if (!isValidStaffPin(pin)) {
+      res.status(400).json({ error: 'INVALID_PIN_FORMAT', message: 'Enter a 4 to 6 digit numeric Staff PIN.' });
       return;
     }
+
+    await ensureLiveTenantSynced(bundle);
+
+    // Unified PIN architecture: check individual scrypt-hashed employee records (db.staff) first,
+    // falling back to branch bootstrap PIN only if no individual staff records exist yet.
+    let resolvedRole: UserRole =
+      surface === 'kitchen' ? 'KITCHEN' : surface === 'waiter' ? 'WAITER' : 'CASHIER';
+    let resolvedName = `${bundle.tenant.branch_name} ${resolvedRole}`;
+    let resolvedStaffId: string | undefined;
+    let resolvedBranchIds: string[] | undefined = [bundle.tenant.branch_name];
+    let authenticated = false;
+
+    if (posBridge?.lookupStaffByPin) {
+      const lookup = await posBridge.lookupStaffByPin(bundle.tenant.slug, pin);
+      if (lookup.matched) {
+        if (lookup.disabled) {
+          res.status(403).json({
+            error: 'STAFF_DISABLED',
+            message: 'This staff account has been disabled by management.',
+          });
+          return;
+        }
+        if (lookup.staffId) {
+          const staffLock = checkPinLockout({
+            tenantId: bundle.tenant.slug,
+            ipAddress: clientIp,
+            terminalId,
+            staffId: lookup.staffId,
+          });
+          if (staffLock.locked) {
+            res.status(429).json({
+              error: 'PIN_LOCKED',
+              remainingAttempts: 0,
+              lockedUntil: staffLock.lockedUntil,
+              message: 'This staff PIN is temporarily locked (15 minutes). Ask your Manager/Owner to unlock it.',
+            });
+            return;
+          }
+        }
+        const matchedRole = lookup.role || resolvedRole;
+        const surfaceCheck = validateSurfaceRoleAccess(surface, matchedRole);
+        if (!surfaceCheck.allowed) {
+          res.status(surfaceCheck.status).json({
+            error: surfaceCheck.error,
+            message: surfaceCheck.message,
+          });
+          return;
+        }
+        resolvedRole = matchedRole;
+        resolvedName = lookup.staffName || resolvedName;
+        resolvedStaffId = lookup.staffId;
+        resolvedBranchIds = lookup.assignedBranchIds || resolvedBranchIds;
+        authenticated = true;
+      } else if (!lookup.hasIndividualStaffPins && bundle.tenant.staff_pin_set && bundle.staffPinHash) {
+        authenticated = verifySecretScrypt(pin, bundle.staffPinHash);
+      }
+    } else if (bundle.tenant.staff_pin_set && bundle.staffPinHash) {
+      authenticated = verifySecretScrypt(pin, bundle.staffPinHash);
+    }
+
+    if (!authenticated) {
+      const failState = recordFailedPinAttempt({
+        tenantId: bundle.tenant.slug,
+        ipAddress: clientIp,
+        terminalId,
+      });
+      res.status(failState.locked ? 429 : 401).json({
+        error: failState.locked ? 'PIN_LOCKED' : 'INVALID_PIN',
+        remainingAttempts: failState.remainingAttempts,
+        lockedUntil: failState.lockedUntil,
+        message: failState.locked
+          ? 'Too many failed PIN attempts. Terminal PIN pad is locked for 15 minutes.'
+          : `Incorrect staff PIN. ${failState.remainingAttempts} of 5 attempts left before 15-minute lock.`,
+      });
+      return;
+    }
+
+    clearPinLockout({
+      tenantId: bundle.tenant.slug,
+      ipAddress: clientIp,
+      terminalId,
+      staffId: resolvedStaffId,
+    });
 
     const token = signCookiePayload({ slug: bundle.tenant.slug, exp: Date.now() + 12 * 60 * 60 * 1000 });
     setZillBillCookie(req, res, 'zillbill_staff', token, 12 * 60 * 60);
 
-    const roleMap: Record<string, UserRole> = {
-      pos: 'CASHIER',
-      kitchen: 'KITCHEN',
-      waiter: 'WAITER',
-      pay: 'CASHIER',
-      owner: 'OWNER',
-    };
-    const role: UserRole = roleMap[surface] || 'CASHIER';
-
-    await ensureLiveTenantSynced(bundle);
     let sessionToken = '';
+    let deviceSessionId: string | undefined;
     if (posBridge) {
       const issued = await posBridge.issuePosSessionForTenant(req, res, {
         slug: bundle.tenant.slug,
-        role,
-        name: `${bundle.tenant.branch_name} ${role}`,
+        role: resolvedRole,
+        name: resolvedName,
+        staffId: resolvedStaffId,
+        surface,
+        assignedBranchIds: resolvedBranchIds,
         authMode: 'PIN',
       });
       sessionToken = issued.sessionToken;
+      deviceSessionId = issued.deviceSessionId;
     }
 
     res.json({
       authenticated: true,
       slug: bundle.tenant.slug,
-      role,
+      role: resolvedRole,
+      name: resolvedName,
+      staffId: resolvedStaffId,
+      deviceSessionId,
       sessionToken,
     });
   });
@@ -1874,20 +2620,67 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
   });
 
   // --------------------------------------------------------------------------
-  // 8. Super Admin Control Plane (Master Admin Only)
+  // 8. Super Admin Control Plane (Scoped Platform RBAC + Immutable Audit Log)
   // --------------------------------------------------------------------------
-  const requireMasterAdmin = (req: Request, res: Response, next: NextFunction) => {
+  type AdminPerm =
+    | 'OVERVIEW_READ'
+    | 'BILLING_OPS'
+    | 'SLIPS_REVIEW'
+    | 'TENANT_MANAGE'
+    | 'SUPPORT_VIEW'
+    | 'DEMO_CRM'
+    | 'ANNOUNCEMENTS'
+    | 'TEAM_RBAC'
+    | 'AUDIT_READ';
+
+  function resolveAdminContext(req: Request): { session: SessionTokenPayload; adminRole: AdminPlatformRole } | null {
+    const session = getZillBillSession(req);
+    if (!session) return null;
+    const adminRole = store.getAdminRole(session.email);
+    if (!adminRole) return null;
+    return { session, adminRole };
+  }
+
+  const requireAdminPermission = (perm: AdminPerm) => (req: Request, res: Response, next: NextFunction) => {
     const session = getZillBillSession(req);
     if (!session) {
       res.status(401).json({ error: 'login required' });
       return;
     }
-    if (!session.master_admin) {
+    const adminRole = store.getAdminRole(session.email);
+    if (!adminRole) {
       res.status(403).json({ error: 'master admin only' });
       return;
     }
+    if (!hasAdminPermission(adminRole, perm)) {
+      res.status(403).json({
+        error: 'ADMIN_ROLE_FORBIDDEN',
+        message: `Your platform role (${adminRole}) does not permit ${perm}.`,
+      });
+      return;
+    }
+    (req as Request & { adminActor?: { email: string; name: string; role: AdminPlatformRole } }).adminActor = {
+      email: session.email,
+      name: session.name,
+      role: adminRole,
+    };
     next();
   };
+
+  function auditAdminAction(req: Request, action: string, targetType: string, targetId: string, detail: string) {
+    const actor = (req as Request & { adminActor?: { email: string; name: string; role: AdminPlatformRole } }).adminActor;
+    store.recordPlatformAudit({
+      actor_email: actor?.email || 'admin@zillbill.com',
+      actor_role: actor?.role || 'MASTER_ADMIN',
+      action,
+      target_type: targetType,
+      target_id: targetId,
+      detail,
+      ip_address: String(req.headers['x-forwarded-for'] || req.ip || '').split(',')[0].trim(),
+    });
+  }
+
+  const requireMasterAdmin = requireAdminPermission('OVERVIEW_READ');
 
   router.get('/api/v1/admin/stats', requireMasterAdmin, (_req, res) => {
     res.json(store.computeStats());
@@ -1906,10 +2699,17 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       res.status(404).json({ error: 'Tenant not found.' });
       return;
     }
-    res.json({ tenant: store.toAdminTenantView(bundle) });
+    const branches = store.tenantBranches.filter((b) => b.tenant_slug === bundle.tenant.slug);
+    const slips = store.paymentSlips.filter((s) => s.tenant_slug === bundle.tenant.slug);
+    res.json({
+      tenant: store.toAdminTenantView(bundle),
+      branches,
+      slips,
+      invoices: bundle.invoices,
+    });
   });
 
-  router.post('/api/v1/admin/tenants/provision', requireMasterAdmin, async (req, res) => {
+  router.post('/api/v1/admin/tenants/provision', requireAdminPermission('TENANT_MANAGE'), async (req, res) => {
     const b = (req.body || {}) as {
       restaurant_name?: string;
       slug?: string;
@@ -2066,12 +2866,24 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
 
     store.bundlesBySlug.set(slug, bundle);
     store.slugByEmail.set(ownerEmail, slug);
+    store.tenantBranches.push({
+      id: `br_${crypto.randomBytes(4).toString('hex')}`,
+      tenant_slug: slug,
+      name: branchName,
+      city: 'Lahore',
+      address: branchName,
+      phone: '',
+      tax_authority: 'PRA',
+      active: true,
+      created_at: now.toISOString(),
+    });
     await ensureLiveTenantSynced(bundle, staffPin);
+    auditAdminAction(req, 'TENANT_PROVISIONED', 'tenant', slug, `Provisioned ${restaurantName} (${plan.name})`);
     persistControlState();
     res.status(201).json({ tenant: store.toAdminTenantView(bundle) });
   });
 
-  router.post('/api/v1/admin/tenants/:slug/suspend', requireMasterAdmin, async (req, res) => {
+  router.post('/api/v1/admin/tenants/:slug/suspend', requireAdminPermission('TENANT_MANAGE'), async (req, res) => {
     const bundle = store.bundlesBySlug.get(String(req.params.slug || '').toLowerCase());
     if (!bundle) {
       res.status(404).json({ error: 'Tenant not found.' });
@@ -2082,11 +2894,12 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     if (posBridge) {
       await posBridge.syncTenantStatus(bundle.tenant.slug, 'SUSPENDED');
     }
+    auditAdminAction(req, 'TENANT_SUSPENDED', 'tenant', bundle.tenant.slug, `Suspended ${bundle.account.restaurant_name}`);
     persistControlState();
     res.json({ tenant: store.toAdminTenantView(bundle) });
   });
 
-  router.post('/api/v1/admin/tenants/:slug/activate', requireMasterAdmin, async (req, res) => {
+  router.post('/api/v1/admin/tenants/:slug/activate', requireAdminPermission('TENANT_MANAGE'), async (req, res) => {
     const bundle = store.bundlesBySlug.get(String(req.params.slug || '').toLowerCase());
     if (!bundle) {
       res.status(404).json({ error: 'Tenant not found.' });
@@ -2100,11 +2913,12 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     if (posBridge) {
       await posBridge.syncTenantStatus(bundle.tenant.slug, 'ACTIVE');
     }
+    auditAdminAction(req, 'TENANT_ACTIVATED', 'tenant', bundle.tenant.slug, `Activated ${bundle.account.restaurant_name}`);
     persistControlState();
     res.json({ tenant: store.toAdminTenantView(bundle) });
   });
 
-  router.post('/api/v1/admin/tenants/:slug/extend-trial', requireMasterAdmin, async (req, res) => {
+  router.post('/api/v1/admin/tenants/:slug/extend-trial', requireAdminPermission('TENANT_MANAGE'), async (req, res) => {
     const bundle = store.bundlesBySlug.get(String(req.params.slug || '').toLowerCase());
     if (!bundle) {
       res.status(404).json({ error: 'Tenant not found.' });
@@ -2127,16 +2941,107 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     if (posBridge) {
       await posBridge.syncTenantStatus(bundle.tenant.slug, 'ACTIVE');
     }
+    auditAdminAction(req, 'TRIAL_EXTENDED', 'tenant', bundle.tenant.slug, `Extended trial by ${days} day(s)`);
     persistControlState();
     res.json({ tenant: store.toAdminTenantView(bundle) });
   });
 
+  // Per-Tenant Operqon Module Matrix & Enterprise Overrides
+  router.patch('/api/v1/admin/tenants/:slug/overrides', requireAdminPermission('TENANT_MANAGE'), async (req, res) => {
+    const slug = String(req.params.slug || '').toLowerCase();
+    const bundle = store.bundlesBySlug.get(slug);
+    if (!bundle) {
+      res.status(404).json({ error: 'Tenant not found.' });
+      return;
+    }
+    const b = (req.body || {}) as TenantEnterpriseOverride & { plan_id?: PlanId };
+    if (b.plan_id && getPlan(b.plan_id)) {
+      const p = getPlan(b.plan_id)!;
+      bundle.subscription.plan_id = p.id;
+      bundle.subscription.monthly_paisa = p.monthly_paisa;
+    }
+    const current = store.tenantOverridesBySlug[slug] || {};
+    const next: TenantEnterpriseOverride = {
+      custom_branches_limit:
+        b.custom_branches_limit !== undefined ? Math.max(1, Math.min(200, Math.round(Number(b.custom_branches_limit)))) : current.custom_branches_limit,
+      custom_users_limit:
+        b.custom_users_limit !== undefined ? Math.max(1, Math.min(1000, Math.round(Number(b.custom_users_limit)))) : current.custom_users_limit,
+      custom_monthly_paisa:
+        b.custom_monthly_paisa !== undefined ? Math.max(0, Math.round(Number(b.custom_monthly_paisa))) : current.custom_monthly_paisa,
+      module_overrides: b.module_overrides ? { ...(current.module_overrides || {}), ...b.module_overrides } : current.module_overrides,
+      province: b.province || current.province,
+    };
+    store.tenantOverridesBySlug[slug] = next;
+    if (posBridge?.syncTenantPlanModules) {
+      await posBridge.syncTenantPlanModules(slug, bundle.subscription.plan_id, next.module_overrides);
+    }
+    auditAdminAction(req, 'TENANT_OVERRIDES_UPDATED', 'tenant', slug, `Updated enterprise overrides & module matrix`);
+    persistControlState();
+    res.json({ tenant: store.toAdminTenantView(bundle) });
+  });
+
+  // Safe 15-Minute Read-Only Support View Impersonation
+  router.post('/api/v1/admin/tenants/:slug/support-view', requireAdminPermission('SUPPORT_VIEW'), async (req, res) => {
+    const slug = String(req.params.slug || '').toLowerCase();
+    const bundle = store.bundlesBySlug.get(slug);
+    if (!bundle) {
+      res.status(404).json({ error: 'Tenant not found.' });
+      return;
+    }
+    const reason = String((req.body as { reason?: string })?.reason || '').trim();
+    if (reason.length < 5) {
+      res.status(400).json({ error: 'A support troubleshooting reason (min 5 chars) is required for audit compliance.' });
+      return;
+    }
+    const adminCtx = resolveAdminContext(req);
+    const adminEmail = adminCtx?.session.email || 'admin@zillbill.com';
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+    const record: SupportImpersonationRecord = {
+      id: `sup_${crypto.randomBytes(5).toString('hex')}`,
+      admin_email: adminEmail,
+      tenant_slug: slug,
+      reason,
+      expires_at: expiresAt,
+      created_at: new Date().toISOString(),
+    };
+    store.supportImpersonations.unshift(record);
+    await ensureLiveTenantSynced(bundle);
+    let sessionToken = '';
+    if (posBridge) {
+      const issued = await posBridge.issuePosSessionForTenant(req, res, {
+        slug,
+        role: 'OWNER',
+        name: `${adminCtx?.session.name || 'Support'} (Read-Only)`,
+        email: adminEmail,
+        authMode: 'SUPPORT_VIEW',
+        isSupportReadOnly: true,
+        supportReason: reason,
+        supportAdminEmail: adminEmail,
+        ttlSeconds: 15 * 60,
+      });
+      sessionToken = issued.sessionToken;
+    }
+    auditAdminAction(req, 'SUPPORT_IMPERSONATION_STARTED', 'tenant', slug, `15-min Read-Only Support View: ${reason}`);
+    persistControlState();
+    const prod = isProductionZillBillHost(req);
+    const launchUrl = prod ? `https://${slug}.zillbill.com/owner` : `/t/${slug}/owner`;
+    res.json({
+      ok: true,
+      impersonation: record,
+      sessionToken,
+      launch_url: launchUrl,
+      read_only: true,
+      expires_at: expiresAt,
+    });
+  });
+
+  // Invoices + Void + Custom Invoice
   router.get('/api/v1/admin/invoices', requireMasterAdmin, (_req, res) => {
     const invoices = store.toAdminInvoices();
     res.json({ invoices, count: invoices.length });
   });
 
-  router.post('/api/v1/admin/invoices/:id/mark-paid', requireMasterAdmin, async (req, res) => {
+  router.post('/api/v1/admin/invoices/:id/mark-paid', requireAdminPermission('BILLING_OPS'), async (req, res) => {
     const updated = store.markInvoicePaid(String(req.params.id || ''));
     if (!updated) {
       res.status(404).json({ error: 'Invoice not found.' });
@@ -2145,17 +3050,138 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     if (posBridge) {
       await posBridge.syncTenantStatus(updated.slug, 'ACTIVE');
     }
+    auditAdminAction(req, 'INVOICE_MARKED_PAID', 'invoice', updated.id, `Marked paid (${updated.slug}, ${updated.amount_paisa} paisa)`);
     persistControlState();
     res.json({ invoice: updated });
   });
 
-  router.get('/api/v1/admin/demo-requests', requireMasterAdmin, (req, res) => {
+  router.post('/api/v1/admin/invoices/:id/void', requireAdminPermission('BILLING_OPS'), (req, res) => {
+    const invoiceId = String(req.params.id || '');
+    const reason = String((req.body as { reason?: string })?.reason || 'Voided by billing ops').trim();
+    for (const bundle of store.bundlesBySlug.values()) {
+      const inv = bundle.invoices.find((i) => i.id === invoiceId);
+      if (!inv) continue;
+      if (inv.status === 'paid') {
+        res.status(400).json({ error: 'Paid invoices cannot be voided directly.' });
+        return;
+      }
+      inv.status = 'void';
+      inv.voided_at = new Date().toISOString();
+      inv.void_reason = reason;
+      auditAdminAction(req, 'INVOICE_VOIDED', 'invoice', inv.id, `Voided ${inv.id} (${bundle.tenant.slug}): ${reason}`);
+      persistControlState();
+      res.json({
+        invoice: {
+          ...inv,
+          account_id: bundle.account.id,
+          restaurant_name: bundle.account.restaurant_name,
+          slug: bundle.tenant.slug,
+          owner_email: bundle.account.email,
+          due_date: toDateOnly(bundle.subscription.trial_ends_at || inv.period_end),
+        },
+      });
+      return;
+    }
+    res.status(404).json({ error: 'Invoice not found.' });
+  });
+
+  router.post('/api/v1/admin/invoices/custom', requireAdminPermission('BILLING_OPS'), (req, res) => {
+    const b = (req.body || {}) as { slug?: string; amount_paisa?: number; description?: string; due_days?: number };
+    const slug = String(b.slug || '').trim().toLowerCase();
+    const bundle = store.bundlesBySlug.get(slug);
+    if (!bundle) {
+      res.status(404).json({ error: 'Tenant not found.' });
+      return;
+    }
+    const amountPaisa = Math.round(Number(b.amount_paisa || 0));
+    if (!Number.isFinite(amountPaisa) || amountPaisa < 100) {
+      res.status(400).json({ error: 'Amount (in paisa) must be at least 100 (Rs 1).' });
+      return;
+    }
+    const dueDays = Math.max(1, Math.min(90, Math.round(Number(b.due_days || 7))));
+    const now = new Date();
+    const periodEnd = addDaysIso(now, dueDays);
+    const inv: InvoiceRecord = {
+      id: `inv_cst_${crypto.randomBytes(4).toString('hex')}`,
+      amount_paisa: amountPaisa,
+      status: 'unpaid',
+      kind: 'custom',
+      description: String(b.description || 'Custom onboarding / enterprise services').trim().slice(0, 180),
+      period_start: now.toISOString(),
+      period_end: periodEnd,
+      created_at: now.toISOString(),
+    };
+    bundle.invoices.push(inv);
+    auditAdminAction(req, 'CUSTOM_INVOICE_ISSUED', 'invoice', inv.id, `Issued custom invoice ${inv.id} (${amountPaisa} paisa) to ${slug}`);
+    persistControlState();
+    res.status(201).json({
+      invoice: {
+        ...inv,
+        account_id: bundle.account.id,
+        restaurant_name: bundle.account.restaurant_name,
+        slug: bundle.tenant.slug,
+        owner_email: bundle.account.email,
+        due_date: toDateOnly(periodEnd),
+      },
+    });
+  });
+
+  // IBFT / Raast Payment Slip Verification Queue
+  router.get('/api/v1/admin/slips', requireAdminPermission('SLIPS_REVIEW'), (_req, res) => {
+    res.json({ slips: store.paymentSlips, count: store.paymentSlips.length });
+  });
+
+  router.post('/api/v1/admin/slips/:id/approve', requireAdminPermission('SLIPS_REVIEW'), async (req, res) => {
+    const slip = store.paymentSlips.find((s) => s.id === req.params.id);
+    if (!slip) {
+      res.status(404).json({ error: 'Payment slip not found.' });
+      return;
+    }
+    if (slip.status === 'APPROVED') {
+      res.json({ slip, already_approved: true });
+      return;
+    }
+    const adminCtx = resolveAdminContext(req);
+    slip.status = 'APPROVED';
+    slip.reviewed_by = adminCtx?.session.email || 'admin@zillbill.com';
+    slip.reviewed_at = new Date().toISOString();
+    const updatedInv = store.markInvoicePaid(slip.invoice_id);
+    if (updatedInv && posBridge) {
+      await posBridge.syncTenantStatus(updatedInv.slug, 'ACTIVE');
+    }
+    auditAdminAction(req, 'SLIP_APPROVED', 'slip', slip.id, `Approved IBFT/Raast slip ${slip.transfer_ref} & activated ${slip.tenant_slug}`);
+    persistControlState();
+    res.json({ slip, invoice: updatedInv });
+  });
+
+  router.post('/api/v1/admin/slips/:id/reject', requireAdminPermission('SLIPS_REVIEW'), (req, res) => {
+    const slip = store.paymentSlips.find((s) => s.id === req.params.id);
+    if (!slip) {
+      res.status(404).json({ error: 'Payment slip not found.' });
+      return;
+    }
+    const reason = String((req.body as { reason?: string })?.reason || 'Reference mismatch / amount not credited').trim();
+    const adminCtx = resolveAdminContext(req);
+    slip.status = 'REJECTED';
+    slip.reviewed_by = adminCtx?.session.email || 'admin@zillbill.com';
+    slip.reviewed_at = new Date().toISOString();
+    slip.rejection_reason = reason;
+    auditAdminAction(req, 'SLIP_REJECTED', 'slip', slip.id, `Rejected slip ${slip.transfer_ref}: ${reason}`);
+    persistControlState();
+    res.json({ slip });
+  });
+
+  // Demo Requests Mini-CRM + 1-Click Trial Provision
+  router.get('/api/v1/admin/demo-requests', requireAdminPermission('DEMO_CRM'), (req, res) => {
     const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100) || 100));
-    const list = store.demoRequests.slice(0, limit);
+    const list = store.demoRequests.slice(0, limit).map((d) => ({
+      ...d,
+      ...(store.demoCrmById[d.id] || {}),
+    }));
     res.json({ demo_requests: list, count: list.length });
   });
 
-  router.post('/api/v1/admin/demo-requests/:id/status', requireMasterAdmin, (req, res) => {
+  router.post('/api/v1/admin/demo-requests/:id/status', requireAdminPermission('DEMO_CRM'), (req, res) => {
     const nextStatus = String((req.body as { status?: string })?.status || '') as DemoRequestStatus;
     if (nextStatus !== 'new' && nextStatus !== 'contacted' && nextStatus !== 'closed') {
       res.status(400).json({ error: 'Status must be new, contacted, or closed.' });
@@ -2167,27 +3193,215 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       return;
     }
     item.status = nextStatus;
+    auditAdminAction(req, 'DEMO_STATUS_UPDATED', 'demo_request', item.id, `Status set to ${nextStatus}`);
     persistControlState();
-    res.json({ demo_request: item });
+    res.json({ demo_request: { ...item, ...(store.demoCrmById[item.id] || {}) } });
   });
 
-  router.get('/api/v1/admin/reminders', requireMasterAdmin, (_req, res) => {
-    res.json({ reminders: store.reminders, count: store.reminders.length });
+  router.patch('/api/v1/admin/demo-requests/:id', requireAdminPermission('DEMO_CRM'), (req, res) => {
+    const item = store.demoRequests.find((d) => d.id === req.params.id);
+    if (!item) {
+      res.status(404).json({ error: 'Demo request not found.' });
+      return;
+    }
+    const b = (req.body || {}) as DemoCrmExtension & { status?: DemoRequestStatus };
+    if (b.status && ['new', 'contacted', 'closed'].includes(b.status)) {
+      item.status = b.status;
+    }
+    store.demoCrmById[item.id] = {
+      ...(store.demoCrmById[item.id] || {}),
+      ...(b.call_notes !== undefined ? { call_notes: String(b.call_notes).slice(0, 1000) } : {}),
+      ...(b.follow_up_at !== undefined ? { follow_up_at: String(b.follow_up_at) } : {}),
+      ...(b.assigned_to !== undefined ? { assigned_to: String(b.assigned_to).trim() } : {}),
+    };
+    auditAdminAction(req, 'DEMO_CRM_UPDATED', 'demo_request', item.id, `Updated CRM notes/follow-up for ${item.restaurant_name}`);
+    persistControlState();
+    res.json({ demo_request: { ...item, ...store.demoCrmById[item.id] } });
   });
 
-  router.get('/api/v1/admin/overview', requireMasterAdmin, (_req, res) => {
-    const bundles = Array.from(store.bundlesBySlug.values());
-    res.json({
-      accounts: bundles.map((b) => b.account),
-      subscriptions: bundles.map((b) => b.subscription),
-      tenants: bundles.map((b) => b.tenant),
-      invoices: store.toAdminInvoices(),
-      demo_requests_count: store.demoRequests.length,
-      reminders_count: store.reminders.length,
+  router.post('/api/v1/admin/demo-requests/:id/provision', requireAdminPermission('DEMO_CRM'), async (req, res) => {
+    const item = store.demoRequests.find((d) => d.id === req.params.id);
+    if (!item) {
+      res.status(404).json({ error: 'Demo request not found.' });
+      return;
+    }
+    const ownerEmail = item.business_email.trim().toLowerCase();
+    if (store.slugByEmail.has(ownerEmail)) {
+      const existingSlug = store.slugByEmail.get(ownerEmail)!;
+      res.status(409).json({ error: `Already provisioned as ${existingSlug}.zillbill.com` });
+      return;
+    }
+    const planId = (String((req.body as { plan_id?: string })?.plan_id || 'growth').toLowerCase()) as PlanId;
+    const plan = getPlan(planId) || PLANS[1];
+    const staffPin = String((req.body as { staff_pin?: string })?.staff_pin || '1234');
+    let slug = slugifyRestaurant(item.restaurant_name);
+    if (store.bundlesBySlug.has(slug)) {
+      slug = `${slug}-${crypto.randomBytes(2).toString('hex')}`;
+    }
+    const now = new Date();
+    const trialEnds = addDaysIso(now, plan.trial_days);
+    const periodEnd = addMonthsIso(new Date(trialEnds), 1);
+    let authUser = store.usersByEmail.get(ownerEmail);
+    if (!authUser) {
+      authUser = {
+        id: `acc_${crypto.randomBytes(5).toString('hex')}`,
+        email: ownerEmail,
+        name: item.full_name,
+        auth_provider: 'password',
+        password_hash: hashSecretScrypt('Welcome@1234'),
+        master_admin: false,
+        created_at: now.toISOString(),
+      };
+      store.usersByEmail.set(ownerEmail, authUser);
+    }
+    const bundle: StoredTenantBundle = {
+      account: {
+        id: authUser.id,
+        email: ownerEmail,
+        owner_name: item.full_name,
+        restaurant_name: item.restaurant_name,
+        slug,
+        created_at: now.toISOString(),
+      },
+      tenant: {
+        id: `ten_${crypto.randomBytes(5).toString('hex')}`,
+        account_id: authUser.id,
+        slug,
+        status: 'provisioned',
+        branch_name: `${item.restaurant_name} Main Branch`,
+        tables_count: 12,
+        menu_items: [
+          { name: 'Signature Platter', price_paisa: 185000 },
+          { name: 'House Burger', price_paisa: 89000 },
+          { name: 'Fresh Mint Lemonade', price_paisa: 35000 },
+        ],
+        staff_pin_set: true,
+      },
+      staffPinHash: hashSecretScrypt(staffPin),
+      subscription: {
+        id: `sub_${crypto.randomBytes(5).toString('hex')}`,
+        status: 'trial',
+        plan_id: plan.id,
+        sendqon_addon: false,
+        monthly_paisa: plan.monthly_paisa,
+        trial_ends_at: trialEnds,
+        current_period_end: periodEnd,
+      },
+      invoices: [
+        {
+          id: `inv_${crypto.randomBytes(5).toString('hex')}`,
+          amount_paisa: plan.monthly_paisa,
+          status: 'unpaid',
+          kind: 'initial',
+          period_start: now.toISOString(),
+          period_end: periodEnd,
+          created_at: now.toISOString(),
+        },
+      ],
+    };
+    store.bundlesBySlug.set(slug, bundle);
+    store.slugByEmail.set(ownerEmail, slug);
+    item.status = 'closed';
+    store.demoCrmById[item.id] = {
+      ...(store.demoCrmById[item.id] || {}),
+      provisioned_tenant_slug: slug,
+    };
+    await ensureLiveTenantSynced(bundle, staffPin);
+    auditAdminAction(req, 'DEMO_PROVISIONED_TO_TENANT', 'tenant', slug, `Provisioned trial tenant from demo request ${item.id}`);
+    persistControlState();
+    res.status(201).json({
+      tenant: store.toAdminTenantView(bundle),
+      demo_request: { ...item, ...store.demoCrmById[item.id] },
     });
   });
 
-  router.post('/api/v1/admin/billing/run', requireMasterAdmin, async (_req, res) => {
+  // Reminders Queue + 1-Click WhatsApp Fallback
+  router.get('/api/v1/admin/reminders', requireMasterAdmin, (_req, res) => {
+    const bundleByAccount = new Map<string, StoredTenantBundle>();
+    for (const b of store.bundlesBySlug.values()) {
+      bundleByAccount.set(b.account.id, b);
+    }
+    const enriched = store.reminders.map((r) => {
+      const b = bundleByAccount.get(r.account_id);
+      const inv = b?.invoices.find((i) => i.id === r.invoice_id) || b?.invoices[b.invoices.length - 1];
+      const amountPkr = Math.round((inv?.amount_paisa || b?.subscription.monthly_paisa || 0) / 100);
+      const msg = `Assalam-o-Alaikum ${b?.account.owner_name || 'Partner'}, friendly reminder from Zill Bill regarding ${b?.account.restaurant_name || 'your workspace'} (${r.kind.replace(/_/g, ' ')}) — PKR ${amountPkr.toLocaleString()}. Please share your IBFT/Raast slip in your dashboard.`;
+      return {
+        ...r,
+        tenant_slug: b?.tenant.slug || '',
+        restaurant_name: b?.account.restaurant_name || 'Unknown Workspace',
+        owner_email: b?.account.email || '',
+        amount_paisa: inv?.amount_paisa || b?.subscription.monthly_paisa || 0,
+        whatsapp_deep_link: buildWhatsAppDeepLink('', msg),
+        message: msg,
+      };
+    });
+    res.json({ reminders: enriched, count: enriched.length });
+  });
+
+  router.post('/api/v1/admin/reminders/:id/resend', requireAdminPermission('BILLING_OPS'), (req, res) => {
+    const rem = store.reminders.find((r) => r.id === req.params.id);
+    if (!rem) {
+      res.status(404).json({ error: 'Reminder not found.' });
+      return;
+    }
+    rem.status = 'sent';
+    const b = Array.from(store.bundlesBySlug.values()).find((x) => x.account.id === rem.account_id);
+    const amountPkr = Math.round((b?.subscription.monthly_paisa || 0) / 100);
+    const msg = `Assalam-o-Alaikum ${b?.account.owner_name || 'Partner'}, reminder from Zill Bill for ${b?.account.restaurant_name || 'your restaurant'} (PKR ${amountPkr.toLocaleString()}).`;
+    auditAdminAction(req, 'REMINDER_RESENT', 'reminder', rem.id, `Re-sent reminder ${rem.kind} for ${b?.tenant.slug || rem.account_id}`);
+    persistControlState();
+    res.json({
+      ok: true,
+      reminder: rem,
+      whatsapp_deep_link: buildWhatsAppDeepLink('', msg),
+    });
+  });
+
+  // Abandoned Signups Tracker
+  router.get('/api/v1/admin/abandoned-signups', requireMasterAdmin, (_req, res) => {
+    const signups = store.getAbandonedSignups();
+    res.json({ signups, count: signups.length });
+  });
+
+  // Overview + Billing Dry-Run + Billing History + Live Billing Run
+  router.get('/api/v1/admin/overview', requireMasterAdmin, (_req, res) => {
+    const bundles = Array.from(store.bundlesBySlug.values());
+    res.json({
+      stats: store.computeStats(),
+      accounts: bundles.map((b) => b.account),
+      subscriptions: bundles.map((b) => b.subscription),
+      tenants: bundles.map((b) => store.toAdminTenantView(b)),
+      invoices: store.toAdminInvoices(),
+      demo_requests_count: store.demoRequests.length,
+      reminders_count: store.reminders.length,
+      pending_slips_count: store.paymentSlips.filter((s) => s.status === 'PENDING_VERIFICATION').length,
+    });
+  });
+
+  router.post('/api/v1/admin/billing/dry-run', requireAdminPermission('BILLING_OPS'), (req, res) => {
+    const preview = store.runBillingCycleDryRun();
+    const adminCtx = resolveAdminContext(req);
+    const totalPaisa = (preview.preview_tenants || []).reduce((acc, t) => acc + t.amount_paisa, 0);
+    store.billingRuns.unshift({
+      id: `brun_${crypto.randomBytes(4).toString('hex')}`,
+      run_mode: 'DRY_RUN',
+      triggered_by: adminCtx?.session.email || 'admin@zillbill.com',
+      invoices_generated: preview.renewal_invoices,
+      total_paisa: totalPaisa,
+      reminders_queued: preview.reminders_queued,
+      tenants_suspended: preview.tenants_suspended,
+      summary: `Dry-run: ${preview.expired} would expire, ${preview.renewal_invoices} renewal invoice(s), ${preview.reminders_queued} reminder(s).`,
+      created_at: new Date().toISOString(),
+    });
+    res.json(preview);
+  });
+
+  router.get('/api/v1/admin/billing/runs', requireMasterAdmin, (_req, res) => {
+    res.json({ runs: store.billingRuns, count: store.billingRuns.length });
+  });
+
+  router.post('/api/v1/admin/billing/run', requireAdminPermission('BILLING_OPS'), async (req, res) => {
     const result = store.runBillingCycle();
     if (posBridge) {
       for (const bundle of store.bundlesBySlug.values()) {
@@ -2196,8 +3410,165 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
         }
       }
     }
+    const adminCtx = resolveAdminContext(req);
+    store.billingRuns.unshift({
+      id: `brun_${crypto.randomBytes(4).toString('hex')}`,
+      run_mode: 'LIVE',
+      triggered_by: adminCtx?.session.email || 'admin@zillbill.com',
+      invoices_generated: result.renewal_invoices,
+      total_paisa: 0,
+      reminders_queued: result.reminders_queued,
+      tenants_suspended: result.tenants_suspended,
+      summary: `Live run: ${result.expired} expired, ${result.renewal_invoices} invoice(s), ${result.tenants_suspended} suspended.`,
+      created_at: new Date().toISOString(),
+    });
+    auditAdminAction(
+      req,
+      'BILLING_CYCLE_EXECUTED',
+      'billing',
+      'cycle',
+      `Expired ${result.expired}, invoices ${result.renewal_invoices}, suspended ${result.tenants_suspended}`
+    );
     persistControlState();
     res.json(result);
+  });
+
+  // Fleet Integration Health
+  router.get('/api/v1/admin/fleet-health', requireMasterAdmin, async (_req, res) => {
+    const fleet = posBridge?.getFleetHealthSummary ? await posBridge.getFleetHealthSummary() : [];
+    res.json({
+      fleet,
+      summary: {
+        total_tenants: fleet.length,
+        active_sessions: fleet.reduce((a, x) => a + x.activeSessions, 0),
+        fiscal_pending: fleet.reduce((a, x) => a + x.fiscalQueuePending, 0),
+        fiscal_failed: fleet.reduce((a, x) => a + x.fiscalQueueFailed, 0),
+        webhook_errors: fleet.reduce((a, x) => a + x.webhookErrors, 0),
+      },
+    });
+  });
+
+  // Province-Targeted Announcements & Tax Advisories
+  router.get('/api/v1/admin/announcements', requireMasterAdmin, (_req, res) => {
+    res.json({ announcements: store.announcements });
+  });
+
+  router.post('/api/v1/admin/announcements', requireAdminPermission('ANNOUNCEMENTS'), (req, res) => {
+    const b = (req.body || {}) as {
+      title?: string;
+      body?: string;
+      severity?: 'INFO' | 'WARNING' | 'CRITICAL';
+      target_provinces?: Array<'ALL' | 'PUNJAB' | 'SINDH' | 'KP' | 'ICT'>;
+      expires_at?: string;
+    };
+    const title = String(b.title || '').trim();
+    const body = String(b.body || '').trim();
+    if (title.length < 3 || body.length < 5) {
+      res.status(400).json({ error: 'Title and message body are required.' });
+      return;
+    }
+    const adminCtx = resolveAdminContext(req);
+    const ann: PlatformAnnouncementRecord = {
+      id: `ann_${crypto.randomBytes(4).toString('hex')}`,
+      title,
+      body,
+      severity: b.severity === 'CRITICAL' || b.severity === 'WARNING' ? b.severity : 'INFO',
+      target_provinces: Array.isArray(b.target_provinces) && b.target_provinces.length > 0 ? b.target_provinces : ['ALL'],
+      active: true,
+      expires_at: b.expires_at || undefined,
+      created_by: adminCtx?.session.email || 'admin@zillbill.com',
+      created_at: new Date().toISOString(),
+    };
+    store.announcements.unshift(ann);
+    auditAdminAction(req, 'ANNOUNCEMENT_PUBLISHED', 'announcement', ann.id, `Published "${ann.title}" (${ann.target_provinces.join(',')})`);
+    persistControlState();
+    res.status(201).json({ announcement: ann });
+  });
+
+  router.delete('/api/v1/admin/announcements/:id', requireAdminPermission('ANNOUNCEMENTS'), (req, res) => {
+    const idx = store.announcements.findIndex((a) => a.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Announcement not found.' });
+      return;
+    }
+    const [removed] = store.announcements.splice(idx, 1);
+    auditAdminAction(req, 'ANNOUNCEMENT_REMOVED', 'announcement', removed.id, `Removed "${removed.title}"`);
+    persistControlState();
+    res.json({ deleted: true, id: removed.id });
+  });
+
+  // Scoped Internal Super Admin Team RBAC
+  router.get('/api/v1/admin/team', requireAdminPermission('TEAM_RBAC'), (_req, res) => {
+    res.json({ team: store.adminTeam });
+  });
+
+  router.post('/api/v1/admin/team', requireAdminPermission('TEAM_RBAC'), (req, res) => {
+    const b = (req.body || {}) as { email?: string; name?: string; admin_role?: AdminPlatformRole; password?: string };
+    const email = String(b.email || '').trim().toLowerCase();
+    const name = String(b.name || '').trim();
+    const role = b.admin_role;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || name.length < 2) {
+      res.status(400).json({ error: 'Valid email and name are required.' });
+      return;
+    }
+    if (!role || !['MASTER_ADMIN', 'BILLING_OPS', 'SALES_REP', 'SUPPORT_ENGINEER'].includes(role)) {
+      res.status(400).json({ error: 'Role must be MASTER_ADMIN, BILLING_OPS, SALES_REP, or SUPPORT_ENGINEER.' });
+      return;
+    }
+    if (store.adminTeam.some((m) => m.email.toLowerCase() === email)) {
+      res.status(409).json({ error: 'Admin user with this email already exists.' });
+      return;
+    }
+    const adminCtx = resolveAdminContext(req);
+    const member: AdminTeamMember = {
+      id: `adm_${crypto.randomBytes(4).toString('hex')}`,
+      email,
+      name,
+      admin_role: role,
+      active: true,
+      created_by: adminCtx?.session.email || 'admin@zillbill.com',
+      created_at: new Date().toISOString(),
+    };
+    store.adminTeam.push(member);
+    if (!store.usersByEmail.has(email)) {
+      const pw = b.password && b.password.length >= 8 ? b.password : 'AdminStaff@1234';
+      store.usersByEmail.set(email, {
+        id: member.id,
+        email,
+        name,
+        auth_provider: 'password',
+        password_hash: hashSecretScrypt(pw),
+        master_admin: role === 'MASTER_ADMIN',
+        created_at: member.created_at,
+      });
+    }
+    auditAdminAction(req, 'ADMIN_TEAM_MEMBER_ADDED', 'admin_user', member.id, `Added ${email} as ${role}`);
+    persistControlState();
+    res.status(201).json({ member });
+  });
+
+  router.patch('/api/v1/admin/team/:id', requireAdminPermission('TEAM_RBAC'), (req, res) => {
+    const member = store.adminTeam.find((m) => m.id === req.params.id);
+    if (!member) {
+      res.status(404).json({ error: 'Team member not found.' });
+      return;
+    }
+    const b = (req.body || {}) as { admin_role?: AdminPlatformRole; active?: boolean };
+    if (b.admin_role && ['MASTER_ADMIN', 'BILLING_OPS', 'SALES_REP', 'SUPPORT_ENGINEER'].includes(b.admin_role)) {
+      member.admin_role = b.admin_role;
+    }
+    if (typeof b.active === 'boolean') {
+      member.active = b.active;
+    }
+    auditAdminAction(req, 'ADMIN_TEAM_MEMBER_UPDATED', 'admin_user', member.id, `Updated ${member.email} (${member.admin_role}, active=${member.active})`);
+    persistControlState();
+    res.json({ member });
+  });
+
+  // Immutable Platform Audit Log
+  router.get('/api/v1/admin/audit-log', requireAdminPermission('AUDIT_READ'), (req, res) => {
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100) || 100));
+    res.json({ logs: store.platformAuditLog.slice(0, limit), count: store.platformAuditLog.length });
   });
 
   return router;

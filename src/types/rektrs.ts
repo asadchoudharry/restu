@@ -6,7 +6,7 @@ export type ModuleId =
   | 'P-01' | 'P-02' | 'P-03' | 'P-04' | 'P-05' | 'P-06' | 'P-07' | 'P-08' | 'P-09'
   | 'E-01' | 'E-02' | 'E-03' | 'E-04' | 'E-05' | 'E-06' | 'E-07' | 'E-08';
 
-export type UserRole = 'PLATFORM_ADMIN' | 'OWNER' | 'MANAGER' | 'CASHIER' | 'WAITER' | 'KITCHEN';
+export type UserRole = 'PLATFORM_ADMIN' | 'OWNER' | 'MANAGER' | 'CASHIER' | 'WAITER' | 'KITCHEN' | 'ACCOUNTANT';
 export type CurrencyCode = 'PKR' | 'AED' | 'SAR' | 'KWD' | 'BHD' | 'GBP';
 
 export interface TenantSummary {
@@ -213,11 +213,14 @@ export interface StaffMember {
   name: string;
   email?: string;
   role: UserRole;
+  status?: 'ACTIVE' | 'DISABLED';
   pin?: string;
   pinHash?: string;
   pinAttempts: number;
   lockedUntil?: string | null;
+  pinUpdatedAt?: string | null;
   branch: string;
+  assignedBranchIds?: string[];
   baseSalaryPaisa: number;
   overtimePaisa: number;
   tipPoolPaisa: number;
@@ -775,6 +778,13 @@ export interface AuditLogEntry {
   detail: string;
   severity: 'INFO' | 'WARNING' | 'CRITICAL';
   cctvBookmarkId?: string;
+  requestedById?: string;
+  requestedByName?: string;
+  requestedByRole?: string;
+  approvedById?: string;
+  approvedByName?: string;
+  approvedByRole?: string;
+  overrideType?: string;
   geoLocation?: {
     ip: string;
     city: string;
@@ -782,6 +792,39 @@ export interface AuditLogEntry {
     isp: string;
     suspicious: boolean;
   };
+}
+
+export interface DeviceSessionRecord {
+  id: string;
+  tenantId: string;
+  staffId: string;
+  staffName: string;
+  role: UserRole;
+  surface: string;
+  deviceLabel: string;
+  ipAddress: string;
+  userAgent: string;
+  createdAt: string;
+  lastSeenAt: string;
+  expiresAt: string;
+  revokedAt?: string | null;
+  revokedBy?: string | null;
+  isCurrent?: boolean;
+}
+
+export interface BusinessBrandingProfile {
+  businessName: string;
+  logoDataUrl?: string;
+  ntn?: string;
+  strn?: string;
+  posRegistrationId?: string;
+  receiptFooter?: string;
+  invoicePrefix?: string;
+  bilingualUrdu?: boolean;
+  cashTaxBps: number;
+  digitalTaxBps: number;
+  taxAuthority: string;
+  updatedAt?: string;
 }
 
 export interface FeedbackEntry {
@@ -929,6 +972,14 @@ export interface SystemContextPayload {
   coaAccounts?: CoaAccountEntry[];
   khataEvents?: KhataCollectionEvent[];
   offlineCreditBufferCapPaisa?: number;
+  businessProfile?: BusinessBrandingProfile;
+  activeDeviceSessionsCount?: number;
+  isSupportReadOnly?: boolean;
+  supportImpersonationNotice?: {
+    adminEmail: string;
+    reason: string;
+    expiresAt: string;
+  } | null;
 }
 
 export interface FiscalSyncEntry {

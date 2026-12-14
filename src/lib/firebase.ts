@@ -2,7 +2,20 @@ import { initializeApp, getApps, getApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+const envMeta = (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
+const resolvedFirebaseConfig = {
+  ...firebaseConfig,
+  ...(envMeta.VITE_FIREBASE_API_KEY ? { apiKey: envMeta.VITE_FIREBASE_API_KEY } : {}),
+  ...(envMeta.VITE_FIREBASE_AUTH_DOMAIN ? { authDomain: envMeta.VITE_FIREBASE_AUTH_DOMAIN } : {}),
+  ...(envMeta.VITE_FIREBASE_PROJECT_ID ? { projectId: envMeta.VITE_FIREBASE_PROJECT_ID } : {}),
+  ...(envMeta.VITE_FIREBASE_STORAGE_BUCKET ? { storageBucket: envMeta.VITE_FIREBASE_STORAGE_BUCKET } : {}),
+  ...(envMeta.VITE_FIREBASE_MESSAGING_SENDER_ID
+    ? { messagingSenderId: envMeta.VITE_FIREBASE_MESSAGING_SENDER_ID }
+    : {}),
+  ...(envMeta.VITE_FIREBASE_APP_ID ? { appId: envMeta.VITE_FIREBASE_APP_ID } : {}),
+};
+
+const app = getApps().length ? getApp() : initializeApp(resolvedFirebaseConfig);
 export const auth = getAuth(app);
 export const googleAuthProvider = new GoogleAuthProvider();
 

@@ -2,27 +2,25 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   AlertCircle,
-  CalendarPlus,
-  CheckCircle2,
-  ExternalLink,
-  PauseCircle,
-  PlayCircle,
   Plus,
   RefreshCw,
   Search,
   X,
 } from 'lucide-react';
 import { AdminLayout } from './AdminLayout';
+import { TenantDetailDrawer } from '@zb/components/admin/TenantDetailDrawer';
 import { useFeedback } from '@zb/components/ui/FeedbackProvider';
 import {
   activateAdminTenant,
   extendAdminTenantTrial,
   getAdminTenantDetail,
   getAdminTenants,
+  getPackages,
   markAdminInvoicePaid,
   provisionAdminTenant,
   suspendAdminTenant,
   type AdminTenantView,
+  type PackagePlan,
   type SubscriptionStatus,
 } from '@zb/lib/api';
 import { getTenantHref } from '@zb/lib/host';
@@ -75,12 +73,17 @@ export function AdminTenantsPage() {
   const [pPin, setPPin] = useState('1234');
   const [pActivate, setPActivate] = useState(false);
 
+  const [packages, setPackages] = useState<PackagePlan[]>([]);
+
   const loadTenants = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await getAdminTenants();
+      const [res, pkgRes] = await Promise.all([getAdminTenants(), getPackages().catch(() => ({ plans: [] }))]);
       setTenants(res.tenants);
+      if (pkgRes.plans.length > 0) {
+        setPackages(pkgRes.plans);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load tenants.');
     } finally {
@@ -358,6 +361,7 @@ export function AdminTenantsPage() {
                 <th className="py-3 px-4">Owner</th>
                 <th className="py-3 px-4">Plan</th>
                 <th className="py-3 px-4">Status</th>
+                <th className="py-3 px-4">Health</th>
                 <th className="py-3 px-4">Invoice</th>
                 <th className="py-3 px-4 text-right">Period / Trial End</th>
               </tr>
@@ -389,6 +393,20 @@ export function AdminTenantsPage() {
                     </span>
                     <div className="text-[11px] text-[#64748B] capitalize">{t.tenant_status}</div>
                   </td>
+                  <td className="py-3.5 px-4">
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono-tabular font-semibold rounded border ${
+                        t.health_tier === 'AT_RISK'
+                          ? 'bg-red-50 text-red-700 border-red-200'
+                          : t.health_tier === 'WATCH'
+                            ? 'bg-amber-50 text-amber-800 border-amber-200'
+                            : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                      }`}
+                    >
+                      <span>{t.health_score ?? 85}</span>
+                      <span>{t.health_tier || 'HEALTHY'}</span>
+                    </span>
+                  </td>
                   <td className="py-3.5 px-4 font-mono-tabular text-xs">
                     {t.invoice_status ? (
                       <span
@@ -414,188 +432,22 @@ export function AdminTenantsPage() {
         </div>
       )}
 
-      {/* Tenant Detail Slide-Over Drawer */}
-      {selectedSlug && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="Tenant details"
-          className="fixed inset-0 z-50 flex justify-end"
-        >
-          <div className="fixed inset-0 bg-[#101820]/50" onClick={() => setSelectedSlug(null)} />
-          <div className="relative w-full max-w-lg bg-white h-full overflow-y-auto shadow-2xl border-l border-[#101820]/12 flex flex-col">
-            <div className="sticky top-0 bg-white border-b border-[#101820]/10 px-6 py-4 flex items-center justify-between gap-3 z-10">
-              <div className="min-w-0">
-                <p className="text-xs text-[#64748B]">Tenant Detail</p>
-                <h2 className="text-lg font-bold text-[#101820] truncate">
-                  {detail?.restaurant_name || selectedSlug}
-                </h2>
-              </div>
-              <button
-                type="button"
-                aria-label="Close tenant drawer"
-                onClick={() => setSelectedSlug(null)}
-                className="w-11 h-11 inline-flex items-center justify-center rounded-lg hover:bg-[#101820]/5 cursor-pointer"
-              >
-                <X className="w-5 h-5" aria-hidden="true" />
-              </button>
-            </div>
-
-            {detailLoading || !detail ? (
-              <div className="p-6 space-y-4">
-                <div className="h-20 bg-[#101820]/6 rounded-xl animate-pulse" />
-                <div className="h-32 bg-[#101820]/6 rounded-xl animate-pulse" />
-              </div>
-            ) : (
-              <div className="p-6 space-y-6 flex-1">
-                <div className="grid grid-cols-2 gap-4 p-4 rounded-xl bg-[#F7F8F3] border border-[#101820]/10 text-xs">
-                  <div>
-                    <div className="text-[#64748B]">Subdomain</div>
-                    <button
-                      type="button"
-                      onClick={() => launchTenantSurface(detail.slug, '')}
-                      className="font-mono-tabular font-semibold text-[#101820] hover:underline inline-flex items-center gap-1 mt-0.5 break-all cursor-pointer text-left"
-                    >
-                      <span>{detail.subdomain}</span>
-                      <ExternalLink className="w-3 h-3 shrink-0" aria-hidden="true" />
-                    </button>
-                  </div>
-                  <div>
-                    <div className="text-[#64748B]">Plan</div>
-                    <div className="font-semibold text-[#101820] mt-0.5">
-                      {detail.plan_name} · <span className="font-mono-tabular">{formatMonthlyPaisa(detail.monthly_paisa)}</span>
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[#64748B]">Subscription</div>
-                    <div className={`font-semibold capitalize mt-0.5 ${statusColor(detail.subscription_status)}`}>
-                      {detail.subscription_status} ({detail.tenant_status})
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[#64748B]">Owner</div>
-                    <div className="font-medium text-[#101820] mt-0.5 truncate">{detail.owner_email}</div>
-                  </div>
-                  <div>
-                    <div className="text-[#64748B]">Branch & Floor</div>
-                    <div className="font-medium text-[#101820] mt-0.5">
-                      {detail.branch_name} · {detail.tables_count} tables · {detail.menu_count} items
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[#64748B]">Staff PIN</div>
-                    <div className="font-medium text-[#101820] mt-0.5">
-                      {detail.staff_pin_set ? 'Configured' : 'Not set'}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-[#64748B]">Trial Ends</div>
-                    <div className="font-mono-tabular text-[#101820] mt-0.5">{formatDateShort(detail.trial_ends_at)}</div>
-                  </div>
-                  <div>
-                    <div className="text-[#64748B]">Current Period End</div>
-                    <div className="font-mono-tabular text-[#101820] mt-0.5">
-                      {formatDateShort(detail.current_period_end)}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Direct Live POS / Restaurant System Launchpad */}
-                <div className="space-y-2.5">
-                  <h3 className="text-xs font-semibold text-[#64748B]">Open Live Restaurant System</h3>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                    {[
-                      { label: 'POS Till', path: '/pos' },
-                      { label: 'Kitchen KDS', path: '/kitchen' },
-                      { label: 'Waiter Floor', path: '/waiter' },
-                      { label: 'Pay / Cash', path: '/pay' },
-                      { label: 'Admin ERP', path: '/owner' },
-                      { label: 'Tenant Hub', path: '' },
-                    ].map((item) => (
-                      <button
-                        key={item.label}
-                        type="button"
-                        onClick={() => launchTenantSurface(detail.slug, item.path)}
-                        className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#101820] bg-[#F7F8F3] hover:bg-[#C8F546] border border-[#101820]/15 rounded-lg transition-colors cursor-pointer"
-                      >
-                        <span>{item.label}</span>
-                        <ExternalLink className="w-3 h-3" aria-hidden="true" />
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Billing & Lifecycle Actions */}
-                <div className="space-y-3">
-                  <h3 className="text-xs font-semibold text-[#64748B]">Admin Actions</h3>
-
-                  {detail.latest_invoice_id && detail.invoice_status !== 'paid' && (
-                    <button
-                      type="button"
-                      disabled={actionBusy}
-                      onClick={() => void handleMarkLatestPaid(detail)}
-                      className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] rounded-lg border border-[#101820]/15 disabled:opacity-50 cursor-pointer"
-                    >
-                      <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
-                      <span>
-                        Mark Paid ({detail.latest_invoice_id} · {formatPaisa(detail.invoice_amount_paisa)})
-                      </span>
-                    </button>
-                  )}
-
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <button
-                      type="button"
-                      disabled={actionBusy}
-                      onClick={() => void handleActivate(detail)}
-                      className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-[#101820] bg-white hover:bg-[#F7F8F3] border border-[#101820]/18 rounded-lg disabled:opacity-50 cursor-pointer"
-                    >
-                      <PlayCircle className="w-4 h-4 text-[#059669]" aria-hidden="true" />
-                      <span>Activate</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={actionBusy}
-                      onClick={() => void handleSuspend(detail)}
-                      className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg disabled:opacity-50 cursor-pointer"
-                    >
-                      <PauseCircle className="w-4 h-4" aria-hidden="true" />
-                      <span>Suspend</span>
-                    </button>
-                  </div>
-
-                  {/* Extend Trial Inline Control */}
-                  <div className="p-4 rounded-xl bg-[#F7F8F3] border border-[#101820]/10 space-y-2.5">
-                    <label htmlFor="extend-trial-days" className="block text-xs font-semibold text-[#101820]">
-                      Extend Trial Window (1–365 days)
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        id="extend-trial-days"
-                        type="number"
-                        min={1}
-                        max={365}
-                        value={extendDays}
-                        onChange={(e) => setExtendDays(e.target.value)}
-                        className="w-24 min-h-[44px] px-3 py-2 text-sm font-mono-tabular bg-white border border-[#101820]/18 rounded-lg"
-                      />
-                      <button
-                        type="button"
-                        disabled={actionBusy}
-                        onClick={() => void handleExtendTrial(detail)}
-                        className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#101820] hover:bg-[#1e2c3a] rounded-lg disabled:opacity-50 cursor-pointer"
-                      >
-                        <CalendarPlus className="w-4 h-4 text-[#C8F546]" aria-hidden="true" />
-                        <span>Extend Trial</span>
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+      {/* Tenant Detail Slide-Over Drawer (Overview + Operqon Overrides + 15-min Support View) */}
+      <TenantDetailDrawer
+        selectedSlug={selectedSlug}
+        detail={detail}
+        detailLoading={detailLoading}
+        actionBusy={actionBusy}
+        extendDays={extendDays}
+        onExtendDaysChange={setExtendDays}
+        onClose={() => setSelectedSlug(null)}
+        onLaunchSurface={launchTenantSurface}
+        onMarkLatestPaid={handleMarkLatestPaid}
+        onActivate={handleActivate}
+        onSuspend={handleSuspend}
+        onExtendTrial={handleExtendTrial}
+        onTenantUpdated={syncUpdatedTenant}
+      />
 
       {/* Provision Restaurant Modal */}
       {provisionOpen && (
@@ -698,9 +550,19 @@ export function AdminTenantsPage() {
                   onChange={(e) => setPPlan(e.target.value as 'starter' | 'growth' | 'pro')}
                   className="w-full min-h-[42px] px-3 py-2 text-sm bg-white border border-[#101820]/18 rounded-lg"
                 >
-                  <option value="starter">Starter — PKR 4,999/mo</option>
-                  <option value="growth">Growth — PKR 10,999/mo</option>
-                  <option value="pro">Pro — PKR 20,999/mo</option>
+                  {packages.length > 0 ? (
+                    packages.map((pkg) => (
+                      <option key={pkg.id} value={pkg.id}>
+                        {pkg.name} — {formatMonthlyPaisa(pkg.monthly_paisa)}
+                      </option>
+                    ))
+                  ) : (
+                    <>
+                      <option value="starter">Starter — Rs 6,000/mo</option>
+                      <option value="growth">Growth — Rs 12,000/mo</option>
+                      <option value="pro">Pro — Rs 24,000/mo</option>
+                    </>
+                  )}
                 </select>
               </div>
               <div>

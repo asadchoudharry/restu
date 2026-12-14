@@ -1,249 +1,384 @@
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
+import { adminAuth } from '../lib/firebase-admin.ts';
 import type { UserRole } from '../types/rektrs.ts';
+import { isDeviceSessionRevoked, touchDeviceSession } from '../../server/services/device-sessions.ts';
+import { isAccountantReadOnlyBlocked, isSupportReadOnlyBlocked } from '../../server/services/rbac-policy.ts';
 
-const SESSION_SECRET =
-  process.env['SESSION_SIGNING_SECRET']?.trim() || crypto.randomBytes(32).toString('hex');
+let devFallbackSessionSecret: string | null = null;
+let devSessionWarningLogged = false;
+
+export function getRawSessionSecretEnv(): string {
+  return (
+    process.env.SESSION_SIGNING_SECRET ||
+    process.env.ZILLBILL_SESSION_SECRET ||
+    process.env.REKTRS_SESSION_SECRET ||
+    ''
+  ).trim();
+}
+
+export function assertSessionSecretReadyForProduction(): void {
+  if (process.env.NODE_ENV === 'production') {
+    const raw = getRawSessionSecretEnv();
+    if (raw.length < 32) {
+      throw new Error(
+        '[FATAL SECURITY] SESSION_SIGNING_SECRET (or ZILLBILL_SESSION_SECRET) must be configured (>= 32 chars) in production.'
+      );
+    }
+  }
+}
+
+export function getUnifiedSessionSecret(): string {
+  const raw = getRawSessionSecretEnv();
+  if (raw.length >= 32) return raw;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('[FATAL SECURITY] Missing or weak SESSION_SIGNING_SECRET in production (>= 32 chars required).');
+  }
+  if (!devFallbackSessionSecret) {
+    devFallbackSessionSecret = crypto.randomBytes(32).toString('hex');
+    if (!devSessionWarningLogged) {
+      devSessionWarningLogged = true;
+      console.warn(
+        '[SECURITY WARNING] SESSION_SIGNING_SECRET not set (dev mode). Using ephemeral in-memory secret — set a 32+ char secret before production.'
+      );
+    }
+  }
+  return devFallbackSessionSecret;
+}
 
 export function isPersistentSessionSecretConfigured(): boolean {
-  return Boolean(process.env['SESSION_SIGNING_SECRET']?.trim());
-}
-
-export interface VerifiedSessionUser {
-  id: string;
-  name: string;
-  role: UserRole;
-  authMode: 'PIN' | 'OIDC' | 'FIREBASE';
-  tenantId: string;
-  email?: string;
-  isSandboxSession?: boolean;
-}
-
-export interface AuthedRequest extends Request {
-  requestId?: string;
-  sessionUser?: VerifiedSessionUser;
-  activeTenantId?: string;
-  requestedTenantId?: string;
-  crossTenantBlocked?: boolean;
+  return getRawSessionSecretEnv().length >= 32;
 }
 
 export function hashStaffPin(pin: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(pin, salt, 32).toString('hex');
-  return `${salt}:${derived}`;
+  const derived = crypto.scryptSync(pin.trim(), salt, 32).toString('hex');
+  return `scrypt:${salt}:${derived}`;
 }
 
-export function verifyStaffPin(pin: string, storedHash: string): boolean {
-  const [salt, keyHex] = storedHash.split(':');
-  if (!salt || !keyHex) return false;
-  const derived = crypto.scryptSync(pin, salt, 32);
-  const storedBuf = Buffer.from(keyHex, 'hex');
-  if (derived.length !== storedBuf.length) return false;
-  return crypto.timingSafeEqual(derived, storedBuf);
+export function verifyStaffPin(pin: string, storedHash: string | undefined): boolean {
+  if (!storedHash || !pin) return false;
+  const sep = storedHash.includes(':') ? ':' : '$';
+  const parts = storedHash.split(sep);
+  if (parts.length === 3 && parts[0] === 'scrypt') {
+    const [, salt, expectedHex] = parts;
+    const derived = crypto.scryptSync(pin.trim(), salt, 32);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  }
+  if (parts.length === 2) {
+    const [salt, expectedHex] = parts;
+    const derived = crypto.scryptSync(pin.trim(), salt, 32);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  }
+  return false;
 }
 
-export function signSessionToken(user: VerifiedSessionUser): string {
-  const payload = Buffer.from(
-    JSON.stringify({
-      ...user,
-      exp: Date.now() + 1000 * 60 * 60 * 14, // 14-hour restaurant shift
-    })
-  ).toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
-  return `rk.${payload}.${sig}`;
+export interface SessionPayload {
+  id: string;
+  name: string;
+  role: UserRole;
+  email?: string;
+  authMode: 'PIN' | 'OIDC' | 'FIREBASE' | 'FIREBASE_GOOGLE' | 'SUPPORT_VIEW';
+  tenantId: string;
+  deviceSessionId?: string;
+  surface?: string;
+  assignedBranchIds?: string[];
+  isSandboxSession?: boolean;
+  isSupportReadOnly?: boolean;
+  supportReason?: string;
+  supportAdminEmail?: string;
+  iat: number;
+  exp: number;
 }
 
-export function verifySignedSessionToken(token: string): VerifiedSessionUser | null {
-  if (!token.startsWith('rk.')) return null;
+export interface AuthedRequest extends Request {
+  requestId?: string;
+  sessionUser?: SessionPayload;
+  firebaseUser?: {
+    uid: string;
+    email?: string;
+    name?: string;
+  };
+  activeTenantId?: string;
+  crossTenantBlocked?: boolean;
+  sessionRevoked?: boolean;
+}
+
+function base64UrlEncode(input: string | Buffer): string {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/=/g, '')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_');
+}
+
+function base64UrlDecode(input: string): string {
+  const pad = input.length % 4 === 0 ? '' : '='.repeat(4 - (input.length % 4));
+  return Buffer.from(input.replace(/-/g, '+').replace(/_/g, '/') + pad, 'base64').toString('utf8');
+}
+
+export function signSessionToken(payload: Omit<SessionPayload, 'iat' | 'exp'>, ttlSeconds = 12 * 3600): string {
+  const now = Math.floor(Date.now() / 1000);
+  const full: SessionPayload = {
+    ...payload,
+    iat: now,
+    exp: now + ttlSeconds,
+  };
+  const body = base64UrlEncode(JSON.stringify(full));
+  const sig = base64UrlEncode(
+    crypto.createHmac('sha256', getUnifiedSessionSecret()).update(body).digest()
+  );
+  return `rek.${body}.${sig}`;
+}
+
+export function verifySignedSessionToken(token: string | undefined): SessionPayload | null {
+  if (!token || !token.startsWith('rek.')) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
-  const [, payload, sig] = parts;
-  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+  const [, body, sig] = parts;
+  const expectedSig = base64UrlEncode(
+    crypto.createHmac('sha256', getUnifiedSessionSecret()).update(body).digest()
+  );
   const sigBuf = Buffer.from(sig);
   const expBuf = Buffer.from(expectedSig);
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
     return null;
   }
   try {
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as VerifiedSessionUser & {
-      exp: number;
-    };
-    if (Date.now() > parsed.exp) return null;
+    const parsed = JSON.parse(base64UrlDecode(body)) as SessionPayload;
+    if (!parsed.exp || parsed.exp < Math.floor(Date.now() / 1000)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export const verifySessionToken = verifySignedSessionToken;
+
+export function resolveAuthorizedTenantId(
+  session: Pick<SessionPayload, 'tenantId' | 'role' | 'isSandboxSession'> | null | undefined,
+  requestedTenantId: string | undefined,
+  defaultTenantId = 'rektrs-flagship'
+): { tenantId: string; crossTenantBlocked: boolean } {
+  const cleanRequested = (requestedTenantId || '').trim();
+  if (!session) {
     return {
-      id: parsed.id,
-      name: parsed.name,
-      role: parsed.role,
-      authMode: parsed.authMode,
-      tenantId: parsed.tenantId,
-      email: parsed.email,
-      isSandboxSession: Boolean(parsed.isSandboxSession || parsed.tenantId === 'rektrs-sandbox'),
+      tenantId: cleanRequested || defaultTenantId,
+      crossTenantBlocked: false,
+    };
+  }
+  if (session.isSandboxSession) {
+    const allowed = !cleanRequested || cleanRequested === session.tenantId;
+    return {
+      tenantId: session.tenantId,
+      crossTenantBlocked: !allowed,
+    };
+  }
+  if (session.role === 'PLATFORM_ADMIN') {
+    return {
+      tenantId: cleanRequested || session.tenantId || defaultTenantId,
+      crossTenantBlocked: false,
+    };
+  }
+  if (cleanRequested && cleanRequested !== session.tenantId) {
+    return {
+      tenantId: session.tenantId,
+      crossTenantBlocked: true,
+    };
+  }
+  return {
+    tenantId: session.tenantId || defaultTenantId,
+    crossTenantBlocked: false,
+  };
+}
+
+export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function getBearerOrCookieToken(req: Request): string | undefined {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const t = authHeader.slice(7).trim();
+    if (t) return t;
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  if (cookies['rektrs_session']) return cookies['rektrs_session'];
+  return undefined;
+}
+
+export function setSessionCookies(req: Request, res: Response, token: string, tenantId: string) {
+  const isSecure =
+    req.secure ||
+    req.headers['x-forwarded-proto'] === 'https' ||
+    process.env.NODE_ENV === 'production';
+  const sameSiteMode = process.env.EMBEDDED_IFRAME_PREVIEW === 'true' && isSecure ? 'None' : 'Lax';
+  const sameSite = sameSiteMode === 'None' ? 'SameSite=None; Secure' : isSecure ? 'SameSite=Lax; Secure' : 'SameSite=Lax';
+  const maxAge = 12 * 3600;
+  res.setHeader('Set-Cookie', [
+    `rektrs_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Max-Age=${maxAge}; ${sameSite}`,
+    `rektrs_tenant=${encodeURIComponent(tenantId)}; Path=/; Max-Age=${maxAge}; ${sameSite}`,
+  ]);
+}
+
+export function clearSessionCookies(req: Request, res: Response) {
+  const isSecure =
+    req.secure ||
+    req.headers['x-forwarded-proto'] === 'https' ||
+    process.env.NODE_ENV === 'production';
+  const sameSiteMode = process.env.EMBEDDED_IFRAME_PREVIEW === 'true' && isSecure ? 'None' : 'Lax';
+  const sameSite = sameSiteMode === 'None' ? 'SameSite=None; Secure' : isSecure ? 'SameSite=Lax; Secure' : 'SameSite=Lax';
+  res.setHeader('Set-Cookie', [
+    `rektrs_session=; Path=/; HttpOnly; Max-Age=0; ${sameSite}`,
+  ]);
+}
+
+export async function verifyFirebaseIdToken(idToken: string): Promise<{
+  uid: string;
+  email?: string;
+  name?: string;
+} | null> {
+  try {
+    const decoded = await adminAuth.verifyIdToken(idToken);
+    return {
+      uid: decoded.uid,
+      email: decoded.email,
+      name: decoded.name || decoded.email?.split('@')[0],
     };
   } catch {
     return null;
   }
 }
 
-function parseCookies(cookieHeader?: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!cookieHeader) return out;
-  for (const part of cookieHeader.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    const key = part.slice(0, idx).trim();
-    const val = part.slice(idx + 1).trim();
-    if (key) {
-      try {
-        out[key] = decodeURIComponent(val);
-      } catch {
-        out[key] = val;
+export async function attachSessionUser(req: AuthedRequest, res: Response, next: NextFunction) {
+  const token = getBearerOrCookieToken(req);
+  if (token) {
+    if (token.startsWith('rek.')) {
+      const session = verifySignedSessionToken(token);
+      if (session) {
+        if (session.deviceSessionId && isDeviceSessionRevoked(session.deviceSessionId)) {
+          req.sessionRevoked = true;
+          clearSessionCookies(req, res);
+          if (
+            req.path.startsWith('/api/v1/') &&
+            !req.path.startsWith('/api/v1/auth/') &&
+            !req.path.startsWith('/api/v1/tenant/pin') &&
+            !req.path.startsWith('/api/v1/session/context')
+          ) {
+            res.status(401).json({
+              error: 'SESSION_REVOKED',
+              message: 'This terminal session was signed out remotely. Please unlock again.',
+            });
+            return;
+          }
+        } else {
+          req.sessionUser = session;
+          touchDeviceSession(session.deviceSessionId);
+        }
+      }
+    } else {
+      const fb = await verifyFirebaseIdToken(token);
+      if (fb) {
+        req.firebaseUser = fb;
       }
     }
   }
-  return out;
-}
 
-export function setSessionCookies(req: Request, res: Response, sessionToken: string, tenantId: string): void {
-  const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  const sameSite = isSecure ? 'None; Secure; Partitioned' : 'Lax';
-  const maxAge = 60 * 60 * 14;
-  res.setHeader('Set-Cookie', [
-    `rektrs_session=${encodeURIComponent(sessionToken)}; HttpOnly; Path=/; Max-Age=${maxAge}; SameSite=${sameSite}`,
-    `rektrs_tenant=${encodeURIComponent(tenantId)}; HttpOnly; Path=/; Max-Age=${maxAge}; SameSite=${sameSite}`,
-  ]);
-}
-
-export function clearSessionCookies(req: Request, res: Response): void {
-  const isSecure = req.secure || req.headers['x-forwarded-proto'] === 'https';
-  const sameSite = isSecure ? 'None; Secure; Partitioned' : 'Lax';
-  res.setHeader('Set-Cookie', [
-    `rektrs_session=; HttpOnly; Path=/; Max-Age=0; SameSite=${sameSite}`,
-  ]);
-}
-
-/**
- * Resolves verified user identity & strictly enforces multi-tenant ownership.
- * Sandbox sessions are strictly isolated to 'rektrs-sandbox'.
- * Non-PLATFORM_ADMIN users cannot hijack another branch via x-rektrs-tenant headers.
- */
-export function resolveAuthorizedTenantId(
-  sessionUser: VerifiedSessionUser | undefined,
-  requestedTenantId: string | undefined,
-  defaultTenantId: string
-): { tenantId: string; crossTenantBlocked: boolean } {
-  if (!sessionUser) {
-    return {
-      tenantId: requestedTenantId || defaultTenantId,
-      crossTenantBlocked: false,
-    };
-  }
-
-  // Sandbox sessions are strictly quarantined inside 'rektrs-sandbox' and can NEVER cross into production branches.
-  if (sessionUser.isSandboxSession || sessionUser.tenantId === 'rektrs-sandbox') {
-    if (requestedTenantId && requestedTenantId !== 'rektrs-sandbox') {
-      return {
-        tenantId: 'rektrs-sandbox',
-        crossTenantBlocked: true,
-      };
-    }
-    return {
-      tenantId: 'rektrs-sandbox',
-      crossTenantBlocked: false,
-    };
-  }
-
-  // Only verified non-sandbox Platform Admins can access arbitrary tenant headers.
-  if (sessionUser.role === 'PLATFORM_ADMIN') {
-    return {
-      tenantId: requestedTenantId || sessionUser.tenantId || defaultTenantId,
-      crossTenantBlocked: false,
-    };
-  }
-
-  if (requestedTenantId && requestedTenantId !== sessionUser.tenantId) {
-    return {
-      tenantId: sessionUser.tenantId,
-      crossTenantBlocked: true,
-    };
-  }
-
-  return {
-    tenantId: sessionUser.tenantId || defaultTenantId,
-    crossTenantBlocked: false,
-  };
-}
-
-export async function attachSessionUser(
-  req: AuthedRequest,
-  _res: Response,
-  next: NextFunction
-): Promise<void> {
-  const isSseStream = req.method === 'GET' && req.path === '/events/stream';
-  const queryTenant =
-    isSseStream && typeof req.query?.tenantId === 'string' ? req.query.tenantId.trim() : '';
-  const queryToken =
-    isSseStream && typeof req.query?.token === 'string' ? req.query.token.trim() : '';
-
-  const cookies = parseCookies(req.headers.cookie);
-  const tenantHeader =
+  // Resolve active tenant with strict cross-tenant isolation
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const headerTenant =
     typeof req.headers['x-rektrs-tenant'] === 'string'
       ? req.headers['x-rektrs-tenant'].trim()
-      : queryTenant || (cookies['rektrs_tenant'] || '').trim();
-  const validRequestedTenant = tenantHeader && /^[a-z0-9-]+$/i.test(tenantHeader) ? tenantHeader : undefined;
-  req.requestedTenantId = validRequestedTenant;
+      : undefined;
+  const queryTenant = typeof req.query.tenantId === 'string' ? req.query.tenantId.trim() : undefined;
+  const requestedTenant = headerTenant || queryTenant || cookies['rektrs_tenant'];
+  const tenantResolution = resolveAuthorizedTenantId(req.sessionUser, requestedTenant);
+  req.activeTenantId = tenantResolution.tenantId;
+  req.crossTenantBlocked = tenantResolution.crossTenantBlocked;
 
-  const authHeader = req.headers.authorization;
-  let token = '';
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    token = authHeader.slice('Bearer '.length).trim();
-  } else if (cookies['rektrs_session']) {
-    token = cookies['rektrs_session'].trim();
-  } else if (queryToken) {
-    token = queryToken;
-  }
-
-  if (!token) {
-    req.activeTenantId = validRequestedTenant;
-    next();
+  // Enforce strict read-only boundary for Super Admin 15-min Support View impersonation
+  if (req.sessionUser && isSupportReadOnlyBlocked(req.sessionUser.isSupportReadOnly, req.method, req.path)) {
+    res.status(403).json({
+      error: 'SUPPORT_IMPERSONATION_READ_ONLY',
+      message: 'Support View sessions are strictly read-only. All write operations are blocked.',
+    });
     return;
   }
 
-  // Only accept server-issued HMAC-signed session tokens (Firebase ID tokens must be exchanged via /api/v1/auth/firebase-login
-  // where server-side allowlists and database role bindings are enforced).
-  const signed = verifySignedSessionToken(token);
-  if (signed) {
-    req.sessionUser = signed;
-    const resolution = resolveAuthorizedTenantId(signed, validRequestedTenant, signed.tenantId);
-    req.activeTenantId = resolution.tenantId;
-    req.crossTenantBlocked = resolution.crossTenantBlocked;
-    next();
+  // Enforce strict read-only boundary for Accountant role
+  if (req.sessionUser && isAccountantReadOnlyBlocked(req.sessionUser.role, req.method, req.path)) {
+    res.status(403).json({
+      error: 'ACCOUNTANT_READ_ONLY',
+      message: 'Accountant access is strictly read-only. Financial reports and exports are permitted.',
+    });
     return;
   }
 
-  req.activeTenantId = validRequestedTenant;
   next();
 }
 
-export function requireRoles(...allowedRoles: UserRole[]) {
+export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+  if (!req.sessionUser && !req.firebaseUser) {
+    res.status(401).json({
+      error: 'AUTH_REQUIRED',
+      message: 'Authentication required. Sign in via Staff PIN or Owner Google Account.',
+    });
+    return;
+  }
+  next();
+}
+
+export function requireRoles(...allowed: UserRole[]) {
   return (req: AuthedRequest, res: Response, next: NextFunction) => {
-    const user = req.sessionUser;
-    if (!user) {
-      res.status(401).json({ error: 'UNAUTHENTICATED', message: 'Please unlock the terminal or sign in first.' });
-      return;
-    }
-    if (req.crossTenantBlocked) {
-      res.status(403).json({
-        error: 'CROSS_TENANT_FORBIDDEN',
-        message: 'Your session is scoped to another branch. Switch branches explicitly with an Owner or Platform Admin account.',
+    if (!req.sessionUser) {
+      res.status(401).json({
+        error: 'AUTH_REQUIRED',
+        message: 'Valid Rektrs POS session required for this action.',
       });
       return;
     }
-    if (allowedRoles.length > 0 && !allowedRoles.includes(user.role)) {
+    if (!allowed.includes(req.sessionUser.role)) {
       res.status(403).json({
-        error: 'RBAC_FORBIDDEN',
-        message: `Role ${user.role} is not permitted for this action. Requires: ${allowedRoles.join(', ')}.`,
+        error: 'FORBIDDEN_ROLE',
+        message: `Role ${req.sessionUser.role} is not permitted. Required: ${allowed.join(' or ')}.`,
       });
       return;
     }
     next();
   };
+}
+
+const DEFAULT_PLATFORM_ADMIN_EMAILS = ['rektrs.ksa@gmail.com'];
+const DEFAULT_OWNER_EMAILS = ['rektrs.ksa@gmail.com'];
+
+export function resolveFirebaseUserRole(email: string | undefined): UserRole {
+  const normalized = (email || '').trim().toLowerCase();
+  const adminEnv = (process.env.PLATFORM_ADMIN_EMAILS || '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+  const ownerEnv = (process.env.OWNER_EMAILS || '')
+    .split(',')
+    .map((e) => e.trim().toLowerCase())
+    .filter(Boolean);
+
+  const admins = new Set([...DEFAULT_PLATFORM_ADMIN_EMAILS, ...adminEnv]);
+  const owners = new Set([...DEFAULT_OWNER_EMAILS, ...ownerEnv]);
+
+  if (normalized && admins.has(normalized)) return 'PLATFORM_ADMIN';
+  if (normalized && owners.has(normalized)) return 'OWNER';
+  return 'MANAGER';
 }

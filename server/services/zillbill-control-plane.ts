@@ -1,5 +1,10 @@
 import { sql } from 'drizzle-orm';
-import { sqlDb } from '../../src/db/index.ts';
+import { isSqlConfigured, sqlDb } from '../../src/db/index.ts';
+import {
+  loadLocalControlState,
+  saveLocalControlState,
+  upsertLocalTenantWithExactSlug,
+} from '../../src/db/local-fallback-store.ts';
 import { tenants, tenantSnapshots } from '../../src/db/schema.ts';
 import { withTransientSqlRetry } from '../../src/db/repository.ts';
 import { hashStaffPin } from '../../src/middleware/auth.ts';
@@ -158,11 +163,13 @@ export function buildProvisionedPosDatabase(input: ProvisionPosTenantInput): Rek
   }));
 
   if (input.isDemo) {
+    const ownerOverrideHash = hashStaffPin('9999');
     const demoStaff: StaffMember[] = base.staff.map((s) => ({
       ...s,
+      status: 'ACTIVE',
       branch: branchName,
       pin: undefined,
-      pinHash,
+      pinHash: s.role === 'OWNER' || s.role === 'MANAGER' ? ownerOverrideHash : pinHash,
       pinAttempts: 0,
       lockedUntil: null,
     }));
@@ -176,6 +183,9 @@ export function buildProvisionedPosDatabase(input: ProvisionPosTenantInput): Rek
     };
   }
 
+  // Distinct manager override hash so OWNER never collides with or shadows CASHIER's bootstrap PIN (R-16)
+  const distinctOwnerOverridePin = (input.staffPin || '1234').trim() === '9999' ? '8888' : '9999';
+  const ownerOverrideHash = hashStaffPin(distinctOwnerOverridePin);
   const nowIso = new Date().toISOString();
   const staff: StaffMember[] = [
     {
@@ -183,10 +193,13 @@ export function buildProvisionedPosDatabase(input: ProvisionPosTenantInput): Rek
       name: ownerName,
       email: input.ownerEmail,
       role: 'OWNER',
-      pinHash,
+      status: 'ACTIVE',
+      pinHash: ownerOverrideHash,
       pinAttempts: 0,
       lockedUntil: null,
+      pinUpdatedAt: nowIso,
       branch: branchName,
+      assignedBranchIds: [branchName],
       baseSalaryPaisa: 0,
       overtimePaisa: 0,
       tipPoolPaisa: 0,
@@ -198,10 +211,13 @@ export function buildProvisionedPosDatabase(input: ProvisionPosTenantInput): Rek
       id: `staff-cashier-${input.slug}`,
       name: `${branchName} Cashier`,
       role: 'CASHIER',
+      status: 'ACTIVE',
       pinHash,
       pinAttempts: 0,
       lockedUntil: null,
+      pinUpdatedAt: nowIso,
       branch: branchName,
+      assignedBranchIds: [branchName],
       baseSalaryPaisa: 5200000,
       overtimePaisa: 0,
       tipPoolPaisa: 0,
@@ -213,10 +229,13 @@ export function buildProvisionedPosDatabase(input: ProvisionPosTenantInput): Rek
       id: `staff-kitchen-${input.slug}`,
       name: `${branchName} Kitchen Lead`,
       role: 'KITCHEN',
+      status: 'ACTIVE',
       pinHash,
       pinAttempts: 0,
       lockedUntil: null,
+      pinUpdatedAt: nowIso,
       branch: branchName,
+      assignedBranchIds: [branchName],
       baseSalaryPaisa: 5800000,
       overtimePaisa: 0,
       tipPoolPaisa: 0,
@@ -228,10 +247,13 @@ export function buildProvisionedPosDatabase(input: ProvisionPosTenantInput): Rek
       id: `staff-waiter-${input.slug}`,
       name: `${branchName} Floor Server`,
       role: 'WAITER',
+      status: 'ACTIVE',
       pinHash,
       pinAttempts: 0,
       lockedUntil: null,
+      pinUpdatedAt: nowIso,
       branch: branchName,
+      assignedBranchIds: [branchName],
       baseSalaryPaisa: 4200000,
       overtimePaisa: 0,
       tipPoolPaisa: 0,
@@ -342,7 +364,7 @@ let controlTableReady = false;
  */
 export async function ensureZillBillControlTable(): Promise<boolean> {
   if (controlTableReady) return true;
-  if (!process.env['SQL_HOST'] || !process.env['SQL_DB_NAME']) {
+  if (!isSqlConfigured()) {
     return false;
   }
   try {
@@ -364,8 +386,11 @@ export async function ensureZillBillControlTable(): Promise<boolean> {
 }
 
 export async function loadZillBillControlState<T>(): Promise<T | null> {
+  if (!isSqlConfigured()) {
+    return loadLocalControlState<T>();
+  }
   const ok = await ensureZillBillControlTable();
-  if (!ok) return null;
+  if (!ok) return loadLocalControlState<T>();
   try {
     const result = await withTransientSqlRetry(() =>
       sqlDb.execute(sql`SELECT state_json FROM zillbill_control_state WHERE id = 'primary' LIMIT 1`)
@@ -375,7 +400,7 @@ export async function loadZillBillControlState<T>(): Promise<T | null> {
     return rows[0].state_json as T;
   } catch (err) {
     console.warn('[zillbill-control-plane] Could not read control state from SQL:', err instanceof Error ? err.message : String(err));
-    return null;
+    return loadLocalControlState<T>();
   }
 }
 
@@ -423,8 +448,11 @@ export interface NormalizedSyncPayload {
 }
 
 export async function saveZillBillControlState(state: NormalizedSyncPayload): Promise<boolean> {
+  if (!isSqlConfigured()) {
+    return saveLocalControlState(state);
+  }
   const ok = await ensureZillBillControlTable();
-  if (!ok) return false;
+  if (!ok) return saveLocalControlState(state);
   try {
     const serialized = JSON.stringify(state);
     await withTransientSqlRetry(() =>
@@ -538,6 +566,10 @@ export async function upsertTenantWithExactSlugInSql(params: {
   const currency: CurrencyCode = params.currency || 'PKR';
   const status: 'ACTIVE' | 'SUSPENDED' = params.status || 'ACTIVE';
   const nowIso = new Date().toISOString();
+
+  if (!isSqlConfigured()) {
+    return upsertLocalTenantWithExactSlug(params);
+  }
 
   try {
     await withTransientSqlRetry(() =>

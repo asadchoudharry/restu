@@ -77,6 +77,7 @@ import { createAggregatorHubRouter } from './server/routes/aggregator-hub.ts';
 import { buildDefaultAggregatorMappings, dispatchAggregatorCallback } from './server/services/aggregator-hub.ts';
 import { createPool } from './src/db/index.ts';
 import {
+  assertSessionSecretReadyForProduction,
   attachSessionUser,
   clearSessionCookies,
   hashStaffPin,
@@ -100,11 +101,28 @@ import {
 } from './src/lib/realtime-broker.ts';
 import { computeMenuEngineeringReport } from './src/lib/menu-engineering.ts';
 import {
+  assertVaultKeyReadyForProduction,
   decryptByocSecret,
   encryptByocSecret,
   isVaultPersistentKeyConfigured,
   maskSecret,
 } from './src/lib/crypto-vault.ts';
+import {
+  buildDualActorAuditMeta,
+  isValidStaffPin,
+  validateSurfaceRoleAccess,
+  type DualActorOverrideAudit,
+} from './server/services/rbac-policy.ts';
+import {
+  checkPinLockout,
+  clearPinLockout,
+  listTenantDeviceSessions,
+  recordFailedPinAttempt,
+  registerDeviceSession,
+  revokeAllTenantSessions,
+  revokeDeviceSession,
+  revokeSessionsForStaff,
+} from './server/services/device-sessions.ts';
 import {
   createScopedDbProxy,
   getRequestScopeOrNull,
@@ -132,9 +150,36 @@ import {
 import { createHealthRouter } from './server/routes/health.ts';
 import { createOnboardingRouter } from './server/routes/onboarding.ts';
 import { createIntegrationsRouter } from './server/routes/integrations.ts';
+import {
+  enqueueIntegrationOutboxJob,
+  recordFiscalUsinNonBlocking,
+} from './server/services/fiscal-outbox.ts';
+import { recordAggregatorCatalogSync } from './server/services/foodpanda-auth.ts';
+import {
+  listDynamicCoupons,
+  redeemDynamicCouponAtomic,
+  revokeDynamicCoupon,
+  validateDynamicCoupon,
+} from './server/services/coupon-service.ts';
+import {
+  computeAutomationRoiAnalytics,
+  ensureTenantWorkflowsSeeded,
+  executeAutomationWorkflow,
+  listAutomationRuns,
+  listTenantOptOuts,
+  processInboundOptOutKeyword,
+  updateTenantWorkflow,
+} from './server/services/sendqon-automation-engine.ts';
 import { createZillBillGateway, type ZillBillPosBridge } from './server/routes/zillbill-gateway.ts';
 import {
+  buildOwnerExportDataset,
+  resolveBusinessProfile,
+  rowsToCsv,
+  type ExportDataset,
+} from './server/services/owner-exports.ts';
+import {
   buildProvisionedPosDatabase,
+  getModuleIdsForZillBillPlan,
   mapPlanIdToPackageTier,
   upsertTenantWithExactSlugInSql,
 } from './server/services/zillbill-control-plane.ts';
@@ -145,7 +190,7 @@ import {
 } from './server/services/order-validation.ts';
 import crypto from 'crypto';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const DEFAULT_TENANT_ID = 'rektrs-flagship';
 
 function createSeedForTenant(opts: {
@@ -222,13 +267,16 @@ function verifyManagerOrOwnerPin(pin?: string): StaffMember | null {
   if (!clean) return null;
   return (
     db.staff.find(
-      (s) => matchesStaffPin(s, clean) && (s.role === 'MANAGER' || s.role === 'OWNER')
+      (s) =>
+        s.status !== 'DISABLED' &&
+        matchesStaffPin(s, clean) &&
+        (s.role === 'MANAGER' || s.role === 'OWNER')
     ) || null
   );
 }
 
 /**
- * Verifies a Head Chef, Manager, or Owner override PIN strictly against live staff records.
+ * Verifies a Head Chef, Manager, or Owner override PIN strictly against live active staff records.
  */
 function verifyChefOrManagerPin(pin?: string): StaffMember | null {
   const clean = (pin || '').trim();
@@ -236,6 +284,7 @@ function verifyChefOrManagerPin(pin?: string): StaffMember | null {
   return (
     db.staff.find(
       (s) =>
+        s.status !== 'DISABLED' &&
         matchesStaffPin(s, clean) &&
         (s.role === 'KITCHEN' || s.role === 'MANAGER' || s.role === 'OWNER')
     ) || null
@@ -562,7 +611,8 @@ function addAudit(
   action: string,
   detail: string,
   severity: AuditLogEntry['severity'] = 'INFO',
-  cctvBookmarkId?: string
+  cctvBookmarkId?: string,
+  dualActor?: DualActorOverrideAudit
 ) {
   const entry: AuditLogEntry = {
     id: `aud-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
@@ -573,6 +623,17 @@ function addAudit(
     detail,
     severity,
     cctvBookmarkId,
+    ...(dualActor
+      ? {
+          requestedById: dualActor.requestedById,
+          requestedByName: dualActor.requestedByName,
+          requestedByRole: dualActor.requestedByRole,
+          approvedById: dualActor.approvedById,
+          approvedByName: dualActor.approvedByName,
+          approvedByRole: dualActor.approvedByRole,
+          overrideType: dualActor.overrideType,
+        }
+      : {}),
   };
   db.auditLogs.unshift(entry);
   // Keep a generous 500-entry rolling cache in snapshot; permanent append-only records live in Cloud SQL audit_logs table.
@@ -891,6 +952,16 @@ function getPublicContext() {
     coaAccounts: V31_COA_SEED,
     khataEvents: db.khataEvents || [],
     offlineCreditBufferCapPaisa: db.offlineCreditBufferCapPaisa ?? 500000,
+    businessProfile: resolveBusinessProfile(db),
+    activeDeviceSessionsCount: listTenantDeviceSessions(tid).filter((s) => !s.revokedAt).length,
+    isSupportReadOnly: Boolean((user as unknown as { isSupportReadOnly?: boolean })?.isSupportReadOnly),
+    supportImpersonationNotice: (user as unknown as { isSupportReadOnly?: boolean })?.isSupportReadOnly
+      ? {
+          adminEmail: (user as unknown as { supportAdminEmail?: string })?.supportAdminEmail || 'Support',
+          reason: (user as unknown as { supportReason?: string })?.supportReason || 'Troubleshooting',
+          expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+        }
+      : null,
   };
 }
 
@@ -958,6 +1029,24 @@ function enqueueFiscalSync(order: Order, moduleId?: ModuleId): void {
   db.fiscalOutbox.unshift(entry);
   db.fiscalOutbox = db.fiscalOutbox.slice(0, 200);
 
+  // Phase 4: Record non-blocking Fiscal USIN + PRA localhost:8524 fallback + Thermal QR payload
+  const authority: 'FBR' | 'PRA' | 'SRB' | 'KPRA' =
+    resolvedModId === 'P-02' ? 'PRA' : resolvedModId === 'P-03' ? 'SRB' : resolvedModId === 'P-09' ? 'KPRA' : 'FBR';
+  const isCashDominant = (order.tenders || []).some((t) => t.method === 'CASH');
+  recordFiscalUsinNonBlocking({
+    tenantId: tid,
+    orderId: order.id,
+    orderNumber: order.orderNumber,
+    authority,
+    moduleId: resolvedModId,
+    posId: fiscalIntegration?.merchantId || `POS-${tid.slice(0, 8).toUpperCase()}`,
+    taxablePaisa: order.subtotalPaisa,
+    cashTaxPaisa: isCashDominant ? order.taxPaisa : 0,
+    digitalTaxPaisa: isCashDominant ? 0 : order.taxPaisa,
+    totalPaisa: order.totalPaisa,
+    configuredCloudUrl: fiscalIntegration?.endpointUrl,
+  });
+
   // If a real fiscal HTTP endpoint is configured, transmit non-blocking and stamp the authority-issued number on HTTP 2xx.
   if (hasLiveEndpoint) {
     void dispatchFiscalInvoiceAdapter({
@@ -1004,6 +1093,10 @@ function haversineDistanceMeters(lat1: number, lon1: number, lat2: number, lon2:
 }
 
 async function startServer() {
+  // P0 Fail-Closed Security Check: refuse to boot in production without persistent vault & session keys
+  assertVaultKeyReadyForProduction();
+  assertSessionSecretReadyForProduction();
+
   const app = express();
   app.set('trust proxy', 1);
 
@@ -1093,19 +1186,125 @@ async function startServer() {
       );
     },
 
+    async syncTenantPlanModules(slug, plan, moduleOverrides) {
+      const loaded = await ensureTenantLoadedForRequest(slug);
+      const baseModules = new Set(getModuleIdsForZillBillPlan(plan));
+      if (moduleOverrides) {
+        for (const [modId, enabled] of Object.entries(moduleOverrides)) {
+          if (enabled) baseModules.add(modId as ModuleId);
+          else baseModules.delete(modId as ModuleId);
+        }
+      }
+      loaded.db.modules = loaded.db.modules.map((m) => ({
+        ...m,
+        active: baseModules.has(m.id),
+      }));
+      tenantCache.set(slug, loaded.db);
+      tenantsDirectory = tenantsDirectory.map((t) =>
+        t.id === slug || t.slug === slug
+          ? { ...t, packageTier: mapPlanIdToPackageTier(plan) }
+          : t
+      );
+    },
+
+    async getFleetHealthSummary() {
+      const items: Array<{
+        slug: string;
+        branchName: string;
+        activeSessions: number;
+        fiscalQueuePending: number;
+        fiscalQueueFailed: number;
+        configuredIntegrations: number;
+        webhookErrors: number;
+        edgeBridgeOnline: boolean;
+      }> = [];
+      for (const meta of tenantsDirectory) {
+        const cached = tenantCache.get(meta.id);
+        const integrations = tenantIntegrationsCache.get(meta.id) || [];
+        const webhooks = tenantWebhookEventsCache.get(meta.id) || [];
+        const fiscalOutbox = cached?.fiscalOutbox || [];
+        items.push({
+          slug: meta.slug || meta.id,
+          branchName: cached?.branchName || meta.branchName,
+          activeSessions: listTenantDeviceSessions(meta.id).filter((s) => !s.revokedAt).length,
+          fiscalQueuePending: fiscalOutbox.filter((f) => f.status === 'PENDING_LOCAL_IMS').length,
+          fiscalQueueFailed: fiscalOutbox.filter((f) => f.status === 'FAILED').length,
+          configuredIntegrations: integrations.filter((i) => i.enabled).length,
+          webhookErrors: webhooks.filter((w) => w.status === 'ERROR' || w.status === 'REJECTED_SIGNATURE').length,
+          edgeBridgeOnline: (cached?.enterprise?.lanMeshNodes || []).some((n) => n.role !== 'OFFLINE'),
+        });
+      }
+      return items;
+    },
+
+    async lookupStaffByPin(slug, pin) {
+      const loaded = await ensureTenantLoadedForRequest(slug);
+      const staffList = loaded.db.staff || [];
+      const hasIndividualStaffPins = staffList.some((s) => Boolean(s.pinHash || s.pin));
+      // Match operational staff first (so distinct Cashier/Kitchen/Waiter PINs resolve cleanly);
+      // also detect if a Manager/Owner PIN was entered so R-16 rejects it on operational pads.
+      const operationalMatch = staffList.find(
+        (s) =>
+          matchesStaffPin(s, pin) &&
+          (s.role === 'CASHIER' || s.role === 'WAITER' || s.role === 'KITCHEN')
+      );
+      const anyMatch = operationalMatch || staffList.find((s) => matchesStaffPin(s, pin));
+      if (!anyMatch) {
+        return { matched: false, hasIndividualStaffPins };
+      }
+      return {
+        matched: true,
+        disabled: anyMatch.status === 'DISABLED',
+        staffId: anyMatch.id,
+        staffName: anyMatch.name,
+        role: anyMatch.role,
+        assignedBranchIds: anyMatch.assignedBranchIds || [anyMatch.branch || loaded.db.branchName],
+        hasIndividualStaffPins,
+      };
+    },
+
     async issuePosSessionForTenant(req, res, params) {
       await ensureTenantLoadedForRequest(params.slug);
-      const sessionToken = signSessionToken({
-        id: `zb-${params.authMode.toLowerCase()}-${params.slug}-${Date.now().toString(36)}`,
-        name: params.name,
-        role: params.role,
-        authMode: params.authMode,
+      const staffId =
+        params.staffId || `zb-${params.authMode.toLowerCase()}-${params.slug}-${Date.now().toString(36)}`;
+      const clientIp =
+        (typeof req.headers['x-forwarded-for'] === 'string'
+          ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
+          : undefined) ||
+        req.ip ||
+        req.socket?.remoteAddress ||
+        'unknown';
+      const ttlSeconds = params.ttlSeconds ?? (params.isSupportReadOnly ? 15 * 60 : 12 * 3600);
+      const devSession = registerDeviceSession({
         tenantId: params.slug,
-        email: params.email,
-        isSandboxSession: false,
+        staffId,
+        staffName: params.name,
+        role: params.role,
+        surface: params.surface || (params.authMode === 'SUPPORT_VIEW' ? 'SUPPORT_VIEW' : 'POS'),
+        ipAddress: clientIp,
+        userAgent: String(req.headers['user-agent'] || ''),
+        ttlSeconds,
       });
+      const sessionToken = signSessionToken(
+        {
+          id: staffId,
+          name: params.name,
+          role: params.role,
+          authMode: params.authMode,
+          tenantId: params.slug,
+          deviceSessionId: devSession.id,
+          surface: devSession.surface,
+          assignedBranchIds: params.assignedBranchIds,
+          email: params.email,
+          isSandboxSession: false,
+          isSupportReadOnly: params.isSupportReadOnly,
+          supportReason: params.supportReason,
+          supportAdminEmail: params.supportAdminEmail,
+        },
+        ttlSeconds
+      );
       setSessionCookies(req, res, sessionToken, params.slug);
-      return { sessionToken };
+      return { sessionToken, deviceSessionId: devSession.id };
     },
   };
 
@@ -1252,6 +1451,8 @@ async function startServer() {
       },
       refreshTenantIntegrationsCache,
       getPublicContext,
+      broadcastTenantEvent,
+      addBalancedJournal,
     })
   );
 
@@ -1292,18 +1493,45 @@ async function startServer() {
     })
   );
 
-  // Strict Server-Side RBAC Guard on Privileged Admin / Operqon / Accounting / Workforce / Platform / Till Endpoints
+  // Strict Server-Side RBAC Guard on ALL Privileged / Operational Endpoints
   const adminOnly = requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN');
+  const financeReadRoles = requireRoles('OWNER', 'MANAGER', 'ACCOUNTANT', 'PLATFORM_ADMIN');
   const tillRoles = requireRoles('CASHIER', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
+  const floorRoles = requireRoles('WAITER', 'CASHIER', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
+  const kitchenOrAdmin = requireRoles('KITCHEN', 'CASHIER', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
+
   app.use('/api/v1/operqon', adminOnly);
   app.use('/api/v1/staff', adminOnly);
+  app.use('/api/v1/devices', adminOnly);
   app.use('/api/v1/workforce', adminOnly);
   app.use('/api/v1/platform', requireRoles('OWNER', 'PLATFORM_ADMIN'));
   app.use('/api/v1/system/currency', adminOnly);
+  app.use('/api/v1/system/branch', adminOnly);
   app.use('/api/v1/catalog/save-item', adminOnly);
   app.use('/api/v1/catalog/happy-hour', adminOnly);
+  app.use('/api/v1/catalog/toggle-86', kitchenOrAdmin);
   app.use('/api/v1/enterprise', adminOnly);
-  app.use('/api/v1/analytics', adminOnly);
+  app.use('/api/v1/analytics', financeReadRoles);
+  app.use('/api/v1/inventory', adminOnly);
+  app.use('/api/v1/customers/create', tillRoles);
+  app.use('/api/v1/customers/collect-due', tillRoles);
+  app.use('/api/v1/customers/corporate-invoice', adminOnly);
+  app.use('/api/v1/customers/corporate-settle', adminOnly);
+  app.use('/api/v1/customers/corporate-employee', adminOnly);
+  app.use('/api/v1/gift-cards/issue', tillRoles);
+  app.use('/api/v1/fiscal/retry-queue', adminOnly);
+  app.use('/api/v1/plugins/simulate-ipn', adminOnly);
+  app.use('/api/v1/plugins/verify-ipn', tillRoles);
+  app.use('/api/v1/aggregators/toggle-pause', adminOnly);
+  app.use('/api/v1/aggregators/simulate-order', adminOnly);
+  app.use('/api/v1/aggregators/bulk-price', adminOnly);
+  app.use('/api/v1/comms/sendqon', tillRoles);
+  app.use('/api/v1/floor/tables/save', adminOnly);
+  app.use('/api/v1/floor/tables/positions', adminOnly);
+  app.use('/api/v1/orders/:id/amend', floorRoles);
+  app.use('/api/v1/orders/:id/split', floorRoles);
+  app.use('/api/v1/orders/:id/transfer-table', floorRoles);
+  app.use('/api/v1/orders/merge', floorRoles);
   app.use('/api/v1/shifts/open', tillRoles);
   app.use('/api/v1/shifts/cash-event', tillRoles);
   app.use('/api/v1/shifts/no-sale', tillRoles);
@@ -1312,6 +1540,81 @@ async function startServer() {
   app.use('/api/v1/hardware/drawer-kick', tillRoles);
   app.use('/api/v1/hardware/network-print', tillRoles);
   app.use('/api/v1/accounting/manual-journal', adminOnly);
+  app.use('/api/v1/exports', financeReadRoles);
+  app.get('/api/v1/business/profile', financeReadRoles, (_req, res) => {
+    res.json({ profile: resolveBusinessProfile(db) });
+  });
+  app.put('/api/v1/business/profile', adminOnly, (req, res) => {
+    const b = (req.body || {}) as Partial<import('./src/types/rektrs.ts').BusinessBrandingProfile>;
+    const current = resolveBusinessProfile(db);
+    const logoDataUrl = typeof b.logoDataUrl === 'string' ? b.logoDataUrl.trim() : current.logoDataUrl;
+    if (logoDataUrl && logoDataUrl.length > 500_000) {
+      res.status(400).json({ error: 'LOGO_TOO_LARGE', message: 'Logo image must be under 350 KB.' });
+      return;
+    }
+    const nextProfile: import('./src/types/rektrs.ts').BusinessBrandingProfile = {
+      businessName: String(b.businessName ?? current.businessName).trim() || current.businessName,
+      logoDataUrl,
+      ntn: String(b.ntn ?? current.ntn).trim(),
+      strn: String(b.strn ?? current.strn).trim(),
+      posRegistrationId: String(b.posRegistrationId ?? current.posRegistrationId).trim(),
+      receiptFooter: String(b.receiptFooter ?? current.receiptFooter).trim().slice(0, 300),
+      invoicePrefix: String(b.invoicePrefix ?? current.invoicePrefix)
+        .trim()
+        .toUpperCase()
+        .replace(/[^A-Z0-9-]/g, '')
+        .slice(0, 8) || 'ZB',
+      bilingualUrdu: typeof b.bilingualUrdu === 'boolean' ? b.bilingualUrdu : current.bilingualUrdu,
+      cashTaxBps: Number.isFinite(Number(b.cashTaxBps)) ? Math.max(0, Math.min(3000, Math.round(Number(b.cashTaxBps)))) : current.cashTaxBps,
+      digitalTaxBps: Number.isFinite(Number(b.digitalTaxBps)) ? Math.max(0, Math.min(3000, Math.round(Number(b.digitalTaxBps)))) : current.digitalTaxBps,
+      taxAuthority: String(b.taxAuthority ?? current.taxAuthority).trim() || current.taxAuthority,
+      updatedAt: new Date().toISOString(),
+    };
+    (db as typeof db & { businessProfile?: import('./src/types/rektrs.ts').BusinessBrandingProfile }).businessProfile = nextProfile;
+    db.taxConfig = {
+      cashTaxBps: nextProfile.cashTaxBps,
+      digitalTaxBps: nextProfile.digitalTaxBps,
+      dualTaxEnabled: db.taxConfig?.dualTaxEnabled ?? true,
+      taxAuthority: nextProfile.taxAuthority,
+    };
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'BUSINESS_PROFILE_UPDATED',
+      `Updated business profile & receipt branding (${nextProfile.businessName}, NTN ${nextProfile.ntn || 'n/a'}).`,
+      'INFO'
+    );
+    saveDb();
+    res.json({ ok: true, profile: nextProfile, context: getPublicContext() });
+  });
+
+  app.get('/api/v1/exports/:dataset', financeReadRoles, (req, res) => {
+    const rawDataset = String(req.params.dataset || '').toLowerCase() as ExportDataset;
+    const allowed: ExportDataset[] = ['orders', 'tax-ledger', 'journals', 'inventory', 'payroll', 'khata-aging'];
+    if (!allowed.includes(rawDataset)) {
+      res.status(400).json({ error: 'INVALID_EXPORT_DATASET', allowed });
+      return;
+    }
+    const format = String(req.query.format || 'csv').toLowerCase();
+    const fromIso = typeof req.query.from === 'string' ? req.query.from : undefined;
+    const toIso = typeof req.query.to === 'string' ? req.query.to : undefined;
+    const { headers, rows, filename } = buildOwnerExportDataset(db, rawDataset, fromIso, toIso);
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'OWNER_DATA_EXPORT',
+      `Exported ${rawDataset} (${rows.length} rows, ${format.toUpperCase()}).`,
+      'INFO'
+    );
+    if (format === 'json') {
+      res.json({ dataset: rawDataset, count: rows.length, generatedAt: new Date().toISOString(), rows });
+      return;
+    }
+    const csv = rowsToCsv(headers, rows);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.send(csv);
+  });
 
   // 0. Real-Time Multi-Device SSE Stream & Terminal Presence
   app.get('/api/v1/events/stream', (req: AuthedRequest, res: Response) => {
@@ -1356,102 +1659,153 @@ async function startServer() {
     res.json(getPublicContext());
   });
 
-  // 2. Dual-Mode Auth (R-16 + Firebase Google Sign-In)
+  // 2. Dual-Mode Auth (R-16 + Unified 4–6 Digit Individual Staff PIN + Per-Staff/IP R-35 Lockout + Device Sessions)
   app.post('/api/v1/auth/pin-login', async (req, res) => {
-    const { pin } = req.body as { pin?: string };
-    if (!pin || !/^\d{4,6}$/.test(pin.trim())) {
-      res.status(400).json({ error: 'Enter a 4 to 6 digit staff PIN.' });
+    const { pin, surface } = req.body as { pin?: string; surface?: string };
+    if (!isValidStaffPin(pin)) {
+      res.status(400).json({ error: 'INVALID_PIN_FORMAT', message: 'Enter a 4 to 6 digit numeric staff PIN.' });
       return;
     }
     const cleanPin = pin.trim();
+    const tid = getActiveTenantId();
+    const clientIp =
+      (typeof req.headers['x-forwarded-for'] === 'string'
+        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
+        : undefined) ||
+      req.ip ||
+      req.socket?.remoteAddress ||
+      'unknown';
+    const terminalId =
+      typeof req.headers['x-rektrs-client-id'] === 'string' ? req.headers['x-rektrs-client-id'] : undefined;
 
-    // Check if PIN belongs to a Manager/Owner (strictly refused on Till PIN pad per R-16)
-    const managerMatch = db.staff.find(
-      (s) =>
-        matchesStaffPin(s, cleanPin) &&
-        (s.role === 'MANAGER' || s.role === 'OWNER' || s.role === 'PLATFORM_ADMIN')
-    );
-    if (managerMatch) {
-      addAudit(
-        managerMatch.name,
-        managerMatch.role,
-        'MANAGER_PIN_REJECTED_ON_TILL',
-        'R-16 security policy: Manager/Owner must sign in via Owner/Manager Console or Google Sign-In.',
-        'WARNING'
-      );
-      saveDb();
-      res.status(403).json({
-        error: 'MANAGER_PIN_FORBIDDEN',
-        message: 'Manager/Owner PINs are disabled on the Till PIN pad (R-16). Sign in on the Owner & Manager panel.',
-      });
-      return;
-    }
-
-    // R-35: Check if cashier keypad is currently in 15-minute lockout
-    const lockSlot = db.staff.find((s) => s.role === 'CASHIER');
-    if (lockSlot?.lockedUntil && new Date(lockSlot.lockedUntil).getTime() > Date.now()) {
+    // R-35: Check per-IP/terminal lockout first
+    const ipLock = checkPinLockout({ tenantId: tid, ipAddress: clientIp, terminalId });
+    if (ipLock.locked) {
       res.status(429).json({
         error: 'PIN_LOCKED',
         remainingAttempts: 0,
+        lockedUntil: ipLock.lockedUntil,
         message: 'Too many failed attempts. Terminal PIN locked for 15 minutes.',
       });
       return;
     }
 
-    const staffMember = db.staff.find(
+    // Match operational staff first (CASHIER / WAITER / KITCHEN), then check privileged roles (R-16)
+    const operationalMatch = db.staff.find(
       (s) =>
         matchesStaffPin(s, cleanPin) &&
         (s.role === 'CASHIER' || s.role === 'WAITER' || s.role === 'KITCHEN')
     );
 
-    if (!staffMember) {
-      if (lockSlot) {
-        lockSlot.pinAttempts = (lockSlot.pinAttempts || 0) + 1;
-        if (lockSlot.pinAttempts >= 5) {
-          lockSlot.lockedUntil = new Date(Date.now() + 15 * 60000).toISOString();
-          addAudit('PIN Pad', 'SYSTEM', 'PIN_LOCKOUT_15M', '5 consecutive failed PIN attempts triggered 15m lock.', 'CRITICAL');
-          saveDb();
-          res.status(429).json({
-            error: 'PIN_LOCKED',
-            remainingAttempts: 0,
-            message: 'Too many failed attempts. Terminal PIN locked for 15 minutes.',
-          });
-          return;
-        }
+    if (!operationalMatch) {
+      const managerMatch = db.staff.find(
+        (s) =>
+          matchesStaffPin(s, cleanPin) &&
+          (s.role === 'MANAGER' || s.role === 'OWNER' || s.role === 'PLATFORM_ADMIN' || s.role === 'ACCOUNTANT')
+      );
+      if (managerMatch) {
+        addAudit(
+          managerMatch.name,
+          managerMatch.role,
+          'MANAGER_PIN_REJECTED_ON_TILL',
+          'R-16 security policy: Manager/Owner/Accountant must sign in via Owner Console or Google Sign-In.',
+          'WARNING'
+        );
         saveDb();
-        res.status(401).json({
-          error: 'INVALID_PIN',
-          remainingAttempts: 5 - lockSlot.pinAttempts,
-          message: `Invalid PIN. ${5 - lockSlot.pinAttempts} of 5 attempts left before 15m lock.`,
+        res.status(403).json({
+          error: 'MANAGER_PIN_FORBIDDEN',
+          message: 'Manager/Owner PINs are disabled on the Till PIN pad (R-16). Sign in on the Owner & Manager panel.',
         });
         return;
       }
-      res.status(401).json({ error: 'INVALID_PIN', message: 'Invalid staff PIN.' });
+
+      const failState = recordFailedPinAttempt({ tenantId: tid, ipAddress: clientIp, terminalId });
+      if (failState.locked) {
+        addAudit('PIN Pad', 'SYSTEM', 'PIN_LOCKOUT_15M', `5 consecutive failed PIN attempts from ${clientIp} triggered 15m lock.`, 'CRITICAL');
+        saveDb();
+      }
+      res.status(failState.locked ? 429 : 401).json({
+        error: failState.locked ? 'PIN_LOCKED' : 'INVALID_PIN',
+        remainingAttempts: failState.remainingAttempts,
+        lockedUntil: failState.lockedUntil,
+        message: failState.locked
+          ? 'Too many failed attempts. Terminal PIN locked for 15 minutes.'
+          : `Invalid PIN. ${failState.remainingAttempts} of 5 attempts left before 15m lock.`,
+      });
       return;
     }
 
-    if (lockSlot) {
-      lockSlot.pinAttempts = 0;
-      lockSlot.lockedUntil = null;
+    if (operationalMatch.status === 'DISABLED') {
+      res.status(403).json({
+        error: 'STAFF_DISABLED',
+        message: 'This employee account has been disabled by management.',
+      });
+      return;
     }
-    staffMember.pinAttempts = 0;
-    staffMember.lockedUntil = null;
-    const tid = getActiveTenantId();
+
+    // Check per-staff R-35 lockout as well
+    const staffLock = checkPinLockout({
+      tenantId: tid,
+      ipAddress: clientIp,
+      terminalId,
+      staffId: operationalMatch.id,
+    });
+    if (
+      staffLock.locked ||
+      (operationalMatch.lockedUntil && new Date(operationalMatch.lockedUntil).getTime() > Date.now())
+    ) {
+      res.status(429).json({
+        error: 'PIN_LOCKED',
+        remainingAttempts: 0,
+        lockedUntil: staffLock.lockedUntil || operationalMatch.lockedUntil,
+        message: 'This employee PIN is locked for 15 minutes. Ask your Manager or Owner to unlock it.',
+      });
+      return;
+    }
+
+    if (surface) {
+      const surfaceCheck = validateSurfaceRoleAccess(surface, operationalMatch.role);
+      if (!surfaceCheck.allowed) {
+        res.status(surfaceCheck.status).json({
+          error: surfaceCheck.error,
+          message: surfaceCheck.message,
+        });
+        return;
+      }
+    }
+
+    clearPinLockout({ tenantId: tid, ipAddress: clientIp, terminalId, staffId: operationalMatch.id });
+    operationalMatch.pinAttempts = 0;
+    operationalMatch.lockedUntil = null;
+
     const isSandboxTid = Boolean(tenantsDirectory.find((t) => t.id === tid)?.isSandbox || tid === 'rektrs-sandbox');
-    const loggedInUser = { id: staffMember.id, name: staffMember.name, role: staffMember.role, authMode: 'PIN' as const };
+    const devSession = registerDeviceSession({
+      tenantId: tid,
+      staffId: operationalMatch.id,
+      staffName: operationalMatch.name,
+      role: operationalMatch.role,
+      surface: (surface || (operationalMatch.role === 'KITCHEN' ? 'KITCHEN' : operationalMatch.role === 'WAITER' ? 'WAITER' : 'POS')).toUpperCase(),
+      ipAddress: clientIp,
+      userAgent: String(req.headers['user-agent'] || ''),
+    });
+
+    const loggedInUser = { id: operationalMatch.id, name: operationalMatch.name, role: operationalMatch.role, authMode: 'PIN' as const };
     setCurrentUser(loggedInUser);
     const sessionToken = signSessionToken({
-      id: staffMember.id,
-      name: staffMember.name,
-      role: staffMember.role,
+      id: operationalMatch.id,
+      name: operationalMatch.name,
+      role: operationalMatch.role,
       authMode: 'PIN',
       tenantId: tid,
+      deviceSessionId: devSession.id,
+      surface: devSession.surface,
+      assignedBranchIds: operationalMatch.assignedBranchIds || [operationalMatch.branch || db.branchName],
       isSandboxSession: isSandboxTid,
     });
-    addAudit(staffMember.name, staffMember.role, 'PIN_LOGIN', `Logged in to ${db.branchName} via Staff PIN.`);
+    addAudit(operationalMatch.name, operationalMatch.role, 'PIN_LOGIN', `Logged in to ${db.branchName} via Staff PIN (${devSession.deviceLabel}).`);
     await saveDbAsync('PIN_LOGIN');
     setSessionCookies(req, res, sessionToken, tid);
-    res.json({ user: loggedInUser, sessionToken, context: getPublicContext() });
+    res.json({ user: loggedInUser, sessionToken, deviceSessionId: devSession.id, context: getPublicContext() });
   });
 
   app.post('/api/v1/auth/oidc-login', async (req, res) => {
@@ -1783,22 +2137,34 @@ async function startServer() {
       createdAt: new Date().toISOString(),
     });
     if (type === 'PAY_OUT') {
+      const dual = buildDualActorAuditMeta({
+        requester: getCurrentUser(),
+        approver: mgr || getCurrentUser(),
+        overrideType: 'CASH_DRAWER_PAYOUT',
+      });
       addAudit(
         getCurrentUser()?.name ?? 'Cashier',
         getCurrentUser()?.role ?? 'CASHIER',
         'CASH_DRAWER_PAYOUT',
-        `Pay-Out Rs ${Math.round(cleanAmt / 100)} [${check.reasonCode}]: ${check.reasonLabel}${mgr ? ` (Approved by ${mgr.name})` : ''}`,
+        `Pay-Out Rs ${Math.round(cleanAmt / 100)} [${check.reasonCode}]: ${check.reasonLabel} (Requested by ${dual.requestedByName}, Approved by ${dual.approvedByName})`,
         'WARNING',
-        bookmarkId
+        bookmarkId,
+        dual
       );
     } else if (type === 'NO_SALE') {
+      const dual = buildDualActorAuditMeta({
+        requester: getCurrentUser(),
+        approver: mgr || getCurrentUser(),
+        overrideType: 'NO_SALE_DRAWER_OPEN',
+      });
       addAudit(
         getCurrentUser()?.name ?? 'Cashier',
         getCurrentUser()?.role ?? 'CASHIER',
         'NO_SALE_DRAWER_OPEN',
-        `No-Sale drawer kick [${check.reasonCode}]: ${check.reasonLabel}${mgr ? ` (Approved by ${mgr.name})` : ''}`,
+        `No-Sale drawer kick [${check.reasonCode}]: ${check.reasonLabel} (Requested by ${dual.requestedByName}, Approved by ${dual.approvedByName})`,
         'WARNING',
-        bookmarkId
+        bookmarkId,
+        dual
       );
       broadcastTenantEvent(getActiveTenantId(), 'drawer.opened_no_sale', {
         shiftId: db.currentShift.id,
@@ -2072,13 +2438,36 @@ async function startServer() {
     const activeSurfaces: string[] = ['TILL', 'QR_MENU', 'KDS'];
     if (isModuleActive('M-10')) {
       activeSurfaces.push('M-10_AGGREGATORS');
+      const touchedPlatforms = new Set<'FOODPANDA' | 'YANGO_FOOD' | 'KRAVE_MART'>();
       if (Array.isArray(db.aggregatorItemMappings)) {
         for (const mapping of db.aggregatorItemMappings) {
           if (mapping.internalItemId === item.id) {
             mapping.isAvailable = !item.soldOut86;
             mapping.updatedAt = new Date().toISOString();
+            touchedPlatforms.add(mapping.platform);
           }
         }
+      }
+      const activeTidFor86 = getActiveTenantId();
+      for (const plat of touchedPlatforms) {
+        enqueueIntegrationOutboxJob({
+          tenantId: activeTidFor86,
+          providerId: plat,
+          jobType: 'AGGREGATOR_86_SYNC',
+          referenceId: `${plat}:86:${item.id}:${Date.now()}`,
+          payload: {
+            itemId: item.id,
+            itemName: item.name,
+            available: !item.soldOut86,
+          },
+        });
+        recordAggregatorCatalogSync(activeTidFor86, {
+          platform: plat,
+          syncKind: 'AVAILABILITY_86',
+          itemsCount: 1,
+          status: 'QUEUED_OUTBOX',
+          detail: `${item.name} -> ${item.soldOut86 ? '86 SOLD OUT' : 'AVAILABLE'}`,
+        });
       }
     }
     if (isModuleActive('M-11')) activeSurfaces.push('M-11_WEBSTORE');
@@ -2403,6 +2792,8 @@ async function startServer() {
       mode = 'PAY',
       virtualBrand,
       offlineSyncReplay = false,
+      couponCode,
+      customerPhone,
     } = req.body as {
       idempotencyKey?: string;
       channel: OrderChannel;
@@ -2424,6 +2815,8 @@ async function startServer() {
       mode?: 'PAY' | 'FIRE' | 'HOLD';
       virtualBrand?: string;
       offlineSyncReplay?: boolean;
+      couponCode?: string;
+      customerPhone?: string;
     };
 
     if (!db.currentShift || db.currentShift.status !== 'OPEN') {
@@ -2481,8 +2874,31 @@ async function startServer() {
       return;
     }
 
+    // Phase 5: Validate phone-locked single-use dynamic coupon (enforces No Double Discounting & maxDiscountPaisa cap)
+    let appliedCouponDiscountPaisa = 0;
+    const resolvedCouponCode = typeof couponCode === 'string' ? couponCode.trim().toUpperCase() : '';
+    const resolvedCouponPhone =
+      (typeof customerPhone === 'string' ? customerPhone.trim() : '') ||
+      db.customers.find((c) => c.id === customerId)?.phone ||
+      '';
+    if (resolvedCouponCode) {
+      const couponCheck = validateDynamicCoupon({
+        tenantId: activeTid,
+        code: resolvedCouponCode,
+        customerPhone: resolvedCouponPhone,
+        subtotalPaisa,
+        existingDiscountPaisa: cleanDiscountPaisa + lineDiscountSumPaisa,
+        happyHourActive: db.happyHourActive && isModuleActive('M-05'),
+      });
+      if (!couponCheck.valid) {
+        res.status(400).json({ error: couponCheck.error, message: couponCheck.message });
+        return;
+      }
+      appliedCouponDiscountPaisa = couponCheck.discountPaisa;
+    }
+
     const appliedLoyalty = Math.max(0, Math.round(loyaltyRedeemPaisa || 0));
-    const effectiveDiscount = cleanDiscountPaisa + appliedLoyalty;
+    const effectiveDiscount = cleanDiscountPaisa + appliedLoyalty + appliedCouponDiscountPaisa;
     const netSubtotal = Math.max(0, subtotalPaisa - effectiveDiscount);
     const cleanServiceChargePaisa = Math.max(0, Math.round(serviceChargePaisa || 0));
     const cleanDeliveryFeePaisa = Math.max(0, Math.round(deliveryFeePaisa || 0));
@@ -2605,6 +3021,27 @@ async function startServer() {
     };
 
     db.orders.unshift(order);
+
+    // Phase 5: Atomically redeem dynamic single-use coupon on order creation
+    if (resolvedCouponCode && appliedCouponDiscountPaisa > 0) {
+      const redeemed = redeemDynamicCouponAtomic({
+        tenantId: activeTid,
+        code: resolvedCouponCode,
+        customerPhone: resolvedCouponPhone,
+        orderId: order.id,
+        subtotalPaisa,
+        existingDiscountPaisa: cleanDiscountPaisa + lineDiscountSumPaisa,
+        happyHourActive: db.happyHourActive && isModuleActive('M-05'),
+      });
+      if (redeemed.valid) {
+        addAudit(
+          getCurrentUser()?.name ?? 'POS Cashier',
+          getCurrentUser()?.role ?? 'CASHIER',
+          'DYNAMIC_COUPON_REDEEMED',
+          `Redeemed single-use coupon ${resolvedCouponCode} for Rs ${(redeemed.discountPaisa / 100).toFixed(2)} on order ${order.orderNumber}.`
+        );
+      }
+    }
 
     // Update table state if Dine-In (M-02)
     if (tbl && isModuleActive('M-02')) {
@@ -3009,13 +3446,19 @@ async function startServer() {
         tbl.billPaisa = undefined;
       }
     }
+    const dual = buildDualActorAuditMeta({
+      requester: getCurrentUser(),
+      approver: mgr || { name: authResult.authorizedByName, role: authResult.authorizedByRole },
+      overrideType: 'ORDER_VOID',
+    });
     addAudit(
       authResult.authorizedByName,
       authResult.authorizedByRole,
       'ORDER_VOIDED',
-      `Order ${order.orderNumber} (Rs ${Math.round(order.totalPaisa / 100)}) voided via ${authResult.authMode} [${authResult.reasonCode}]: ${order.voidReason}`,
+      `Order ${order.orderNumber} (Rs ${Math.round(order.totalPaisa / 100)}) voided via ${authResult.authMode} [${authResult.reasonCode}]: ${order.voidReason} (Requested by ${dual.requestedByName}, Approved by ${dual.approvedByName})`,
       order.totalPaisa >= 150000 ? 'CRITICAL' : 'WARNING',
-      `CAM-01-${new Date().toTimeString().slice(0, 8)}`
+      `CAM-01-${new Date().toTimeString().slice(0, 8)}`,
+      dual
     );
     await withTenantLock(getActiveTenantId(), () => saveDbAsync('ORDER_VOIDED'));
     res.json(getPublicContext());
@@ -3415,10 +3858,25 @@ async function startServer() {
     const actorRole = getCurrentUser()?.role ?? 'KITCHEN';
     const excludeClientId = getRequestScopeOrNull()?.clientId;
 
+    // Phase 4 Server-Side Expo Bagging Checklist Gate for Aggregator Orders
+    const ord = db.orders.find((o) => o.id === ticket.orderId);
+    const isAggregatorTicket =
+      Boolean(ord?.aggregatorMeta) ||
+      Boolean(ticket.aggregatorMeta) ||
+      ticket.channel === 'FOODPANDA' ||
+      ticket.channel === 'YANGO_FOOD' ||
+      ticket.channel === 'KRAVE_MART';
+    if (isAggregatorTicket && req.body?.bagVerified !== true) {
+      res.status(409).json({
+        error: 'BAG_CHECKLIST_REQUIRED',
+        message: 'Complete the Expo Bagging Checklist (drinks, dips, cutlery) before bumping aggregator orders.',
+      });
+      return;
+    }
+
     ticket.status = 'BUMPED';
     ticket.bagChecklistVerified = Boolean(req.body?.bagVerified);
     // Mark dine-in table FOOD_READY
-    const ord = db.orders.find((o) => o.id === ticket.orderId);
     let updatedTableId: string | undefined;
     let updatedTableStatus: 'FOOD_READY' | undefined;
     if (ord?.tableId) {
@@ -5257,7 +5715,16 @@ async function startServer() {
       context: getPublicContext(),
     });
   };
-  app.post('/api/v1/plugins/simulate-ipn', handlePaymentIpnVerify);
+  app.post('/api/v1/plugins/simulate-ipn', (req, res, next) => {
+    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_SANDBOX_SIMULATORS !== 'true') {
+      res.status(403).json({
+        error: 'SIMULATOR_DISABLED_IN_PRODUCTION',
+        message: 'IPN simulation is disabled in production. Use signed provider webhooks (/api/v1/webhooks/payments/*).',
+      });
+      return;
+    }
+    next();
+  }, handlePaymentIpnVerify);
   app.post('/api/v1/plugins/verify-ipn', handlePaymentIpnVerify);
 
   app.post('/api/v1/operqon/start-trial', adminOnly, async (req, res) => {
@@ -5629,44 +6096,69 @@ async function startServer() {
     res.json(getPublicContext());
   });
 
-  // Core Staff, Roles & PINs CRUD
+  // Core Staff, Roles & PINs CRUD (Standardized 4–6 digit numeric PINs + Lifecycle Endpoints)
   app.post('/api/v1/staff/save', (req, res) => {
-    const { id, name, role, pin, baseSalaryPaisa, shiftBlock } = req.body as {
+    const { id, name, email, role, pin, baseSalaryPaisa, shiftBlock, status, assignedBranchIds } = req.body as {
       id?: string;
       name: string;
+      email?: string;
       role: UserRole;
       pin?: string;
       baseSalaryPaisa: number;
       shiftBlock?: string;
+      status?: 'ACTIVE' | 'DISABLED';
+      assignedBranchIds?: string[];
     };
-    if (!name?.trim() || (pin && !/^\d{4}$/.test(pin))) {
-      res.status(400).json({ error: 'INVALID_STAFF', message: 'Staff name and optional 4-digit numeric PIN required.' });
+    const cleanPin = pin ? pin.trim() : '';
+    if (!name?.trim() || (cleanPin && !isValidStaffPin(cleanPin))) {
+      res.status(400).json({ error: 'INVALID_STAFF', message: 'Staff name and optional 4 to 6 digit numeric PIN required.' });
       return;
     }
-    if (pin && db.staff.some((s) => matchesStaffPin(s, pin) && s.id !== id)) {
-      res.status(409).json({ error: 'DUPLICATE_PIN', message: 'Another staff member already uses this 4-digit PIN.' });
+    if (cleanPin && db.staff.some((s) => matchesStaffPin(s, cleanPin) && s.id !== id)) {
+      res.status(409).json({ error: 'DUPLICATE_PIN', message: 'Another staff member already uses this PIN.' });
       return;
     }
     const existing = id ? db.staff.find((s) => s.id === id) : undefined;
+    const nowIso = new Date().toISOString();
     if (existing) {
       existing.name = name.trim();
+      if (email !== undefined) existing.email = email.trim() || undefined;
       existing.role = role;
-      if (pin) {
-        existing.pinHash = hashStaffPin(pin);
+      if (status) existing.status = status;
+      if (Array.isArray(assignedBranchIds) && assignedBranchIds.length > 0) {
+        existing.assignedBranchIds = assignedBranchIds;
+      }
+      if (cleanPin) {
+        existing.pinHash = hashStaffPin(cleanPin);
+        existing.pinUpdatedAt = nowIso;
         delete existing.pin;
+        revokeSessionsForStaff(getActiveTenantId(), existing.id, getCurrentUser()?.name ?? 'Owner');
+      }
+      if (status === 'DISABLED') {
+        revokeSessionsForStaff(getActiveTenantId(), existing.id, getCurrentUser()?.name ?? 'Owner');
       }
       existing.baseSalaryPaisa = Math.max(0, Math.round(baseSalaryPaisa || 0));
       if (shiftBlock) existing.shiftBlock = shiftBlock;
-      addAudit(getCurrentUser()?.name ?? 'Owner', 'OWNER', 'STAFF_UPDATED', `Updated staff profile for ${existing.name} (${existing.role})${pin ? ' · PIN hashed (scrypt)' : ''}.`);
+      addAudit(
+        getCurrentUser()?.name ?? 'Owner',
+        getCurrentUser()?.role ?? 'OWNER',
+        'STAFF_UPDATED',
+        `Updated staff profile for ${existing.name} (${existing.role})${cleanPin ? ' · PIN rotated (scrypt)' : ''}.`
+      );
     } else {
-      const assignedPin = pin || String(Math.floor(4000 + Math.random() * 5000));
+      const assignedPin = cleanPin || String(Math.floor(100000 + Math.random() * 899999));
       db.staff.push({
         id: `staff-${Date.now()}`,
         name: name.trim(),
+        email: email?.trim() || undefined,
         role: role || 'CASHIER',
+        status: status || 'ACTIVE',
         pinHash: hashStaffPin(assignedPin),
+        pinUpdatedAt: nowIso,
         pinAttempts: 0,
+        lockedUntil: null,
         branch: db.branchName,
+        assignedBranchIds: Array.isArray(assignedBranchIds) && assignedBranchIds.length > 0 ? assignedBranchIds : [db.branchName],
         baseSalaryPaisa: Math.max(0, Math.round(baseSalaryPaisa || 3500000)),
         overtimePaisa: 0,
         tipPoolPaisa: 0,
@@ -5676,10 +6168,135 @@ async function startServer() {
         geoVerified: false,
         weeklyRoster: { Mon: 'Evening 6-2', Tue: 'Evening 6-2', Wed: 'Evening 6-2', Thu: 'Evening 6-2', Fri: 'Evening 6-2', Sat: 'Evening 6-2', Sun: 'OFF' },
       });
-      addAudit(getCurrentUser()?.name ?? 'Owner', 'OWNER', 'STAFF_CREATED', `Added new ${role} member: ${name.trim()} (scrypt PIN hash stored).`);
+      addAudit(
+        getCurrentUser()?.name ?? 'Owner',
+        getCurrentUser()?.role ?? 'OWNER',
+        'STAFF_CREATED',
+        `Added new ${role} member: ${name.trim()} (scrypt PIN hash stored).`
+      );
     }
     saveDb();
     res.json(getPublicContext());
+  });
+
+  app.post('/api/v1/staff/:id/status', (req, res) => {
+    const member = db.staff.find((s) => s.id === req.params.id);
+    if (!member) {
+      res.status(404).json({ error: 'STAFF_NOT_FOUND', message: 'Staff member not found.' });
+      return;
+    }
+    const nextStatus = (req.body as { status?: string })?.status === 'DISABLED' ? 'DISABLED' : 'ACTIVE';
+    member.status = nextStatus;
+    let revokedCount = 0;
+    if (nextStatus === 'DISABLED') {
+      revokedCount = revokeSessionsForStaff(getActiveTenantId(), member.id, getCurrentUser()?.name ?? 'Owner');
+    }
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      nextStatus === 'DISABLED' ? 'STAFF_DISABLED' : 'STAFF_REACTIVATED',
+      `${member.name} (${member.role}) marked ${nextStatus}${revokedCount > 0 ? ` · ${revokedCount} active session(s) revoked immediately` : ''}.`,
+      nextStatus === 'DISABLED' ? 'WARNING' : 'INFO'
+    );
+    saveDb();
+    res.json({ ok: true, staffId: member.id, status: member.status, revokedSessions: revokedCount, context: getPublicContext() });
+  });
+
+  app.post('/api/v1/staff/:id/unlock-pin', (req, res) => {
+    const member = db.staff.find((s) => s.id === req.params.id);
+    if (!member) {
+      res.status(404).json({ error: 'STAFF_NOT_FOUND', message: 'Staff member not found.' });
+      return;
+    }
+    member.pinAttempts = 0;
+    member.lockedUntil = null;
+    clearPinLockout({ tenantId: getActiveTenantId(), staffId: member.id });
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'STAFF_PIN_UNLOCKED',
+      `Manually cleared R-35 PIN lockout for ${member.name} (${member.role}).`,
+      'WARNING'
+    );
+    saveDb();
+    res.json({ ok: true, staffId: member.id, context: getPublicContext() });
+  });
+
+  app.post('/api/v1/staff/:id/reset-pin', (req, res) => {
+    const member = db.staff.find((s) => s.id === req.params.id);
+    if (!member) {
+      res.status(404).json({ error: 'STAFF_NOT_FOUND', message: 'Staff member not found.' });
+      return;
+    }
+    const newPin = String((req.body as { newPin?: string })?.newPin || '').trim();
+    if (!isValidStaffPin(newPin)) {
+      res.status(400).json({ error: 'INVALID_PIN_FORMAT', message: 'New PIN must be 4 to 6 numeric digits.' });
+      return;
+    }
+    if (db.staff.some((s) => s.id !== member.id && matchesStaffPin(s, newPin))) {
+      res.status(409).json({ error: 'DUPLICATE_PIN', message: 'Another staff member already uses this PIN.' });
+      return;
+    }
+    member.pinHash = hashStaffPin(newPin);
+    member.pinUpdatedAt = new Date().toISOString();
+    member.pinAttempts = 0;
+    member.lockedUntil = null;
+    delete member.pin;
+    clearPinLockout({ tenantId: getActiveTenantId(), staffId: member.id });
+    const revokedCount = revokeSessionsForStaff(getActiveTenantId(), member.id, getCurrentUser()?.name ?? 'Owner');
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'STAFF_PIN_RESET',
+      `Rotated PIN for ${member.name} (${member.role}) · ${revokedCount} active session(s) revoked.`,
+      'WARNING'
+    );
+    saveDb();
+    res.json({ ok: true, staffId: member.id, revokedSessions: revokedCount, context: getPublicContext() });
+  });
+
+  // Active Device Sessions & Remote Force Logout
+  app.get('/api/v1/devices/sessions', (req: AuthedRequest, res) => {
+    const sessions = listTenantDeviceSessions(getActiveTenantId(), req.sessionUser?.deviceSessionId);
+    res.json({ sessions });
+  });
+
+  app.post('/api/v1/devices/sessions/:id/revoke', (req: AuthedRequest, res) => {
+    const revoked = revokeDeviceSession(
+      getActiveTenantId(),
+      req.params.id,
+      getCurrentUser()?.name ?? 'Owner'
+    );
+    if (!revoked) {
+      res.status(404).json({ error: 'SESSION_NOT_FOUND', message: 'Active device session not found.' });
+      return;
+    }
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'DEVICE_SESSION_REVOKED',
+      `Force-logged-out ${revoked.deviceLabel} (${revoked.staffName} · ${revoked.surface}).`,
+      'WARNING'
+    );
+    saveDb();
+    res.json({ ok: true, revoked, sessions: listTenantDeviceSessions(getActiveTenantId(), req.sessionUser?.deviceSessionId) });
+  });
+
+  app.post('/api/v1/devices/sessions/revoke-all', (req: AuthedRequest, res) => {
+    const count = revokeAllTenantSessions(
+      getActiveTenantId(),
+      getCurrentUser()?.name ?? 'Owner',
+      req.sessionUser?.deviceSessionId
+    );
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'ALL_DEVICE_SESSIONS_REVOKED',
+      `Force-logged-out ${count} other terminal session(s) across ${db.branchName}.`,
+      'CRITICAL'
+    );
+    saveDb();
+    res.json({ ok: true, revokedCount: count, sessions: listTenantDeviceSessions(getActiveTenantId(), req.sessionUser?.deviceSessionId) });
   });
 
   // 15. Feedback & Review Interceptor (M-14)
@@ -6952,6 +7569,136 @@ async function startServer() {
     tenantCache.set(tid, fresh);
     await saveDbAsync('SANDBOX_RESET');
     res.json(getPublicContext());
+  });
+
+  // ===========================================================================
+  // PHASE 5: SENDQON 50-WORKFLOW AUTOMATION & DYNAMIC SINGLE-USE COUPON APIs
+  // ===========================================================================
+  app.get('/api/v1/automations/workflows', adminOnly, (_req, res) => {
+    const tid = getActiveTenantId();
+    res.json({ ok: true, workflows: ensureTenantWorkflowsSeeded(tid) });
+  });
+
+  app.patch('/api/v1/automations/workflows/:id', adminOnly, (req, res) => {
+    const tid = getActiveTenantId();
+    const result = updateTenantWorkflow(tid, req.params.id, req.body || {});
+    if (!result.ok) {
+      res.status(result.error === 'WORKFLOW_NOT_FOUND' ? 404 : 400).json({
+        error: result.error,
+        message:
+          result.error === 'MANDATORY_MAX_DISCOUNT_CAP_REQUIRED'
+            ? 'Every discount workflow must define a strict positive maxDiscountPaisa cap.'
+            : result.error,
+      });
+      return;
+    }
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'AUTOMATION_WORKFLOW_UPDATED',
+      `Updated Sendqon workflow ${result.workflow?.name} (enabled=${result.workflow?.enabled}).`
+    );
+    saveDb('AUTOMATION_WORKFLOW_UPDATED');
+    res.json({ ok: true, workflow: result.workflow });
+  });
+
+  app.get('/api/v1/automations/analytics', financeReadRoles, (_req, res) => {
+    const tid = getActiveTenantId();
+    res.json({ ok: true, analytics: computeAutomationRoiAnalytics(tid) });
+  });
+
+  app.get('/api/v1/automations/runs', financeReadRoles, (_req, res) => {
+    const tid = getActiveTenantId();
+    res.json({
+      ok: true,
+      runs: listAutomationRuns(tid),
+      optOuts: listTenantOptOuts(tid),
+    });
+  });
+
+  app.post('/api/v1/automations/test-trigger', adminOnly, (req, res) => {
+    const tid = getActiveTenantId();
+    const { workflowId, customerPhone, customerName, orderNumber, amountPaisa } = req.body as {
+      workflowId?: string;
+      customerPhone?: string;
+      customerName?: string;
+      orderNumber?: string;
+      amountPaisa?: number;
+    };
+    if (!workflowId || !customerPhone) {
+      res.status(400).json({ error: 'MISSING_FIELDS', message: 'workflowId and customerPhone are required.' });
+      return;
+    }
+    try {
+      const run = executeAutomationWorkflow({
+        tenantId: tid,
+        workflowIdOrKey: workflowId,
+        restaurantName: db.branchName || 'Zill Bill Kitchen',
+        customerPhone,
+        customerName,
+        orderNumber,
+        amountPaisa,
+        bypassDisabledCheck: true,
+      });
+      res.json({ ok: true, run, analytics: computeAutomationRoiAnalytics(tid) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'TRIGGER_FAILED' });
+    }
+  });
+
+  app.get('/api/v1/coupons', financeReadRoles, (_req, res) => {
+    const tid = getActiveTenantId();
+    res.json({ ok: true, coupons: listDynamicCoupons(tid) });
+  });
+
+  app.post('/api/v1/coupons/validate', tillRoles, (req, res) => {
+    const tid = getActiveTenantId();
+    const { code, customerPhone, subtotalPaisa, existingDiscountPaisa } = req.body as {
+      code?: string;
+      customerPhone?: string;
+      subtotalPaisa?: number;
+      existingDiscountPaisa?: number;
+    };
+    const result = validateDynamicCoupon({
+      tenantId: tid,
+      code: String(code || ''),
+      customerPhone: String(customerPhone || ''),
+      subtotalPaisa: Number(subtotalPaisa || 0),
+      existingDiscountPaisa: Number(existingDiscountPaisa || 0),
+      happyHourActive: db.happyHourActive && isModuleActive('M-05'),
+    });
+    if (!result.valid) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/v1/coupons/:id/revoke', adminOnly, (req, res) => {
+    const tid = getActiveTenantId();
+    const updated = revokeDynamicCoupon(tid, req.params.id);
+    if (!updated) {
+      res.status(404).json({ error: 'COUPON_NOT_FOUND' });
+      return;
+    }
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'DYNAMIC_COUPON_REVOKED',
+      `Revoked single-use dynamic coupon ${updated.code}.`,
+      'WARNING'
+    );
+    saveDb('DYNAMIC_COUPON_REVOKED');
+    res.json({ ok: true, coupon: updated });
+  });
+
+  app.post('/api/v1/webhooks/sendqon/inbound', (req, res) => {
+    const body = (req.body || {}) as { tenantId?: string; phone?: string; from?: string; text?: string; message?: string };
+    const tid = String(req.header('x-tenant-id') || req.query.tenantId || body.tenantId || getActiveTenantId() || DEFAULT_TENANT_ID);
+    const phone = String(body.phone || body.from || '').trim();
+    const text = String(body.text || body.message || '').trim();
+    const result = processInboundOptOutKeyword({ tenantId: tid, customerPhone: phone, messageText: text });
+    res.json({ ok: true, ...result });
   });
 
   const httpServer = http.createServer(app);

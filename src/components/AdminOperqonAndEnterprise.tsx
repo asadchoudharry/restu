@@ -49,6 +49,8 @@ import { ChannelRevenueTrendChart } from './ChannelRevenueTrendChart.tsx';
 import { AccountingAndReportsPanel, PrintableA4ReportModal } from './AccountingAndReportsPanel.tsx';
 import { PlatformAdminConsole, SendqonOutboxPanel } from './PlatformAdminConsole.tsx';
 import { AggregatorPayoutReconciliationView } from './AggregatorPayoutReconciliationView.tsx';
+import { StaffAndDevicesPanel } from './StaffAndDevicesPanel.tsx';
+import { OwnerBusinessAndExportsView } from './OwnerBusinessAndExportsView.tsx';
 
 interface AdminOperqonAndEnterpriseProps {
   mode:
@@ -59,6 +61,8 @@ interface AdminOperqonAndEnterpriseProps {
     | 'AGGREGATORS'
     | 'WORKFORCE'
     | 'TEAM_PINS'
+    | 'BUSINESS_PROFILE'
+    | 'EXPORT_CENTER'
     | 'ENTERPRISE'
     | 'PLATFORM_ADMIN'
     | 'SENDQON_OUTBOX';
@@ -2318,8 +2322,34 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
     );
   }
 
-  // Core Staff, Roles & PINs Management (Always Available)
+  // Core Staff, Roles, PIN Lifecycle & Active Device Sessions (Phase 2 Upgraded)
   if (mode === 'TEAM_PINS') {
+    return (
+      <>
+        {toast && (
+          <div className="fixed bottom-5 right-5 z-50 px-4 py-3 bg-emerald-900 text-white text-sm font-medium rounded-lg shadow-lg">
+            {toast}
+          </div>
+        )}
+        <StaffAndDevicesPanel ctx={ctx} onRefresh={onRefresh} notify={notify} />
+      </>
+    );
+  }
+
+  if (mode === 'BUSINESS_PROFILE' || mode === 'EXPORT_CENTER') {
+    return (
+      <>
+        {toast && (
+          <div className="fixed bottom-5 right-5 z-50 px-4 py-3 bg-emerald-900 text-white text-sm font-medium rounded-lg shadow-lg">
+            {toast}
+          </div>
+        )}
+        <OwnerBusinessAndExportsView mode={mode} ctx={ctx} onRefresh={onRefresh} notify={notify} />
+      </>
+    );
+  }
+
+  if (false) {
     return (
       <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
         {toast && (

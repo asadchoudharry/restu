@@ -290,6 +290,9 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const [orderNote, setOrderNote] = useState<string>('');
   const [orderNoteOpen, setOrderNoteOpen] = useState(false);
   const [customerPhoneQuery, setCustomerPhoneQuery] = useState('');
+  const [couponInput, setCouponInput] = useState('');
+  const [appliedCoupon, setAppliedCoupon] = useState<{ code: string; discountPaisa: number } | null>(null);
+  const [couponBusy, setCouponBusy] = useState(false);
   const [quickGuestOpen, setQuickGuestOpen] = useState(false);
   const [quickGuestName, setQuickGuestName] = useState('');
   const [quickGuestPhone, setQuickGuestPhone] = useState('');
@@ -614,7 +617,12 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
     return activeCartItems.reduce((s, l) => s + Math.max(0, l.unitPricePaisa * l.qty - l.discountPaisa), 0);
   }, [activeCartItems]);
 
-  const baseNetSubtotalPaisa = Math.max(0, cartSubtotalPaisa - (activeHeldOrder ? activeHeldOrder.discountPaisa : billDiscountPaisa));
+  const baseNetSubtotalPaisa = Math.max(
+    0,
+    cartSubtotalPaisa -
+      (activeHeldOrder ? activeHeldOrder.discountPaisa : billDiscountPaisa) -
+      (appliedCoupon?.discountPaisa || 0)
+  );
   const activeCheckoutCustomer = ctx.customers.find((c) => c.id === selectedCustomerId);
   const appliedCashbackPaisa =
     applyTillCashback && activeCheckoutCustomer && activeCheckoutCustomer.loyaltyCashbackPaisa > 0
@@ -757,6 +765,8 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       deliveryFeePaisa,
       items: activeCartItems,
       discountPaisa: billDiscountPaisa,
+      couponCode: appliedCoupon?.code || undefined,
+      customerPhone: customerPhoneQuery.trim() || activeCheckoutCustomer?.phone || undefined,
       serviceChargePaisa: !activeHeldOrder ? serviceChargePaisa : 0,
       taxExempt: effectiveTaxExempt,
       guestsCount: channel === 'DINE_IN' ? guestsCount : undefined,
@@ -840,6 +850,8 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       onRefresh(data.context);
       setCart([]);
       setBillDiscountPaisa(0);
+      setCouponInput('');
+      setAppliedCoupon(null);
       setServiceChargePct(0);
       setTaxExempt(false);
       setOrderNote('');
@@ -2543,6 +2555,68 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   className="w-full h-8 px-2.5 bg-amber-50/50 border border-amber-200 rounded-md text-xs text-slate-800"
                 />
               )}
+
+              {/* Phase 5: Phone-Locked Single-Use Dynamic Coupon Strip (REK-XXXX-XXXX) */}
+              <div className="flex items-center gap-1.5">
+                {appliedCoupon ? (
+                  <div className="flex-1 h-8 px-2.5 rounded-md bg-emerald-50 border border-emerald-200 flex items-center justify-between text-[11px]">
+                    <span className="font-mono font-bold text-emerald-900">
+                      {appliedCoupon.code} (−{formatPKR(appliedCoupon.discountPaisa)})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAppliedCoupon(null);
+                        setCouponInput('');
+                      }}
+                      className="text-emerald-700 hover:text-rose-700 font-bold cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <input
+                      type="text"
+                      value={couponInput}
+                      onChange={(e) => setCouponInput(e.target.value.toUpperCase())}
+                      placeholder="Dynamic coupon (REK-XXXX-XXXX)"
+                      className="flex-1 h-8 px-2.5 bg-slate-50 border border-slate-200 rounded-md text-[11px] font-mono uppercase text-slate-700"
+                    />
+                    <button
+                      type="button"
+                      disabled={couponBusy || !couponInput.trim() || activeCartItems.length === 0}
+                      onClick={async () => {
+                        setCouponBusy(true);
+                        try {
+                          const res = await fetch('/api/v1/coupons/validate', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                              code: couponInput.trim(),
+                              customerPhone: customerPhoneQuery.trim() || activeCheckoutCustomer?.phone || '',
+                              subtotalPaisa: cartSubtotalPaisa,
+                              existingDiscountPaisa: billDiscountPaisa,
+                            }),
+                          });
+                          const data = await res.json();
+                          if (!res.ok || !data.valid) {
+                            showToast('err', data.message || data.error || 'Coupon invalid');
+                            return;
+                          }
+                          setAppliedCoupon({ code: data.coupon.code, discountPaisa: data.discountPaisa });
+                          showToast('ok', `Coupon ${data.coupon.code} applied (−${formatPKR(data.discountPaisa)})`);
+                        } finally {
+                          setCouponBusy(false);
+                        }
+                      }}
+                      className="h-8 px-2.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-40 text-[11px] font-semibold text-slate-800 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      {couponBusy ? '...' : 'Apply Code'}
+                    </button>
+                  </>
+                )}
+              </div>
 
               {/* Toast Dine-In Hospitality Controls: Seat, Guest Covers, Pre-Bill & Transfer/Merge */}
               {channel === 'DINE_IN' && tablesActive && (() => {

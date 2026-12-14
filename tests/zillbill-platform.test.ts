@@ -6,9 +6,20 @@ import { formatMonthlyPaisa, formatPaisa, pkrInputToPaisa } from '../src/zb-site
 import {
   buildProvisionedPosDatabase,
   getModuleIdsForZillBillPlan,
+  upsertTenantWithExactSlugInSql,
 } from '../server/services/zillbill-control-plane.ts';
 import { createZillBillGateway, type ZillBillPosBridge } from '../server/routes/zillbill-gateway.ts';
 import { verifyStaffPin } from '../src/middleware/auth.ts';
+import { isSqlConfigured } from '../src/db/index.ts';
+import {
+  checkDatabaseHealth,
+  ensureTenantsSeeded,
+  listTenantsFromSql,
+  loadTenantSnapshotFromSql,
+  saveTenantSnapshotToSql,
+  setTenantStatusInSql,
+} from '../src/db/repository.ts';
+import { createInitialDatabase } from '../server/seed.ts';
 
 test('Zill Bill integer-paisa money rule formats PKR accurately', () => {
   assert.equal(formatPaisa(499900), 'Rs 4,999');
@@ -58,12 +69,16 @@ test('Provisioned POS database builds custom tables, menu items in integer paisa
   assert.equal(db.catalog[0].pricePaisa, 285000);
   assert.equal(db.catalog[1].station, 'Drinks');
 
-  // Verify scrypt PIN hashing and zero plaintext PIN storage
+  // Verify scrypt PIN hashing, zero plaintext PIN storage, and R-16 distinct OWNER override PIN
   assert.ok(db.staff.length >= 4);
   for (const s of db.staff) {
     assert.equal(s.pin, undefined);
     assert.ok(s.pinHash);
-    assert.equal(verifyStaffPin('5678', s.pinHash), true);
+    if (s.role === 'OWNER') {
+      assert.equal(verifyStaffPin('5678', s.pinHash), false);
+    } else {
+      assert.equal(verifyStaffPin('5678', s.pinHash), true);
+    }
     assert.equal(verifyStaffPin('0000', s.pinHash), false);
   }
 
@@ -278,3 +293,55 @@ test('Ported zillbill-engine + native auth lifecycle: register, idempotent onboa
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
+
+test('Repository & control-plane gracefully use local durable store when Cloud SQL env vars are unset (no ECONNREFUSED 127.0.0.1:5432)', async () => {
+  const prevHost = process.env['SQL_HOST'];
+  const prevDb = process.env['SQL_DB_NAME'];
+  const prevUrl = process.env['DATABASE_URL'];
+  delete process.env['SQL_HOST'];
+  delete process.env['SQL_DB_NAME'];
+  delete process.env['DATABASE_URL'];
+  try {
+    assert.equal(isSqlConfigured(), false);
+    const health = await checkDatabaseHealth();
+    assert.equal(health.ok, true);
+    assert.equal(health.mode, 'local-file-store');
+
+    await ensureTenantsSeeded(({ branchName, currency }) => ({
+      ...createInitialDatabase(),
+      branchName,
+      currency,
+    }));
+    const list = await listTenantsFromSql();
+    assert.ok(list.some((t) => t.id === 'rektrs-flagship'));
+    assert.ok(list.some((t) => t.id === 'rektrs-sandbox'));
+
+    await setTenantStatusInSql('rektrs-flagship', 'SUSPENDED');
+    const afterSuspend = await listTenantsFromSql();
+    assert.equal(afterSuspend.find((t) => t.id === 'rektrs-flagship')?.status, 'SUSPENDED');
+    await setTenantStatusInSql('rektrs-flagship', 'ACTIVE');
+
+    const exact = await upsertTenantWithExactSlugInSql({
+      slug: 'local-fallback-grill',
+      name: 'Local Fallback Grill',
+      branchName: 'Main Branch',
+      packageTier: 'GROWTH',
+      monthlyMrrPkr: 12000,
+      seedState: createInitialDatabase(),
+    });
+    assert.equal(exact.slug, 'local-fallback-grill');
+
+    const nextVer = await saveTenantSnapshotToSql('local-fallback-grill', {
+      ...createInitialDatabase(),
+      branchName: 'Updated Local Branch',
+    });
+    assert.ok(nextVer >= 2);
+    const loaded = await loadTenantSnapshotFromSql('local-fallback-grill');
+    assert.equal(loaded?.state.branchName, 'Updated Local Branch');
+  } finally {
+    if (prevHost !== undefined) process.env['SQL_HOST'] = prevHost;
+    if (prevDb !== undefined) process.env['SQL_DB_NAME'] = prevDb;
+    if (prevUrl !== undefined) process.env['DATABASE_URL'] = prevUrl;
+  }
+});
+
