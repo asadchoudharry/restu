@@ -337,6 +337,9 @@ export interface MenuItem {
   virtualBrand?: 'REKTRS_MAIN' | 'NASHTA_EXPRESS' | 'BIRYANI_HUB';
   allergens?: string[];
   brandName?: string;
+  priceLevels?: Partial<Record<'DINE_IN' | 'TAKEAWAY' | 'DELIVERY' | 'VIP' | 'HAPPY_HOUR', number>>;
+  portionSpec?: string;
+  prepSopSteps?: string[];
   platingSpec?: {
     targetGrams: number;
     toleranceGrams: number;
@@ -344,6 +347,8 @@ export interface MenuItem {
     platingSteps: string[];
   };
 }
+
+export type PriceLevel = 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY' | 'VIP' | 'HAPPY_HOUR';
 
 export interface CartLineModifier {
   groupId: string;
@@ -452,6 +457,10 @@ export interface Order {
   tenderTaxAllocations?: TenderTaxAllocation[];
   virtualBrand?: string;
   loyaltyRedeemedPaisa?: number;
+  priceLevel?: PriceLevel;
+  reprintCount?: number;
+  lastReprintedAt?: string;
+  lastReprintedBy?: string;
   aggregatorMeta?: AggregatorOrderMeta;
 }
 
@@ -470,6 +479,10 @@ export interface KdsTicket {
   elapsedSecondsOffset: number;
   items: OrderItem[];
   bagChecklistVerified?: boolean;
+  priority?: 'NORMAL' | 'HIGH' | 'RUSH';
+  priorityReason?: string;
+  targetPrepMinutes?: number;
+  heldReason?: string;
   virtualBrand?: string;
   aggregatorMeta?: AggregatorOrderMeta;
 }
@@ -490,6 +503,9 @@ export interface FloorTable {
   courseFired?: number;
   qrPinAttempts?: number;
   qrLockedUntil?: string | null;
+  assignedWaiterId?: string;
+  assignedWaiterName?: string;
+  billRequestedAt?: string;
   posX?: number;
   posY?: number;
 }
@@ -514,7 +530,8 @@ export interface TableReservation {
   date: string;
   startTime: string;
   endTime: string;
-  status: 'CONFIRMED' | 'SEATED' | 'CANCELLED';
+  status: 'CONFIRMED' | 'SEATED' | 'CANCELLED' | 'NO_SHOW';
+  noShowAt?: string;
 }
 
 export interface IngredientPricePoint {
@@ -541,7 +558,7 @@ export interface Ingredient {
 
 export interface StockLog {
   id: string;
-  type: 'MANDI_PURCHASE' | 'MANDI_RATE_UPDATE' | 'WASTAGE' | 'STAFF_MEAL' | 'RECIPE_DEPLETION' | 'STOCK_COUNT_VARIANCE';
+  type: 'MANDI_PURCHASE' | 'MANDI_RATE_UPDATE' | 'WASTAGE' | 'STAFF_MEAL' | 'RECIPE_DEPLETION' | 'STOCK_COUNT_VARIANCE' | 'GRN_RECEIPT' | 'VOID_RESTORE';
   ingredientName: string;
   qtyDelta: number;
   unit: string;
@@ -651,6 +668,7 @@ export interface CashEvent {
   authorizedBy?: string;
   cctvBookmarkId?: string;
   mandiPurchaseRef?: string;
+  journalId?: string;
   createdBy: string;
   createdAt: string;
 }
@@ -749,6 +767,9 @@ export interface ZReportSnapshot {
   countedCashPaisa: number;
   variancePaisa: number;
   varianceReason?: string;
+  denominations?: Record<string, number>;
+  approvedBy?: string;
+  idempotencyKey?: string;
   journalId: string;
 }
 
@@ -765,6 +786,8 @@ export interface JournalEntry {
   sourceModule: string;
   description: string;
   createdAt: string;
+  reversedByJournalId?: string;
+  reversesJournalId?: string;
   lines: JournalLine[];
   balanced: boolean;
 }
@@ -917,6 +940,11 @@ export interface EnterpriseState {
     totalPaisa: number;
     channel: 'WHATSAPP' | 'EMAIL';
     status: 'SENT_WA' | 'RATE_CONFIRMED' | 'RECEIVED_GRN';
+    receivedQty?: number;
+    receivedAt?: string;
+    receivedBy?: string;
+    grnNumber?: string;
+    journalId?: string;
     createdAt: string;
   }[];
 }
@@ -996,4 +1024,31 @@ export interface FiscalSyncEntry {
   lastError?: string;
   totalPaisa: number;
   taxPaisa: number;
+}
+
+export interface PrintSpoolJob {
+  id: string;
+  label: string;
+  host: string;
+  port: number;
+  bytesBase64: string;
+  status: 'QUEUED' | 'PRINTED' | 'FAILED' | 'FALLBACK_OS' | 'DEAD_LETTER';
+  attempts: number;
+  maxAttempts: number;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: string;
+}
+
+export interface InventoryBatch {
+  id: string;
+  ingredientId: string;
+  lotNumber: string;
+  qtyRemaining: number;
+  unit: string;
+  expiryDate: string; // YYYY-MM-DD
+  receivedAt: string;
+  unitCostPaisa: number;
+  grnNumber?: string;
 }

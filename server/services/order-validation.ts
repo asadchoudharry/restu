@@ -4,9 +4,11 @@ import type {
   GiftCard,
   MenuItem,
   OrderItem,
+  PriceLevel,
   TenderLine,
   UserRole,
 } from '../../src/types/rektrs.ts';
+import { resolveMenuItemBasePricePaisa } from './enterprise-ops.ts';
 
 export interface RecomputedOrderResult {
   ok: true;
@@ -30,9 +32,10 @@ export function recomputeOrderItemsServerSide(params: {
   catalog: MenuItem[];
   branchName: string;
   happyHourActive: boolean;
+  priceLevel?: PriceLevel;
   allowLineDiscounts?: boolean;
 }): RecomputedOrderResult | ValidationErrorResult {
-  const { items, catalog, branchName, happyHourActive } = params;
+  const { items, catalog, branchName, happyHourActive, priceLevel } = params;
   if (!Array.isArray(items) || items.length === 0) {
     return { ok: false, status: 400, error: 'EMPTY_ORDER', message: 'Add at least one item.' };
   }
@@ -61,9 +64,21 @@ export function recomputeOrderItemsServerSide(params: {
       };
     }
 
-    const branchBase = cat.branchPrices?.[branchName] ?? cat.pricePaisa;
-    const basePrice =
-      happyHourActive && cat.happyHourPricePaisa ? cat.happyHourPricePaisa : branchBase ?? cat.pricePaisa;
+    if (cat.soldOut86) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'ITEM_SOLD_OUT_86',
+        message: `"${cat.name}" is currently marked 86 (Sold Out) and cannot be ordered.`,
+      };
+    }
+
+    const basePrice = resolveMenuItemBasePricePaisa({
+      item: cat,
+      branchName,
+      happyHourActive,
+      priceLevel,
+    });
 
     // Resolve modifier prices exclusively from catalog modifier groups on the server
     const catalogModOptions = (cat.modifierGroups || []).flatMap((g) => g.options || []);

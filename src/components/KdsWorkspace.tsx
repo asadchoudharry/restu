@@ -349,6 +349,41 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
     if (res.ok) onRefresh(await res.json());
   };
 
+  const toggleTicketPriority = async (ticket: KdsTicket) => {
+    const nextPriority = ticket.priority === 'RUSH' ? 'NORMAL' : 'RUSH';
+    const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/priority`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        priority: nextPriority,
+        reason: nextPriority === 'RUSH' ? 'Expedited by KDS Expo' : undefined,
+      }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.context) onRefresh(data.context);
+      triggerPing(
+        nextPriority === 'RUSH'
+          ? `RUSH Priority enabled on ${ticket.orderNumber}!`
+          : `Normal priority restored on ${ticket.orderNumber}.`,
+        'rush'
+      );
+    }
+  };
+
+  const holdActiveTicket = async (ticket: KdsTicket) => {
+    const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/hold`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: 'Held by Kitchen Expo' }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.context) onRefresh(data.context);
+      triggerPing(`Ticket ${ticket.orderNumber} placed on HOLD.`, 'new');
+    }
+  };
+
   const fireHeldTicket = async (ticket: KdsTicket) => {
     const res = await fetch(`/api/v1/kds/tickets/${ticket.id}/fire`, { method: 'POST' });
     if (res.ok) {
@@ -1236,6 +1271,27 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
                         </span>
                       </button>
                     ) : (
+                      <div className="space-y-2">
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void toggleTicketPriority(ticket)}
+                            className={`py-2 px-2.5 text-xs font-bold rounded-lg border transition-colors cursor-pointer ${
+                              ticket.priority === 'RUSH'
+                                ? 'bg-red-600 text-white border-red-400'
+                                : 'bg-slate-800 hover:bg-red-950/60 text-amber-300 border-slate-700'
+                            }`}
+                          >
+                            {ticket.priority === 'RUSH' ? 'RUSH ON ★' : 'MARK RUSH'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void holdActiveTicket(ticket)}
+                            className="py-2 px-2.5 text-xs font-bold rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors cursor-pointer"
+                          >
+                            HOLD TICKET
+                          </button>
+                        </div>
                       <button
                         type="button"
                         disabled={isBumping}
@@ -1255,6 +1311,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
                           <span>BUMP ORDER</span>
                         )}
                       </button>
+                      </div>
                     )}
                   </div>
                 </motion.div>

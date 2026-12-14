@@ -1,0 +1,71 @@
+export interface ProductVisualAsset {
+  src: string;
+  alt: string;
+  caption: string;
+  width: number;
+  height: number;
+}
+
+export const BRAND_ASSETS = {
+  logoPrimary: '/assets/brand/logos/zill_bill_logo_primary.svg',
+  logoReversedWhite: '/assets/brand/logos/zill_bill_logo_reversed_white.svg',
+  logoReversedAllWhite: '/assets/brand/logos/zill_bill_logo_reversed_all_white.svg',
+  logoMonochromeBlack: '/assets/brand/logos/zill_bill_logo_monochrome_black.svg',
+  logoTaglineDark: '/assets/brand/logos/zill_bill_logo_with_tagline_dark.svg',
+  logoTaglineLight: '/assets/brand/logos/zill_bill_logo_with_tagline_light.svg',
+  monogramDark: '/assets/brand/icons/zill_bill_zb_monogram_dark.svg',
+  monogramLime: '/assets/brand/icons/zill_bill_zb_monogram_lime.svg',
+  monogramWhite: '/assets/brand/icons/zill_bill_zb_monogram_white.svg',
+  ogShareCard: '/assets/brand/og_share_card_1200x630.png',
+  lockupPos: '/assets/brand/lockups/zill_bill_POS.svg',
+  lockupConnect: '/assets/brand/lockups/zill_bill_Connect.svg',
+  lockupPay: '/assets/brand/lockups/zill_bill_Pay.svg',
+  lockupKitchen: '/assets/brand/lockups/zill_bill_Kitchen.svg',
+  lockupInsights: '/assets/brand/lockups/zill_bill_Insights.svg',
+} as const;
+
+export const PRODUCT_ASSETS: Record<string, ProductVisualAsset> = {
+  J01: { src: '/assets/mockups/J01-zill-bill-homepage-hero-angled-pos.webp', alt: 'Zill Bill flagship POS counter terminal', caption: 'Flagship POS counter terminal with live order ticket and dual-tax checkout.', width: 1600, height: 1000 },
+  J02: { src: '/assets/mockups/J02-zill-bill-pos-terminal-receipt-tablet.webp', alt: 'Zill Bill POS terminal with thermal receipt and tablet', caption: 'Unified counter POS terminal paired with thermal printer and tablet.', width: 1600, height: 1000 },
+  J03: { src: '/assets/mockups/J03-zill-bill-connect-mobile-apps.webp', alt: 'Zill Bill Connect mobile waiter, guest QR, and rider apps', caption: 'Waiter handheld, guest QR ordering, and rider delivery workflow.', width: 1600, height: 1000 },
+  J04: { src: '/assets/mockups/J04-zill-bill-pay-checkout-tablet-mobile.webp', alt: 'Zill Bill Pay checkout and split check', caption: 'Cash, card, Raast QR, and multi-way split bill settlement.', width: 1600, height: 1000 },
+  J05: { src: '/assets/mockups/J05-zill-bill-kitchen-display-monitor.webp', alt: 'Zill Bill Kitchen Display System monitor', caption: 'Real-time station KDS monitor with course fire and cook timers.', width: 1600, height: 1000 },
+  J06: { src: '/assets/mockups/J06-zill-bill-insights-laptop-owner-pulse.webp', alt: 'Zill Bill Insights owner pulse dashboard', caption: 'Owner Pulse analytics, branch P&L, and real-time risk alerts.', width: 1600, height: 1000 },
+  J07: { src: '/assets/mockups/J07-zill-bill-five-product-ecosystem.webp', alt: 'Zill Bill five-product restaurant ecosystem', caption: 'POS, Connect, Pay, Kitchen, and Insights unified on one ledger.', width: 1600, height: 1000 },
+  J08: { src: '/assets/mockups/J08-zill-bill-operqon-modular-platform.webp', alt: 'Zill Bill Operqon modular restaurant ERP platform', caption: 'Activate only the restaurant modules and integrations each branch needs.', width: 1600, height: 1000 },
+  J09: { src: '/assets/mockups/J09-zill-bill-waiter-mobile-four-screen-flow.webp', alt: 'Zill Bill waiter mobile four-screen ordering flow', caption: 'Table selection, menu entry, modifiers/course fire, and kitchen-ready alerts.', width: 1600, height: 1000 },
+  '01': { src: '/assets/mockups/01-zill-bill-flagship-pos-terminal.webp', alt: 'Zill Bill flagship POS terminal', caption: 'Fast counter POS workspace with quick keys, hold/recall, and live tax preview.', width: 1600, height: 1000 },
+  '02': { src: '/assets/mockups/02-zill-bill-restaurant-management-dashboard.webp', alt: 'Zill Bill restaurant management dashboard', caption: 'Central branch operations, revenue mix, and staff oversight.', width: 1600, height: 1000 },
+  '03': { src: '/assets/mockups/03-zill-bill-real-time-kitchen-display.webp', alt: 'Zill Bill real-time Kitchen Display System', caption: 'Color-coded KDS station tickets with all-day prep counts and bump/recall.', width: 1600, height: 1000 },
+  '04': { src: '/assets/mockups/04-zill-bill-floor-plan-table-management.webp', alt: 'Zill Bill interactive floor plan and table management', caption: 'Live floor map with occupancy timers, waitlist, and reservations.', width: 1600, height: 1000 },
+  '05a': { src: '/assets/mockups/05a-zill-bill-waiter-live-tables.webp', alt: 'Waiter live tables overview', caption: 'Live floor status and assigned sections on waiter handheld.', width: 900, height: 1600 },
+  '05b': { src: '/assets/mockups/05b-zill-bill-waiter-menu-order-entry.webp', alt: 'Waiter menu order entry', caption: 'Touch-optimized table-side menu search and instant order entry.', width: 900, height: 1600 },
+  '05c': { src: '/assets/mockups/05c-zill-bill-waiter-modifiers-course-fire.webp', alt: 'Waiter modifiers and course fire', caption: 'Mandatory modifiers, special instructions, and course hold/fire.', width: 900, height: 1600 },
+  '05d': { src: '/assets/mockups/05d-zill-bill-waiter-kitchen-ready-alerts.webp', alt: 'Waiter kitchen ready alerts', caption: 'Instant Expo-ready notifications pushed to the assigned waiter.', width: 900, height: 1600 },
+  '06': { src: '/assets/mockups/06-zill-bill-pos-payment-checkout.webp', alt: 'POS payment checkout', caption: 'Multi-tender checkout supporting cash, card, Raast QR, and Khata.', width: 1600, height: 1000 },
+  '06a': { src: '/assets/mockups/06a-zill-bill-split-check-item.webp', alt: 'Split check by item', caption: 'Item-level check splitting with exact integer minor-unit rounding.', width: 1600, height: 1000 },
+  '06b': { src: '/assets/mockups/06b-zill-bill-split-check-seat.webp', alt: 'Split check by seat', caption: 'Seat-based check allocation for group dining tables.', width: 1600, height: 1000 },
+  '06c': { src: '/assets/mockups/06c-zill-bill-split-check-equal.webp', alt: 'Equal split check', caption: 'Deterministic N-way equal split conserving every paisa.', width: 1600, height: 1000 },
+  '06d': { src: '/assets/mockups/06d-zill-bill-mobile-table-side-payment.webp', alt: 'Mobile table-side payment', caption: 'Collect digital or cash settlement right at the table.', width: 900, height: 1600 },
+  '07': { src: '/assets/mockups/07-zill-bill-inventory-recipe-management.webp', alt: 'Inventory and recipe costing', caption: 'Ingredient-level recipe costing, mandi rate updates, and wastage variance.', width: 1600, height: 1000 },
+  '08a': { src: '/assets/mockups/08a-zill-bill-owner-pulse-sales-overview.webp', alt: 'Owner pulse sales overview', caption: 'Live sales, channel mix, and shift performance on mobile.', width: 900, height: 1600 },
+  '08b': { src: '/assets/mockups/08b-zill-bill-owner-live-activity.webp', alt: 'Owner live activity feed', caption: 'Real-time order, void, and cash movement audit feed.', width: 900, height: 1600 },
+  '08c': { src: '/assets/mockups/08c-zill-bill-owner-risk-alerts.webp', alt: 'Owner risk alerts', caption: 'Automated alerts for high discounts, voids, and cash variances.', width: 900, height: 1600 },
+  '08d': { src: '/assets/mockups/08d-zill-bill-owner-daily-shift-summary.webp', alt: 'Owner daily shift summary', caption: 'End-of-day Z-report and cash reconciliation summary.', width: 900, height: 1600 },
+  '09a': { src: '/assets/mockups/09a-zill-bill-guest-qr-table-access.webp', alt: 'Guest QR table access', caption: 'PIN-isolated table QR session for frictionless guest ordering.', width: 900, height: 1600 },
+  '09b': { src: '/assets/mockups/09b-zill-bill-guest-qr-menu.webp', alt: 'Guest QR menu', caption: 'Live branch menu with instant 86 sold-out synchronization.', width: 900, height: 1600 },
+  '09c': { src: '/assets/mockups/09c-zill-bill-guest-shared-table-cart.webp', alt: 'Guest shared table cart', caption: 'Collaborative table cart synced directly to kitchen stations.', width: 900, height: 1600 },
+  '09d': { src: '/assets/mockups/09d-zill-bill-guest-table-self-checkout.webp', alt: 'Guest table self-checkout', caption: 'Digital table-side self-checkout with instant fiscal receipt.', width: 900, height: 1600 },
+  '10': { src: '/assets/mockups/10-zill-bill-delivery-rider-dispatch.webp', alt: 'Delivery rider dispatch board', caption: 'In-house rider dispatch map, COD float tracking, and external aggregator bypass.', width: 1600, height: 1000 },
+  '10a': { src: '/assets/mockups/10a-zill-bill-rider-assigned-delivery.webp', alt: 'Rider assigned delivery screen', caption: 'Mobile rider handheld with pickup checklist and customer directions.', width: 900, height: 1600 },
+  '10b': { src: '/assets/mockups/10b-zill-bill-rider-cod-settlement.webp', alt: 'Rider COD settlement', caption: 'Cash-on-delivery settlement reconciled before shift Close-Z.', width: 900, height: 1600 },
+  '11': { src: '/assets/mockups/11-zill-bill-operqon-app-store.webp', alt: 'Operqon App Store', caption: 'Modular restaurant extensions and payment/aggregator plugins.', width: 1600, height: 1000 },
+  '12': { src: '/assets/mockups/12-zill-bill-finance-restaurant-erp-dashboard.webp', alt: 'Finance and restaurant ERP dashboard', caption: 'Double-entry general ledger, trial balance, and branch P&L.', width: 1600, height: 1000 },
+  '13': { src: '/assets/mockups/13-zill-bill-staff-roster-payroll.webp', alt: 'Staff roster and payroll', caption: 'Attendance, shifts, peshgi advances, and automated payroll journals.', width: 1600, height: 1000 },
+  '14': { src: '/assets/mockups/14-zill-bill-omnichannel-order-management.webp', alt: 'Omnichannel order management', caption: 'Dine-in, takeaway, delivery, QR, and aggregator orders in one queue.', width: 1600, height: 1000 },
+  '15': { src: '/assets/mockups/15-zill-bill-multi-branch-command-center.webp', alt: 'Multi-branch command center', caption: 'Consolidated chain analytics, royalty journals, and commissary transfers.', width: 1600, height: 1000 },
+  '16': { src: '/assets/mockups/16-zill-bill-open-shift-cash-float.webp', alt: 'Open shift cash float', caption: 'Audited shift opening with opening cash float verification.', width: 900, height: 1600 },
+  '17': { src: '/assets/mockups/17-zill-bill-blind-close-z-denomination-count.webp', alt: 'Blind Close-Z denomination count', caption: 'Denomination-wise blind cash count with variance protection.', width: 900, height: 1600 },
+  '18': { src: '/assets/mockups/18-zill-bill-offline-edge-bridge-queue.webp', alt: 'Offline edge bridge queue', caption: 'Branch-local offline sync queue and peripheral print bridge.', width: 1600, height: 1000 },
+  '19': { src: '/assets/mockups/19-zill-bill-operqon-payment-plugin-wizard.webp', alt: 'Operqon payment plugin wizard', caption: 'Encrypted BYOC credential setup for Raast, JazzCash, and Foodpanda.', width: 1600, height: 1000 },
+};

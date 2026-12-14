@@ -33,6 +33,9 @@ import type {
   NvrWebhookConfig,
   Order,
   OrderChannel,
+  PriceLevel,
+  InventoryBatch,
+  PrintSpoolJob,
   OrderItem,
   SendqonMessage,
   SendqonVisualChart,
@@ -201,6 +204,27 @@ import {
   validateAndPlanTenderMutations,
   validateOrderAuthorizations,
 } from './server/services/order-validation.ts';
+import {
+  buildCashEventJournalLines,
+  computeAllDayPrepTotals,
+  computeDenominationTotalPaisa,
+  computeKdsTicketUrgency,
+  recordReceiptReprint,
+  validateCloseZAuthorization,
+} from './server/services/enterprise-ops.ts';
+import {
+  advancePrintSpoolJob,
+  buildGrnJournalLines,
+  computeLowStockAlerts,
+  computeWeightedAvgCostPaisa,
+  createPrintSpoolJob,
+  parseWeighingScaleFrame,
+  allocateFefoBatches,
+  buildReversingJournalLines,
+  computeExpiringBatches,
+  isDateInLockedPeriod,
+  parseWeightEmbeddedBarcode,
+} from './server/services/inventory-hardware-ops.ts';
 import crypto from 'crypto';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -1563,6 +1587,7 @@ async function startServer() {
   app.use('/api/v1/floor/tables/positions', adminOnly);
   app.use('/api/v1/orders/:id/amend', floorRoles);
   app.use('/api/v1/orders/:id/split', floorRoles);
+  app.use('/api/v1/orders/:id/reprint', tillRoles);
   app.use('/api/v1/orders/:id/transfer-table', floorRoles);
   app.use('/api/v1/orders/merge', floorRoles);
   app.use('/api/v1/shifts/open', tillRoles);
@@ -1572,7 +1597,12 @@ async function startServer() {
   app.use('/api/v1/shifts/close-z', tillRoles);
   app.use('/api/v1/hardware/drawer-kick', tillRoles);
   app.use('/api/v1/hardware/network-print', tillRoles);
+  app.use('/api/v1/hardware/print-queue', tillRoles);
+  app.use('/api/v1/hardware/scale-parse', tillRoles);
+  app.use('/api/v1/hardware/diagnostics', tillRoles);
   app.use('/api/v1/accounting/manual-journal', adminOnly);
+  app.use('/api/v1/accounting/period-lock', adminOnly);
+  app.use('/api/v1/accounting/journals/:id/reverse', adminOnly);
   app.use('/api/v1/exports', financeReadRoles);
   app.get('/api/v1/business/profile', financeReadRoles, (_req, res) => {
     res.json({ profile: resolveBusinessProfile(db) });
@@ -2158,6 +2188,19 @@ async function startServer() {
     }
     const bookmarkId = `CAM-01-${new Date().toTimeString().slice(0, 8)}`;
     const cleanAmt = type === 'NO_SALE' ? 0 : Math.round(Number(amountPaisa) || 0);
+    let eventJournalId: string | undefined;
+    if ((type === 'PAY_IN' || type === 'PAY_OUT') && cleanAmt > 0) {
+      const cashLines = buildCashEventJournalLines(type, cleanAmt);
+      if (cashLines.length > 0) {
+        const cashJrn = addBalancedJournal(
+          `SHIFT-${db.currentShift.shiftNumber}-${type}`,
+          'Core Till Engine',
+          `${type === 'PAY_IN' ? 'Cash-In' : 'Cash-Out'} [${check.reasonCode}]: ${check.reasonLabel}`,
+          cashLines
+        );
+        eventJournalId = cashJrn.id;
+      }
+    }
     db.currentShift.cashEvents.push({
       id: `ce-${Date.now()}`,
       type,
@@ -2166,6 +2209,7 @@ async function startServer() {
       reasonCode: check.reasonCode,
       authorizedBy: mgr ? mgr.name : getCurrentUser()?.name ?? 'Cashier',
       cctvBookmarkId: type === 'PAY_OUT' || type === 'NO_SALE' ? bookmarkId : undefined,
+      journalId: eventJournalId,
       createdBy: getCurrentUser()?.name ?? 'Cashier',
       createdAt: new Date().toISOString(),
     });
@@ -2334,13 +2378,35 @@ async function startServer() {
       return;
     }
 
-    const { countedCashPaisa, varianceReason } = req.body as {
-      countedCashPaisa: number;
+    const { countedCashPaisa, varianceReason, denominations, managerPin, idempotencyKey } = req.body as {
+      countedCashPaisa?: number;
       varianceReason?: string;
+      denominations?: Record<string, number>;
+      managerPin?: string;
+      idempotencyKey?: string;
     };
 
+    if (idempotencyKey) {
+      const dupZ = db.zReports.find((z) => z.idempotencyKey === idempotencyKey);
+      if (dupZ) {
+        res.json({ zReport: dupZ, context: getPublicContext(), idempotentHit: true });
+        return;
+      }
+    }
+
+    let normalizedDenominations: Record<string, number> | undefined;
+    let counted = Math.max(0, Math.round(countedCashPaisa || 0));
+    if (denominations && typeof denominations === 'object' && Object.keys(denominations).length > 0) {
+      const denomRes = computeDenominationTotalPaisa(denominations);
+      if (!denomRes.ok) {
+        res.status(400).json({ error: denomRes.error, message: denomRes.message });
+        return;
+      }
+      counted = denomRes.totalPaisa;
+      normalizedDenominations = denomRes.normalized;
+    }
+
     const summary = computeShiftCashSummary();
-    const counted = Math.max(0, Math.round(countedCashPaisa || 0));
     const variancePaisa = counted - summary.expectedCashPaisa;
 
     if (variancePaisa !== 0 && !varianceReason?.trim()) {
@@ -2348,6 +2414,17 @@ async function startServer() {
         error: 'VARIANCE_REASON_REQUIRED',
         message: 'Variance detected. Select a mandatory variance reason before sealing.',
       });
+      return;
+    }
+
+    const closeMgr = verifyManagerOrOwnerPin(managerPin);
+    const closeAuth = validateCloseZAuthorization({
+      actorRole: getCurrentUser()?.role,
+      variancePaisa,
+      managerPinVerified: Boolean(closeMgr),
+    });
+    if (!closeAuth.ok) {
+      res.status(closeAuth.status).json({ error: closeAuth.error, message: closeAuth.message });
       return;
     }
 
@@ -2395,6 +2472,9 @@ async function startServer() {
       countedCashPaisa: counted,
       variancePaisa,
       varianceReason: varianceReason?.trim(),
+      denominations: normalizedDenominations,
+      approvedBy: closeMgr ? closeMgr.name : getCurrentUser()?.name ?? db.currentShift.cashierName,
+      idempotencyKey,
       journalId: jrn.id,
     };
 
@@ -2827,6 +2907,7 @@ async function startServer() {
       offlineSyncReplay = false,
       couponCode,
       customerPhone,
+      priceLevel,
     } = req.body as {
       idempotencyKey?: string;
       channel: OrderChannel;
@@ -2850,6 +2931,7 @@ async function startServer() {
       offlineSyncReplay?: boolean;
       couponCode?: string;
       customerPhone?: string;
+      priceLevel?: PriceLevel;
     };
 
     if (!db.currentShift || db.currentShift.status !== 'OPEN') {
@@ -2881,6 +2963,7 @@ async function startServer() {
       catalog: db.catalog,
       branchName: db.branchName,
       happyHourActive: db.happyHourActive && isModuleActive('M-05'),
+      priceLevel,
     });
     if (!pricing.ok) {
       res.status(pricing.status).json({ error: pricing.error, message: pricing.message });
@@ -3723,6 +3806,25 @@ async function startServer() {
   });
 
   // 6. Split Check, Table Transfer & Check Merge (M-02 / M-03)
+  app.post('/api/v1/orders/:id/reprint', async (req, res) => {
+    const ord = db.orders.find((o) => o.id === req.params.id);
+    if (!ord) {
+      res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Order not found.' });
+      return;
+    }
+    const actorName = getCurrentUser()?.name ?? 'Cashier';
+    const reprintMeta = recordReceiptReprint(ord, actorName);
+    addAudit(
+      actorName,
+      getCurrentUser()?.role ?? 'CASHIER',
+      'RECEIPT_REPRINTED',
+      `Duplicate receipt #${reprintMeta.copyNumber} reprinted for order ${ord.orderNumber} (no financial reposting).`,
+      'INFO'
+    );
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('RECEIPT_REPRINTED'));
+    res.json({ reprint: reprintMeta, order: ord, context: getPublicContext() });
+  });
+
   app.post('/api/v1/orders/:id/split', requireModule('M-03'), (req, res) => {
     const order = db.orders.find((o) => o.id === req.params.id);
     if (!order) {
@@ -4095,6 +4197,84 @@ async function startServer() {
     res.json(getPublicContext());
   });
 
+  app.post('/api/v1/kds/tickets/:id/priority', requireModule('M-01'), async (req, res) => {
+    const ticket = db.kdsTickets.find((k) => k.id === req.params.id);
+    if (!ticket) {
+      res.status(404).json({ error: 'TICKET_NOT_FOUND' });
+      return;
+    }
+    const { priority, reason } = req.body as { priority: 'NORMAL' | 'HIGH' | 'RUSH'; reason?: string };
+    if (!['NORMAL', 'HIGH', 'RUSH'].includes(priority)) {
+      res.status(400).json({ error: 'INVALID_PRIORITY', message: 'Priority must be NORMAL, HIGH, or RUSH.' });
+      return;
+    }
+    ticket.priority = priority;
+    ticket.priorityReason = reason?.trim() || undefined;
+    const actorName = getCurrentUser()?.name ?? 'Kitchen Expo';
+    addAudit(
+      actorName,
+      getCurrentUser()?.role ?? 'KITCHEN',
+      'KDS_PRIORITY_UPDATED',
+      `Set KDS ticket ${ticket.orderNumber} priority to ${priority}${ticket.priorityReason ? ` (${ticket.priorityReason})` : ''}.`,
+      priority === 'RUSH' ? 'WARNING' : 'INFO'
+    );
+    const tid = getActiveTenantId();
+    await withTenantLock(tid, () => saveDbAsync('KDS_PRIORITY_UPDATED'));
+    broadcastTenantEvent(tid, 'kds:priority', {
+      ticketId: ticket.id,
+      orderNumber: ticket.orderNumber,
+      priority: ticket.priority,
+      reason: ticket.priorityReason,
+      actor: actorName,
+    });
+    res.json({ ticket, urgency: computeKdsTicketUrgency(ticket), context: getPublicContext() });
+  });
+
+  app.post('/api/v1/kds/tickets/:id/hold', requireModule('M-01'), async (req, res) => {
+    const ticket = db.kdsTickets.find((k) => k.id === req.params.id);
+    if (!ticket) {
+      res.status(404).json({ error: 'TICKET_NOT_FOUND' });
+      return;
+    }
+    const { reason } = req.body as { reason?: string };
+    ticket.status = 'HELD_COURSE';
+    ticket.heldReason = reason?.trim() || 'Held by Kitchen Expo';
+    const actorName = getCurrentUser()?.name ?? 'Kitchen Expo';
+    addAudit(
+      actorName,
+      getCurrentUser()?.role ?? 'KITCHEN',
+      'KDS_TICKET_HELD',
+      `Held KDS ticket ${ticket.orderNumber}: ${ticket.heldReason}`,
+      'INFO'
+    );
+    const tid = getActiveTenantId();
+    await withTenantLock(tid, () => saveDbAsync('KDS_TICKET_HELD'));
+    broadcastTenantEvent(tid, 'kds:hold', {
+      ticketId: ticket.id,
+      orderNumber: ticket.orderNumber,
+      heldReason: ticket.heldReason,
+      actor: actorName,
+    });
+    res.json({ ticket, context: getPublicContext() });
+  });
+
+  app.get('/api/v1/kds/summary', requireModule('M-01'), (req, res) => {
+    const station = typeof req.query.station === 'string' ? req.query.station : 'ALL';
+    const activeTickets = db.kdsTickets.filter((t) => t.status !== 'BUMPED');
+    const urgencies = activeTickets.map((t) => computeKdsTicketUrgency(t));
+    const delayedCount = urgencies.filter((u) => u.alertLevel === 'DELAYED').length;
+    const warningCount = urgencies.filter((u) => u.alertLevel === 'WARNING').length;
+    const rushCount = activeTickets.filter((t) => t.priority === 'RUSH').length;
+    res.json({
+      activeTicketsCount: activeTickets.length,
+      delayedCount,
+      warningCount,
+      rushCount,
+      urgencies,
+      allDayPrepTotals: computeAllDayPrepTotals(db.kdsTickets, station),
+    });
+  });
+
   // Dedicated Waiter Handheld Endpoints (M-02 + M-01 Course Hold & Fire + Expo Served)
   app.post('/api/v1/waiter/fire-course', requireModule('M-02'), (req, res) => {
     const { tableId, courseNo } = req.body as { tableId: string; courseNo: 2 | 3 };
@@ -4152,9 +4332,20 @@ async function startServer() {
       res.status(404).json({ error: 'TABLE_NOT_FOUND' });
       return;
     }
-    const { action, targetTableId } = req.body as {
-      action: 'APPROVE_QR' | 'FIRE_NEXT_COURSE' | 'MOVE_TABLE' | 'MARK_BILLED' | 'CLEAR_FREE';
+    const { action, targetTableId, waiterId, waiterName, guestsCount } = req.body as {
+      action:
+        | 'APPROVE_QR'
+        | 'FIRE_NEXT_COURSE'
+        | 'MOVE_TABLE'
+        | 'MARK_BILLED'
+        | 'CLEAR_FREE'
+        | 'ASSIGN_WAITER'
+        | 'REQUEST_BILL'
+        | 'SEAT_WALKIN';
       targetTableId?: string;
+      waiterId?: string;
+      waiterName?: string;
+      guestsCount?: number;
     };
 
     if (action === 'APPROVE_QR') {
@@ -4170,8 +4361,38 @@ async function startServer() {
         }
       });
       addAudit(getCurrentUser()?.name ?? 'Waiter', 'WAITER', 'COURSE_FIRED', `Fired Course ${tbl.courseFired} for ${tbl.name} to KDS`);
+    } else if (action === 'ASSIGN_WAITER') {
+      tbl.assignedWaiterId = waiterId || undefined;
+      tbl.assignedWaiterName = waiterName?.trim() || getCurrentUser()?.name || 'Unassigned';
+      addAudit(
+        getCurrentUser()?.name ?? 'Hostess',
+        getCurrentUser()?.role ?? 'WAITER',
+        'FLOOR_WAITER_ASSIGNED',
+        `Assigned ${tbl.assignedWaiterName} to ${tbl.name}.`
+      );
+    } else if (action === 'REQUEST_BILL') {
+      tbl.status = 'BILLED';
+      tbl.billRequestedAt = new Date().toISOString();
+      addAudit(
+        getCurrentUser()?.name ?? 'Waiter',
+        getCurrentUser()?.role ?? 'WAITER',
+        'FLOOR_BILL_REQUESTED',
+        `Guest requested bill for ${tbl.name}.`
+      );
+    } else if (action === 'SEAT_WALKIN') {
+      tbl.status = 'OCCUPIED';
+      tbl.guestsCount = Math.max(1, Math.min(20, Math.round(Number(guestsCount) || tbl.seats || 2)));
+      tbl.seatedMinutes = 1;
+      tbl.billRequestedAt = undefined;
+      addAudit(
+        getCurrentUser()?.name ?? 'Hostess',
+        getCurrentUser()?.role ?? 'WAITER',
+        'FLOOR_WALKIN_SEATED',
+        `Seated walk-in party of ${tbl.guestsCount} at ${tbl.name}.`
+      );
     } else if (action === 'MARK_BILLED') {
       tbl.status = 'BILLED';
+      tbl.billRequestedAt = tbl.billRequestedAt || new Date().toISOString();
     } else if (action === 'CLEAR_FREE') {
       tbl.status = 'FREE';
       tbl.activeOrderId = undefined;
@@ -4179,6 +4400,7 @@ async function startServer() {
       tbl.guestsCount = undefined;
       tbl.seatedMinutes = undefined;
       tbl.qrApprovalPending = false;
+      tbl.billRequestedAt = undefined;
     } else if (action === 'MOVE_TABLE' && targetTableId) {
       const dest = db.tables.find((t) => t.id === targetTableId);
       if (dest && dest.status === 'FREE') {
@@ -4202,6 +4424,15 @@ async function startServer() {
       }
     }
     saveDb();
+    broadcastTenantEvent(getActiveTenantId(), 'floor:table_updated', {
+      tableId: tbl.id,
+      tableName: tbl.name,
+      action,
+      status: tbl.status,
+      assignedWaiterName: tbl.assignedWaiterName,
+      guestsCount: tbl.guestsCount,
+      billRequestedAt: tbl.billRequestedAt,
+    });
     res.json(getPublicContext());
   });
 
@@ -4318,7 +4549,7 @@ async function startServer() {
 
   app.post('/api/v1/floor/reservations', requireModule('M-02'), (req, res) => {
     const { action, reservationId, tableId, guestName, phone, partySize, date, startTime, endTime } = req.body as {
-      action: 'CREATE' | 'SEAT' | 'CANCEL';
+      action: 'CREATE' | 'SEAT' | 'CANCEL' | 'NO_SHOW';
       reservationId?: string;
       tableId?: string;
       guestName?: string;
@@ -4382,6 +4613,24 @@ async function startServer() {
     } else if (action === 'CANCEL' && reservationId) {
       const r = db.reservations.find((x) => x.id === reservationId);
       if (r) r.status = 'CANCELLED';
+    } else if (action === 'NO_SHOW' && reservationId) {
+      const r = db.reservations.find((x) => x.id === reservationId);
+      if (r) {
+        r.status = 'NO_SHOW';
+        r.noShowAt = new Date().toISOString();
+        const tbl = db.tables.find((t) => t.id === r.tableId);
+        if (tbl && !tbl.activeOrderId && tbl.status !== 'FREE') {
+          tbl.status = 'FREE';
+          tbl.guestsCount = undefined;
+        }
+        addAudit(
+          getCurrentUser()?.name ?? 'Hostess',
+          getCurrentUser()?.role ?? 'WAITER',
+          'RESERVATION_NO_SHOW',
+          `Marked reservation for ${r.guestName} on ${r.tableName} (${r.startTime}) as NO_SHOW and released table.`,
+          'WARNING'
+        );
+      }
     }
 
     saveDb();
@@ -4745,7 +4994,7 @@ async function startServer() {
         unit: ing.unit,
         costPaisa: Math.abs(valuePaisa),
         reason: `Physical Audit Count (${delta > 0 ? 'Surplus' : 'Shrinkage'})`,
-        authorizedBy: 'Bilal Khan (Manager)',
+        authorizedBy: `${mgr.name} (${mgr.role})`,
         createdAt: new Date().toISOString(),
       });
     }
@@ -4765,7 +5014,7 @@ async function startServer() {
       }
     }
 
-    addAudit('Bilal Khan', 'MANAGER', 'PHYSICAL_STOCK_COUNT_POSTED', `Reconciled ${adjustedCount} ingredient variance(s). Net value impact: Rs ${Math.round(netVarianceValuePaisa / 100)}.`);
+    addAudit(mgr.name, mgr.role, 'PHYSICAL_STOCK_COUNT_POSTED', `Reconciled ${adjustedCount} ingredient variance(s). Net value impact: Rs ${Math.round(netVarianceValuePaisa / 100)}.`);
     saveDb();
     res.json({ adjustedCount, netVarianceValuePaisa, context: getPublicContext() });
   });
@@ -5002,6 +5251,173 @@ async function startServer() {
     res.json(getPublicContext());
   });
 
+  app.get('/api/v1/inventory/alerts', requireModule('M-04'), (_req, res) => {
+    const alerts = computeLowStockAlerts(db.ingredients, db.catalog);
+    res.json({
+      totalAlerts: alerts.length,
+      outOfStockCount: alerts.filter((a) => a.severity === 'OUT_OF_STOCK').length,
+      criticalCount: alerts.filter((a) => a.severity === 'CRITICAL').length,
+      alerts,
+    });
+  });
+
+  const inventoryBatchesByTenant = new Map<string, InventoryBatch[]>();
+  const getTenantBatches = (tid: string): InventoryBatch[] => {
+    let list = inventoryBatchesByTenant.get(tid);
+    if (!list) {
+      list = [];
+      inventoryBatchesByTenant.set(tid, list);
+    }
+    return list;
+  };
+
+  app.post('/api/v1/inventory/batches', requireModule('M-04'), (req, res) => {
+    const { ingredientId, lotNumber, qty, expiryDate, unitCostPaisa, grnNumber } = req.body as {
+      ingredientId: string;
+      lotNumber: string;
+      qty: number;
+      expiryDate: string;
+      unitCostPaisa?: number;
+      grnNumber?: string;
+    };
+    const ing = db.ingredients.find((i) => i.id === ingredientId);
+    if (!ing || !lotNumber?.trim() || !(qty > 0) || !/^\d{4}-\d{2}-\d{2}$/.test(expiryDate || '')) {
+      res.status(400).json({ error: 'INVALID_BATCH', message: 'Valid ingredientId, lotNumber, positive qty, and YYYY-MM-DD expiryDate are required.' });
+      return;
+    }
+    const batch: InventoryBatch = {
+      id: `lot-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      ingredientId: ing.id,
+      lotNumber: lotNumber.trim().toUpperCase(),
+      qtyRemaining: Number(qty.toFixed(3)),
+      unit: ing.unit,
+      expiryDate,
+      receivedAt: new Date().toISOString(),
+      unitCostPaisa: Math.max(0, Math.round(unitCostPaisa ?? ing.avgCostPaisa)),
+      grnNumber: grnNumber?.trim(),
+    };
+    const batches = getTenantBatches(getActiveTenantId());
+    batches.unshift(batch);
+    addAudit(
+      getCurrentUser()?.name ?? 'Manager',
+      getCurrentUser()?.role ?? 'MANAGER',
+      'INVENTORY_BATCH_REGISTERED',
+      `Registered FEFO lot ${batch.lotNumber} for ${ing.name}: ${batch.qtyRemaining}${ing.unit} exp ${batch.expiryDate}.`
+    );
+    res.json({ batch, totalBatches: batches.length });
+  });
+
+  app.get('/api/v1/inventory/batches/fefo-alerts', requireModule('M-04'), (req, res) => {
+    const warningDays = Math.max(1, Math.min(90, Number(req.query.warningDays) || 5));
+    const batches = getTenantBatches(getActiveTenantId());
+    const alerts = computeExpiringBatches(batches, db.ingredients, warningDays);
+    res.json({
+      warningDays,
+      expiredCount: alerts.filter((a) => a.status === 'EXPIRED').length,
+      expiringSoonCount: alerts.filter((a) => a.status === 'EXPIRING_SOON').length,
+      totalAtRiskPaisa: alerts.reduce((s, a) => s + a.atRiskValuePaisa, 0),
+      alerts,
+    });
+  });
+
+  app.post('/api/v1/inventory/batches/allocate', requireModule('M-04'), (req, res) => {
+    const { ingredientId, qty, commit = false } = req.body as { ingredientId: string; qty: number; commit?: boolean };
+    if (!ingredientId || !(qty > 0)) {
+      res.status(400).json({ error: 'INVALID_ALLOCATION', message: 'Valid ingredientId and positive qty required.' });
+      return;
+    }
+    const batches = getTenantBatches(getActiveTenantId()).filter((b) => b.ingredientId === ingredientId);
+    const result = allocateFefoBatches(batches, qty);
+    if (commit && result.allocatedQty > 0) {
+      for (const alloc of result.allocations) {
+        const b = batches.find((x) => x.id === alloc.batchId);
+        if (b) b.qtyRemaining = Math.max(0, Number((b.qtyRemaining - alloc.qtyTaken).toFixed(3)));
+      }
+    }
+    res.json({ committed: Boolean(commit), result });
+  });
+
+  app.post('/api/v1/inventory/po/:id/receive', requireModule('M-04'), async (req, res) => {
+    const po = db.enterprise.supplierPOs.find((x) => x.id === req.params.id);
+    if (!po) {
+      res.status(404).json({ error: 'PO_NOT_FOUND', message: 'Purchase order not found.' });
+      return;
+    }
+    if (po.status === 'RECEIVED_GRN') {
+      res.status(409).json({ error: 'PO_ALREADY_RECEIVED', message: `${po.poNumber} has already been received via ${po.grnNumber || 'GRN'}.` });
+      return;
+    }
+    const { receivedQty, unitRatePaisa, paymentMode = 'CREDIT_AP', managerPin } = req.body as {
+      receivedQty?: number;
+      unitRatePaisa?: number;
+      paymentMode?: 'CREDIT_AP' | 'CASH_TILL';
+      managerPin?: string;
+    };
+    const mgr = verifyManagerOrOwnerPin(managerPin);
+    const actorRole = getCurrentUser()?.role;
+    const isPrivileged = actorRole === 'MANAGER' || actorRole === 'OWNER' || actorRole === 'PLATFORM_ADMIN';
+    if (!isPrivileged && !mgr) {
+      res.status(403).json({ error: 'MANAGER_APPROVAL_REQUIRED', message: 'Manager or Owner authorization required to post GRN receipt.' });
+      return;
+    }
+    const ing = db.ingredients.find((i) => i.id === po.ingredientId);
+    if (!ing) {
+      res.status(404).json({ error: 'INGREDIENT_NOT_FOUND', message: 'Linked ingredient not found.' });
+      return;
+    }
+    const finalQty = Number(receivedQty && receivedQty > 0 ? receivedQty : po.qty);
+    const finalRate = Math.max(0, Math.round(unitRatePaisa && unitRatePaisa > 0 ? unitRatePaisa : po.unitRatePaisa));
+    const costCalc = computeWeightedAvgCostPaisa({
+      currentQty: ing.stockQty,
+      currentAvgCostPaisa: ing.avgCostPaisa,
+      receivedQty: finalQty,
+      unitRatePaisa: finalRate,
+    });
+
+    ing.stockQty = costCalc.nextStockQty;
+    ing.avgCostPaisa = costCalc.nextAvgCostPaisa;
+
+    const grnNumber = `GRN-${Date.now().toString().slice(-6)}`;
+    const jrnLines = buildGrnJournalLines(costCalc.receivedValuePaisa, paymentMode);
+    const jrn = addBalancedJournal(
+      grnNumber,
+      'M-04 GRN Receiving',
+      `GRN ${grnNumber} for ${po.poNumber}: +${finalQty}${ing.unit} ${ing.name} from ${po.supplierName}`,
+      jrnLines
+    );
+
+    const approverName = mgr ? `${mgr.name} (${mgr.role})` : `${getCurrentUser()?.name ?? 'Manager'} (${actorRole ?? 'MANAGER'})`;
+    po.status = 'RECEIVED_GRN';
+    po.receivedQty = finalQty;
+    po.unitRatePaisa = finalRate;
+    po.totalPaisa = costCalc.receivedValuePaisa;
+    po.receivedAt = new Date().toISOString();
+    po.receivedBy = approverName;
+    po.grnNumber = grnNumber;
+    po.journalId = jrn.id;
+
+    db.stockLogs.unshift({
+      id: `sl-grn-${Date.now()}`,
+      type: 'GRN_RECEIPT',
+      ingredientName: ing.name,
+      qtyDelta: finalQty,
+      unit: ing.unit,
+      costPaisa: costCalc.receivedValuePaisa,
+      reason: `GRN ${grnNumber} (${po.poNumber} · ${po.supplierName})`,
+      authorizedBy: approverName,
+      createdAt: new Date().toISOString(),
+    });
+
+    addAudit(
+      mgr?.name ?? getCurrentUser()?.name ?? 'Manager',
+      mgr?.role ?? actorRole ?? 'MANAGER',
+      'INVENTORY_GRN_RECEIVED',
+      `Received ${grnNumber} for ${po.poNumber}: +${finalQty}${ing.unit} ${ing.name} @ Rs ${Math.round(finalRate / 100)}/${ing.unit} (Journal ${jrn.id}).`
+    );
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('INVENTORY_GRN_RECEIVED'));
+    res.json({ grnNumber, journalId: jrn.id, po, ingredient: ing, context: getPublicContext() });
+  });
+
   // 11. Customers & Corporate Khata (Core + M-07)
   app.post('/api/v1/customers/create', (req, res) => {
     const { name, phone, address, creditLimitPaisa } = req.body as {
@@ -5132,6 +5548,68 @@ async function startServer() {
   });
 
   // CORE-06: Chart of Accounts & Strict Balanced Manual Journal Entry Endpoint
+  const accountingPeriodLockByTenant = new Map<string, string>();
+
+  app.post('/api/v1/accounting/period-lock', (req, res) => {
+    const { lockedThroughDate } = req.body as { lockedThroughDate: string };
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(lockedThroughDate || '')) {
+      res.status(400).json({ error: 'INVALID_LOCK_DATE', message: 'Provide lockedThroughDate in YYYY-MM-DD format.' });
+      return;
+    }
+    accountingPeriodLockByTenant.set(getActiveTenantId(), lockedThroughDate);
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'ACCOUNTING_PERIOD_LOCKED',
+      `Locked accounting ledger through ${lockedThroughDate}.`,
+      'WARNING'
+    );
+    saveDb();
+    res.json({ lockedThroughDate });
+  });
+
+  app.post('/api/v1/accounting/journals/:id/reverse', async (req, res) => {
+    const original = db.journals.find((j) => j.id === req.params.id);
+    if (!original) {
+      res.status(404).json({ error: 'JOURNAL_NOT_FOUND', message: 'Journal entry not found.' });
+      return;
+    }
+    if (original.reversedByJournalId) {
+      res.status(409).json({
+        error: 'JOURNAL_ALREADY_REVERSED',
+        message: `Journal ${original.id} was already reversed by ${original.reversedByJournalId}.`,
+      });
+      return;
+    }
+    const lockDate = accountingPeriodLockByTenant.get(getActiveTenantId());
+    if (isDateInLockedPeriod(original.createdAt, lockDate)) {
+      res.status(423).json({
+        error: 'ACCOUNTING_PERIOD_LOCKED',
+        message: `Journal ${original.id} falls inside locked period (<= ${lockDate}) and cannot be reversed.`,
+      });
+      return;
+    }
+    const { reason } = (req.body || {}) as { reason?: string };
+    const revLines = buildReversingJournalLines(original);
+    const revJrn = addBalancedJournal(
+      `REV-${original.ref}`,
+      'Core Accounting Reversal',
+      `Reversal of ${original.id} (${original.ref}): ${reason?.trim() || 'Authorized accounting reversal'}`,
+      revLines
+    );
+    revJrn.reversesJournalId = original.id;
+    original.reversedByJournalId = revJrn.id;
+    addAudit(
+      getCurrentUser()?.name ?? 'Owner',
+      getCurrentUser()?.role ?? 'OWNER',
+      'JOURNAL_REVERSED',
+      `Posted reversing journal ${revJrn.id} for immutable entry ${original.id}.`,
+      'WARNING'
+    );
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('JOURNAL_REVERSED'));
+    res.json({ originalJournalId: original.id, reversingJournal: revJrn, context: getPublicContext() });
+  });
+
   app.get('/api/v1/accounting/coa', (_req, res) => {
     res.json({
       currency: db.currency,
@@ -7011,6 +7489,158 @@ async function startServer() {
     );
     saveDb('HARDWARE_DRAWER_KICK');
     res.json({ ok: true, mode, lanPulsed, context: getPublicContext() });
+  });
+
+  // 17C-2. Resilient ESC/POS Print Spooler, Scale/Weight-Barcode Parser & Hardware Diagnostics
+  const printSpoolQueuesByTenant = new Map<string, PrintSpoolJob[]>();
+  const getTenantPrintQueue = (tid: string): PrintSpoolJob[] => {
+    let q = printSpoolQueuesByTenant.get(tid);
+    if (!q) {
+      q = [];
+      printSpoolQueuesByTenant.set(tid, q);
+    }
+    return q;
+  };
+
+  app.get('/api/v1/hardware/print-queue', (_req, res) => {
+    const queue = getTenantPrintQueue(getActiveTenantId());
+    res.json({
+      total: queue.length,
+      failedCount: queue.filter((j) => j.status === 'FAILED' || j.status === 'DEAD_LETTER').length,
+      jobs: queue.slice(0, 50),
+    });
+  });
+
+  app.post('/api/v1/hardware/print-queue', async (req, res) => {
+    const { host, port = 9100, bytesBase64, label = 'Thermal Receipt', maxAttempts = 3 } = (req.body || {}) as {
+      host?: string;
+      port?: number;
+      bytesBase64?: string;
+      label?: string;
+      maxAttempts?: number;
+    };
+    const cleanHost = (host || '').trim();
+    const cleanPort = Math.round(Number(port) || 9100);
+    if (!cleanHost || cleanHost.length > 120 || BLOCKED_LAN_HOSTS.has(cleanHost.toLowerCase())) {
+      res.status(400).json({ error: 'INVALID_PRINTER_HOST', message: 'Valid LAN printer IP or hostname required.' });
+      return;
+    }
+    if (!bytesBase64 || typeof bytesBase64 !== 'string') {
+      res.status(400).json({ error: 'EMPTY_PRINT_PAYLOAD', message: 'ESC/POS base64 payload required.' });
+      return;
+    }
+    const payload = Buffer.from(bytesBase64, 'base64');
+    if (payload.length === 0 || payload.length > 262144) {
+      res.status(400).json({ error: 'INVALID_PRINT_SIZE', message: 'Print buffer must be between 1 byte and 256 KB.' });
+      return;
+    }
+
+    const job = createPrintSpoolJob({
+      label,
+      host: cleanHost,
+      port: cleanPort,
+      bytesBase64,
+      createdBy: getCurrentUser()?.name ?? 'Cashier',
+      maxAttempts,
+    });
+    const queue = getTenantPrintQueue(getActiveTenantId());
+    queue.unshift(job);
+    if (queue.length > 100) queue.length = 100;
+
+    if (IS_CLOUD_HOSTED_SERVER && isPrivateLanPrinterHost(cleanHost)) {
+      advancePrintSpoolJob(job, {
+        ok: false,
+        fallbackToOsPrint: true,
+        error: 'LAN_PRINTER_UNREACHABLE_FROM_CLOUD',
+      });
+      res.json({ ok: false, fallbackToOsPrint: true, job });
+      return;
+    }
+
+    try {
+      await sendRawTcpEscPos(cleanHost, cleanPort, payload);
+      advancePrintSpoolJob(job, { ok: true });
+      res.json({ ok: true, job });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'LAN printer connection failed';
+      advancePrintSpoolJob(job, { ok: false, error: message });
+      res.json({ ok: false, fallbackToOsPrint: true, job });
+    }
+  });
+
+  app.post('/api/v1/hardware/print-queue/:id/retry', async (req, res) => {
+    const queue = getTenantPrintQueue(getActiveTenantId());
+    const job = queue.find((j) => j.id === req.params.id);
+    if (!job) {
+      res.status(404).json({ error: 'PRINT_JOB_NOT_FOUND', message: 'Spool job not found.' });
+      return;
+    }
+    if (job.status === 'PRINTED') {
+      res.json({ ok: true, alreadyPrinted: true, job });
+      return;
+    }
+    if (job.attempts >= job.maxAttempts) {
+      job.status = 'DEAD_LETTER';
+      res.status(409).json({ error: 'PRINT_JOB_MAX_ATTEMPTS', message: 'Print job exceeded maximum retry attempts.', job });
+      return;
+    }
+    const payload = Buffer.from(job.bytesBase64, 'base64');
+    if (IS_CLOUD_HOSTED_SERVER && isPrivateLanPrinterHost(job.host)) {
+      advancePrintSpoolJob(job, { ok: false, fallbackToOsPrint: true, error: 'LAN_PRINTER_UNREACHABLE_FROM_CLOUD' });
+      res.json({ ok: false, fallbackToOsPrint: true, job });
+      return;
+    }
+    try {
+      await sendRawTcpEscPos(job.host, job.port, payload);
+      advancePrintSpoolJob(job, { ok: true });
+      res.json({ ok: true, job });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Retry dispatch failed';
+      advancePrintSpoolJob(job, { ok: false, error: message });
+      res.json({ ok: false, job });
+    }
+  });
+
+  app.post('/api/v1/hardware/scale-parse', (req, res) => {
+    const { rawFrame, barcode } = (req.body || {}) as { rawFrame?: string; barcode?: string };
+    if (barcode) {
+      const parsed = parseWeightEmbeddedBarcode(barcode);
+      if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error, message: parsed.message });
+        return;
+      }
+      res.json({ mode: 'WEIGHT_BARCODE', reading: parsed });
+      return;
+    }
+    if (rawFrame) {
+      const parsed = parseWeighingScaleFrame(rawFrame);
+      if (!parsed.ok) {
+        res.status(400).json({ error: parsed.error, message: parsed.message });
+        return;
+      }
+      res.json({ mode: 'SERIAL_SCALE', reading: parsed });
+      return;
+    }
+    res.status(400).json({ error: 'MISSING_INPUT', message: 'Provide either rawFrame or barcode.' });
+  });
+
+  app.get('/api/v1/hardware/diagnostics', (_req, res) => {
+    const queue = getTenantPrintQueue(getActiveTenantId());
+    const recentDrawerKicks = db.auditLogs.filter(
+      (a) => a.action === 'HARDWARE_DRAWER_KICK_SALE' || a.action === 'HARDWARE_DRAWER_KICK_MANUAL'
+    ).length;
+    res.json({
+      routingMode: IS_CLOUD_HOSTED_SERVER ? 'CLOUD_WITH_OS_SPOOLER_FALLBACK' : 'DIRECT_LAN_TCP_9100',
+      printSpooler: {
+        totalJobs: queue.length,
+        printed: queue.filter((j) => j.status === 'PRINTED').length,
+        failed: queue.filter((j) => j.status === 'FAILED').length,
+        deadLetter: queue.filter((j) => j.status === 'DEAD_LETTER').length,
+        fallbackOs: queue.filter((j) => j.status === 'FALLBACK_OS').length,
+      },
+      drawerKicksRecorded: recentDrawerKicks,
+      timestamp: new Date().toISOString(),
+    });
   });
 
   // 17D. Real-Time KDS Station Intercom Pings (M-01)

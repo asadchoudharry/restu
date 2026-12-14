@@ -136,11 +136,16 @@ export const FloorAndWaitlistView: React.FC<FloorAndWaitlistViewProps> = ({
     }
   };
 
-  const tableAction = async (tableId: string, action: string, targetTableId?: string) => {
+  const tableAction = async (
+    tableId: string,
+    action: string,
+    targetTableId?: string,
+    extra?: { waiterId?: string; waiterName?: string; guestsCount?: number }
+  ) => {
     const res = await fetch(`/api/v1/floor/tables/${tableId}/action`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action, targetTableId }),
+      body: JSON.stringify({ action, targetTableId, ...extra }),
     });
     if (res.ok) {
       const next = await res.json();
@@ -776,6 +781,20 @@ export const FloorAndWaitlistView: React.FC<FloorAndWaitlistViewProps> = ({
                             const res = await fetch('/api/v1/floor/reservations', {
                               method: 'POST',
                               headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ action: 'NO_SHOW', reservationId: r.id }),
+                            });
+                            if (res.ok) onRefresh(await res.json());
+                          }}
+                          className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-semibold rounded-lg cursor-pointer"
+                        >
+                          No-Show
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const res = await fetch('/api/v1/floor/reservations', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
                               body: JSON.stringify({ action: 'CANCEL', reservationId: r.id }),
                             });
                             if (res.ok) onRefresh(await res.json());
@@ -856,11 +875,39 @@ export const FloorAndWaitlistView: React.FC<FloorAndWaitlistViewProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => void tableAction(selectedTable.id, 'MARK_BILLED')}
+                onClick={() => void tableAction(selectedTable.id, 'REQUEST_BILL')}
                 className="min-h-[48px] px-4 bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 text-sm font-semibold rounded-lg cursor-pointer"
               >
-                Mark Billed
+                Request Bill
               </button>
+              {selectedTable.status === 'FREE' ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void tableAction(selectedTable.id, 'SEAT_WALKIN', undefined, {
+                      guestsCount: selectedTable.seats,
+                    })
+                  }
+                  className="min-h-[48px] px-4 bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold rounded-lg cursor-pointer"
+                >
+                  Seat Walk-In ({selectedTable.seats}p)
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void tableAction(selectedTable.id, 'ASSIGN_WAITER', undefined, {
+                      waiterId: ctx.user?.id,
+                      waiterName: ctx.user?.name || 'Floor Waiter',
+                    })
+                  }
+                  className="min-h-[48px] px-4 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 text-indigo-900 text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  {selectedTable.assignedWaiterName
+                    ? `Waiter: ${selectedTable.assignedWaiterName}`
+                    : 'Assign Me as Waiter'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => void tableAction(selectedTable.id, 'CLEAR_FREE')}

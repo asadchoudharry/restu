@@ -394,6 +394,7 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
         body: JSON.stringify({
           countedCashPaisa: liveSnapshot.expectedCashPaisa,
           varianceReason: 'Exact Match / No Variance',
+          idempotencyKey: `close-z-shift-${liveSnapshot.shiftNumber}`,
         }),
       });
       const data = await res.json();

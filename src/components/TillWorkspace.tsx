@@ -1051,10 +1051,20 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       (sum, d) => sum + (denomCounts[d.valuePaisa] || 0) * d.valuePaisa,
       0
     );
+    const denominations: Record<string, number> = {};
+    for (const d of DENOMINATIONS) {
+      const cnt = denomCounts[d.valuePaisa] || 0;
+      if (cnt > 0) denominations[String(Math.round(d.valuePaisa / 100))] = cnt;
+    }
     const res = await fetch('/api/v1/shifts/close-z', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ countedCashPaisa, varianceReason }),
+      body: JSON.stringify({
+        countedCashPaisa,
+        varianceReason,
+        denominations: Object.keys(denominations).length > 0 ? denominations : undefined,
+        idempotencyKey: ctx.shift ? `close-z-${ctx.shift.id}` : undefined,
+      }),
     });
     const data = await res.json();
     if (!res.ok) {

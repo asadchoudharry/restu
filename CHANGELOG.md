@@ -1,0 +1,49 @@
+# Changelog — Enterprise Upgrades (`asadchoudharry/restu`)
+
+All changes below were built and verified against baseline `main @ f39f0f43e5f012f2ec54c15360eb62fce32612d5` while preserving existing Zill Bill branding and the unified Express + Vite + React 19 + TypeScript + Drizzle ORM + PostgreSQL runtime.
+
+## Phase 0 — Build, Migration & Test Recovery (P0)
+- Fixed `.gitignore` (`data/` -> `/data/`) so `src/zb-site/data/` is tracked in Git and Vite builds succeed cleanly.
+- Restored all 7 required `@zb/data/*` modules (`assets.ts`, `markets.ts`, `modules.ts`, `products.ts`, `routes.ts`, `solutions.ts`, `workflows.ts`) mapped to verified assets in `public/assets/`.
+- Resolved duplicate SQL migration prefixes by removing orphaned `migrations/005_phase1_security_devices.sql` and `migrations/006_phase2_owner_dashboard.sql` so `migrations/001..010` execute in strict order with SHA-256 checksum verification.
+- Removed orphaned unreferenced `server/services/owner-hub.ts` and stale `tests/phase1-security.test.ts`.
+
+## Phase 1 — Core Operations (POS, Cash Management, Floor & KDS)
+- **Point of Sale (POS)**:
+  - Server-side `409 ITEM_SOLD_OUT_86` rejection in `recomputeOrderItemsServerSide`.
+  - Multi-tier `priceLevels` (`DINE_IN`, `TAKEAWAY`, `DELIVERY`, `VIP`, `HAPPY_HOUR`) computed strictly server-side (`resolveMenuItemBasePricePaisa`).
+  - Audited duplicate receipt reprinting (`POST /api/v1/orders/:id/reprint`) behind `tillRoles` with `isDuplicate: true` and zero financial reposting.
+- **Cash Management**:
+  - Balanced double-entry journals posted on shift `PAY_IN` and `PAY_OUT` (`buildCashEventJournalLines`).
+  - Denomination-wise Blind Close-Z (`computeDenominationTotalPaisa`), `idempotencyKey` duplicate protection, role guard (`SHIFT_CLOSE_FORBIDDEN`), and Manager/Owner PIN requirement for cash variance exceeding Rs 500 (`validateCloseZAuthorization`).
+  - Wired `denominations` and `idempotencyKey` into `TillWorkspace.tsx` and `DailyZReportModal.tsx`.
+- **Floor & Table Management**:
+  - Added `ASSIGN_WAITER`, `REQUEST_BILL`, and `SEAT_WALKIN` actions to `POST /api/v1/floor/tables/:id/action` with real-time SSE `floor:table_updated` broadcasts.
+  - Added reservation `NO_SHOW` lifecycle (`POST /api/v1/floor/reservations`) with automatic table release and audit logging.
+  - Wired UI controls in `FloorAndWaitlistView.tsx`.
+- **Kitchen Display System (KDS)**:
+  - Added ticket priority (`NORMAL` / `HIGH` / `RUSH`) via `POST /api/v1/kds/tickets/:id/priority`, explicit hold via `POST /api/v1/kds/tickets/:id/hold`, and live urgency + all-day batch prep totals via `GET /api/v1/kds/summary`.
+  - Added structured `portionSpec` and `prepSopSteps` fields on `MenuItem` and wired `MARK RUSH` / `HOLD TICKET` controls in `KdsWorkspace.tsx`.
+
+## Phase 2 — Inventory, Recipe Costing, GRN & FEFO (F045)
+- **GRN Receiving (`POST /api/v1/inventory/po/:id/receive`)**: Receives supplier POs into stock (`RECEIVED_GRN`) with Manager/Owner authorization, prevents double-receiving (`409 PO_ALREADY_RECEIVED`), recalculates exact integer weighted-average cost (`computeWeightedAvgCostPaisa`), logs `GRN_RECEIPT`, and posts balanced double-entry journals (`Dr 1301` / `Cr 2001` or `1001`).
+- **Low-Stock & Impact Alerts (`GET /api/v1/inventory/alerts`)**: Classifies `OUT_OF_STOCK`, `CRITICAL`, and `LOW` ingredients mapped to affected menu items.
+- **FEFO Lot & Expiry Management**: Added `POST /api/v1/inventory/batches`, `GET /api/v1/inventory/batches/fefo-alerts`, and `POST /api/v1/inventory/batches/allocate` (skips expired lots and allocates earliest-expiring usable lots first).
+- **Pre-Cook Void Restoration & Stock-Count Accountability**: Added `computeRecipeVoidRestoration` and replaced hardcoded `'Bilal Khan (Manager)'` in `POST /api/v1/inventory/stock-count` with the verified PIN approver.
+
+## Phase 3 — Hardware & Edge Bridge
+- **Resilient ESC/POS Print Spooler**: Added tenant-scoped `GET/POST /api/v1/hardware/print-queue` and `POST /api/v1/hardware/print-queue/:id/retry` with retry caps, `DEAD_LETTER` state, and `FALLBACK_OS` routing.
+- **Weighing Scale & Variable-Weight Barcode Parser (`POST /api/v1/hardware/scale-parse`)**: Parses RS-232/USB scale frames (`kg`/`g`/`lb`, stable vs. unstable) and GS1/EAN-13 variable-weight barcodes (prefix `20`–`29` with modulo-10 checksum validation).
+- **Hardware Diagnostics (`GET /api/v1/hardware/diagnostics`)**: Live print spooler status, routing mode, and drawer-kick audit telemetry behind `tillRoles`.
+
+## Phase 4 — Accounting Controls (F064), CI/CD & Verification
+- **Accounting Period Lock & Immutable Journal Reversal**: Added `POST /api/v1/accounting/period-lock` and `POST /api/v1/accounting/journals/:id/reverse` (`adminOnly`), enforcing `423 ACCOUNTING_PERIOD_LOCKED` and `409 JOURNAL_ALREADY_REVERSED`.
+- **Automated Verification Suites**:
+  - `tests/pos-cash-floor-kds.test.ts`
+  - `tests/inventory-hardware-ci.test.ts`
+  - `tests/fefo-accounting-e2e.test.ts` (includes live Express HTTP boot & RBAC fail-closed E2E checks)
+- **Verified Results (Node v22.14.0)**:
+  - `npm run lint` (`tsc --noEmit`): 0 errors
+  - `npm test`: 80/80 passed, 0 failed
+  - `npm run build`: clean Vite + PWA production bundle
+  - `npm audit --omit=dev --audit-level=high`: 0 high/critical production vulnerabilities

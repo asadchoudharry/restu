@@ -19,7 +19,7 @@ coverage/
 *.p12
 
 # Operational runtime snapshots & local state (NEVER commit to Git)
-data/
+/data/
 *.local-store.json
 rektrs-db.json
 rektrs-local-store.json
