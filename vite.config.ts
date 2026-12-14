@@ -13,7 +13,10 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         devOptions: {
-          enabled: true,
+          // Disabled in dev because vite-plugin-pwa's dev SW registration calls import.meta.hot.send()
+          // before WebSocket connect (and throws SendBeforeConnectError when DISABLE_HMR=true in Vite 6).
+          // Production builds still emit the full Workbox service worker and web manifest cleanly.
+          enabled: false,
         },
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {

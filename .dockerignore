@@ -1,14 +1,36 @@
+# Version control & CI
 .git
 .github
-.playwright-cli
-.aistudio
-node_modules
-dist
-dev-dist
-data
-frontend-vue
-backend
+.gitignore
+
+# Secrets & environment files
 .env
 .env.*
-!.env.example
+*.pem
+*.key
+*.p12
+
+# Operational data & backups (must NEVER enter container image)
+data/
+backups/
+*.local-store.json
+rektrs-db.json
+rektrs-local-store.json
+zillbill-control-state.json
+*.sql.gz
+*.enc
+
+# Build outputs & dependencies
+node_modules/
+dist/
+dev-dist/
+build/
+coverage/
+
+# Tests, browser captures & local docs
+tests/
+.playwright-cli/
+.aistudio/
 *.log
+*.md
+deploy/

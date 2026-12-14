@@ -1,6 +1,10 @@
 import { drizzle } from 'drizzle-orm/node-postgres';
-import { Pool, type PoolConfig } from 'pg';
+import { Pool, type PoolClient, type PoolConfig } from 'pg';
 import * as schema from './schema.ts';
+import {
+  isStrictProductionMode,
+  ProductionDatabaseRequiredError,
+} from '../../server/services/runtime-mode.ts';
 
 declare global {
   var _postgresPool: Pool | undefined;
@@ -37,22 +41,68 @@ export function isSqlConfigured(): boolean {
   return host.length > 0 && dbName.length > 0;
 }
 
-function buildPoolConfig(): PoolConfig {
-  const base: PoolConfig = {
-    max: Number(process.env['SQL_POOL_MAX']) || 10,
-    idleTimeoutMillis: 10000,
-    connectionTimeoutMillis: 15000,
-    keepAlive: true,
-    keepAliveInitialDelayMillis: 10000,
-    allowExitOnIdle: true,
-  };
-
-  const sslEnabled = (process.env['SQL_SSL'] || '').trim().toLowerCase() === 'true';
-  if (sslEnabled) {
-    base.ssl = {
-      rejectUnauthorized: (process.env['SQL_SSL_REJECT_UNAUTHORIZED'] || 'true').toLowerCase() !== 'false',
-    };
+export function assertSqlConfiguredForProduction(): void {
+  if (isStrictProductionMode() && !isSqlConfigured()) {
+    throw new ProductionDatabaseRequiredError(
+      '[FATAL] DATABASE_URL (or SQL_HOST + SQL_DB_NAME) must be configured in production mode.'
+    );
   }
+}
+
+export function resolvePostgresSslConfig(): PoolConfig['ssl'] {
+  const rawSsl = (process.env['SQL_SSL'] || '').trim().toLowerCase();
+  const host = (process.env['SQL_HOST'] || '').trim();
+  const dbUrl = (process.env['DATABASE_URL'] || '').trim();
+  const isUnixSocket = host.startsWith('/');
+  const isLocalHost =
+    host === '127.0.0.1' ||
+    host === 'localhost' ||
+    dbUrl.includes('@127.0.0.1') ||
+    dbUrl.includes('@localhost');
+
+  // Explicit opt-out only permitted via SQL_SSL=false (e.g. private Docker bridge / Unix socket / CI)
+  if (rawSsl === 'false' || rawSsl === '0' || rawSsl === 'disable') {
+    return false;
+  }
+
+  // Default ON in production for non-socket connections, or whenever SQL_SSL=true
+  const shouldEnableSsl =
+    rawSsl === 'true' ||
+    rawSsl === '1' ||
+    rawSsl === 'require' ||
+    (isStrictProductionMode() && !isUnixSocket && !isLocalHost);
+
+  if (!shouldEnableSsl) {
+    return false;
+  }
+
+  const rejectUnauthorized =
+    (process.env['SQL_SSL_REJECT_UNAUTHORIZED'] || 'true').trim().toLowerCase() !== 'false';
+  const caCert = (process.env['SQL_SSL_CA_CERT'] || '').trim();
+
+  return {
+    rejectUnauthorized,
+    ...(caCert ? { ca: caCert.replace(/\\n/g, '\n') } : {}),
+  };
+}
+
+export function buildPoolConfig(): PoolConfig {
+  const statementTimeoutMs = Math.max(1000, Number(process.env['SQL_STATEMENT_TIMEOUT_MS']) || 15_000);
+  const queryTimeoutMs = Math.max(1000, Number(process.env['SQL_QUERY_TIMEOUT_MS']) || 20_000);
+  const idleTimeoutMs = Math.max(1000, Number(process.env['SQL_IDLE_TIMEOUT_MS']) || 30_000);
+  const maxConnections = Math.max(2, Number(process.env['SQL_POOL_MAX']) || 20);
+
+  const base: PoolConfig = {
+    max: maxConnections,
+    idleTimeoutMillis: idleTimeoutMs,
+    connectionTimeoutMillis: 10_000,
+    query_timeout: queryTimeoutMs,
+    statement_timeout: statementTimeoutMs,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10_000,
+    allowExitOnIdle: true,
+    ssl: resolvePostgresSslConfig(),
+  };
 
   const databaseUrl = (process.env['DATABASE_URL'] || '').trim();
   if (databaseUrl) {
@@ -81,8 +131,6 @@ export const createPool = () => {
     global._postgresPool = new Pool(buildPoolConfig());
 
     global._postgresPool.on('error', (err: Error & { code?: string }) => {
-      // Scale-to-zero Cloud SQL instances routinely close idle TCP connections;
-      // pg.Pool automatically evicts the dead client and opens a fresh one on the next query.
       if (isTransientIdleDisconnect(err)) {
         return;
       }
@@ -92,13 +140,78 @@ export const createPool = () => {
           level: 'WARN',
           event: 'sql_pool_idle_error',
           code: err.code || 'UNKNOWN',
-          message: err.message || 'Idle SQL pool client error',
         })
       );
     });
   }
   return global._postgresPool;
 };
+
+/**
+ * Executes a callback inside an explicit PostgreSQL transaction with
+ * transaction-local tenant RLS context (`set_config('app.current_tenant_id', $1, true)`).
+ *
+ * Because `is_local = true` (`SET LOCAL`), the tenant context is automatically
+ * cleared when the transaction commits or rolls back—preventing tenant context
+ * leakage across pooled connections.
+ */
+export async function withTenantTransaction<T>(
+  tenantId: string,
+  fn: (client: PoolClient) => Promise<T>,
+  customPool?: Pool
+): Promise<T> {
+  const cleanTenantId = (tenantId || '').trim();
+  if (!cleanTenantId) {
+    throw new Error('withTenantTransaction requires a non-empty tenantId.');
+  }
+  const activePool = customPool || createPool();
+  const client = await activePool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`SELECT set_config('app.current_tenant_id', $1, true)`, [cleanTenantId]);
+    await client.query(`SELECT set_config('app.bypass_tenant_rls', '', true)`);
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Executes a platform-admin / system transaction (e.g. tenant directory lookup)
+ * using explicit transaction-local scoping.
+ */
+export async function withPlatformTransaction<T>(
+  fn: (client: PoolClient) => Promise<T>,
+  customPool?: Pool
+): Promise<T> {
+  const activePool = customPool || createPool();
+  const client = await activePool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`SELECT set_config('app.bypass_tenant_rls', 'platform_admin', true)`);
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function closePool(): Promise<void> {
+  if (global._postgresPool) {
+    const p = global._postgresPool;
+    global._postgresPool = undefined;
+    await p.end();
+  }
+}
 
 const pool = createPool();
 export const sqlDb = drizzle(pool, { schema });

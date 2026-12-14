@@ -1,6 +1,7 @@
 import { and, desc, eq, sql } from 'drizzle-orm';
 import { isSqlConfigured, sqlDb } from './index.ts';
 import { getLocalPosStore, markLocalPosStoreDirty } from './local-fallback-store.ts';
+import { isStrictProductionMode } from '../../server/services/runtime-mode.ts';
 import {
   aggregatorConnections,
   aggregatorItemMappings,
@@ -105,6 +106,14 @@ export async function checkDatabaseHealth(): Promise<{
   error?: string;
 }> {
   if (!isSqlConfigured()) {
+    if (isStrictProductionMode()) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        mode: 'postgresql',
+        error: 'PostgreSQL database is not configured in production mode.',
+      };
+    }
     return { ok: true, latencyMs: 0, mode: 'local-file-store' };
   }
   const startedAt = Date.now();

@@ -1,37 +1,42 @@
 import { Router } from 'express';
 import { checkDatabaseHealth } from '../../src/db/repository.ts';
-import { isVaultPersistentKeyConfigured } from '../../src/lib/crypto-vault.ts';
-import { isPersistentSessionSecretConfigured } from '../../src/middleware/auth.ts';
+import { getAppOperatingMode, isStrictProductionMode } from '../services/runtime-mode.ts';
 
 const SERVER_STARTED_AT = Date.now();
 
 export function createHealthRouter(): Router {
   const router = Router();
 
-  // Liveness probe (fast, zero external I/O)
+  // Fast liveness probe (zero external I/O, zero secret/config posture leaks)
   router.get('/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       status: 'ok',
-      service: 'rektrs-pos-enterprise',
-      version: '4.0.0-production',
+      service: 'restu-pos-enterprise',
       uptimeSeconds: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
-      security: {
-        persistentSessionSecret: isPersistentSessionSecretConfigured(),
-        persistentVaultKey: isVaultPersistentKeyConfigured(),
-      },
       timestamp: new Date().toISOString(),
     });
   });
 
-  // Readiness probe (verifies live Cloud SQL PostgreSQL connectivity via SELECT 1)
+  // Strict readiness probe (verifies PostgreSQL connectivity; fails 503 in production on DB outage without leaking internal details)
   router.get('/ready', async (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     const dbCheck = await checkDatabaseHealth();
     if (!dbCheck.ok) {
       res.status(503).json({
-        status: 'degraded',
+        status: 'unavailable',
         database: 'unreachable',
         latencyMs: dbCheck.latencyMs,
-        error: dbCheck.error,
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    if (isStrictProductionMode() && dbCheck.mode !== 'postgresql') {
+      res.status(503).json({
+        status: 'unavailable',
+        database: 'unconfigured',
+        latencyMs: dbCheck.latencyMs,
         timestamp: new Date().toISOString(),
       });
       return;
@@ -39,7 +44,8 @@ export function createHealthRouter(): Router {
 
     res.json({
       status: 'ready',
-      database: dbCheck.mode === 'local-file-store' ? 'local-file-store' : 'connected',
+      mode: getAppOperatingMode(),
+      database: dbCheck.mode === 'postgresql' ? 'connected' : 'dev-local-store',
       latencyMs: dbCheck.latencyMs,
       timestamp: new Date().toISOString(),
     });

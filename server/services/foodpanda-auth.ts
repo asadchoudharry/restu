@@ -1,6 +1,23 @@
 import crypto from 'crypto';
-import { validateOutboundHttpUrl } from './security.ts';
+import { safeOutboundFetch, validateOutboundHttpUrl } from './security.ts';
 import type { AggregatorPlatform, MenuItem } from '../../src/types/rektrs.ts';
+import { createPool, isSqlConfigured } from '../../src/db/index.ts';
+import {
+  decryptByocSecret,
+  encryptByocSecret,
+  type EncryptedSecretEnvelope,
+} from '../../src/lib/crypto-vault.ts';
+
+export type ProviderLifecycleStatus =
+  | 'NOT_CONFIGURED'
+  | 'CONFIGURED'
+  | 'CONNECTION_TESTED'
+  | 'AUTHENTICATED'
+  | 'JOB_QUEUED'
+  | 'JOB_SUBMITTED'
+  | 'PROVIDER_ACCEPTED'
+  | 'PROVIDER_COMPLETED'
+  | 'FAILED';
 
 export interface FoodpandaOAuthTokenEntry {
   tenantId: string;
@@ -18,6 +35,7 @@ export interface AggregatorCatalogSyncRecord {
   syncKind: 'CATALOG_PUSH' | 'MENU_IMPORT_CALLBACK' | 'AVAILABILITY_86' | 'OPENING_HOURS_BUSY';
   itemsCount: number;
   status: 'DELIVERED' | 'QUEUED_OUTBOX' | 'CALLBACK_RECEIVED' | 'FAILED';
+  providerLifecycleStatus?: ProviderLifecycleStatus;
   externalImportId?: string;
   detail: string;
   createdAt: string;
@@ -28,6 +46,10 @@ const catalogSyncLogsByTenant = new Map<string, AggregatorCatalogSyncRecord[]>()
 
 function cacheKey(tenantId: string, vendorCode: string): string {
   return `${tenantId}:${vendorCode.toLowerCase()}`;
+}
+
+function isDurableSqlStoreEnabled(): boolean {
+  return isSqlConfigured() && !process.env['NODE_TEST_CONTEXT'];
 }
 
 export function getCachedFoodpandaToken(tenantId: string, vendorCode: string, nowMs = Date.now()): FoodpandaOAuthTokenEntry | null {
@@ -41,8 +63,65 @@ export function getCachedFoodpandaToken(tenantId: string, vendorCode: string, no
   return entry;
 }
 
+async function getDurableFoodpandaTokenFromSql(
+  tenantId: string,
+  vendorCode: string
+): Promise<FoodpandaOAuthTokenEntry | null> {
+  if (!isDurableSqlStoreEnabled()) return null;
+  try {
+    const pool = createPool();
+    const key = cacheKey(tenantId, vendorCode);
+    const res = await pool.query<{
+      encrypted_access_token_json: EncryptedSecretEnvelope;
+      expires_at: Date;
+      updated_at: Date;
+    }>(
+      `SELECT encrypted_access_token_json, expires_at, updated_at
+       FROM provider_oauth_tokens
+       WHERE cache_key = $1 AND tenant_id = $2 AND expires_at > NOW() + INTERVAL '60 seconds'
+       LIMIT 1`,
+      [key, tenantId]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    const accessToken = decryptByocSecret(row.encrypted_access_token_json);
+    const entry: FoodpandaOAuthTokenEntry = {
+      tenantId,
+      vendorCode,
+      accessToken,
+      tokenType: 'Bearer',
+      expiresAtMs: new Date(row.expires_at).getTime(),
+      issuedAt: new Date(row.updated_at).toISOString(),
+    };
+    tokenCache.set(key, entry);
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
 export function setCachedFoodpandaToken(entry: FoodpandaOAuthTokenEntry): void {
-  tokenCache.set(cacheKey(entry.tenantId, entry.vendorCode), entry);
+  const key = cacheKey(entry.tenantId, entry.vendorCode);
+  tokenCache.set(key, entry);
+  if (isDurableSqlStoreEnabled()) {
+    try {
+      const encryptedEnvelope = encryptByocSecret(entry.accessToken);
+      const pool = createPool();
+      void pool
+        .query(
+          `INSERT INTO provider_oauth_tokens (cache_key, tenant_id, provider, encrypted_access_token_json, expires_at, updated_at)
+           VALUES ($1, $2, 'FOODPANDA', $3::jsonb, $4, NOW())
+           ON CONFLICT (cache_key) DO UPDATE SET
+             encrypted_access_token_json = EXCLUDED.encrypted_access_token_json,
+             expires_at = EXCLUDED.expires_at,
+             updated_at = NOW()`,
+          [key, entry.tenantId, JSON.stringify(encryptedEnvelope), new Date(entry.expiresAtMs).toISOString()]
+        )
+        .catch(() => {});
+    } catch {
+      // Ignore SQL persist failure during dev fallback
+    }
+  }
 }
 
 export function clearFoodpandaTokenCacheForTests(): void {
@@ -52,7 +131,7 @@ export function clearFoodpandaTokenCacheForTests(): void {
 
 /**
  * Authenticates with Delivery Hero / Foodpanda OAuth2 /v2/login endpoint using
- * client_credentials grant, caching the bearer token per tenant+vendor.
+ * client_credentials grant, persisting the encrypted bearer token per tenant+vendor.
  */
 export async function acquireFoodpandaOAuthToken(params: {
   tenantId: string;
@@ -61,42 +140,95 @@ export async function acquireFoodpandaOAuthToken(params: {
   clientId: string;
   clientSecret: string;
   fetchImpl?: typeof fetch;
-}): Promise<{ ok: boolean; accessToken?: string; cached?: boolean; expiresAt?: string; error?: string }> {
-  const existing = getCachedFoodpandaToken(params.tenantId, params.vendorCode);
+}): Promise<{
+  ok: boolean;
+  accessToken?: string;
+  cached?: boolean;
+  expiresAt?: string;
+  lifecycleStatus: ProviderLifecycleStatus;
+  error?: string;
+}> {
+  const existing =
+    getCachedFoodpandaToken(params.tenantId, params.vendorCode) ||
+    (await getDurableFoodpandaTokenFromSql(params.tenantId, params.vendorCode));
   if (existing) {
     return {
       ok: true,
       accessToken: existing.accessToken,
       cached: true,
       expiresAt: new Date(existing.expiresAtMs).toISOString(),
+      lifecycleStatus: 'AUTHENTICATED',
     };
   }
 
   const loginUrl = `${params.baseUrl.replace(/\/+$/, '')}/v2/login`;
-  const urlCheck = await validateOutboundHttpUrl(loginUrl);
+  const urlCheck = await validateOutboundHttpUrl(loginUrl, { requireHttpsInProd: true });
   if (!urlCheck.ok) {
-    return { ok: false, error: `SSRF_BLOCKED: ${urlCheck.reason || urlCheck.error}` };
+    return {
+      ok: false,
+      lifecycleStatus: 'FAILED',
+      error: `SSRF_BLOCKED: ${urlCheck.reason || urlCheck.error}`,
+    };
   }
 
-  const doFetch = params.fetchImpl || fetch;
   try {
     const body = new URLSearchParams({
       username: params.clientId,
       password: params.clientSecret,
       grant_type: 'client_credentials',
-    });
-    const res = await doFetch(loginUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
-      body: body.toString(),
-    });
-    if (!res.ok) {
-      return { ok: false, error: `Foodpanda OAuth /v2/login returned HTTP ${res.status}` };
+    }).toString();
+
+    let status: number;
+    let ok: boolean;
+    let json: { access_token?: string; token_type?: string; expires_in?: number };
+
+    if (params.fetchImpl) {
+      const res = await params.fetchImpl(loginUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body,
+      });
+      status = res.status;
+      ok = res.ok;
+      if (!ok) {
+        return {
+          ok: false,
+          lifecycleStatus: 'FAILED',
+          error: `Foodpanda OAuth /v2/login returned HTTP ${status}`,
+        };
+      }
+      json =
+        typeof res.json === 'function'
+          ? ((await res.json()) as { access_token?: string; token_type?: string; expires_in?: number })
+          : (JSON.parse(await res.text()) as { access_token?: string; token_type?: string; expires_in?: number });
+    } else {
+      const res = await safeOutboundFetch(loginUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body,
+        timeoutMs: 8000,
+        requireHttpsInProd: true,
+      });
+      status = res.status;
+      ok = res.ok;
+      if (!ok) {
+        return {
+          ok: false,
+          lifecycleStatus: 'FAILED',
+          error: `Foodpanda OAuth /v2/login returned HTTP ${status}`,
+        };
+      }
+      json = JSON.parse(res.bodyText) as { access_token?: string; token_type?: string; expires_in?: number };
     }
-    const json = (await res.json()) as { access_token?: string; token_type?: string; expires_in?: number };
+
     if (!json.access_token) {
-      return { ok: false, error: 'Foodpanda OAuth response missing access_token.' };
+      return {
+        ok: false,
+        lifecycleStatus: 'FAILED',
+        error: 'Foodpanda OAuth response missing access_token.',
+      };
     }
+
     const expiresInSec = Math.max(120, Math.min(86400, Number(json.expires_in) || 3600));
     const expiresAtMs = Date.now() + expiresInSec * 1000;
     setCachedFoodpandaToken({
@@ -112,9 +244,14 @@ export async function acquireFoodpandaOAuthToken(params: {
       accessToken: json.access_token,
       cached: false,
       expiresAt: new Date(expiresAtMs).toISOString(),
+      lifecycleStatus: 'AUTHENTICATED',
     };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'OAuth network failure' };
+    return {
+      ok: false,
+      lifecycleStatus: 'FAILED',
+      error: err instanceof Error ? err.message : 'OAuth network failure',
+    };
   }
 }
 
@@ -196,6 +333,7 @@ export function buildFoodpandaCatalogPushPayload(params: {
 export function parseFoodpandaMenuImportCallback(body: Record<string, unknown>): {
   importId: string;
   status: 'DONE' | 'FAILED' | 'IN_PROGRESS';
+  lifecycleStatus: ProviderLifecycleStatus;
   details: string;
 } {
   const importId = String(body.catalogImportId || body.importId || body.id || `imp_${Date.now()}`);
@@ -206,8 +344,10 @@ export function parseFoodpandaMenuImportCallback(body: Record<string, unknown>):
       : rawStatus === 'IN_PROGRESS' || rawStatus === 'PENDING'
         ? 'IN_PROGRESS'
         : 'DONE';
+  const lifecycleStatus: ProviderLifecycleStatus =
+    status === 'DONE' ? 'PROVIDER_COMPLETED' : status === 'FAILED' ? 'FAILED' : 'PROVIDER_ACCEPTED';
   const details = String(body.message || body.details || `Catalog import ${importId} -> ${status}`);
-  return { importId, status, details };
+  return { importId, status, lifecycleStatus, details };
 }
 
 export function buildOpeningHoursSyncPayload(params: {
@@ -243,6 +383,19 @@ export function buildOpeningHoursSyncPayload(params: {
   };
 }
 
+function mapSyncStatusToLifecycle(status: AggregatorCatalogSyncRecord['status']): ProviderLifecycleStatus {
+  switch (status) {
+    case 'QUEUED_OUTBOX':
+      return 'JOB_QUEUED';
+    case 'DELIVERED':
+      return 'PROVIDER_ACCEPTED';
+    case 'CALLBACK_RECEIVED':
+      return 'PROVIDER_COMPLETED';
+    case 'FAILED':
+      return 'FAILED';
+  }
+}
+
 export function recordAggregatorCatalogSync(
   tenantId: string,
   entry: Omit<AggregatorCatalogSyncRecord, 'id' | 'tenantId' | 'createdAt'>
@@ -251,11 +404,35 @@ export function recordAggregatorCatalogSync(
     id: `sync_${crypto.randomBytes(5).toString('hex')}`,
     tenantId,
     ...entry,
+    providerLifecycleStatus: entry.providerLifecycleStatus || mapSyncStatusToLifecycle(entry.status),
     createdAt: new Date().toISOString(),
   };
   const existing = catalogSyncLogsByTenant.get(tenantId) || [];
   existing.unshift(rec);
   catalogSyncLogsByTenant.set(tenantId, existing.slice(0, 60));
+
+  if (isDurableSqlStoreEnabled()) {
+    const pool = createPool();
+    void pool
+      .query(
+        `INSERT INTO aggregator_catalog_sync_logs
+         (id, tenant_id, platform, sync_kind, items_count, status, external_import_id, detail, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [
+          rec.id,
+          rec.tenantId,
+          rec.platform,
+          rec.syncKind,
+          rec.itemsCount,
+          rec.providerLifecycleStatus || rec.status,
+          rec.externalImportId || null,
+          rec.detail,
+          rec.createdAt,
+        ]
+      )
+      .catch(() => {});
+  }
+
   return rec;
 }
 

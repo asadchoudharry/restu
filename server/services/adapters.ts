@@ -1,10 +1,12 @@
 import { decryptByocSecret, maskSecret } from '../../src/lib/crypto-vault.ts';
 import type { StoredBranchIntegrationRow } from '../../src/db/repository.ts';
-import { computeHmacSha256Hex, validateOutboundHttpUrl } from './security.ts';
+import { computeHmacSha256Hex, safeOutboundFetch, validateOutboundHttpUrl } from './security.ts';
+import type { ProviderLifecycleStatus } from './foodpanda-auth.ts';
 
 export interface AdapterDeliveryResult {
   delivered: boolean;
   status: 'SENT' | 'SYNCED' | 'UNCONFIGURED' | 'PENDING_LOCAL_IMS' | 'FAILED';
+  lifecycleStatus: ProviderLifecycleStatus;
   httpStatus?: number;
   message: string;
   externalRef?: string;
@@ -135,7 +137,7 @@ export function resolveIntegrationSecret(row?: StoredBranchIntegrationRow): stri
 }
 
 /**
- * Real HTTP WhatsApp / Sendqon adapter.
+ * Real HTTP WhatsApp / Sendqon adapter using pinned-IP SSRF-safe HTTP client.
  * Never fabricates a "SENT" status when credentials are missing.
  */
 export async function dispatchWhatsAppMessageAdapter(params: {
@@ -150,15 +152,17 @@ export async function dispatchWhatsAppMessageAdapter(params: {
     return {
       delivered: false,
       status: 'UNCONFIGURED',
+      lifecycleStatus: 'NOT_CONFIGURED',
       message: 'WhatsApp Cloud API is not configured. Add live credentials in Integrations to deliver messages.',
     };
   }
 
-  const urlCheck = await validateOutboundHttpUrl(integration.endpointUrl);
+  const urlCheck = await validateOutboundHttpUrl(integration.endpointUrl, { requireHttpsInProd: true });
   if (!urlCheck.ok) {
     return {
       delivered: false,
       status: 'FAILED',
+      lifecycleStatus: 'FAILED',
       message: `Blocked destination URL: ${urlCheck.reason}`,
     };
   }
@@ -168,12 +172,11 @@ export async function dispatchWhatsAppMessageAdapter(params: {
     return {
       delivered: false,
       status: 'UNCONFIGURED',
+      lifecycleStatus: 'NOT_CONFIGURED',
       message: 'WhatsApp API access token is missing or needs re-entry.',
     };
   }
 
-  const ctrl = new AbortController();
-  const timeout = setTimeout(() => ctrl.abort(), 5000);
   try {
     const isMetaGraph = urlCheck.url.hostname.includes('graph.facebook.com');
     const cleanPhone = params.recipientPhone.replace(/[^0-9]/g, '');
@@ -192,7 +195,7 @@ export async function dispatchWhatsAppMessageAdapter(params: {
           message: params.messageBody,
         };
 
-    const resp = await fetch(urlCheck.url.toString(), {
+    const resp = await safeOutboundFetch(urlCheck.url.toString(), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -200,14 +203,15 @@ export async function dispatchWhatsAppMessageAdapter(params: {
         'User-Agent': 'Rektrs-POS-Adapter/4.0',
       },
       body: JSON.stringify(payload),
-      signal: ctrl.signal,
+      timeoutMs: 6000,
+      requireHttpsInProd: true,
     });
-    clearTimeout(timeout);
 
     if (resp.ok) {
       return {
         delivered: true,
         status: 'SENT',
+        lifecycleStatus: 'PROVIDER_ACCEPTED',
         httpStatus: resp.status,
         message: `Delivered via WhatsApp HTTP gateway (HTTP ${resp.status}).`,
       };
@@ -215,14 +219,15 @@ export async function dispatchWhatsAppMessageAdapter(params: {
     return {
       delivered: false,
       status: 'FAILED',
+      lifecycleStatus: 'FAILED',
       httpStatus: resp.status,
       message: `WhatsApp gateway returned HTTP ${resp.status}.`,
     };
   } catch (err) {
-    clearTimeout(timeout);
     return {
       delivered: false,
       status: 'FAILED',
+      lifecycleStatus: 'FAILED',
       message: err instanceof Error ? `Network error: ${err.message}` : 'WhatsApp HTTP request failed.',
     };
   }
@@ -246,15 +251,17 @@ export async function dispatchFiscalInvoiceAdapter(params: {
     return {
       delivered: false,
       status: 'UNCONFIGURED',
+      lifecycleStatus: 'NOT_CONFIGURED',
       message: 'Fiscal Tax API endpoint is not configured. Invoices remain queued until live PRA/FBR/ZATCA credentials are added.',
     };
   }
 
-  const urlCheck = await validateOutboundHttpUrl(integration.endpointUrl);
+  const urlCheck = await validateOutboundHttpUrl(integration.endpointUrl, { requireHttpsInProd: true });
   if (!urlCheck.ok) {
     return {
       delivered: false,
       status: 'FAILED',
+      lifecycleStatus: 'FAILED',
       message: `Blocked fiscal endpoint URL: ${urlCheck.reason}`,
     };
   }
@@ -280,20 +287,18 @@ export async function dispatchFiscalInvoiceAdapter(params: {
     headers['X-Rektrs-Signature'] = `sha256=${computeHmacSha256Hex(secret, bodyJson)}`;
   }
 
-  const ctrl = new AbortController();
-  const timeout = setTimeout(() => ctrl.abort(), 5000);
   try {
-    const resp = await fetch(urlCheck.url.toString(), {
+    const resp = await safeOutboundFetch(urlCheck.url.toString(), {
       method: 'POST',
       headers,
       body: bodyJson,
-      signal: ctrl.signal,
+      timeoutMs: 6000,
+      requireHttpsInProd: true,
     });
-    clearTimeout(timeout);
     if (resp.ok) {
       let authorityRef: string | undefined;
       try {
-        const parsed = (await resp.json()) as {
+        const parsed = JSON.parse(resp.bodyText) as {
           InvoiceNumber?: string;
           fiscalInvoiceNo?: string;
           invoiceNumber?: string;
@@ -309,6 +314,7 @@ export async function dispatchFiscalInvoiceAdapter(params: {
       return {
         delivered: true,
         status: 'SYNCED',
+        lifecycleStatus: authorityRef ? 'PROVIDER_COMPLETED' : 'PROVIDER_ACCEPTED',
         httpStatus: resp.status,
         externalRef: authorityRef,
         message: authorityRef
@@ -319,14 +325,15 @@ export async function dispatchFiscalInvoiceAdapter(params: {
     return {
       delivered: false,
       status: 'FAILED',
+      lifecycleStatus: 'FAILED',
       httpStatus: resp.status,
       message: `Fiscal endpoint rejected invoice with HTTP ${resp.status}.`,
     };
   } catch (err) {
-    clearTimeout(timeout);
     return {
       delivered: false,
       status: 'FAILED',
+      lifecycleStatus: 'FAILED',
       message: err instanceof Error ? `Fiscal endpoint unreachable: ${err.message}` : 'Fiscal endpoint unreachable.',
     };
   }
@@ -348,15 +355,17 @@ export async function dispatchPaymentGatewayAdapter(params: {
     return {
       delivered: false,
       status: 'UNCONFIGURED',
+      lifecycleStatus: 'NOT_CONFIGURED',
       message: `${params.providerId} live merchant credentials are not configured. Configure endpoint & signing secret in Integrations, or record payment manually.`,
     };
   }
 
-  const urlCheck = await validateOutboundHttpUrl(integration.endpointUrl);
+  const urlCheck = await validateOutboundHttpUrl(integration.endpointUrl, { requireHttpsInProd: true });
   if (!urlCheck.ok) {
     return {
       delivered: false,
       status: 'FAILED',
+      lifecycleStatus: 'FAILED',
       message: `Blocked payment gateway URL: ${urlCheck.reason}`,
     };
   }
@@ -366,6 +375,7 @@ export async function dispatchPaymentGatewayAdapter(params: {
     return {
       delivered: false,
       status: 'UNCONFIGURED',
+      lifecycleStatus: 'NOT_CONFIGURED',
       message: `${params.providerId} signing secret is missing or needs re-entry.`,
     };
   }
@@ -380,10 +390,8 @@ export async function dispatchPaymentGatewayAdapter(params: {
   });
   const sig = computeHmacSha256Hex(secret, payload);
 
-  const ctrl = new AbortController();
-  const timeout = setTimeout(() => ctrl.abort(), 5000);
   try {
-    const resp = await fetch(urlCheck.url.toString(), {
+    const resp = await safeOutboundFetch(urlCheck.url.toString(), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -392,13 +400,14 @@ export async function dispatchPaymentGatewayAdapter(params: {
         'User-Agent': 'Rektrs-Payment-Adapter/4.0',
       },
       body: payload,
-      signal: ctrl.signal,
+      timeoutMs: 6000,
+      requireHttpsInProd: true,
     });
-    clearTimeout(timeout);
     if (resp.ok) {
       return {
         delivered: true,
         status: 'SENT',
+        lifecycleStatus: 'PROVIDER_ACCEPTED',
         httpStatus: resp.status,
         externalRef: params.orderRef,
         message: `${params.providerId} gateway accepted request (HTTP ${resp.status}).`,
@@ -407,14 +416,15 @@ export async function dispatchPaymentGatewayAdapter(params: {
     return {
       delivered: false,
       status: 'FAILED',
+      lifecycleStatus: 'FAILED',
       httpStatus: resp.status,
       message: `${params.providerId} gateway returned HTTP ${resp.status}.`,
     };
   } catch (err) {
-    clearTimeout(timeout);
     return {
       delivered: false,
       status: 'FAILED',
+      lifecycleStatus: 'FAILED',
       message: err instanceof Error ? `Payment gateway unreachable: ${err.message}` : 'Payment gateway unreachable.',
     };
   }
@@ -422,61 +432,77 @@ export async function dispatchPaymentGatewayAdapter(params: {
 
 /**
  * Live connectivity test for a configured branch integration endpoint.
+ * Accurately distinguishes reachability (CONNECTION_TESTED) from authenticated 2xx (PROVIDER_ACCEPTED).
  */
 export async function testBranchIntegrationConnection(
   integration: StoredBranchIntegrationRow
-): Promise<{ ok: boolean; httpStatus: number | null; latencyMs: number; message: string }> {
+): Promise<{
+  ok: boolean;
+  httpStatus: number | null;
+  latencyMs: number;
+  lifecycleStatus: ProviderLifecycleStatus;
+  message: string;
+}> {
   if (!integration.endpointUrl.trim()) {
     return {
       ok: false,
       httpStatus: null,
       latencyMs: 0,
+      lifecycleStatus: 'NOT_CONFIGURED',
       message: 'No live endpoint URL configured yet.',
     };
   }
 
-  const urlCheck = await validateOutboundHttpUrl(integration.endpointUrl);
+  const urlCheck = await validateOutboundHttpUrl(integration.endpointUrl, { requireHttpsInProd: true });
   if (!urlCheck.ok) {
     return {
       ok: false,
       httpStatus: null,
       latencyMs: 0,
+      lifecycleStatus: 'FAILED',
       message: urlCheck.reason,
     };
   }
 
   const startedAt = Date.now();
-  const ctrl = new AbortController();
-  const timeout = setTimeout(() => ctrl.abort(), 4500);
   try {
     const secret = resolveIntegrationSecret(integration);
     const headers: Record<string, string> = { 'User-Agent': 'Rektrs-POS-HealthCheck/4.0' };
     if (secret) {
       headers['Authorization'] = `Bearer ${secret}`;
     }
-    const resp = await fetch(urlCheck.url.toString(), {
+    const resp = await safeOutboundFetch(urlCheck.url.toString(), {
       method: 'HEAD',
       headers,
-      signal: ctrl.signal,
+      timeoutMs: 5000,
+      requireHttpsInProd: true,
     });
-    clearTimeout(timeout);
     const latencyMs = Date.now() - startedAt;
-    // Some APIs reject HEAD with 405 Method Not Allowed while still proving live reachability
-    const reachable = resp.ok || resp.status === 405 || resp.status === 401 || resp.status === 403;
+    const authenticatedOk = resp.ok;
+    const reachableOnly = resp.status === 405 || resp.status === 401 || resp.status === 403;
+    const ok = authenticatedOk || reachableOnly;
+    const lifecycleStatus: ProviderLifecycleStatus = authenticatedOk
+      ? 'PROVIDER_ACCEPTED'
+      : reachableOnly
+        ? 'CONNECTION_TESTED'
+        : 'FAILED';
     return {
-      ok: reachable,
+      ok,
       httpStatus: resp.status,
       latencyMs,
-      message: reachable
-        ? `Endpoint reachable (HTTP ${resp.status} in ${latencyMs}ms).`
-        : `Endpoint returned HTTP ${resp.status} in ${latencyMs}ms.`,
+      lifecycleStatus,
+      message: authenticatedOk
+        ? `Endpoint verified and accepted credentials (HTTP ${resp.status} in ${latencyMs}ms).`
+        : reachableOnly
+          ? `Endpoint reachable (HTTP ${resp.status} in ${latencyMs}ms); provider auth/method check required before live sync.`
+          : `Endpoint returned HTTP ${resp.status} in ${latencyMs}ms.`,
     };
   } catch (err) {
-    clearTimeout(timeout);
     return {
       ok: false,
       httpStatus: null,
       latencyMs: Date.now() - startedAt,
+      lifecycleStatus: 'FAILED',
       message: err instanceof Error ? `Connection failed: ${err.message}` : 'Connection failed.',
     };
   }

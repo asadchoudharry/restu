@@ -2,8 +2,13 @@ import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { adminAuth } from '../lib/firebase-admin.ts';
 import type { UserRole } from '../types/rektrs.ts';
-import { isDeviceSessionRevoked, touchDeviceSession } from '../../server/services/device-sessions.ts';
+import {
+  isDeviceSessionRevokedDurable,
+  touchDeviceSession,
+} from '../../server/services/device-sessions.ts';
 import { isAccountantReadOnlyBlocked, isSupportReadOnlyBlocked } from '../../server/services/rbac-policy.ts';
+import { isTrustedHttpsRequest } from '../../server/services/security.ts';
+import { isStrictProductionMode } from '../../server/services/runtime-mode.ts';
 
 let devFallbackSessionSecret: string | null = null;
 let devSessionWarningLogged = false;
@@ -221,12 +226,14 @@ function getBearerOrCookieToken(req: Request): string | undefined {
 }
 
 export function setSessionCookies(req: Request, res: Response, token: string, tenantId: string) {
-  const isSecure =
-    req.secure ||
-    req.headers['x-forwarded-proto'] === 'https' ||
-    process.env.NODE_ENV === 'production';
+  const isSecure = isTrustedHttpsRequest(req) || isStrictProductionMode();
   const sameSiteMode = process.env.EMBEDDED_IFRAME_PREVIEW === 'true' && isSecure ? 'None' : 'Lax';
-  const sameSite = sameSiteMode === 'None' ? 'SameSite=None; Secure' : isSecure ? 'SameSite=Lax; Secure' : 'SameSite=Lax';
+  const sameSite =
+    sameSiteMode === 'None'
+      ? 'SameSite=None; Secure; Partitioned'
+      : isSecure
+      ? 'SameSite=Lax; Secure'
+      : 'SameSite=Lax';
   const maxAge = 12 * 3600;
   res.setHeader('Set-Cookie', [
     `rektrs_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Max-Age=${maxAge}; ${sameSite}`,
@@ -235,12 +242,14 @@ export function setSessionCookies(req: Request, res: Response, token: string, te
 }
 
 export function clearSessionCookies(req: Request, res: Response) {
-  const isSecure =
-    req.secure ||
-    req.headers['x-forwarded-proto'] === 'https' ||
-    process.env.NODE_ENV === 'production';
+  const isSecure = isTrustedHttpsRequest(req) || isStrictProductionMode();
   const sameSiteMode = process.env.EMBEDDED_IFRAME_PREVIEW === 'true' && isSecure ? 'None' : 'Lax';
-  const sameSite = sameSiteMode === 'None' ? 'SameSite=None; Secure' : isSecure ? 'SameSite=Lax; Secure' : 'SameSite=Lax';
+  const sameSite =
+    sameSiteMode === 'None'
+      ? 'SameSite=None; Secure; Partitioned'
+      : isSecure
+      ? 'SameSite=Lax; Secure'
+      : 'SameSite=Lax';
   res.setHeader('Set-Cookie', [
     `rektrs_session=; Path=/; HttpOnly; Max-Age=0; ${sameSite}`,
   ]);
@@ -269,7 +278,7 @@ export async function attachSessionUser(req: AuthedRequest, res: Response, next:
     if (token.startsWith('rek.')) {
       const session = verifySignedSessionToken(token);
       if (session) {
-        if (session.deviceSessionId && isDeviceSessionRevoked(session.deviceSessionId)) {
+        if (session.deviceSessionId && (await isDeviceSessionRevokedDurable(session.deviceSessionId))) {
           req.sessionRevoked = true;
           clearSessionCookies(req, res);
           if (

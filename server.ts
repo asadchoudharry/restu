@@ -75,7 +75,17 @@ import {
 } from './src/db/repository.ts';
 import { createAggregatorHubRouter } from './server/routes/aggregator-hub.ts';
 import { buildDefaultAggregatorMappings, dispatchAggregatorCallback } from './server/services/aggregator-hub.ts';
-import { createPool } from './src/db/index.ts';
+import {
+  assertSqlConfiguredForProduction,
+  closePool,
+  createPool,
+  isSqlConfigured,
+} from './src/db/index.ts';
+import {
+  getAppOperatingMode,
+  isStrictProductionMode,
+  ProductionDatabaseRequiredError,
+} from './server/services/runtime-mode.ts';
 import {
   assertSessionSecretReadyForProduction,
   attachSessionUser,
@@ -116,6 +126,7 @@ import {
 import {
   checkPinLockout,
   clearPinLockout,
+  hydrateDeviceSessionsFromSql,
   listTenantDeviceSessions,
   recordFailedPinAttempt,
   registerDeviceSession,
@@ -135,6 +146,8 @@ import {
 import {
   createRateLimiter,
   csrfOriginGuard,
+  getTrustedProxyCidrs,
+  resolveTrustedClientIp,
   securityHeadersMiddleware,
   validateOutboundHttpUrl,
 } from './server/services/security.ts';
@@ -343,7 +356,12 @@ async function ensureTenantLoadedForRequest(
       tenantsDirectory = Array.from(byId.values());
       sqlBootstrapped = true;
     } catch (err) {
-      console.warn('[server] SQL bootstrap unavailable, continuing with cached tenants:', err instanceof Error ? err.message : String(err));
+      if (isStrictProductionMode()) {
+        throw new ProductionDatabaseRequiredError(
+          `PostgreSQL bootstrap failed in production mode: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      console.warn('[server] SQL bootstrap unavailable in dev mode, continuing with local dev store:', err instanceof Error ? err.message : String(err));
       sqlBootstrapped = true;
     }
   }
@@ -358,12 +376,21 @@ async function ensureTenantLoadedForRequest(
     let fromSql: { state: RektrsDatabase; version: number } | null = null;
     try {
       fromSql = await loadTenantSnapshotFromSql(resolvedId);
-    } catch {
+    } catch (err) {
+      if (isStrictProductionMode()) {
+        throw new ProductionDatabaseRequiredError(
+          `Failed loading tenant snapshot from PostgreSQL: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
       fromSql = null;
     }
     if (fromSql) {
       cached = fromSql.state;
       setCachedSnapshotVersion(resolvedId, fromSql.version);
+    } else if (isStrictProductionMode() && !matchedMeta) {
+      throw new ProductionDatabaseRequiredError(
+        `Tenant "${resolvedId}" snapshot not found in PostgreSQL.`
+      );
     } else {
       cached = createSeedForTenant({
         tenantId: resolvedId,
@@ -1093,12 +1120,18 @@ function haversineDistanceMeters(lat1: number, lon1: number, lat2: number, lon2:
 }
 
 async function startServer() {
-  // P0 Fail-Closed Security Check: refuse to boot in production without persistent vault & session keys
+  // P0 Fail-Closed Security Check: refuse to boot in production without persistent vault, session keys, and PostgreSQL
   assertVaultKeyReadyForProduction();
   assertSessionSecretReadyForProduction();
+  assertSqlConfiguredForProduction();
+
+  if (isSqlConfigured()) {
+    await hydrateDeviceSessionsFromSql();
+  }
 
   const app = express();
-  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.set('trust proxy', getTrustedProxyCidrs());
 
   // Capture raw request body for constant-time HMAC webhook signature verification
   app.use(
@@ -1178,8 +1211,12 @@ async function startServer() {
     async syncTenantStatus(slug, status) {
       try {
         await setTenantStatusInSql(slug, status);
-      } catch {
-        // Fallback: keep in-memory directory synchronized even if SQL is offline
+      } catch (err) {
+        if (isStrictProductionMode()) {
+          throw new ProductionDatabaseRequiredError(
+            `Failed persisting tenant status update to PostgreSQL: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
       }
       tenantsDirectory = tenantsDirectory.map((t) =>
         t.id === slug || t.slug === slug ? { ...t, status } : t
@@ -1267,13 +1304,7 @@ async function startServer() {
       await ensureTenantLoadedForRequest(params.slug);
       const staffId =
         params.staffId || `zb-${params.authMode.toLowerCase()}-${params.slug}-${Date.now().toString(36)}`;
-      const clientIp =
-        (typeof req.headers['x-forwarded-for'] === 'string'
-          ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
-          : undefined) ||
-        req.ip ||
-        req.socket?.remoteAddress ||
-        'unknown';
+      const clientIp = resolveTrustedClientIp(req);
       const ttlSeconds = params.ttlSeconds ?? (params.isSupportReadOnly ? 15 * 60 : 12 * 3600);
       const devSession = registerDeviceSession({
         tenantId: params.slug,
@@ -1310,8 +1341,10 @@ async function startServer() {
 
   app.use(createZillBillGateway(zillBillPosBridge));
 
-  // Public liveness & Cloud SQL readiness probes (/api/health, /api/ready)
-  app.use('/api', createHealthRouter());
+  // Public liveness & PostgreSQL readiness probes (/api/health, /api/ready, /api/v1/health, /api/v1/ready)
+  const healthRouter = createHealthRouter();
+  app.use('/api', healthRouter);
+  app.use('/api/v1', healthRouter);
 
   // CSRF origin guard & per-IP sliding-window rate limiter on auth endpoints
   app.use('/api/v1', csrfOriginGuard);
@@ -7727,19 +7760,20 @@ async function startServer() {
     logJson('INFO', 'server_started', {
       port: PORT,
       env: process.env.NODE_ENV || 'development',
+      mode: getAppOperatingMode(),
+      sqlConfigured: isSqlConfigured(),
       vaultPersistentKeyConfigured: isVaultPersistentKeyConfigured(),
     });
   });
 
-  // Graceful shutdown for Cloud Run / container SIGTERM & SIGINT
+  // Graceful shutdown for container / Ubuntu VPS systemd SIGTERM & SIGINT
   let shuttingDown = false;
   const shutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     logJson('INFO', 'server_shutdown_started', { signal });
     httpServer.close(() => {
-      void createPool()
-        .end()
+      void closePool()
         .catch(() => {})
         .finally(() => {
           logJson('INFO', 'server_shutdown_complete', { signal });

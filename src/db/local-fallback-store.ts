@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import type {
   BranchIntegrationConfig,
@@ -9,6 +10,10 @@ import type {
 } from '../types/rektrs.ts';
 import type { EncryptedSecretEnvelope } from '../lib/crypto-vault.ts';
 import type { RektrsDatabase } from '../../server/seed.ts';
+import {
+  isLocalDevFallbackAllowed,
+  ProductionDatabaseRequiredError,
+} from '../../server/services/runtime-mode.ts';
 
 export interface LocalAppUserRecord {
   uid: string;
@@ -32,11 +37,41 @@ interface LocalPosStoreData {
   branchIntegrations: Record<string, Record<string, LocalBranchIntegrationRow>>;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const POS_STORE_PATH = path.join(DATA_DIR, 'rektrs-local-store.json');
-const CONTROL_STATE_PATH = path.join(DATA_DIR, 'zillbill-control-state.json');
+/**
+ * Resolves the external development-only storage directory strictly OUTSIDE
+ * the application source tree so runtime snapshots can never be accidentally
+ * committed to Git or baked into Docker images.
+ */
+export function resolveDevDataDir(): string {
+  const configured = (process.env['RESTU_DEV_DATA_DIR'] || '').trim();
+  const repoRoot = path.resolve(process.cwd());
+  if (configured) {
+    const resolved = path.resolve(configured);
+    if (resolved !== repoRoot && !resolved.startsWith(repoRoot + path.sep)) {
+      return resolved;
+    }
+  }
+  return path.join(os.tmpdir(), 'restu-dev-data');
+}
+
+function getPosStorePath(): string {
+  return path.join(resolveDevDataDir(), 'restu-dev-pos-store.json');
+}
+
+function getControlStatePath(): string {
+  return path.join(resolveDevDataDir(), 'restu-dev-control-state.json');
+}
+
+function assertDevFallbackAllowed(operation: string): void {
+  if (!isLocalDevFallbackAllowed()) {
+    throw new ProductionDatabaseRequiredError(
+      `Local fallback store is disabled in production mode (${operation}). Configure PostgreSQL connectivity.`
+    );
+  }
+}
 
 function isDiskPersistenceEnabled(): boolean {
+  if (!isLocalDevFallbackAllowed()) return false;
   return !process.env['NODE_TEST_CONTEXT'] && process.env['REKTRS_LOCAL_STORE_DISK'] !== 'false';
 }
 
@@ -54,17 +89,27 @@ function emptyStore(): LocalPosStoreData {
 
 let cachedStore: LocalPosStoreData | null = null;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let cachedControlState: unknown = null;
+
+export function resetLocalFallbackStoreForTests(): void {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  cachedStore = null;
+  cachedControlState = null;
+}
 
 function atomicWriteJson(filePath: string, data: unknown): void {
   if (!isDiskPersistenceEnabled()) return;
   try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
     const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(data), 'utf8');
+    fs.writeFileSync(tmpPath, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     console.warn(
-      '[local-fallback-store] Could not flush local store to disk:',
+      '[local-fallback-store] Could not flush dev store to external temp directory:',
       err instanceof Error ? err.message : String(err)
     );
   }
@@ -76,7 +121,7 @@ function scheduleFlush(): void {
   flushTimer = setTimeout(() => {
     flushTimer = null;
     if (cachedStore) {
-      atomicWriteJson(POS_STORE_PATH, cachedStore);
+      atomicWriteJson(getPosStorePath(), cachedStore);
     }
   }, 150);
   if (typeof flushTimer.unref === 'function') {
@@ -85,10 +130,12 @@ function scheduleFlush(): void {
 }
 
 export function getLocalPosStore(): LocalPosStoreData {
+  assertDevFallbackAllowed('getLocalPosStore');
   if (cachedStore) return cachedStore;
-  if (isDiskPersistenceEnabled() && fs.existsSync(POS_STORE_PATH)) {
+  const storePath = getPosStorePath();
+  if (isDiskPersistenceEnabled() && fs.existsSync(storePath)) {
     try {
-      const raw = fs.readFileSync(POS_STORE_PATH, 'utf8');
+      const raw = fs.readFileSync(storePath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<LocalPosStoreData>;
       cachedStore = {
         tenants: parsed.tenants && typeof parsed.tenants === 'object' ? parsed.tenants : {},
@@ -116,6 +163,7 @@ export function getLocalPosStore(): LocalPosStoreData {
 }
 
 export function markLocalPosStoreDirty(): void {
+  assertDevFallbackAllowed('markLocalPosStoreDirty');
   scheduleFlush();
 }
 
@@ -129,6 +177,7 @@ export function upsertLocalTenantWithExactSlug(params: {
   monthlyMrrPkr: number;
   seedState: RektrsDatabase;
 }): TenantSummary {
+  assertDevFallbackAllowed('upsertLocalTenantWithExactSlug');
   const store = getLocalPosStore();
   const existing = store.tenants[params.slug];
   const summary: TenantSummary = existing
@@ -167,15 +216,15 @@ export function upsertLocalTenantWithExactSlug(params: {
   return summary;
 }
 
-let cachedControlState: unknown = null;
-
 export function loadLocalControlState<T>(): T | null {
+  assertDevFallbackAllowed('loadLocalControlState');
   if (cachedControlState) return cachedControlState as T;
-  if (!isDiskPersistenceEnabled() || !fs.existsSync(CONTROL_STATE_PATH)) {
+  const controlPath = getControlStatePath();
+  if (!isDiskPersistenceEnabled() || !fs.existsSync(controlPath)) {
     return null;
   }
   try {
-    const raw = fs.readFileSync(CONTROL_STATE_PATH, 'utf8');
+    const raw = fs.readFileSync(controlPath, 'utf8');
     cachedControlState = JSON.parse(raw);
     return cachedControlState as T;
   } catch {
@@ -184,7 +233,8 @@ export function loadLocalControlState<T>(): T | null {
 }
 
 export function saveLocalControlState(state: unknown): boolean {
+  assertDevFallbackAllowed('saveLocalControlState');
   cachedControlState = state;
-  atomicWriteJson(CONTROL_STATE_PATH, state);
+  atomicWriteJson(getControlStatePath(), state);
   return true;
 }

@@ -1,13 +1,72 @@
-name: CI
+name: Production Verification & Security CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, "feature/**"]
   pull_request:
 
+permissions:
+  contents: read
+  security-events: write
+
 jobs:
-  verify:
+  quality-and-unit:
+    name: Typecheck, Unit, Security & Build
     runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Guard against committed operational JSON data
+        run: |
+          for f in data/rektrs-db.json data/rektrs-local-store.json data/zillbill-control-state.json; do
+            if [ -e "$f" ]; then
+              echo "ERROR: Operational data file $f must never be committed to source control."
+              exit 1
+            fi
+          done
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies (deterministic lockfile)
+        run: npm ci
+
+      - name: TypeScript strict type-check
+        run: npm run lint
+
+      - name: Run unit & security test suite
+        run: npm test
+
+      - name: Build production frontend bundle
+        run: npm run build
+
+  postgres-migrations-and-rls:
+    name: PostgreSQL 16 Migrations & Multi-Tenant RLS Verification
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_superuser_password_2026
+          POSTGRES_DB: restu_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:ci_superuser_password_2026@127.0.0.1:5432/restu_ci
+      RESTU_APP_DB_USER: restu_app
+      RESTU_APP_DB_PASSWORD: ci_app_role_password_2026
+      RESTU_APP_DATABASE_URL: postgres://restu_app:ci_app_role_password_2026@127.0.0.1:5432/restu_ci
+      SQL_SSL: 'false'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,11 +80,60 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Type-check
-        run: npm run lint
+      - name: Dry-run SQL migrations
+        run: npm run migrate:dry-run
 
-      - name: Run unit & security tests
-        run: npm test
+      - name: Apply transactional SQL migrations
+        run: npm run migrate
 
-      - name: Production frontend build
-        run: npm run build
+      - name: Verify migration idempotency on second run
+        run: npm run migrate
+
+      - name: Provision least-privilege non-superuser NOBYPASSRLS role
+        run: |
+          sudo apt-get update -y && sudo apt-get install -y postgresql-client
+          PGPASSWORD=ci_superuser_password_2026 psql "$DATABASE_URL" \
+            -v app_user="$RESTU_APP_DB_USER" \
+            -v app_password="$RESTU_APP_DB_PASSWORD" \
+            -f scripts/provision-rls-role.sql
+
+      - name: Run live two-tenant PostgreSQL RLS & transaction integration tests
+        run: npm run test:pg
+
+  security-and-container:
+    name: Dependency Audit, Secret Scan & Hardened Container Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit production dependencies (fail on high/critical)
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Secret scan with Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build production Docker image
+        run: docker build -t restu-app:ci .
+
+      - name: Scan container image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: 'restu-app:ci'
+          format: 'table'
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: 'CRITICAL,HIGH'

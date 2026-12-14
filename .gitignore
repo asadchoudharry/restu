@@ -1,8 +1,37 @@
 node_modules/
 build/
 dist/
+dev-dist/
 coverage/
 .DS_Store
 *.log
-.env*
+*.pid
+*.tmp
+
+# Environment & secret material
+.env
+.env.*
 !.env.example
+!deploy/.env.production.example
+*.pem
+*.key
+*.crt
+*.p12
+
+# Operational runtime snapshots & local state (NEVER commit to Git)
+data/
+*.local-store.json
+rektrs-db.json
+rektrs-local-store.json
+zillbill-control-state.json
+
+# Backups & database dumps
+backups/
+*.sql.gz
+*.sql.gz.enc
+*.dump
+*.dump.enc
+
+# Browser test & local tooling artifacts
+.playwright-cli/
+.aistudio/
