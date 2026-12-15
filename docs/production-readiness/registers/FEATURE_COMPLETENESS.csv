@@ -1,0 +1,13 @@
+feature_domain,classification,source_locations,evidence_and_limitations
+POS & Till Operations,VERIFIED COMPLETE (Local),src/components/TillWorkspace.tsx; server.ts:/api/v1/orders,"Integer-paisa pricing, dual-tax, modifiers, split/multi-tender, offline auth token"
+Kitchen Display System (KDS),VERIFIED COMPLETE (Local),src/components/KdsWorkspace.tsx; src/lib/realtime-broker.ts,"Station routing, bump/recall/fire, identity-safe SSE, recipe guides"
+Waiter Handheld & Floor Plan,VERIFIED COMPLETE (Local),src/components/WaiterHandheldWorkspace.tsx; FloorAndWaitlistView.tsx,"Table transfer/merge (explicit tenant tax config), reservations/waitlist"
+Offline Edge & PWA,VERIFIED COMPLETE (Local),src/App.tsx; server/services/offline-auth.ts; vite.config.ts,"HMAC-signed replay tokens, conflict retention, tenant:user outbox, NetworkOnly context"
+"Identity, RBAC & 2FA",VERIFIED COMPLETE (Local),src/middleware/auth.ts; server/routes/auth-security-and-push.ts; zillbill-gateway.ts,"Default-deny /api/v1, SEC-001 closed, signed tenant_slug, account-bound 2FA enforced on login"
+Notifications & Push Hub,VERIFIED COMPLETE (Local),server/services/auth-security-and-push.ts,"Durable tenant-partitioned notifications, tenant-scoped SSE, role-guarded emit"
+"Inventory, Recipes & Warehouse ERP",VERIFIED COMPLETE (Local),"src/components/WarehouseErpConsole.tsx; migrations/011,018","FEFO, SIN transfers, blind counts, composite tenant-scoped FKs"
+"Accounting, Tax & Financial Reconciliation",VERIFIED COMPLETE (Local),server/services/financial-reconciliation.ts; pos-transaction-ledger.ts,"Dr===Cr DB checks, centralized tenant tax config, normalized_sync_outbox"
+Payment Gateways (JazzCash/Easypaisa/PayFast/Raast),FUNCTIONAL BUT INCOMPLETE (External Creds),server/services/payment-gateways.ts,Durable state + UnverifiedSettlementError guard; live PSP merchant sandbox NOT RUN
+Fiscal Compliance (PRA/FBR/ZATCA),FUNCTIONAL BUT INCOMPLETE (External Creds),server/services/fiscal-zatca-engine.ts; fiscal-outbox.ts,Durable outbox + dead-letter recovery; live fiscal authority sandbox NOT RUN
+SaaS Control Plane & Entitlements,VERIFIED COMPLETE (Local),server/routes/zillbill-gateway.ts; feature-modules-engine.ts; tenant-portal.ts,"O(1) normalized tables, prod fail-closed STARTER default, measured service-catalog"
+Hardware Integrations (Printers/Drawer/Scale),DEMO/MOCK ONLY (Physical Hardware NOT RUN),src/lib/hardware-hub.ts,Software adapters & print layouts verified; physical devices unavailable in sandbox

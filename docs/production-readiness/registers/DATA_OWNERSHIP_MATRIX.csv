@@ -1,0 +1,10 @@
+entity_or_table,tenant_key,authoritative_store,lifecycle_and_notes
+tenant_snapshots,tenant_id,PostgreSQL + CAS expectedVersion,Authoritative tenant operational snapshot with bounded history retention
+tenant_module_states,"(tenant_id, module_key)",PostgreSQL FORCE RLS + DurableTenantStore LRU,"All 41 enterprise engine modules, auth policy, 2FA, OTP, notifications"
+pos_orders / pos_order_items / pos_payments / pos_accounting_journals / pos_stock_movements,tenant_id,PostgreSQL FORCE RLS + Dr===Cr CHECK,Normalized transactional POS ledger
+api_idempotency_keys,"(tenant_id, idempotency_key)",PostgreSQL FORCE RLS,SHA-256 payload-bound request replay protection
+zb_users / zb_tenants / zb_invoices / zb_audit_events,email / slug / id,PostgreSQL O(1) indexed control plane,"SaaS accounts, tenants, billing invoices and audit trail"
+distributed_rate_limits / distributed_locks / tenant_delta_events,key / tenant_id,PostgreSQL FORCE RLS + LISTEN/NOTIFY,Cross-replica coordination and incremental delta sync
+financial_reconciliation_runs / provider_verification_evidence,tenant_id,PostgreSQL FORCE RLS + CHECK constraints,Trial balance Dr===Cr proofs and honest PSP/fiscal verification
+normalized_sync_outbox,tenant_id,PostgreSQL FORCE RLS (Migration 018),Tracks any normalized ledger sync failures for reconciliation
+warehouses / warehouse_stock_levels / warehouse_transfers / stock_blind_counts,"(tenant_id, warehouse_id)",PostgreSQL FORCE RLS + Composite FKs (Migration 018),Multi-warehouse inventory with tenant-consistent relational integrity

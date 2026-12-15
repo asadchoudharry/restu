@@ -1,0 +1,10 @@
+role,scope_and_capabilities,verification_status
+PLATFORM_ADMIN,"Global SaaS control plane, all tenants, consolidated P&L, super-admin suite, billing, impersonation","Verified (SEC-001, P0-04, P0-06)"
+OWNER,"Full single-tenant POS, KDS, ERP, accounting, staff, domains, API keys, backups, financial reconciliation","Verified (TEN-001, SaaS-002, P0-03)"
+MANAGER,"Branch operations, refunds, discounts, Udhaar overrides, shift close, notifications, staff (cannot escalate to OWNER/PLATFORM_ADMIN)","Verified (P0-01, NOTIF-001)"
+CASHIER,"POS till, order creation, tender settlement, shift open/close, offline authorized replay","Verified (FIN-001, T06)"
+WAITER,"Table ordering, floor plan, send-to-kitchen, waiter handheld (blocked from admin/notifications emit)","Verified (NOTIF-001, T06)"
+KITCHEN,"KDS station view, bump/recall/fire, prep timers, allergen alerts","Verified (RT-001, T07)"
+ACCOUNTANT,"Chart of accounts, journals, tax engine, P&L, financial reconciliation read",Verified (T08)
+RIDER,"Delivery dispatch, rider assignment status, COD handover",Verified (T06)
+GUEST,"Public QR menu, direct ordering storefront, table waiter call (zero privileged access)",Verified (T02)

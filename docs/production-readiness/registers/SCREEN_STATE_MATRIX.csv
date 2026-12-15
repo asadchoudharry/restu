@@ -1,0 +1,7 @@
+route,persona,component,viewports_tested,status,accessibility_and_notes
+/,Public/Visitor,HomePage.tsx,"1366x768, 390x844",PASS (Fixed 390px Hero tablist overflow),0 console errors; h1/banner/nav/main/contentinfo verified
+/reset-password,User/Owner,ResetPasswordPage.tsx,1366x768,PASS (V4-ROUTE-001 unified-host route fixed),0 console errors; explicit label-for associations; disabled without token
+/login,User/Owner/Admin,NativeAuthPage.tsx,1366x768,PASS,0 console errors; explicit label-for; Show password toggle; Google OAuth CTA
+/t/rektrs/pos,Cashier/Manager,TenantHostRouter + TillWorkspace.tsx,1366x768,PASS,"0 console errors; PIN lock screen, h1/h2, header/main landmarks verified"
+/t/rektrs/kds,Kitchen,KdsWorkspace.tsx,1366x768 (source/E2E),PARTIAL (E2E verified; live KDS screenshot pending PIN unlock),SSE bump/recall/fire verified via API E2E
+/t/rektrs/owner,Owner/Accountant,OwnerBusinessAndExportsView + FinancialReconciliationPanel,1366x768 (source/E2E),PARTIAL (E2E verified),Mounted FinancialReconciliationPanel & honest provider badges

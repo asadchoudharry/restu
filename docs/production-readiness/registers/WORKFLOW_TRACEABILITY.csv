@@ -1,0 +1,7 @@
+workflow_id,journey,status,components_and_routes,test_evidence
+WF-01,Tenant onboarding & owner auth,VERIFIED_LOCAL,zillbill-gateway.ts; auth.ts,SEC-001/TEN-001/2FA-001 regression + phase50/54/60
+WF-02,Dine-in POS order -> KDS -> settlement,VERIFIED_LOCAL,server.ts; pos-transaction-ledger.ts; realtime-broker.ts,phase53 + phase55 + rektrs-core
+WF-03,Table merge / delivery / aggregator tax calculation,VERIFIED_LOCAL,server.ts:resolveTenantTaxConfig,TAX-001 centralized tenant tax config
+WF-04,Offline order queue -> reconnect -> conflict reconciliation,VERIFIED_LOCAL,src/App.tsx; server/services/offline-auth.ts,FIN-001/OFF-002/OFF-003/PWA-001 in phase60
+WF-05,Inventory PO -> GRN -> stock -> accounting,VERIFIED_LOCAL,warehouse-production-erp.test.ts; fefo-accounting-e2e.test.ts; migration 018,E2E + composite tenant FKs
+WF-06,Backup encryption -> HMAC verification -> restore drill,VERIFIED_LOCAL,scripts/backup-db.sh; restore-test.sh; backup-restore-drill.ts,DR-001 7/7 checks PASS; live Cloud SQL PITR NOT RUN

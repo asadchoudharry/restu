@@ -1,0 +1,15 @@
+test_id,phase,target,command,status,exit_code,observed_result,evidence_path
+T01-BASE-CI,Phase 00,Baseline,npm ci --no-audit --no-fund,PASS,0,Baseline lockfile install succeeded,evidence/baseline_npm_ci.log
+T01-BASE-LINT,Phase 00,Baseline,npm run lint,FAIL,1,Missing @typescript/typescript-win32-x64 in Linux lockfile,evidence/baseline_lint.log
+T01-BASE-TEST,Phase 00,Baseline,npm test,FAIL,1,235 pass / 35 fail (win32 rolldown + tsx spawn + CI gate),evidence/baseline_test.log
+T01-BASE-BUILD,Phase 00,Baseline,npm run build,FAIL,1,Missing @rolldown/binding-win32-x64-msvc in Linux lockfile,evidence/baseline_build.log
+T01-FINAL-LINT,Phase 14,Candidate,npm run lint,PASS,0,0 TypeScript errors across full repo,evidence/final_lint.log
+T01-FINAL-TEST,Phase 14,Candidate,npm test,FAIL (278/279 PASS),1,278/279 passed; 1 Windows NTFS sync-I/O throughput assertion in phase58 (247 vs 1200 ops/sec on NTFS; Linux tmpfs 5561 ops/sec),evidence/final_test.log
+T01-FINAL-BUILD,Phase 14,Candidate,npm run build,PASS,0,"Vite 8 + PWA built in 1.79s (129 precache entries, NetworkOnly context)",evidence/final_build.log
+T15-FINAL-DRILL,Phase 14,Candidate,npm run drill:backup,PASS,0,7/7 HMAC-SHA256 & financial integrity checks PASS,evidence/final_drill_backup.log
+T16-FINAL-AUDIT,Phase 14,Candidate,npm audit --omit=dev --audit-level=high,PASS,0,0 HIGH / 0 CRITICAL production vulnerabilities,evidence/final_audit.log
+T12-BROWSER-UI,Phase 10,Candidate,Live Browser (1366x768 & 390x844) on http://127.0.0.1:3456,PASS (5 routes),0,"0 console/network errors across /, /reset-password, /login, /t/rektrs/pos; fixed 390px Hero tablist overflow",browser_evidence/final_step_14.png
+T04-PG-MIGRATE,Phase 02/14,External,npm run migrate && npm run test:pg,NOT RUN / BLOCKED,N/A,No local PostgreSQL 16 server installed; run in owner GitHub CI / staging,N/A
+T16-DOCKER,Phase 13/14,External,docker build & Trivy image scan,NOT RUN / BLOCKED,N/A,No local Docker daemon installed; run in owner GitHub CI,N/A
+T14-SCALE-20K,Phase 12/14,External,"20,000-tenant multi-node Cloud SQL + PgBouncer soak",NOT RUN / BLOCKED,N/A,Requires multi-node staging Cloud SQL + PgBouncer cluster,N/A
+T13-HARDWARE,Phase 11/14,External,Physical thermal printer / drawer / scanner / KDS pedal,NOT RUN / BLOCKED,N/A,No physical POS/KDS hardware attached,N/A

@@ -1,0 +1,8 @@
+integration_or_device,category,configuration,current_status,verification_evidence
+Sendqon WhatsApp/SMS,Messaging,ENV API Key,UNCONFIGURED_LOCAL,Contract & dry-run verified; live send NOT RUN (prohibited without live creds)
+SMTP Email,Transactional Email,Super Admin SMTP config,UNCONFIGURED_LOCAL,Dry-run OTP verified; live SMTP NOT RUN
+JazzCash / Easypaisa / PayFast / Raast,Payment Gateways,Merchant creds + IPN,UNCONFIGURED_LOCAL,Honest readiness + UnverifiedSettlementError verified; live PSP sandbox NOT RUN
+PRA / FBR / ZATCA Fiscal,Fiscalization,Merchant certs + API,UNCONFIGURED_LOCAL,Outbox + dead-letter requeue verified; official fiscal sandbox NOT RUN
+Foodpanda / Yango / KraveMart,Aggregators,Webhook secrets,SIMULATED_LOCAL,Webhook & reconciliation logic verified locally; live aggregator NOT RUN
+Firebase Auth,Federated Google Login,firebase-applet-config.json,CONFIGURED_CLIENT,ID-token verification wired; live OAuth popup NOT RUN in headless tests
+Thermal Printers (58/80mm) / Cash Drawer / Scanner / Scale / KDS Pedal,Hardware,WebUSB/WebSerial/ESC-POS,PHYSICAL_NOT_RUN,Software adapters & print templates verified in source; physical hardware NOT RUN
