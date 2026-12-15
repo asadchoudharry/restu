@@ -17,7 +17,8 @@
     "test": "tsx --test tests/*.test.ts",
     "test:pg": "tsx --test tests/integration/postgres-rls.integration.test.ts",
     "migrate": "tsx scripts/migrate.ts",
-    "migrate:dry-run": "tsx scripts/migrate.ts --dry-run"
+    "migrate:dry-run": "tsx scripts/migrate.ts --dry-run",
+    "bench:capacity": "tsx scripts/capacity-benchmark.ts"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",
