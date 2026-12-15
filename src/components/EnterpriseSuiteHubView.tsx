@@ -34,9 +34,10 @@ import { HrPayrollHub } from './HrPayrollHub.tsx';
 import { ProcurementAndApHub } from './ProcurementAndApHub.tsx';
 import { ReservationsWaitlistHub } from './ReservationsWaitlistHub.tsx';
 import { HaccpFoodSafetyHub } from './HaccpFoodSafetyHub.tsx';
+import { EquipmentUtilityHub } from './EquipmentUtilityHub.tsx';
 import { flushOfflineLanQueue, getOfflineLanQueue } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
@@ -674,6 +675,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     { id: 'PROCUREMENT_AP', label: 'Purchase Orders, 3-Way Match & AP', icon: Layers },
     { id: 'RESERVATIONS_WAITLIST', label: 'Reservations, Waitlist & Deposits', icon: Store },
     { id: 'HACCP_SAFETY', label: 'HACCP Food Safety & Allergens', icon: ShieldAlert },
+    { id: 'EQUIPMENT_UTILITY', label: 'Equipment Maintenance & Utilities', icon: Factory },
   ];
 
   return (
@@ -1542,6 +1544,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         {activeTab === 'PROCUREMENT_AP' && <ProcurementAndApHub ctx={ctx} />}
         {activeTab === 'RESERVATIONS_WAITLIST' && <ReservationsWaitlistHub ctx={ctx} />}
         {activeTab === 'HACCP_SAFETY' && <HaccpFoodSafetyHub ctx={ctx} />}
+        {activeTab === 'EQUIPMENT_UTILITY' && <EquipmentUtilityHub ctx={ctx} />}
       </div>
     </div>
   );

@@ -17,6 +17,7 @@ import { createHrPayrollRouter } from './server/routes/hr-payroll.ts';
 import { createProcurementApRouter } from './server/routes/procurement-ap.ts';
 import { createReservationsWaitlistRouter } from './server/routes/reservations-waitlist.ts';
 import { createHaccpFoodSafetyRouter } from './server/routes/haccp-food-safety.ts';
+import { createEquipmentUtilityRouter } from './server/routes/equipment-utility.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -6940,6 +6941,15 @@ async function startServer() {
   app.use(
     '/api/v1/haccp-safety',
     createHaccpFoodSafetyRouter({
+      adminOnly,
+      tillRoles,
+    })
+  );
+
+  // Phase 28: Kitchen Equipment Maintenance, Preventive Service Alerts & Utility Energy Tracking
+  app.use(
+    '/api/v1/equipment-utility',
+    createEquipmentUtilityRouter({
       adminOnly,
       tillRoles,
     })
