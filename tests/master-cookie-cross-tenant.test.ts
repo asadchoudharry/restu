@@ -46,3 +46,29 @@ test('master cookie opens feature-modules even with stale sandbox POS session', 
   assert.equal(req.crossTenantBlocked, false);
   assert.equal(req.activeTenantId, 'rektrs');
 });
+
+test('master portal falls back from stale archived tenant cookie to default tenant', async () => {
+  const { shouldFallbackMasterPortalTenant } = await import('../src/middleware/auth.ts');
+  const base = {
+    role: 'PLATFORM_ADMIN',
+    isPortalPath: true,
+    tenantStatus: 'ARCHIVED',
+    explicitTenantSelection: false,
+    requestedTenantId: 'rektrs-flagship',
+    defaultTenantId: 'rektrs',
+  };
+  assert.equal(shouldFallbackMasterPortalTenant(base), true);
+  assert.equal(shouldFallbackMasterPortalTenant({ ...base, tenantStatus: 'SUSPENDED' }), true);
+  assert.equal(shouldFallbackMasterPortalTenant({ ...base, explicitTenantSelection: true }), false);
+  assert.equal(shouldFallbackMasterPortalTenant({ ...base, role: 'OWNER' }), false);
+  assert.equal(shouldFallbackMasterPortalTenant({ ...base, isPortalPath: false }), false);
+  assert.equal(shouldFallbackMasterPortalTenant({ ...base, requestedTenantId: 'rektrs' }), false);
+});
+
+test('feature-modules is a portal path and master is tenant-status exempt in server.ts', () => {
+  const server = fs.readFileSync(path.resolve(import.meta.dirname, '../server.ts'), 'utf8');
+  assert.match(server, /req\.path\.startsWith\('\/feature-modules\/'\)/);
+  assert.match(server, /shouldFallbackMasterPortalTenant\(/);
+  assert.match(server, /!isMasterAdmin && !req\.path\.startsWith\('\/platform\/'\)/);
+  assert.match(server, /rektrs_tenant=\$\{encodeURIComponent\(loaded\.tenantId\)\}/);
+});

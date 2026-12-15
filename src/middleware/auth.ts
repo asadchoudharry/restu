@@ -234,6 +234,24 @@ export function resolveAuthorizedTenantId(
   };
 }
 
+export function shouldFallbackMasterPortalTenant(input: {
+  role?: string;
+  isPortalPath: boolean;
+  tenantStatus?: string;
+  explicitTenantSelection: boolean;
+  requestedTenantId?: string;
+  defaultTenantId: string;
+}): boolean {
+  return Boolean(
+    input.role === 'PLATFORM_ADMIN' &&
+      input.isPortalPath &&
+      !input.explicitTenantSelection &&
+      (input.tenantStatus === 'ARCHIVED' || input.tenantStatus === 'SUSPENDED') &&
+      input.requestedTenantId &&
+      input.requestedTenantId !== input.defaultTenantId
+  );
+}
+
 export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   if (!cookieHeader) return out;

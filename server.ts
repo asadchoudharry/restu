@@ -155,6 +155,7 @@ import {
   hashStaffPin,
   requireRoles,
   setSessionCookies,
+  shouldFallbackMasterPortalTenant,
   signSessionToken,
   verifyStaffPin,
   type AuthedRequest,
@@ -1630,6 +1631,8 @@ async function startServer() {
 
       const isPortalPath =
         req.path.startsWith('/super-admin/') ||
+        req.path.startsWith('/feature-modules/') ||
+        req.path === '/feature-modules' ||
         req.path.startsWith('/sla-ops/') ||
         req.path.startsWith('/platform/') ||
         req.path.startsWith('/tenant-portal/') ||
@@ -1644,12 +1647,42 @@ async function startServer() {
       }
 
       const requestedTenant = req.activeTenantId || DEFAULT_TENANT_ID;
-      const loaded = await ensureTenantLoadedForRequest(requestedTenant);
+      let loaded = await ensureTenantLoadedForRequest(requestedTenant);
 
       // Enforce live tenant suspension across operational POS / KDS / Waiter / Owner routes
-      const tenantMeta = tenantsDirectory.find((t) => t.id === loaded.tenantId || t.slug === loaded.tenantId);
+      let tenantMeta = tenantsDirectory.find((t) => t.id === loaded.tenantId || t.slug === loaded.tenantId);
+      const explicitTenantSelection = Boolean(
+        (typeof req.headers['x-rektrs-tenant'] === 'string' && req.headers['x-rektrs-tenant'].trim()) ||
+          (typeof req.query.tenantId === 'string' && req.query.tenantId.trim())
+      );
+      // A stale tenant cookie must never trap the master admin on an archived
+      // workspace in Super Admin (e.g. /admin/modules). Cookie-only selection
+      // falls back to the active default tenant and repairs the cookie;
+      // explicit header/query selection is preserved for inspection.
+      if (
+        shouldFallbackMasterPortalTenant({
+          role: req.sessionUser?.role,
+          isPortalPath,
+          tenantStatus: tenantMeta?.status,
+          explicitTenantSelection,
+          requestedTenantId: loaded.tenantId,
+          defaultTenantId: DEFAULT_TENANT_ID,
+        })
+      ) {
+        loaded = await ensureTenantLoadedForRequest(DEFAULT_TENANT_ID);
+        tenantMeta = tenantsDirectory.find((t) => t.id === loaded.tenantId || t.slug === loaded.tenantId);
+        req.activeTenantId = loaded.tenantId;
+        if (req.sessionUser) req.sessionUser.tenantId = loaded.tenantId;
+        const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+        const secureAttr = req.secure || forwardedProto === 'https' ? '; Secure' : '';
+        res.append(
+          'Set-Cookie',
+          `rektrs_tenant=${encodeURIComponent(loaded.tenantId)}; Path=/; Max-Age=${12 * 3600}; SameSite=Lax${secureAttr}`
+        );
+      }
+      const isMasterAdmin = req.sessionUser?.role === 'PLATFORM_ADMIN';
       const isTenantExemptPublicPath = isPortalPath || req.path.startsWith('/onboarding/');
-      if ((tenantMeta?.status === 'SUSPENDED' || tenantMeta?.status === 'ARCHIVED') && !req.path.startsWith('/platform/') && !isTenantExemptPublicPath) {
+      if ((tenantMeta?.status === 'SUSPENDED' || tenantMeta?.status === 'ARCHIVED') && !isMasterAdmin && !req.path.startsWith('/platform/') && !isTenantExemptPublicPath) {
         res.status(403).json({
           error: tenantMeta.status === 'ARCHIVED' ? 'TENANT_ARCHIVED' : 'TENANT_SUSPENDED',
           message: tenantMeta.status === 'ARCHIVED'
