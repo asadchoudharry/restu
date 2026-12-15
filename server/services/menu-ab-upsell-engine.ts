@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -42,7 +43,7 @@ export interface TenantMenuAbUpsellState {
   upsellRules: UpsellCrossSellRule[];
 }
 
-const tenantStates = new Map<string, TenantMenuAbUpsellState>();
+const tenantStates = new DurableTenantStore<TenantMenuAbUpsellState>('menu_ab_upsell');
 
 export function getTenantMenuAbUpsellState(tenantId: string): TenantMenuAbUpsellState {
   let state = tenantStates.get(tenantId);
@@ -52,6 +53,7 @@ export function getTenantMenuAbUpsellState(tenantId: string): TenantMenuAbUpsell
       upsellRules: [],
     };
     tenantStates.set(tenantId, state);
+    state = tenantStates.get(tenantId)!;
   }
   return state;
 }

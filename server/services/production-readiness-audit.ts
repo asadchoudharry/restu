@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -30,7 +31,7 @@ interface TenantProductionCatalogState {
   bankAccounts: RegisteredBankAccount[];
 }
 
-const tenantCatalogs = new Map<string, TenantProductionCatalogState>();
+const tenantCatalogs = new DurableTenantStore<TenantProductionCatalogState>('production_readiness_audit');
 
 export function getTenantProductionCatalog(tenantId: string): TenantProductionCatalogState {
   const existing = tenantCatalogs.get(tenantId);
@@ -71,7 +72,7 @@ export function getTenantProductionCatalog(tenantId: string): TenantProductionCa
     ],
   };
   tenantCatalogs.set(tenantId, fresh);
-  return fresh;
+  return tenantCatalogs.get(tenantId)!;
 }
 
 export function addRegisteredBankAccount(

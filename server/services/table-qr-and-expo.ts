@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 import { isTenantTaxFree } from './loyalty-and-ordering.ts';
@@ -52,7 +53,7 @@ export interface TenantTableQrExpoState {
   waiterCalls: GuestWaiterCallRecord[];
 }
 
-const tenantExpoStores = new Map<string, TenantTableQrExpoState>();
+const tenantExpoStores = new DurableTenantStore<TenantTableQrExpoState>('table_qr_expo');
 
 export function getTenantTableQrExpoState(tenantId: string): TenantTableQrExpoState {
   let state = tenantExpoStores.get(tenantId);
@@ -62,6 +63,7 @@ export function getTenantTableQrExpoState(tenantId: string): TenantTableQrExpoSt
       waiterCalls: [],
     };
     tenantExpoStores.set(tenantId, state);
+    state = tenantExpoStores.get(tenantId)!;
   }
   return state;
 }

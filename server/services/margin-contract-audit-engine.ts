@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -74,7 +75,7 @@ export interface TenantMarginAuditState {
   repricingLogs: RepricingAuditLog[];
 }
 
-const stores = new Map<string, TenantMarginAuditState>();
+const stores = new DurableTenantStore<TenantMarginAuditState>('margin_contract_audit');
 
 export function getTenantMarginAuditState(tenantId: string): TenantMarginAuditState {
   let state = stores.get(tenantId);
@@ -85,6 +86,7 @@ export function getTenantMarginAuditState(tenantId: string): TenantMarginAuditSt
       repricingLogs: [],
     };
     stores.set(tenantId, state);
+    state = stores.get(tenantId)!;
   }
   return state;
 }

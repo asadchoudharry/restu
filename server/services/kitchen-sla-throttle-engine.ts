@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -73,7 +74,7 @@ export interface TenantKitchenSlaState {
   throttleLogs: ThrottleAuditLog[];
 }
 
-const tenantStates = new Map<string, TenantKitchenSlaState>();
+const tenantStates = new DurableTenantStore<TenantKitchenSlaState>('kitchen_sla_throttle');
 
 function createDefaultStations(): KitchenStationSlaProfile[] {
   const now = new Date().toISOString();
@@ -192,6 +193,7 @@ export function getTenantKitchenSlaState(tenantId: string): TenantKitchenSlaStat
       throttleLogs: [],
     };
     tenantStates.set(tenantId, state);
+    state = tenantStates.get(tenantId)!;
   }
   return state;
 }

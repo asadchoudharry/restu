@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -93,7 +94,7 @@ export interface TenantHrPayrollState {
   payrollRuns: PayrollRunRecord[];
 }
 
-const stores = new Map<string, TenantHrPayrollState>();
+const stores = new DurableTenantStore<TenantHrPayrollState>('hr_payroll');
 
 export function getTenantHrPayrollState(tenantId: string): TenantHrPayrollState {
   let state = stores.get(tenantId);
@@ -105,6 +106,7 @@ export function getTenantHrPayrollState(tenantId: string): TenantHrPayrollState 
       payrollRuns: [],
     };
     stores.set(tenantId, state);
+    state = stores.get(tenantId)!;
   }
   return state;
 }

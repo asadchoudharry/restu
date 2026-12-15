@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 import { isTenantTaxFree } from './loyalty-and-ordering.ts';
@@ -88,7 +89,7 @@ export interface TenantProcurementApState {
   apBills: VendorApBillRecord[];
 }
 
-const stores = new Map<string, TenantProcurementApState>();
+const stores = new DurableTenantStore<TenantProcurementApState>('procurement_ap');
 
 export function getTenantProcurementState(tenantId: string): TenantProcurementApState {
   let state = stores.get(tenantId);
@@ -99,6 +100,7 @@ export function getTenantProcurementState(tenantId: string): TenantProcurementAp
       apBills: [],
     };
     stores.set(tenantId, state);
+    state = stores.get(tenantId)!;
   }
   return state;
 }

@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -53,7 +54,7 @@ export interface TenantReservationsWaitlistState {
   waitlist: WaitlistEntryRecord[];
 }
 
-const stores = new Map<string, TenantReservationsWaitlistState>();
+const stores = new DurableTenantStore<TenantReservationsWaitlistState>('reservations_waitlist');
 
 export function getTenantReservationsState(tenantId: string): TenantReservationsWaitlistState {
   let state = stores.get(tenantId);
@@ -68,6 +69,7 @@ export function getTenantReservationsState(tenantId: string): TenantReservations
       waitlist: [],
     };
     stores.set(tenantId, state);
+    state = stores.get(tenantId)!;
   }
   return state;
 }

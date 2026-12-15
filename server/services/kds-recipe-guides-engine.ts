@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -98,7 +99,7 @@ const ALLERGEN_LABELS_UR: Record<AllergenCode, string> = {
   SESAME: 'تل (Sesame)',
 };
 
-const tenantStates = new Map<string, TenantKdsRecipeGuideState>();
+const tenantStates = new DurableTenantStore<TenantKdsRecipeGuideState>('kds_recipe_guides');
 
 function buildSeedState(): TenantKdsRecipeGuideState {
   const nowIso = new Date().toISOString();
@@ -227,7 +228,7 @@ export function getTenantKdsRecipeGuideState(tenantId: string): TenantKdsRecipeG
   if (existing) return existing;
   const fresh = buildSeedState();
   tenantStates.set(tenantId, fresh);
-  return fresh;
+  return tenantStates.get(tenantId)!;
 }
 
 export function upsertKdsRecipeGuide(

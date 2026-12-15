@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -94,7 +95,7 @@ export interface TenantEquipmentUtilityState {
   utilityReadings: UtilityMeterReadingRecord[];
 }
 
-const stores = new Map<string, TenantEquipmentUtilityState>();
+const stores = new DurableTenantStore<TenantEquipmentUtilityState>('equipment_utility');
 
 export function getTenantEquipmentUtilityState(tenantId: string): TenantEquipmentUtilityState {
   let state = stores.get(tenantId);
@@ -105,6 +106,7 @@ export function getTenantEquipmentUtilityState(tenantId: string): TenantEquipmen
       utilityReadings: [],
     };
     stores.set(tenantId, state);
+    state = stores.get(tenantId)!;
   }
   return state;
 }

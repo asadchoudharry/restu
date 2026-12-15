@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -83,7 +84,7 @@ const SOP_TEMPLATES: Record<
   },
 };
 
-const tenantStates = new Map<string, TenantStaffTrainingSopState>();
+const tenantStates = new DurableTenantStore<TenantStaffTrainingSopState>('staff_training_sop');
 
 export function getTenantStaffTrainingSopState(tenantId: string): TenantStaffTrainingSopState {
   let state = tenantStates.get(tenantId);
@@ -93,6 +94,7 @@ export function getTenantStaffTrainingSopState(tenantId: string): TenantStaffTra
       sopRuns: [],
     };
     tenantStates.set(tenantId, state);
+    state = tenantStates.get(tenantId)!;
   }
   return state;
 }

@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { ModuleId } from '../../src/types/rektrs.ts';
 import { isSqlConfigured, withPlatformTransaction, withTenantTransaction } from '../../src/db/index.ts';
@@ -58,8 +59,8 @@ export interface FiscalUsinReceiptRecord {
 }
 
 const BACKOFF_SECONDS = [30, 120, 600, 1800, 7200, 14400];
-const outboxByTenant = new Map<string, IntegrationOutboxJob[]>();
-const fiscalUsinByTenant = new Map<string, FiscalUsinReceiptRecord[]>();
+const outboxByTenant = new DurableTenantStore<IntegrationOutboxJob[]>('fiscal_outbox_jobs');
+const fiscalUsinByTenant = new DurableTenantStore<FiscalUsinReceiptRecord[]>('fiscal_usin_receipts');
 
 function isDurableSqlStoreEnabled(): boolean {
   return isSqlConfigured() && !process.env['NODE_TEST_CONTEXT'];

@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -59,7 +60,7 @@ export interface TenantSupplierRfqState {
   awardedPos: AwardedRfqPoSummary[];
 }
 
-const tenantStates = new Map<string, TenantSupplierRfqState>();
+const tenantStates = new DurableTenantStore<TenantSupplierRfqState>('supplier_rfq');
 
 export function getTenantSupplierRfqState(tenantId: string): TenantSupplierRfqState {
   let state = tenantStates.get(tenantId);
@@ -69,6 +70,7 @@ export function getTenantSupplierRfqState(tenantId: string): TenantSupplierRfqSt
       awardedPos: [],
     };
     tenantStates.set(tenantId, state);
+    state = tenantStates.get(tenantId)!;
   }
   return state;
 }

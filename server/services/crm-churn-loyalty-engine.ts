@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -96,7 +97,7 @@ export interface TenantCrmChurnState {
   bonusLogs: LoyaltyBonusLog[];
 }
 
-const tenantStates = new Map<string, TenantCrmChurnState>();
+const tenantStates = new DurableTenantStore<TenantCrmChurnState>('crm_churn_loyalty');
 
 function createDefaultTierRules(): LoyaltyTierRule[] {
   const now = new Date().toISOString();
@@ -154,6 +155,7 @@ export function getTenantCrmChurnState(tenantId: string): TenantCrmChurnState {
       bonusLogs: [],
     };
     tenantStates.set(tenantId, state);
+    state = tenantStates.get(tenantId)!;
   }
   return state;
 }

@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import { safeOutboundFetch, validateOutboundHttpUrl } from './security.ts';
 import type { AggregatorPlatform, MenuItem } from '../../src/types/rektrs.ts';
@@ -42,7 +43,7 @@ export interface AggregatorCatalogSyncRecord {
 }
 
 const tokenCache = new Map<string, FoodpandaOAuthTokenEntry>();
-const catalogSyncLogsByTenant = new Map<string, AggregatorCatalogSyncRecord[]>();
+const catalogSyncLogsByTenant = new DurableTenantStore<AggregatorCatalogSyncRecord[]>('foodpanda_catalog_sync_logs');
 
 function cacheKey(tenantId: string, vendorCode: string): string {
   return `${tenantId}:${vendorCode.toLowerCase()}`;

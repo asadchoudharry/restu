@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 import { isTenantTaxFree } from './loyalty-and-ordering.ts';
@@ -83,7 +84,7 @@ export interface TenantCateringCommissaryState {
   commissaryDispatches: CommissaryDispatchOrder[];
 }
 
-const stores = new Map<string, TenantCateringCommissaryState>();
+const stores = new DurableTenantStore<TenantCateringCommissaryState>('catering_commissary');
 
 export function getTenantCateringState(tenantId: string): TenantCateringCommissaryState {
   let state = stores.get(tenantId);
@@ -93,6 +94,7 @@ export function getTenantCateringState(tenantId: string): TenantCateringCommissa
       commissaryDispatches: [],
     };
     stores.set(tenantId, state);
+    state = stores.get(tenantId)!;
   }
   return state;
 }

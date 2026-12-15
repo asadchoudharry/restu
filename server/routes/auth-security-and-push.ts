@@ -1,3 +1,4 @@
+import { DurableTenantStore } from '../services/durable-module-store.ts';
 import express, { type Request, type Response } from 'express';
 import {
   buildTotpOtpAuthUri,
@@ -18,8 +19,8 @@ import {
 import { getSuperAdminSuiteState } from './super-admin-suite.ts';
 import { renderHtmlTemplate, sendEmailViaSmtp } from '../services/super-admin-suite.ts';
 
-const otpStore = new Map<string, PasswordOtpRecord>();
-const twoFactorStore = new Map<string, TwoFactorRecord>();
+const otpStore = new DurableTenantStore<PasswordOtpRecord>('auth_password_otps');
+const twoFactorStore = new DurableTenantStore<TwoFactorRecord>('auth_two_factor');
 
 export function isTwoFactorEnabledForEmail(email: string): boolean {
   const rec = twoFactorStore.get(email.trim().toLowerCase());

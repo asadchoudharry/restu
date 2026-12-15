@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -91,7 +92,7 @@ export interface TenantGuestExperienceState {
   tipBatches: TipPoolBatchRecord[];
 }
 
-const stores = new Map<string, TenantGuestExperienceState>();
+const stores = new DurableTenantStore<TenantGuestExperienceState>('guest_experience_tips');
 
 export function getTenantGuestExperienceState(tenantId: string): TenantGuestExperienceState {
   let state = stores.get(tenantId);
@@ -103,6 +104,7 @@ export function getTenantGuestExperienceState(tenantId: string): TenantGuestExpe
       tipBatches: [],
     };
     stores.set(tenantId, state);
+    state = stores.get(tenantId)!;
   }
   return state;
 }

@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { WorkflowDiscountType } from './sendqon-workflow-catalog.ts';
 
@@ -32,8 +33,8 @@ export interface CouponRedemptionRecord {
   redeemedAt: string;
 }
 
-const couponsByTenant = new Map<string, DynamicCouponRecord[]>();
-const redemptionsByTenant = new Map<string, CouponRedemptionRecord[]>();
+const couponsByTenant = new DurableTenantStore<DynamicCouponRecord[]>('coupons_registry');
+const redemptionsByTenant = new DurableTenantStore<CouponRedemptionRecord[]>('coupons_redemptions');
 // In-process redemption lock set to guarantee single-use atomic redemption under concurrency
 const redeemingCouponLocks = new Set<string>();
 

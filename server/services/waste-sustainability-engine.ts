@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -49,7 +50,7 @@ export interface TenantWasteSustainabilityState {
   recoveryRecords: SurplusRecoveryRecord[];
 }
 
-const tenantStates = new Map<string, TenantWasteSustainabilityState>();
+const tenantStates = new DurableTenantStore<TenantWasteSustainabilityState>('waste_sustainability');
 
 export function getTenantWasteSustainabilityState(
   tenantId: string
@@ -62,6 +63,7 @@ export function getTenantWasteSustainabilityState(
       recoveryRecords: [],
     };
     tenantStates.set(tenantId, state);
+    state = tenantStates.get(tenantId)!;
   }
   return state;
 }

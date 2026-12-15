@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { getRequestScope } from '../context.ts';
@@ -63,7 +64,7 @@ export const PLAN_BASE_PRICE_PKR: Record<PricingPlanTier, number> = {
   ENTERPRISE: 45_000,
 };
 
-const tenantStates = new Map<string, TenantFeatureModulesState>();
+const tenantStates = new DurableTenantStore<TenantFeatureModulesState>('feature_modules');
 
 function createDefaultModules(): CommercialModule[] {
   return [
@@ -391,6 +392,7 @@ export function getTenantFeatureModulesState(tenantId: string): TenantFeatureMod
       auditLogs: [],
     };
     tenantStates.set(tenantId, state);
+    state = tenantStates.get(tenantId)!;
   }
   return state;
 }

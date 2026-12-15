@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -80,7 +81,7 @@ export interface TenantHaccpState {
   allergenMatrix: Record<string, AllergenNutritionEntry>;
 }
 
-const stores = new Map<string, TenantHaccpState>();
+const stores = new DurableTenantStore<TenantHaccpState>('haccp_food_safety');
 
 export function getTenantHaccpState(tenantId: string): TenantHaccpState {
   let state = stores.get(tenantId);
@@ -92,6 +93,7 @@ export function getTenantHaccpState(tenantId: string): TenantHaccpState {
       allergenMatrix: {},
     };
     stores.set(tenantId, state);
+    state = stores.get(tenantId)!;
   }
   return state;
 }

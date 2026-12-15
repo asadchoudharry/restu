@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -46,7 +47,7 @@ const VALID_AUTHORITIES = new Set<RegulatoryAuthority>([
   'BOILER_GAS',
 ]);
 
-const tenantVaults = new Map<string, TenantLicenseVaultState>();
+const tenantVaults = new DurableTenantStore<TenantLicenseVaultState>('license_compliance_vault');
 
 function isoOffset(days: number): string {
   return new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
@@ -152,7 +153,7 @@ export function getTenantLicenseVaultState(tenantId: string, db: RektrsDatabase)
   if (existing) return existing;
   const fresh = buildSeedState(db);
   tenantVaults.set(tenantId, fresh);
-  return fresh;
+  return tenantVaults.get(tenantId)!;
 }
 
 export function upsertComplianceLicense(

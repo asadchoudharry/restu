@@ -18,8 +18,69 @@ interface StoredRecord<T> {
   updatedAt: string;
 }
 
+const RAW_TARGET = Symbol('durable_raw_target');
+
+function unwrapRaw<T>(value: T): T {
+  if (value && typeof value === 'object' && RAW_TARGET in (value as Record<PropertyKey, unknown>)) {
+    return (value as Record<PropertyKey, unknown>)[RAW_TARGET] as T;
+  }
+  return value;
+}
+
+function isTrackableObject(value: unknown): value is Record<PropertyKey, unknown> {
+  if (!value || typeof value !== 'object') return false;
+  if (value instanceof Date || value instanceof RegExp || value instanceof Map || value instanceof Set) return false;
+  if (Buffer.isBuffer(value) || ArrayBuffer.isView(value)) return false;
+  return true;
+}
+
+function createTrackedProxy<T>(root: T, onMutate: () => void): T {
+  if (!isTrackableObject(root)) return root;
+  const proxyCache = new WeakMap<object, object>();
+
+  const wrap = <V>(target: V): V => {
+    if (!isTrackableObject(target)) return target;
+    const raw = unwrapRaw(target);
+    const existing = proxyCache.get(raw as object);
+    if (existing) return existing as V;
+
+    const proxy = new Proxy(raw as Record<PropertyKey, unknown>, {
+      get(obj, prop, receiver) {
+        if (prop === RAW_TARGET) return obj;
+        const val = Reflect.get(obj, prop, receiver);
+        if (typeof val === 'function') {
+          return val;
+        }
+        return isTrackableObject(val) ? wrap(val) : val;
+      },
+      set(obj, prop, value, receiver) {
+        const cleanVal = unwrapRaw(value);
+        const ok = Reflect.set(obj, prop, cleanVal, receiver);
+        if (ok) onMutate();
+        return ok;
+      },
+      deleteProperty(obj, prop) {
+        const ok = Reflect.deleteProperty(obj, prop);
+        if (ok) onMutate();
+        return ok;
+      },
+    });
+
+    proxyCache.set(raw as object, proxy);
+    return proxy as unknown as V;
+  };
+
+  return wrap(root);
+}
+
 function getLocalModuleDir(): string {
-  const base = process.env.REKTRS_LOCAL_DATA_DIR || path.join(os.tmpdir(), 'rektrs-durable-modules');
+  const explicit = process.env.REKTRS_LOCAL_DATA_DIR;
+  const isTest = Boolean(process.env.NODE_ENV === 'test' || process.env.NODE_TEST_CONTEXT || process.env.VITEST);
+  const base = explicit
+    ? explicit
+    : isTest
+      ? path.join(os.tmpdir(), 'rektrs-durable-modules', `test-${process.pid}`)
+      : path.join(os.tmpdir(), 'rektrs-durable-modules');
   fs.mkdirSync(base, { recursive: true });
   return base;
 }
@@ -49,13 +110,24 @@ function writeLocalSync<T>(tenantId: string, moduleKey: string, data: T, expecte
   const nextVersion = existing ? existing.version + 1 : 1;
   const record: StoredRecord<T> = {
     version: nextVersion,
-    data,
+    data: unwrapRaw(data),
     updatedAt: new Date().toISOString(),
   };
-  const tmp = `${fp}.tmp.${process.pid}.${Date.now()}`;
+  const tmp = `${fp}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}`;
   fs.writeFileSync(tmp, JSON.stringify(record), 'utf8');
   fs.renameSync(tmp, fp);
   return nextVersion;
+}
+
+function deleteLocalSync(tenantId: string, moduleKey: string): void {
+  const fp = localFilePath(tenantId, moduleKey);
+  if (fs.existsSync(fp)) {
+    try {
+      fs.unlinkSync(fp);
+    } catch {
+      // ignore race
+    }
+  }
 }
 
 export async function loadDurableModuleState<T>(
@@ -84,14 +156,15 @@ export async function saveDurableModuleState<T>(
   data: T,
   expectedVersion?: number
 ): Promise<{ version: number }> {
+  const cleanData = unwrapRaw(data);
   if (!isSqlConfigured()) {
-    const version = writeLocalSync(tenantId, moduleKey, data, expectedVersion);
+    const version = writeLocalSync(tenantId, moduleKey, cleanData, expectedVersion);
     return { version };
   }
   return sqlDb.transaction(async (tx) => {
     await tx.execute(sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`);
     await tx.execute(sql`SELECT set_config('app.bypass_tenant_rls', '', true)`);
-    const jsonPayload = JSON.stringify(data);
+    const jsonPayload = JSON.stringify(cleanData);
     if (expectedVersion !== undefined) {
       const updated = await tx.execute(
         sql`UPDATE tenant_module_states
@@ -117,19 +190,101 @@ export async function saveDurableModuleState<T>(
   });
 }
 
+export async function deleteDurableModuleState(tenantId: string, moduleKey: string): Promise<void> {
+  if (!isSqlConfigured()) {
+    deleteLocalSync(tenantId, moduleKey);
+    return;
+  }
+  await sqlDb.transaction(async (tx) => {
+    await tx.execute(sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`);
+    await tx.execute(sql`SELECT set_config('app.bypass_tenant_rls', '', true)`);
+    await tx.execute(
+      sql`DELETE FROM tenant_module_states WHERE tenant_id = ${tenantId} AND module_key = ${moduleKey}`
+    );
+  });
+}
+
+// Global registry of all DurableTenantStore instances for observability, restart simulation, and hydration
+const DURABLE_STORE_REGISTRY = new Map<string, DurableTenantStore<unknown>>();
+
+export function listRegisteredDurableModules(): string[] {
+  return Array.from(DURABLE_STORE_REGISTRY.keys()).sort();
+}
+
+export function getDurableStoreMetrics(): Array<{ moduleKey: string; cacheSize: number; maxEntries: number }> {
+  return Array.from(DURABLE_STORE_REGISTRY.values()).map((store) => ({
+    moduleKey: store.moduleName,
+    cacheSize: store.cacheSize,
+    maxEntries: store.capacity,
+  }));
+}
+
+export function clearAllDurableStoreMemoryCaches(): void {
+  for (const store of DURABLE_STORE_REGISTRY.values()) {
+    store.clearMemoryCacheOnly();
+  }
+}
+
+export async function hydrateTenantAcrossAllModules(tenantId: string): Promise<number> {
+  let hydratedCount = 0;
+  for (const store of DURABLE_STORE_REGISTRY.values()) {
+    const data = await store.hydrate(tenantId);
+    if (data !== undefined) hydratedCount++;
+  }
+  return hydratedCount;
+}
+
+export async function flushAllDurableStores(): Promise<void> {
+  await Promise.all(Array.from(DURABLE_STORE_REGISTRY.values()).map((s) => s.flush()));
+}
+
 /**
- * Bounded LRU + Durable Tenant-Scoped Store wrapper.
- * Hydrates transparently from durable storage on cold read (survives process restarts)
- * and persists mutations asynchronously to PostgreSQL (or atomic local durable store in dev).
+ * Bounded LRU + Auto-Persisting Durable Tenant-Scoped Store.
+ * Drop-in Map<string, T> replacement that:
+ *  - Hydrates transparently from durable storage on cold read (survives process restarts)
+ *  - Tracks deep in-place mutations via Proxy and persists them automatically
+ *  - Enforces bounded LRU RAM eviction to prevent unbounded heap growth
+ *  - Persists to PostgreSQL tenant_module_states with FORCE ROW LEVEL SECURITY when DATABASE_URL is configured
  */
 export class DurableTenantStore<T> {
   private readonly cache = new Map<string, T>();
+  private readonly pendingSqlWrites = new Map<string, Promise<void>>();
+  private readonly dirtySqlKeys = new Set<string>();
   private readonly maxEntries: number;
   private readonly moduleKey: string;
 
   constructor(moduleKey: string, maxEntries = 500) {
     this.moduleKey = moduleKey;
     this.maxEntries = maxEntries;
+    DURABLE_STORE_REGISTRY.set(moduleKey, this as unknown as DurableTenantStore<unknown>);
+  }
+
+  get moduleName(): string {
+    return this.moduleKey;
+  }
+
+  get capacity(): number {
+    return this.maxEntries;
+  }
+
+  get size(): number {
+    return this.cache.size;
+  }
+
+  get cacheSize(): number {
+    return this.cache.size;
+  }
+
+  has(tenantId: string): boolean {
+    if (this.cache.has(tenantId)) return true;
+    if (!isSqlConfigured()) {
+      const rec = readLocalSync<T>(tenantId, this.moduleKey);
+      if (rec) {
+        this.putCache(tenantId, rec.data);
+        return true;
+      }
+    }
+    return false;
   }
 
   get(tenantId: string): T | undefined {
@@ -138,37 +293,49 @@ export class DurableTenantStore<T> {
       // LRU refresh
       this.cache.delete(tenantId);
       this.cache.set(tenantId, cached);
-      return cached;
+      return this.wrapForTenant(tenantId, cached);
     }
     // Cold read: hydrate synchronously from local durable store when SQL is not configured
     if (!isSqlConfigured()) {
       const rec = readLocalSync<T>(tenantId, this.moduleKey);
       if (rec) {
         this.putCache(tenantId, rec.data);
-        return rec.data;
+        return this.wrapForTenant(tenantId, rec.data);
       }
     }
     return undefined;
   }
 
-  set(tenantId: string, value: T): void {
-    this.putCache(tenantId, value);
-    if (!isSqlConfigured()) {
-      writeLocalSync(tenantId, this.moduleKey, value);
-    } else {
-      void saveDurableModuleState(tenantId, this.moduleKey, value).catch((err) => {
-        console.error(`[DurableTenantStore:${this.moduleKey}] Async SQL persist failed for ${tenantId}:`, err);
-      });
-    }
+  set(tenantId: string, value: T): this {
+    const raw = unwrapRaw(value);
+    this.putCache(tenantId, raw);
+    this.persistNow(tenantId, raw);
+    return this;
   }
 
   delete(tenantId: string): boolean {
     const existed = this.cache.delete(tenantId);
     if (!isSqlConfigured()) {
-      const fp = localFilePath(tenantId, this.moduleKey);
-      if (fs.existsSync(fp)) fs.unlinkSync(fp);
+      deleteLocalSync(tenantId, this.moduleKey);
+    } else {
+      const p = deleteDurableModuleState(tenantId, this.moduleKey).catch((err) => {
+        console.error(`[DurableTenantStore:${this.moduleKey}] Async SQL delete failed for ${tenantId}:`, err);
+      });
+      this.pendingSqlWrites.set(tenantId, p);
     }
     return existed;
+  }
+
+  clear(): void {
+    const keys = Array.from(this.cache.keys());
+    this.cache.clear();
+    for (const k of keys) {
+      if (!isSqlConfigured()) {
+        deleteLocalSync(k, this.moduleKey);
+      } else {
+        void deleteDurableModuleState(k, this.moduleKey).catch(() => {});
+      }
+    }
   }
 
   /** Clears only the in-process RAM cache (used to simulate process restarts in tests). */
@@ -176,8 +343,68 @@ export class DurableTenantStore<T> {
     this.cache.clear();
   }
 
-  get cacheSize(): number {
-    return this.cache.size;
+  /** Explicitly hydrates a tenant's module state from PostgreSQL (or local durable store). */
+  async hydrate(tenantId: string): Promise<T | undefined> {
+    const loaded = await loadDurableModuleState<T>(tenantId, this.moduleKey);
+    if (!loaded) return undefined;
+    this.putCache(tenantId, loaded.data);
+    return this.wrapForTenant(tenantId, loaded.data);
+  }
+
+  /** Awaits all pending async SQL writes for a tenant (or all tenants in this store). */
+  async flush(tenantId?: string): Promise<void> {
+    if (tenantId) {
+      const pending = this.pendingSqlWrites.get(tenantId);
+      if (pending) await pending;
+      return;
+    }
+    await Promise.all(Array.from(this.pendingSqlWrites.values()));
+  }
+
+  keys(): IterableIterator<string> {
+    return this.cache.keys();
+  }
+
+  *values(): IterableIterator<T> {
+    for (const [k, v] of this.cache.entries()) {
+      yield this.wrapForTenant(k, v);
+    }
+  }
+
+  *entries(): IterableIterator<[string, T]> {
+    for (const [k, v] of this.cache.entries()) {
+      yield [k, this.wrapForTenant(k, v)];
+    }
+  }
+
+  [Symbol.iterator](): IterableIterator<[string, T]> {
+    return this.entries();
+  }
+
+  private wrapForTenant(tenantId: string, raw: T): T {
+    return createTrackedProxy(raw, () => {
+      this.persistNow(tenantId, raw);
+    });
+  }
+
+  private persistNow(tenantId: string, raw: T): void {
+    if (!isSqlConfigured()) {
+      writeLocalSync(tenantId, this.moduleKey, raw);
+      return;
+    }
+    // Coalesce rapid synchronous mutations in the same microtask into a single PostgreSQL UPSERT
+    if (this.dirtySqlKeys.has(tenantId)) return;
+    this.dirtySqlKeys.add(tenantId);
+    const p = Promise.resolve().then(async () => {
+      this.dirtySqlKeys.delete(tenantId);
+      const latest = this.cache.get(tenantId) ?? raw;
+      try {
+        await saveDurableModuleState(tenantId, this.moduleKey, latest);
+      } catch (err) {
+        console.error(`[DurableTenantStore:${this.moduleKey}] Async SQL persist failed for ${tenantId}:`, err);
+      }
+    });
+    this.pendingSqlWrites.set(tenantId, p);
   }
 
   private putCache(tenantId: string, value: T): void {

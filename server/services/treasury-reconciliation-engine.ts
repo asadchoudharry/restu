@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -63,7 +64,7 @@ export interface TenantTreasuryState {
   budgets: PnlBudgetRow[];
 }
 
-const stores = new Map<string, TenantTreasuryState>();
+const stores = new DurableTenantStore<TenantTreasuryState>('treasury_reconciliation');
 
 export function getTenantTreasuryState(tenantId: string): TenantTreasuryState {
   let state = stores.get(tenantId);
@@ -74,6 +75,7 @@ export function getTenantTreasuryState(tenantId: string): TenantTreasuryState {
       budgets: [],
     };
     stores.set(tenantId, state);
+    state = stores.get(tenantId)!;
   }
   return state;
 }

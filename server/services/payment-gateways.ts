@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import { verifyHmacSha256Signature, validateOutboundHttpUrl } from './security.ts';
 import type { JournalLine } from '../../src/types/rektrs.ts';
@@ -85,7 +86,7 @@ export const OFFICIAL_GATEWAY_ENDPOINTS: Record<
   },
 };
 
-const txnsByTenant = new Map<string, PaymentGatewayTxn[]>();
+const txnsByTenant = new DurableTenantStore<PaymentGatewayTxn[]>('payment_gateway_txns');
 
 export function normalizePaymentProvider(raw: string): PaymentGatewayProvider | null {
   const up = (raw || '').trim().toUpperCase();

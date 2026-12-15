@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -118,7 +119,7 @@ export interface TenantLoyaltyOrderingState {
   feedback: CustomerFeedbackRecord[];
 }
 
-const tenantStores = new Map<string, TenantLoyaltyOrderingState>();
+const tenantStores = new DurableTenantStore<TenantLoyaltyOrderingState>('loyalty_and_ordering');
 
 function defaultTiers(): LoyaltyTierRule[] {
   return [
@@ -226,6 +227,7 @@ export function getTenantLoyaltyState(tenantId: string, db?: RektrsDatabase): Te
       ],
     };
     tenantStores.set(tenantId, state);
+    state = tenantStores.get(tenantId)!;
   }
   return state;
 }

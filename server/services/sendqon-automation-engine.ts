@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import {
   SENDQON_50_WORKFLOW_TEMPLATES,
@@ -67,9 +68,9 @@ export interface MarketingOptOutRecord {
   updatedAt: string;
 }
 
-const workflowsByTenant = new Map<string, TenantAutomationWorkflow[]>();
-const runsByTenant = new Map<string, AutomationRunRecord[]>();
-const optOutsByTenant = new Map<string, Map<string, MarketingOptOutRecord>>();
+const workflowsByTenant = new DurableTenantStore<TenantAutomationWorkflow[]>('sendqon_workflows');
+const runsByTenant = new DurableTenantStore<AutomationRunRecord[]>('sendqon_runs');
+const optOutsByTenant = new DurableTenantStore<Record<string, MarketingOptOutRecord>>('sendqon_opt_outs');
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const PKT_OFFSET_MS = 5 * 60 * 60 * 1000; // Asia/Karachi UTC+5
@@ -166,8 +167,8 @@ export function processInboundOptOutKeyword(params: {
 
   let tenantMap = optOutsByTenant.get(params.tenantId);
   if (!tenantMap) {
-    tenantMap = new Map();
-    optOutsByTenant.set(params.tenantId, tenantMap);
+    optOutsByTenant.set(params.tenantId, {});
+    tenantMap = optOutsByTenant.get(params.tenantId)!;
   }
 
   const record: MarketingOptOutRecord = {
@@ -177,20 +178,20 @@ export function processInboundOptOutKeyword(params: {
     sourceKeyword: isStop ? clean.slice(0, 24) || 'STOP' : upper,
     updatedAt: new Date().toISOString(),
   };
-  tenantMap.set(phone, record);
+  tenantMap[phone] = record;
   return { action: isStop ? 'OPTED_OUT' : 'OPTED_IN', record };
 }
 
 export function isCustomerOptedOut(tenantId: string, customerPhone: string): boolean {
   const phone = normalizePkPhone(customerPhone);
   if (!phone) return false;
-  return Boolean(optOutsByTenant.get(tenantId)?.get(phone)?.optedOut);
+  return Boolean(optOutsByTenant.get(tenantId)?.[phone]?.optedOut);
 }
 
 export function listTenantOptOuts(tenantId: string): MarketingOptOutRecord[] {
   const map = optOutsByTenant.get(tenantId);
   if (!map) return [];
-  return Array.from(map.values()).filter((r) => r.optedOut);
+  return Object.values(map).filter((r) => r.optedOut);
 }
 
 /**

@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -62,7 +63,7 @@ export interface TenantStaffPerformanceState {
   laborRatios: ShiftLaborRatioEntry[];
 }
 
-const stores = new Map<string, TenantStaffPerformanceState>();
+const stores = new DurableTenantStore<TenantStaffPerformanceState>('staff_performance_labor');
 
 export function getTenantStaffPerformanceState(tenantId: string): TenantStaffPerformanceState {
   let state = stores.get(tenantId);
@@ -73,6 +74,7 @@ export function getTenantStaffPerformanceState(tenantId: string): TenantStaffPer
       laborRatios: [],
     };
     stores.set(tenantId, state);
+    state = stores.get(tenantId)!;
   }
   return state;
 }

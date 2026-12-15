@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -51,7 +52,7 @@ export interface TenantCashflowPaymentsState {
   batches: PaymentDisbursementBatch[];
 }
 
-const tenantStates = new Map<string, TenantCashflowPaymentsState>();
+const tenantStates = new DurableTenantStore<TenantCashflowPaymentsState>('cashflow_payments');
 
 export function getTenantCashflowPaymentsState(tenantId: string): TenantCashflowPaymentsState {
   let state = tenantStates.get(tenantId);
@@ -64,6 +65,7 @@ export function getTenantCashflowPaymentsState(tenantId: string): TenantCashflow
       batches: [],
     };
     tenantStates.set(tenantId, state);
+    state = tenantStates.get(tenantId)!;
   }
   return state;
 }

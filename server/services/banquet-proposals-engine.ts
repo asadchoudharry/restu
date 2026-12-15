@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -67,7 +68,7 @@ export interface TenantBanquetProposalState {
   milestones: MilestoneInvoice[];
 }
 
-const tenantStates = new Map<string, TenantBanquetProposalState>();
+const tenantStates = new DurableTenantStore<TenantBanquetProposalState>('banquet_proposals');
 
 function sha256Hex(input: string): string {
   return crypto.createHash('sha256').update(input).digest('hex');
@@ -286,7 +287,7 @@ export function getTenantBanquetProposalState(tenantId: string): TenantBanquetPr
   if (existing) return existing;
   const fresh = buildSeedState();
   tenantStates.set(tenantId, fresh);
-  return fresh;
+  return tenantStates.get(tenantId)!;
 }
 
 export function createBanquetProposal(

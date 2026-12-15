@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -54,7 +55,7 @@ export interface TenantFranchiseBoardroomState {
   rebalanceRequests: InterBranchRebalanceRequest[];
 }
 
-const stores = new Map<string, TenantFranchiseBoardroomState>();
+const stores = new DurableTenantStore<TenantFranchiseBoardroomState>('franchise_boardroom');
 
 export function getTenantFranchiseBoardroomState(tenantId: string): TenantFranchiseBoardroomState {
   let state = stores.get(tenantId);
@@ -64,6 +65,7 @@ export function getTenantFranchiseBoardroomState(tenantId: string): TenantFranch
       rebalanceRequests: [],
     };
     stores.set(tenantId, state);
+    state = stores.get(tenantId)!;
   }
   return state;
 }

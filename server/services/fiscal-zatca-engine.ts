@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import { validateOutboundHttpUrl } from './security.ts';
 import { buildFiscalQrPayload, buildFiscalUsin, enqueueIntegrationOutboxJob } from './fiscal-outbox.ts';
@@ -93,8 +94,8 @@ export const PAKISTAN_AUTHORITY_DEFAULT_ENDPOINTS: Record<'PRA' | 'FBR' | 'SRB' 
   BRA: 'https://pos.bra.gob.pk/api/v1/invoices',
 };
 
-const configByTenant = new Map<string, TenantFiscalComplianceConfig>();
-const zatcaPhase2InvoicesByTenant = new Map<string, ZatcaPhase2SignedInvoice[]>();
+const configByTenant = new DurableTenantStore<TenantFiscalComplianceConfig>('fiscal_zatca_config');
+const zatcaPhase2InvoicesByTenant = new DurableTenantStore<ZatcaPhase2SignedInvoice[]>('fiscal_zatca_invoices');
 
 export function getTenantFiscalConfig(tenantId: string, defaultSellerName = 'Zill Bill Restaurant'): TenantFiscalComplianceConfig {
   const existing = configByTenant.get(tenantId);

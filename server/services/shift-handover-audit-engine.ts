@@ -1,3 +1,4 @@
+import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -82,7 +83,7 @@ export interface TenantShiftAuditState {
   digests: WhatsAppDigestDispatch[];
 }
 
-const stores = new Map<string, TenantShiftAuditState>();
+const stores = new DurableTenantStore<TenantShiftAuditState>('shift_handover_audit');
 
 const AUDIT_THRESHOLD_PAISA = 50_000; // PKR 500 variance triggers mandatory audit + LP alert
 
@@ -95,6 +96,7 @@ export function getTenantShiftAuditState(tenantId: string): TenantShiftAuditStat
       digests: [],
     };
     stores.set(tenantId, state);
+    state = stores.get(tenantId)!;
   }
   return state;
 }
