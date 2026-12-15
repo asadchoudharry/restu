@@ -348,7 +348,7 @@ export async function attachSessionUser(req: AuthedRequest, res: Response, next:
     req.path.startsWith('/sla-ops') ||
     req.path.startsWith('/tenant-portal') ||
     req.path.startsWith('/security-push');
-  if ((!req.sessionUser || isPortalApi) && cookies['zillbill_session']) {
+  if (cookies['zillbill_session']) {
     const zb = verifyZillBillSessionCookie(cookies['zillbill_session']);
     if (zb) {
       // Master-admin allowlist wins over a stale cookie issued before the
@@ -359,6 +359,12 @@ export async function attachSessionUser(req: AuthedRequest, res: Response, next:
           .split(',').map((e) => e.trim().toLowerCase()).filter(Boolean),
       ]);
       if (masterEmails.has(zb.email.trim().toLowerCase())) zb.master_admin = true;
+      // A master-admin portal cookie always wins over a stale tenant-scoped
+      // POS session (otherwise /admin/modules etc. hit CROSS_TENANT_FORBIDDEN
+      // when the tenant cookie differs from the POS session tenant).
+      // Sandbox sessions stay isolated and are never overridden.
+      const masterWins = zb.master_admin && !req.sessionUser?.isSandboxSession;
+      if (!req.sessionUser || isPortalApi || masterWins) {
       const nowSec = Math.floor(Date.now() / 1000);
       req.sessionUser = {
         id: `${zb.master_admin ? 'zb-admin' : 'zb-owner'}-${zb.email.toLowerCase()}`,
@@ -371,6 +377,7 @@ export async function attachSessionUser(req: AuthedRequest, res: Response, next:
         iat: nowSec,
         exp: zb.exp > 1e12 ? Math.floor(zb.exp / 1000) : zb.exp,
       };
+      }
     }
   }
   const headerTenant =
