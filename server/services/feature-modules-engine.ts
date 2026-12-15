@@ -249,6 +249,13 @@ function createDefaultModules(): CommercialModule[] {
           apiPrefixes: ['/api/v1/staff-performance'],
           enabled: true,
         },
+        {
+          featureId: 'STAFF_TRAINING_SOP',
+          name: 'Staff Training, Certs & SOP Checklists',
+          description: 'Food-safety certification expiry radar, shift SOP checklists & manager sign-off compliance.',
+          apiPrefixes: ['/api/v1/staff-training-sop'],
+          enabled: true,
+        },
       ],
     },
     {

@@ -33,6 +33,7 @@ import { createFeatureGateMiddleware } from './server/services/feature-modules-e
 import { createMenuAbUpsellRouter } from './server/routes/menu-ab-upsell.ts';
 import { createSupplierRfqRouter } from './server/routes/supplier-rfq.ts';
 import { createCashflowPaymentsRouter } from './server/routes/cashflow-payments.ts';
+import { createStaffTrainingSopRouter } from './server/routes/staff-training-sop.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -7102,6 +7103,15 @@ async function startServer() {
   app.use(
     '/api/v1/cashflow-payments',
     createCashflowPaymentsRouter({
+      adminOnly,
+      tillRoles,
+    })
+  );
+
+  // Phase 43: Automated Staff Training, Food-Safety Certification Expiry & SOP Checklist Compliance Tracker (HR_SHIFT_LOSS_PREV Module)
+  app.use(
+    '/api/v1/staff-training-sop',
+    createStaffTrainingSopRouter({
       adminOnly,
       tillRoles,
     })

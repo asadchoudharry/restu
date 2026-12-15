@@ -1,0 +1,305 @@
+import crypto from 'crypto';
+import type { RektrsDatabase } from '../seed.ts';
+
+export type CertificationType =
+  | 'FOOD_HANDLER_PFA'
+  | 'FIRE_SAFETY'
+  | 'ALLERGEN_AWARENESS'
+  | 'POS_CASH_CONTROL'
+  | 'HYGIENE_HACCP';
+
+export type SopTemplateCode = 'OPENING_KITCHEN' | 'CLOSING_CASH_SECURITY' | 'MID_SHIFT_HYGIENE';
+
+export interface StaffCertificationRecord {
+  id: string;
+  staffId: string;
+  staffName: string;
+  staffRole: string;
+  certType: CertificationType;
+  certNumber: string;
+  issuedDate: string;
+  expiryDate: string;
+  updatedAt: string;
+}
+
+export interface SopChecklistItem {
+  id: string;
+  label: string;
+  critical: boolean;
+  checked: boolean;
+}
+
+export interface SopChecklistRun {
+  id: string;
+  runCode: string;
+  templateCode: SopTemplateCode;
+  templateTitle: string;
+  shiftLabel: string;
+  assignedStaffId: string;
+  assignedStaffName: string;
+  items: SopChecklistItem[];
+  completionPct: number;
+  status: 'IN_PROGRESS' | 'SIGNED_OFF';
+  signedOffBy?: string;
+  signedOffAt?: string;
+  createdAt: string;
+}
+
+export interface TenantStaffTrainingSopState {
+  certifications: StaffCertificationRecord[];
+  sopRuns: SopChecklistRun[];
+}
+
+const SOP_TEMPLATES: Record<
+  SopTemplateCode,
+  { title: string; items: Array<{ id: string; label: string; critical: boolean }> }
+> = {
+  OPENING_KITCHEN: {
+    title: 'Opening Kitchen & Cold-Chain SOP',
+    items: [
+      { id: 'op-1', label: 'Verify walk-in chiller temp <= 4°C & freezer <= -18°C', critical: true },
+      { id: 'op-2', label: 'Sanitize prep tables, cutting boards & knives', critical: true },
+      { id: 'op-3', label: 'Check gas line valves, exhaust hood & fire extinguisher gauge', critical: true },
+      { id: 'op-4', label: 'Verify FEFO date labels on prepped sauces & marinades', critical: false },
+    ],
+  },
+  CLOSING_CASH_SECURITY: {
+    title: 'Closing Cash Drawer & Security SOP',
+    items: [
+      { id: 'cl-1', label: 'Complete blind cash drawer count & vault deposit slip', critical: true },
+      { id: 'cl-2', label: 'Shut off main gas manifold & deep fryers', critical: true },
+      { id: 'cl-3', label: 'Clear KDS pending tickets & verify POS offline sync', critical: false },
+      { id: 'cl-4', label: 'Lock back receiving door & arm CCTV motion alerts', critical: true },
+    ],
+  },
+  MID_SHIFT_HYGIENE: {
+    title: 'Mid-Shift PFA Hygiene & Allergen Audit',
+    items: [
+      { id: 'hy-1', label: 'Verify all kitchen staff wearing hairnets, gloves & clean aprons', critical: true },
+      { id: 'hy-2', label: 'Test sanitizer dip concentration & hand-wash soap stock', critical: true },
+      { id: 'hy-3', label: 'Check raw-vs-cooked separation in line chillers', critical: true },
+      { id: 'hy-4', label: 'Inspect washroom cleanliness & log check sheet', critical: false },
+    ],
+  },
+};
+
+const tenantStates = new Map<string, TenantStaffTrainingSopState>();
+
+export function getTenantStaffTrainingSopState(tenantId: string): TenantStaffTrainingSopState {
+  let state = tenantStates.get(tenantId);
+  if (!state) {
+    state = {
+      certifications: [],
+      sopRuns: [],
+    };
+    tenantStates.set(tenantId, state);
+  }
+  return state;
+}
+
+export function upsertStaffCertification(
+  state: TenantStaffTrainingSopState,
+  db: RektrsDatabase,
+  input: {
+    staffId?: string;
+    certType?: CertificationType;
+    certNumber?: string;
+    issuedDate?: string;
+    expiryDate?: string;
+  }
+): { ok: true; certification: StaffCertificationRecord } | { ok: false; error: string } {
+  const member = db.staff.find((s) => s.id === input.staffId);
+  if (!member) {
+    return { ok: false, error: 'Staff member not found.' };
+  }
+
+  const validTypes: CertificationType[] = [
+    'FOOD_HANDLER_PFA',
+    'FIRE_SAFETY',
+    'ALLERGEN_AWARENESS',
+    'POS_CASH_CONTROL',
+    'HYGIENE_HACCP',
+  ];
+  const certType: CertificationType = validTypes.includes(input.certType as CertificationType)
+    ? (input.certType as CertificationType)
+    : 'FOOD_HANDLER_PFA';
+
+  const now = new Date();
+  const issuedDate = String(input.issuedDate || now.toISOString().slice(0, 10)).slice(0, 10);
+  const defaultExpiry = new Date(now.getTime() + 180 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+  const expiryDate = String(input.expiryDate || defaultExpiry).slice(0, 10);
+
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(issuedDate) || !/^\d{4}-\d{2}-\d{2}$/.test(expiryDate)) {
+    return { ok: false, error: 'issuedDate and expiryDate must be YYYY-MM-DD.' };
+  }
+
+  const certNumber =
+    String(input.certNumber || '').trim() ||
+    `CERT-${certType.slice(0, 3)}-${Math.floor(1000 + Math.random() * 9000)}`;
+
+  const existing = state.certifications.find(
+    (c) => c.staffId === member.id && c.certType === certType
+  );
+  if (existing) {
+    existing.certNumber = certNumber;
+    existing.issuedDate = issuedDate;
+    existing.expiryDate = expiryDate;
+    existing.updatedAt = now.toISOString();
+    return { ok: true, certification: existing };
+  }
+
+  const cert: StaffCertificationRecord = {
+    id: `crt-${crypto.randomUUID().slice(0, 8)}`,
+    staffId: member.id,
+    staffName: member.name,
+    staffRole: member.role,
+    certType,
+    certNumber,
+    issuedDate,
+    expiryDate,
+    updatedAt: now.toISOString(),
+  };
+  state.certifications.unshift(cert);
+  return { ok: true, certification: cert };
+}
+
+export function startSopChecklistRun(
+  state: TenantStaffTrainingSopState,
+  db: RektrsDatabase,
+  input: {
+    templateCode?: SopTemplateCode;
+    assignedStaffId?: string;
+    shiftLabel?: string;
+  }
+): { ok: true; run: SopChecklistRun } | { ok: false; error: string } {
+  const code = String(input.templateCode || 'OPENING_KITCHEN').toUpperCase() as SopTemplateCode;
+  const tpl = SOP_TEMPLATES[code];
+  if (!tpl) {
+    return { ok: false, error: 'Invalid SOP templateCode.' };
+  }
+
+  const staff = db.staff.find((s) => s.id === input.assignedStaffId) || db.staff[0];
+  if (!staff) {
+    return { ok: false, error: 'No staff member found to assign SOP checklist.' };
+  }
+
+  const now = new Date();
+  const runCode = `SOP-${now.toISOString().slice(2, 10).replace(/-/g, '')}-${String(
+    state.sopRuns.length + 1
+  ).padStart(3, '0')}`;
+
+  const run: SopChecklistRun = {
+    id: `sop-${crypto.randomUUID().slice(0, 8)}`,
+    runCode,
+    templateCode: code,
+    templateTitle: tpl.title,
+    shiftLabel: String(input.shiftLabel || 'Evening Shift').trim(),
+    assignedStaffId: staff.id,
+    assignedStaffName: staff.name,
+    items: tpl.items.map((it) => ({ ...it, checked: false })),
+    completionPct: 0,
+    status: 'IN_PROGRESS',
+    createdAt: now.toISOString(),
+  };
+
+  state.sopRuns.unshift(run);
+  return { ok: true, run };
+}
+
+export function toggleSopChecklistItem(
+  state: TenantStaffTrainingSopState,
+  runId: string,
+  itemId: string,
+  checked: boolean
+): { ok: true; run: SopChecklistRun } | { ok: false; error: string } {
+  const run = state.sopRuns.find((r) => r.id === runId);
+  if (!run) return { ok: false, error: 'SOP run not found.' };
+  if (run.status === 'SIGNED_OFF') {
+    return { ok: false, error: 'Cannot modify items on a signed-off SOP checklist.' };
+  }
+
+  const item = run.items.find((i) => i.id === itemId);
+  if (!item) return { ok: false, error: 'SOP checklist item not found.' };
+
+  item.checked = Boolean(checked);
+  const done = run.items.filter((i) => i.checked).length;
+  run.completionPct = Math.round((done / Math.max(1, run.items.length)) * 100);
+  return { ok: true, run };
+}
+
+export function signOffSopChecklistRun(
+  state: TenantStaffTrainingSopState,
+  runId: string,
+  managerName?: string
+):
+  | { ok: true; run: SopChecklistRun }
+  | {
+      ok: false;
+      code: 'NOT_FOUND' | 'ALREADY_SIGNED_OFF' | 'CRITICAL_ITEMS_INCOMPLETE';
+      error: string;
+    } {
+  const run = state.sopRuns.find((r) => r.id === runId);
+  if (!run) return { ok: false, code: 'NOT_FOUND', error: 'SOP run not found.' };
+  if (run.status === 'SIGNED_OFF') {
+    return { ok: false, code: 'ALREADY_SIGNED_OFF', error: 'SOP run is already signed off.' };
+  }
+
+  const incompleteCritical = run.items.filter((i) => i.critical && !i.checked);
+  if (incompleteCritical.length > 0) {
+    return {
+      ok: false,
+      code: 'CRITICAL_ITEMS_INCOMPLETE',
+      error: `${incompleteCritical.length} critical SOP item(s) must be checked before manager sign-off.`,
+    };
+  }
+
+  run.status = 'SIGNED_OFF';
+  run.signedOffBy = String(managerName || 'Branch Manager').trim();
+  run.signedOffAt = new Date().toISOString();
+  return { ok: true, run };
+}
+
+export function buildStaffTrainingSopOverview(
+  state: TenantStaffTrainingSopState,
+  db: RektrsDatabase
+) {
+  const todayMs = new Date(new Date().toISOString().slice(0, 10)).getTime();
+
+  const certifications = state.certifications.map((c) => {
+    const expMs = new Date(c.expiryDate).getTime();
+    const daysToExpiry = Math.floor((expMs - todayMs) / (24 * 3600 * 1000));
+    const status: 'VALID' | 'EXPIRING_SOON' | 'EXPIRED' =
+      daysToExpiry < 0 ? 'EXPIRED' : daysToExpiry <= 30 ? 'EXPIRING_SOON' : 'VALID';
+    return {
+      ...c,
+      daysToExpiry,
+      status,
+    };
+  });
+
+  const avgSopCompliancePct =
+    state.sopRuns.length > 0
+      ? Math.round(
+          state.sopRuns.reduce((s, r) => s + r.completionPct, 0) / state.sopRuns.length
+        )
+      : 100;
+
+  return {
+    kpis: {
+      totalCertifications: certifications.length,
+      validCertsCount: certifications.filter((c) => c.status === 'VALID').length,
+      expiringSoonCount: certifications.filter((c) => c.status === 'EXPIRING_SOON').length,
+      expiredCertsCount: certifications.filter((c) => c.status === 'EXPIRED').length,
+      sopSignedOffCount: state.sopRuns.filter((r) => r.status === 'SIGNED_OFF').length,
+      avgSopCompliancePct,
+    },
+    certifications,
+    sopRuns: state.sopRuns,
+    templates: Object.entries(SOP_TEMPLATES).map(([code, tpl]) => ({
+      templateCode: code,
+      title: tpl.title,
+      itemCount: tpl.items.length,
+    })),
+    staffList: db.staff.map((s) => ({ id: s.id, name: s.name, role: s.role })),
+  };
+}
