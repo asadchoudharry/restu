@@ -108,3 +108,32 @@
   - `npx tsc --noEmit`: **PASS** (0 errors)
   - `npm test`: **PASS** (249 / 249 passed, 0 failed, 0 skipped)
   - `npm run build` (`vite build`): **PASS** (2.16s)
+
+---
+
+## Phase 4 — Zill Bill Control-Plane Normalization (PASS)
+
+- **Scope Completed**:
+  - Added `migrations/015_zillbill_normalized_control_plane.sql` creating 4 normalized, indexed control-plane tables: `zb_users`, `zb_tenants`, `zb_invoices` (with `CHECK (amount_paisa >= 0)`), and `zb_audit_events`.
+  - Built `server/services/zillbill-control-plane-repo.ts` providing **O(1)** single-record upserts and indexed lookups (`upsertZbUser`, `getZbUserByEmail`, `upsertZbTenantBundle`, `getZbTenantBundleBySlug`, `recordZbAuditEvent`, `loadAllZbControlPlaneRecords`) with write telemetry (`getControlPlaneWriteTelemetry`), eliminating global `O(all tenants)` JSONB blob rewrites on signup, password reset, onboarding, and audit logging.
+  - Wired `server/routes/zillbill-gateway.ts` to hydrate from normalized control-plane tables first (with automatic zero-downtime backfill from legacy snapshots) and write O(1) scoped updates on user registration, password reset, onboarding, and platform audit events.
+  - Updated `tests/production-hardening.test.ts` migration discovery assertion to `'015'` and added `tests/phase54-zillbill-control-plane-o1.test.ts`.
+- **Verification**:
+  - `npx tsc --noEmit`: **PASS** (0 errors)
+  - `npm test`: **PASS** (251 / 251 passed, 0 failed, 0 skipped)
+  - `npm run build` (`vite build`): **PASS** (2.12s)
+
+---
+
+## Phase 5 — Horizontal Scaling, Distributed Coordination, Cross-Instance Realtime & Delta Sync (PASS)
+
+- **Scope Completed**:
+  - Added `migrations/016_distributed_coordination.sql` creating 3 coordination tables: `distributed_rate_limits` (atomic sliding-window counters across replicas), `distributed_locks` (lease-based mutual exclusion with owner token & expiry), and RLS-enforced (`FORCE ROW LEVEL SECURITY`) `tenant_delta_events` indexed by `(tenant_id, seq_id)`.
+  - Built `server/services/distributed-bus.ts` (`DistributedEventBus`) using PostgreSQL `LISTEN/NOTIFY` (`restu_realtime_bus`) with instance-ID self-echo suppression, 8 KB payload safety guard, and cross-replica SSE fanout / cache invalidation dispatch.
+  - Built `server/services/distributed-coordination.ts` implementing `checkDistributedRateLimit`, `acquireDistributedLock`, `releaseDistributedLock`, `withDistributedLock`, `appendTenantDeltaEvent`, and `queryTenantDeltaEvents` (backed by PostgreSQL with local durable fallback in dev/test).
+  - Wired `GET /api/v1/sync/delta?sinceSeq=<n>&limit=<n>` in `server.ts` alongside `appendTenantDeltaEvent` and `distributedBus.publish` on tenant state mutations, replacing full-snapshot terminal polling with incremental O(delta) sync.
+  - Updated `tests/production-hardening.test.ts` migration discovery assertion to `'016'` and added `tests/phase55-horizontal-scaling-delta-sync.test.ts`.
+- **Verification**:
+  - `npx tsc --noEmit`: **PASS** (0 errors)
+  - `npm test`: **PASS** (255 / 255 passed, 0 failed, 0 skipped)
+  - `npm run build` (`vite build`): **PASS** (1.94s)

@@ -1,3 +1,5 @@
+import { distributedBus } from './server/services/distributed-bus.ts';
+import { appendTenantDeltaEvent, queryTenantDeltaEvents } from './server/services/distributed-coordination.ts';
 import { createIdempotencyMiddleware } from './server/services/idempotency-service.ts';
 import { recordNormalizedPosTransaction, UnbalancedJournalError } from './server/services/pos-transaction-ledger.ts';
 import { SnapshotConflictError } from './src/db/repository.ts';
@@ -3456,6 +3458,15 @@ async function startServer() {
     }
   }
 
+  // Phase 5: Incremental O(delta) terminal sync endpoint (replaces full snapshot polling)
+  app.get('/api/v1/sync/delta', async (req, res) => {
+    const tid = (req as unknown as { sessionUser?: { tenantId?: string } }).sessionUser?.tenantId || String(req.headers['x-tenant-id'] || 'rektrs');
+    const sinceSeq = Number(req.query.sinceSeq ?? req.query.sinceVersion ?? 0);
+    const limit = Number(req.query.limit ?? 100);
+    const delta = await queryTenantDeltaEvents(tid, sinceSeq, limit);
+    res.json(delta);
+  });
+
   // Phase 3: Durable tenant-scoped Idempotency-Key enforcement on orders, payments & Close-Z
   const idempotencyGuard = createIdempotencyMiddleware((req) => (req as unknown as { sessionUser?: { tenantId?: string } }).sessionUser?.tenantId || String(req.headers['x-tenant-id'] || 'rektrs'));
   app.use('/api/v1/orders', idempotencyGuard);
@@ -3996,6 +4007,19 @@ async function startServer() {
           responseJson: { order, syncConflicts },
         });
       }
+    });
+    void appendTenantDeltaEvent({
+      tenantId: activeTid,
+      entityType: 'ORDER',
+      entityId: order.id,
+      op: 'UPSERT',
+      payload: { id: order.id, orderNumber: order.orderNumber, status: order.status, totalPaisa: order.totalPaisa, channel: order.channel },
+    });
+    void distributedBus.publish({
+      tenantId: activeTid,
+      channel: 'kds',
+      event: 'order:created',
+      payload: { orderId: order.id, orderNumber: order.orderNumber, status: order.status },
     });
     res.json({ order, context: getPublicContext(), syncConflicts });
   });
