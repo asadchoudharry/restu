@@ -280,6 +280,13 @@ function createDefaultModules(): CommercialModule[] {
           apiPrefixes: ['/api/v1/franchise-boardroom'],
           enabled: true,
         },
+        {
+          featureId: 'CASHFLOW_PAYMENTS',
+          name: 'Cash Flow Forecast & IBFT Batches',
+          description: '14-day rolling liquidity forecast, daily vendor payment queue & cheque/IBFT batch GL.',
+          apiPrefixes: ['/api/v1/cashflow-payments'],
+          enabled: true,
+        },
       ],
     },
     {
