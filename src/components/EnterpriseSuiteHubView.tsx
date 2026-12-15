@@ -39,9 +39,10 @@ import { GuestExperienceTipsHub } from './GuestExperienceTipsHub.tsx';
 import { PriceBookPromoHub } from './PriceBookPromoHub.tsx';
 import { FranchiseBoardroomHub } from './FranchiseBoardroomHub.tsx';
 import { TreasuryReconciliationHub } from './TreasuryReconciliationHub.tsx';
+import { ShiftHandoverAuditHub } from './ShiftHandoverAuditHub.tsx';
 import { flushOfflineLanQueue, getOfflineLanQueue } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
@@ -684,6 +685,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     { id: 'PRICEBOOK_PROMOS', label: 'Price-Books, Happy-Hour & Combos', icon: Layers },
     { id: 'FRANCHISE_BOARDROOM', label: 'Franchise Billing & Boardroom Pack', icon: Building2 },
     { id: 'TREASURY_RECON', label: 'Bank Recon, CIT Vault & P&L Budgets', icon: CreditCard },
+    { id: 'SHIFT_AUDIT', label: 'Shift Handover & Loss-Prevention', icon: ShieldAlert },
   ];
 
   return (
@@ -1557,6 +1559,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         {activeTab === 'PRICEBOOK_PROMOS' && <PriceBookPromoHub ctx={ctx} />}
         {activeTab === 'FRANCHISE_BOARDROOM' && <FranchiseBoardroomHub ctx={ctx} />}
         {activeTab === 'TREASURY_RECON' && <TreasuryReconciliationHub ctx={ctx} />}
+        {activeTab === 'SHIFT_AUDIT' && <ShiftHandoverAuditHub ctx={ctx} />}
       </div>
     </div>
   );
