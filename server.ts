@@ -20,6 +20,7 @@ import { createHaccpFoodSafetyRouter } from './server/routes/haccp-food-safety.t
 import { createEquipmentUtilityRouter } from './server/routes/equipment-utility.ts';
 import { createGuestExperienceTipsRouter } from './server/routes/guest-experience-tips.ts';
 import { createPriceBookPromoRouter } from './server/routes/pricebook-promo.ts';
+import { createFranchiseBoardroomRouter } from './server/routes/franchise-boardroom.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -6979,6 +6980,15 @@ async function startServer() {
   app.use(
     '/api/v1/pricebook-promo',
     createPriceBookPromoRouter({
+      adminOnly,
+      tillRoles,
+    })
+  );
+
+  // Phase 31: Franchise Royalty & Supply-Chain Billing, Inter-Branch Stock Balancing & Boardroom Pack
+  app.use(
+    '/api/v1/franchise-boardroom',
+    createFranchiseBoardroomRouter({
       adminOnly,
       tillRoles,
     })

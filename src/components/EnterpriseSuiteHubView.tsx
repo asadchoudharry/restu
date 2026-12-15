@@ -37,9 +37,10 @@ import { HaccpFoodSafetyHub } from './HaccpFoodSafetyHub.tsx';
 import { EquipmentUtilityHub } from './EquipmentUtilityHub.tsx';
 import { GuestExperienceTipsHub } from './GuestExperienceTipsHub.tsx';
 import { PriceBookPromoHub } from './PriceBookPromoHub.tsx';
+import { FranchiseBoardroomHub } from './FranchiseBoardroomHub.tsx';
 import { flushOfflineLanQueue, getOfflineLanQueue } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
@@ -680,6 +681,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     { id: 'EQUIPMENT_UTILITY', label: 'Equipment Maintenance & Utilities', icon: Factory },
     { id: 'GUEST_EXPERIENCE_TIPS', label: 'Guest Recovery, Audits & Tip-Pool', icon: Gift },
     { id: 'PRICEBOOK_PROMOS', label: 'Price-Books, Happy-Hour & Combos', icon: Layers },
+    { id: 'FRANCHISE_BOARDROOM', label: 'Franchise Billing & Boardroom Pack', icon: Building2 },
   ];
 
   return (
@@ -1551,6 +1553,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         {activeTab === 'EQUIPMENT_UTILITY' && <EquipmentUtilityHub ctx={ctx} />}
         {activeTab === 'GUEST_EXPERIENCE_TIPS' && <GuestExperienceTipsHub ctx={ctx} />}
         {activeTab === 'PRICEBOOK_PROMOS' && <PriceBookPromoHub ctx={ctx} />}
+        {activeTab === 'FRANCHISE_BOARDROOM' && <FranchiseBoardroomHub ctx={ctx} />}
       </div>
     </div>
   );
