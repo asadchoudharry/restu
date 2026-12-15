@@ -12,6 +12,29 @@ import {
   type TenantBroadcastRecord,
 } from '../services/super-admin-suite.ts';
 import { ensureZillBillEmailTemplates } from '../services/zillbill-email-templates.ts';
+import {
+  getFeatureModuleCatalog,
+  provisionPlanSelectionToTenants,
+  validatePlanSelection,
+  type PricingPlanTier,
+} from '../services/feature-modules-engine.ts';
+
+function planTierFor(planId: string): PricingPlanTier {
+  const id = planId.toLowerCase();
+  if (id.includes('enterprise')) return 'ENTERPRISE';
+  if (id.includes('growth')) return 'GROWTH';
+  if (id.includes('pro')) return 'PRO';
+  return 'STARTER';
+}
+function selectionFeatureNames(moduleCodes: string[], featureIds: string[]): string[] {
+  const catalog = getFeatureModuleCatalog();
+  const names: string[] = [];
+  for (const mod of catalog) {
+    if (moduleCodes.includes(mod.moduleCode)) names.push(mod.name);
+    for (const f of mod.features) if (featureIds.includes(f.featureId)) names.push(f.name);
+  }
+  return [...new Set(names)];
+}
 
 let platformState: SuperAdminSuiteState = buildDefaultSuperAdminState();
 
@@ -314,27 +337,35 @@ export function createSuperAdminSuiteRouter(deps?: {
   });
 
   // --- LIVE FRONTEND PRICING EDITOR + AUTO PRICE CHANGE NOTIFICATION ---
+  router.get('/module-catalog', (_req: Request, res: Response) => {
+    res.json({ ok: true, modules: getFeatureModuleCatalog() });
+  });
+
   router.get('/plans', (_req: Request, res: Response) => {
     res.json({ plans: platformState.plans });
   });
 
   router.post('/plans', (req: Request, res: Response) => {
-    const body = (req.body || {}) as Partial<{ id: string; name: string; tagline: string; badge: string; monthlyPkr: number; annualDiscountPct: number; maxBranches: number; features: string[]; highlighted: boolean; active: boolean }>;
+    const body = (req.body || {}) as Partial<{ id: string; name: string; tagline: string; badge: string; monthlyPkr: number; annualDiscountPct: number; maxBranches: number; features: string[]; moduleCodes: string[]; featureIds: string[]; highlighted: boolean; active: boolean }>;
     const name = body.name?.trim();
     if (!name) { res.status(400).json({ error: 'PLAN_NAME_REQUIRED', message: 'Plan name is required.' }); return; }
     const baseId = (body.id?.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-') || name.toLowerCase().replace(/[^a-z0-9]+/g, '-')).replace(/^-+|-+$/g, '');
     if (!baseId) { res.status(400).json({ error: 'PLAN_ID_INVALID', message: 'Plan ID is invalid.' }); return; }
     if (platformState.plans.some((plan) => plan.id === baseId)) { res.status(409).json({ error: 'PLAN_EXISTS', message: `Plan ID ${baseId} already exists.` }); return; }
+    const selection = validatePlanSelection(body.moduleCodes, body.featureIds);
+    if (!selection.ok) { res.status(400).json({ error: 'INVALID_MODULE_SELECTION', message: `Unknown module/feature: ${selection.bad.join(', ')}` }); return; }
     const plan: EditablePlanRecord = {
       id: baseId, name, tagline: body.tagline?.trim() || '', badge: body.badge?.trim() || undefined,
       monthlyPaisa: Math.max(0, Math.round((Number(body.monthlyPkr) || 0) * 100)),
       annualDiscountPct: Math.max(0, Math.min(50, Math.round(Number(body.annualDiscountPct) || 0))),
       maxBranches: Math.max(1, Math.round(Number(body.maxBranches) || 1)),
-      features: Array.isArray(body.features) ? body.features.map((x) => String(x).trim()).filter(Boolean) : [],
+      features: selection.moduleCodes.length || selection.featureIds.length ? selectionFeatureNames(selection.moduleCodes, selection.featureIds) : (Array.isArray(body.features) ? body.features.map((x) => String(x).trim()).filter(Boolean) : []),
+      moduleCodes: selection.moduleCodes, featureIds: selection.featureIds,
       highlighted: Boolean(body.highlighted), active: body.active !== false, updatedAt: new Date().toISOString(),
     };
     platformState.plans.push(plan);
-    res.status(201).json({ plan, plans: platformState.plans });
+    const provisionedTenants = provisionPlanSelectionToTenants(planTierFor(plan.id), selection.moduleCodes, selection.featureIds);
+    res.status(201).json({ plan, plans: platformState.plans, provisionedTenants });
   });
 
   router.put('/plans/:id', (req: Request, res: Response) => {
@@ -351,6 +382,8 @@ export function createSuperAdminSuiteRouter(deps?: {
       annualDiscountPct: number;
       maxBranches: number;
       features: string[];
+      moduleCodes: string[];
+      featureIds: string[];
       highlighted: boolean;
       active: boolean;
       notifyTenantsOnPriceChange: boolean;
@@ -370,7 +403,15 @@ export function createSuperAdminSuiteRouter(deps?: {
     if (typeof body.maxBranches === 'number') {
       plan.maxBranches = Math.max(1, Math.round(body.maxBranches));
     }
-    if (Array.isArray(body.features)) {
+    let provisionedTenants = 0;
+    if (body.moduleCodes !== undefined || body.featureIds !== undefined) {
+      const selection = validatePlanSelection(body.moduleCodes ?? plan.moduleCodes ?? [], body.featureIds ?? plan.featureIds ?? []);
+      if (!selection.ok) { res.status(400).json({ error: 'INVALID_MODULE_SELECTION', message: `Unknown module/feature: ${selection.bad.join(', ')}` }); return; }
+      plan.moduleCodes = selection.moduleCodes;
+      plan.featureIds = selection.featureIds;
+      plan.features = selectionFeatureNames(selection.moduleCodes, selection.featureIds);
+      provisionedTenants = provisionPlanSelectionToTenants(planTierFor(plan.id), selection.moduleCodes, selection.featureIds);
+    } else if (Array.isArray(body.features)) {
       plan.features = body.features.map((f) => String(f).trim()).filter(Boolean);
     }
     if (typeof body.highlighted === 'boolean') plan.highlighted = body.highlighted;
@@ -397,7 +438,7 @@ export function createSuperAdminSuiteRouter(deps?: {
       deps?.onBroadcastCreated?.(priceChangeBroadcast);
     }
 
-    res.json({ plan, plans: platformState.plans, priceChangeBroadcast });
+    res.json({ plan, plans: platformState.plans, priceChangeBroadcast, provisionedTenants });
   });
 
   // --- TENANT BROADCAST NOTIFICATIONS ---

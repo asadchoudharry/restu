@@ -395,6 +395,72 @@ export function getTenantFeatureModulesState(tenantId: string): TenantFeatureMod
   return state;
 }
 
+export function getFeatureModuleCatalog() {
+  return createDefaultModules().map((m) => ({
+    moduleCode: m.moduleCode,
+    name: m.name,
+    tagline: m.tagline,
+    includedFromPlan: m.includedFromPlan,
+    addonPricePkr: m.addonPricePkr,
+    features: m.features.map((f) => ({ featureId: f.featureId, name: f.name, description: f.description, coreProtected: Boolean(f.coreProtected) })),
+  }));
+}
+
+export function validatePlanSelection(moduleCodes: unknown, featureIds: unknown) {
+  const catalog = getFeatureModuleCatalog();
+  const validModules = new Set(catalog.map((m) => m.moduleCode));
+  const validFeatures = new Set(catalog.flatMap((m) => m.features.map((f) => f.featureId)));
+  const modules = Array.isArray(moduleCodes) ? [...new Set(moduleCodes.map(String))] : [];
+  const features = Array.isArray(featureIds) ? [...new Set(featureIds.map(String))] : [];
+  const bad = [...modules.filter((m) => !validModules.has(m as FeatureModuleCode)), ...features.filter((f) => !validFeatures.has(f))];
+  return { ok: bad.length === 0, bad, moduleCodes: modules, featureIds: features };
+}
+
+export function applyPlanSelection(
+  state: TenantFeatureModulesState,
+  moduleCodes: string[],
+  featureIds: string[],
+  reason = 'Plan module/feature selection provisioned'
+) {
+  const selectedModules = new Set(moduleCodes);
+  const selectedFeatures = new Set(featureIds);
+  for (const mod of state.modules) {
+    const core = mod.features.some((f) => f.coreProtected);
+    mod.enabled = selectedModules.has(mod.moduleCode) || core || mod.features.some((f) => selectedFeatures.has(f.featureId));
+    for (const feat of mod.features) {
+      feat.enabled = Boolean(feat.coreProtected) || selectedFeatures.has(feat.featureId) || (selectedModules.has(mod.moduleCode) && featureIds.length === 0);
+    }
+  }
+  state.auditLogs.unshift({
+    id: `fsw-${crypto.randomUUID().slice(0, 8)}`,
+    scope: 'PLAN_PRESET',
+    targetId: 'PLAN_SELECTION',
+    previousValue: '',
+    newValue: `${moduleCodes.length} modules / ${featureIds.length} features`,
+    reason,
+    createdAt: new Date().toISOString(),
+  });
+  return {
+    enabledModulesCount: state.modules.filter((m) => m.enabled).length,
+    enabledFeaturesCount: state.modules.flatMap((m) => m.features).filter((f) => f.enabled).length,
+  };
+}
+
+export function provisionPlanSelectionToTenants(
+  planTier: PricingPlanTier,
+  moduleCodes: string[],
+  featureIds: string[]
+) {
+  let provisioned = 0;
+  for (const state of tenantStates.values()) {
+    if (state.activePlan === planTier) {
+      applyPlanSelection(state, moduleCodes, featureIds, `Real-time provisioning from ${planTier} plan selection`);
+      provisioned += 1;
+    }
+  }
+  return provisioned;
+}
+
 export function isModuleIncludedInPlan(
   module: CommercialModule,
   plan: PricingPlanTier

@@ -55,6 +55,8 @@ export interface EditablePlanRecord {
   annualDiscountPct: number;
   maxBranches: number;
   features: string[];
+  moduleCodes?: string[];
+  featureIds?: string[];
   highlighted?: boolean;
   active: boolean;
   updatedAt: string;

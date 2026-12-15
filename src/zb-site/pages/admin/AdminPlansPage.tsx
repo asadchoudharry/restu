@@ -13,9 +13,57 @@ interface EditablePlanRecord {
   annualDiscountPct: number;
   maxBranches: number;
   features: string[];
+  moduleCodes?: string[];
+  featureIds?: string[];
   highlighted: boolean;
   active?: boolean;
   updatedAt: string;
+}
+
+interface CatalogModule {
+  moduleCode: string;
+  name: string;
+  tagline: string;
+  addonPricePkr: number;
+  features: { featureId: string; name: string; coreProtected?: boolean }[];
+}
+
+function ModuleFeatureSelector({ catalog, modules, features, onChange }: {
+  catalog: CatalogModule[];
+  modules: string[];
+  features: string[];
+  onChange: (modules: string[], features: string[]) => void;
+}) {
+  const toggleModule = (code: string, allFeatureIds: string[]) => {
+    if (modules.includes(code)) onChange(modules.filter((m) => m !== code), features.filter((f) => !allFeatureIds.includes(f)));
+    else onChange([...modules, code], [...new Set([...features, ...allFeatureIds])]);
+  };
+  const toggleFeature = (code: string, featureId: string) => {
+    if (features.includes(featureId)) onChange(modules, features.filter((f) => f !== featureId));
+    else onChange(modules.includes(code) ? modules : [...modules, code], [...features, featureId]);
+  };
+  if (!catalog.length) return <p className="text-xs text-[#64748B]">Loading modules…</p>;
+  return (
+    <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+      <p className="text-[11px] font-semibold text-[#475569]">{modules.length} modules · {features.length} features selected — select karte hi plan mein assign ho jayenge, save par tenants ko real-time provision honge.</p>
+      {catalog.map((mod) => (
+        <div key={mod.moduleCode} className="rounded-xl border border-[#101820]/12 p-3 space-y-2">
+          <label className="flex items-start gap-2 cursor-pointer">
+            <input type="checkbox" checked={modules.includes(mod.moduleCode)} onChange={() => toggleModule(mod.moduleCode, mod.features.map((f) => f.featureId))} className="mt-0.5" />
+            <span className="text-xs"><strong>{mod.name}</strong>{mod.addonPricePkr ? <span className="text-[#64748B]"> · PKR {mod.addonPricePkr.toLocaleString('en-PK')}/mo add-on</span> : null}<br /><span className="text-[#64748B]">{mod.tagline}</span></span>
+          </label>
+          <div className="grid sm:grid-cols-2 gap-1 pl-6">
+            {mod.features.map((f) => (
+              <label key={f.featureId} className="flex items-center gap-2 text-[11px] cursor-pointer">
+                <input type="checkbox" checked={features.includes(f.featureId) || Boolean(f.coreProtected)} disabled={Boolean(f.coreProtected)} onChange={() => toggleFeature(mod.moduleCode, f.featureId)} />
+                <span>{f.name}{f.coreProtected ? ' (core)' : ''}</span>
+              </label>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
 }
 
 export function AdminPlansPage() {
@@ -42,6 +90,11 @@ export function AdminPlansPage() {
   const [newMaxBranches, setNewMaxBranches] = useState('1');
   const [newFeaturesText, setNewFeaturesText] = useState('');
   const [newActive, setNewActive] = useState(true);
+  const [catalog, setCatalog] = useState<CatalogModule[]>([]);
+  const [editModules, setEditModules] = useState<string[]>([]);
+  const [editFeatureIds, setEditFeatureIds] = useState<string[]>([]);
+  const [newModules, setNewModules] = useState<string[]>([]);
+  const [newFeatureIds, setNewFeatureIds] = useState<string[]>([]);
 
   const loadPlans = useCallback(async () => {
     setLoading(true);
@@ -60,6 +113,10 @@ export function AdminPlansPage() {
 
   useEffect(() => {
     void loadPlans();
+    fetch('/api/v1/super-admin/module-catalog', { credentials: 'include' })
+      .then((r) => r.json())
+      .then((d) => setCatalog(d.modules || []))
+      .catch(() => setCatalog([]));
   }, [loadPlans]);
 
   const startEdit = (plan: EditablePlanRecord) => {
@@ -69,6 +126,8 @@ export function AdminPlansPage() {
     setEditMonthlyPkr(String(Math.round(plan.monthlyPaisa / 100)));
     setEditMaxBranches(String(plan.maxBranches));
     setEditFeaturesText(plan.features.join('\n'));
+    setEditModules(plan.moduleCodes || []);
+    setEditFeatureIds(plan.featureIds || []);
     setNotifyTenants(true);
   };
 
@@ -83,10 +142,8 @@ export function AdminPlansPage() {
           tagline: editTagline,
           monthlyPkr: Number(editMonthlyPkr),
           maxBranches: Number(editMaxBranches) || 1,
-          features: editFeaturesText
-            .split('\n')
-            .map((l) => l.trim())
-            .filter(Boolean),
+          moduleCodes: editModules,
+          featureIds: editFeatureIds,
           notifyTenantsOnPriceChange: notifyTenants,
           effectiveDate,
         }),
@@ -98,7 +155,7 @@ export function AdminPlansPage() {
       if (d.priceChangeBroadcast) {
         toast.success('Plan updated on /pricing + Automatic Price Change Notification sent to tenants!');
       } else {
-        toast.success('Plan updated live on /pricing.');
+        toast.success(`Plan updated live on /pricing. Modules provisioned to ${d.provisionedTenants ?? 0} tenant(s) in real time.`);
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Save failed');
@@ -111,7 +168,7 @@ export function AdminPlansPage() {
     if (!newName.trim()) { toast.error('Plan name is required.'); return; }
     setSaving(true);
     try {
-      const res = await fetch('/api/v1/super-admin/plans', { credentials: 'include', method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: newName, tagline: newTagline, monthlyPkr: Number(newMonthlyPkr) || 0, maxBranches: Number(newMaxBranches) || 1, features: newFeaturesText.split('\n').map((l) => l.trim()).filter(Boolean), active: newActive }) });
+      const res = await fetch('/api/v1/super-admin/plans', { credentials: 'include', method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: newName, tagline: newTagline, monthlyPkr: Number(newMonthlyPkr) || 0, maxBranches: Number(newMaxBranches) || 1, moduleCodes: newModules, featureIds: newFeatureIds, active: newActive }) });
       const d = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(d.message || 'Failed to add plan.');
       setPlans(d.plans || []); setShowAdd(false); setNewName(''); setNewTagline(''); setNewMonthlyPkr(''); setNewFeaturesText('');
@@ -188,7 +245,7 @@ export function AdminPlansPage() {
                 <label className="space-y-1"><span className="font-semibold text-[#475569]">Monthly Price (PKR)</span><input type="number" min="0" value={newMonthlyPkr} onChange={(e) => setNewMonthlyPkr(e.target.value)} className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg" /></label>
                 <label className="space-y-1"><span className="font-semibold text-[#475569]">Max Branches</span><input type="number" min="1" value={newMaxBranches} onChange={(e) => setNewMaxBranches(e.target.value)} className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg" /></label>
               </div>
-              <label className="block text-xs space-y-1"><span className="font-semibold text-[#475569]">Features (1 per line)</span><textarea rows={4} value={newFeaturesText} onChange={(e) => setNewFeaturesText(e.target.value)} className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg" /></label>
+              <div className="text-xs space-y-1"><span className="font-semibold text-[#475569]">Modules & Features (select karein, likhna nahi)</span><ModuleFeatureSelector catalog={catalog} modules={newModules} features={newFeatureIds} onChange={(m, f) => { setNewModules(m); setNewFeatureIds(f); }} /></div>
               <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer"><input type="checkbox" checked={newActive} onChange={(e) => setNewActive(e.target.checked)} /> Active — show on public /pricing immediately</label>
               <button type="button" disabled={saving} onClick={() => void handleAddPlan()} className="min-h-[40px] px-4 py-2 text-xs font-semibold bg-[#C8F546] text-[#101820] rounded-lg border border-[#101820]/15 cursor-pointer disabled:opacity-50">{saving ? 'Adding…' : 'Add Plan'}</button>
             </section>
@@ -254,13 +311,8 @@ export function AdminPlansPage() {
                         </div>
                       </div>
                       <div>
-                        <label className="block font-semibold text-[#475569] mb-1">Features (1 per line)</label>
-                        <textarea
-                          rows={5}
-                          value={editFeaturesText}
-                          onChange={(e) => setEditFeaturesText(e.target.value)}
-                          className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg"
-                        />
+                        <label className="block font-semibold text-[#475569] mb-1">Modules & Features (select karein, likhna nahi)</label>
+                        <ModuleFeatureSelector catalog={catalog} modules={editModules} features={editFeatureIds} onChange={(m, f) => { setEditModules(m); setEditFeatureIds(f); }} />
                       </div>
                       <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 space-y-2">
                         <label className="flex items-start gap-2 cursor-pointer text-amber-900 font-semibold">
