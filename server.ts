@@ -13,6 +13,8 @@ import { createLoyaltyAndOrderingRouter } from './server/routes/loyalty-and-orde
 import { createAiBiRouter } from './server/routes/ai-bi.ts';
 import { createTableQrAndExpoRouter } from './server/routes/table-qr-and-expo.ts';
 import { createCateringAndCommissaryRouter } from './server/routes/catering-and-commissary.ts';
+import { createHrPayrollRouter } from './server/routes/hr-payroll.ts';
+import { createProcurementApRouter } from './server/routes/procurement-ap.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -6901,6 +6903,18 @@ async function startServer() {
   app.use(
     '/api/v1/catering-commissary',
     createCateringAndCommissaryRouter({ adminOnly, financeReadRoles })
+  );
+
+  // Phase 24: Enterprise HR, Shift Roster, Biometric/PIN Attendance & Automated Payroll
+  app.use(
+    '/api/v1/hr-payroll',
+    createHrPayrollRouter({ adminOnly, financeReadRoles, tillRoles })
+  );
+
+  // Phase 25: Supplier POs, Auto-Reorder, 3-Way Match & Vendor AP Aging
+  app.use(
+    '/api/v1/procurement-ap',
+    createProcurementApRouter({ adminOnly, financeReadRoles })
   );
 
   // Phase 21: Real-Data AI Business Intelligence & Profit Copilot
