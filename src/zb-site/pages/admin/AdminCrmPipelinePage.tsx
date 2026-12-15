@@ -14,7 +14,7 @@ import {
 import { AdminLayout } from './AdminLayout';
 import { useFeedback } from '@zb/components/ui/FeedbackProvider';
 
-type CrmStage = 'NEW' | 'QUALIFIED' | 'DEMO_BOOKED' | 'TRIAL_ACTIVE' | 'WON' | 'LOST';
+type CrmStage = 'NEW' | 'CONTACTED' | 'DEMO_SCHEDULED' | 'PROPOSAL_SENT' | 'WON' | 'LOST';
 
 interface SaasCrmLead {
   id: string;
@@ -23,7 +23,7 @@ interface SaasCrmLead {
   phone: string;
   email: string;
   city: string;
-  source: 'WEBSITE' | 'FACEBOOK_LEAD_AD' | 'WHATSAPP' | 'REFERRAL' | 'HUBSPOT' | 'ZOHO';
+  source: 'WEBSITE' | 'FACEBOOK_LEAD_AD' | 'WHATSAPP' | 'REFERRAL' | 'OUTBOUND';
   stage: CrmStage;
   estimatedMrrPaisa: number;
   branchesCount: number;
@@ -43,7 +43,7 @@ interface ExternalCrmConnector {
   lastSyncedAt?: string;
 }
 
-const STAGES: CrmStage[] = ['NEW', 'QUALIFIED', 'DEMO_BOOKED', 'TRIAL_ACTIVE', 'WON', 'LOST'];
+const STAGES: CrmStage[] = ['NEW', 'CONTACTED', 'DEMO_SCHEDULED', 'PROPOSAL_SENT', 'WON', 'LOST'];
 
 export function AdminCrmPipelinePage() {
   const { toast } = useFeedback();
@@ -52,6 +52,7 @@ export function AdminCrmPipelinePage() {
   const [connectors, setConnectors] = useState<ExternalCrmConnector[]>([]);
   const [totalPipelineMrrPaisa, setTotalPipelineMrrPaisa] = useState(0);
   const [wonCount, setWonCount] = useState(0);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // Add lead form
   const [showAdd, setShowAdd] = useState(false);
@@ -71,6 +72,8 @@ export function AdminCrmPipelinePage() {
     setLoading(true);
     try {
       const res = await fetch('/api/v1/super-admin/crm/leads', {credentials: 'include' });
+      if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.message || `CRM could not load (${res.status}). Sign in again as master admin.`); }
+      setLoadError(null);
       if (res.ok) {
         const d = await res.json();
         setLeads(d.leads || []);
@@ -78,7 +81,7 @@ export function AdminCrmPipelinePage() {
         setTotalPipelineMrrPaisa(d.totalPipelineMrrPaisa || 0);
         setWonCount(d.wonCount || 0);
       }
-    } finally {
+    } catch (err) { setLoadError(err instanceof Error ? err.message : 'CRM could not load.'); } finally {
       setLoading(false);
     }
   }, []);
@@ -202,6 +205,7 @@ export function AdminCrmPipelinePage() {
         </div>
       }
     >
+      {loadError && <div className="mb-6 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800 flex flex-wrap items-center justify-between gap-3"><span>{loadError}</span><button type="button" onClick={() => void loadCrm()} className="px-3 py-1.5 rounded-lg bg-white border border-red-200 font-semibold cursor-pointer">Retry</button></div>}
       {/* KPI Summary */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
         <div className="rounded-2xl bg-white border border-[#101820]/12 p-5">
@@ -270,8 +274,7 @@ export function AdminCrmPipelinePage() {
               <option value="WEBSITE">Website</option>
               <option value="WHATSAPP">WhatsApp</option>
               <option value="REFERRAL">Referral</option>
-              <option value="HUBSPOT">HubSpot</option>
-              <option value="ZOHO">Zoho CRM</option>
+              <option value="OUTBOUND">Outbound</option>
             </select>
             <input
               type="number"

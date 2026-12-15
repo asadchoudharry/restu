@@ -55,6 +55,7 @@ export interface EditablePlanRecord {
   maxBranches: number;
   features: string[];
   highlighted?: boolean;
+  active: boolean;
   updatedAt: string;
 }
 
@@ -216,6 +217,7 @@ export function buildDefaultSuperAdminState(): SuperAdminSuiteState {
     plans: [
       {
         id: 'starter',
+        active: true,
         name: 'Starter POS',
         tagline: 'For cafes, takeaways & single-counter kitchens',
         monthlyPaisa: 950000, // Rs 9,500
@@ -231,6 +233,7 @@ export function buildDefaultSuperAdminState(): SuperAdminSuiteState {
       },
       {
         id: 'growth',
+        active: true,
         name: 'Growth OS',
         tagline: 'Full restaurant ERP with delivery, warehouse & WhatsApp',
         badge: 'Most Popular',
@@ -249,6 +252,7 @@ export function buildDefaultSuperAdminState(): SuperAdminSuiteState {
       },
       {
         id: 'enterprise',
+        active: true,
         name: 'Enterprise Chain',
         tagline: 'Multi-branch chains, central commissary & franchise royalties',
         badge: 'Unlimited Scale',

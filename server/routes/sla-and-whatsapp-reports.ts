@@ -72,6 +72,12 @@ export function createSlaAndWhatsappRouter(deps?: {
     });
   });
 
+  router.use((req: Request, res: Response, next) => {
+    const role = (req as Request & { sessionUser?: { role?: string } }).sessionUser?.role;
+    if (role !== 'PLATFORM_ADMIN') { res.status(403).json({ error: 'MASTER_ADMIN_REQUIRED', message: 'Master admin sign-in is required for this page.' }); return; }
+    next();
+  });
+
   router.get('/summary', (_req: Request, res: Response) => {
     const metrics = computeSlaMetrics();
     const snap = getSnapshot();

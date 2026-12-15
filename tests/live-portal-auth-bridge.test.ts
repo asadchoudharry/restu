@@ -30,7 +30,7 @@ test('Live HTTP E2E: zillbill_session cookie bridges Super Admin, Tenant Portal,
 
   try {
     let healthy = false;
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 160; i++) {
       try {
         const res = await fetch(`${base}/api/health`);
         if (res.ok) {

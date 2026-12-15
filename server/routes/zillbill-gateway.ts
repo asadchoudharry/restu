@@ -269,6 +269,7 @@ const DEFAULT_MASTER_ADMIN_EMAILS = [
   'admin@zillbill.com',
   'admin@rektrs.com',
   'asadahmad.gemini@gmail.com',
+  'asadchoudhary@rektrs.com',
 ];
 
 function isMasterAdminEmail(email: string): boolean {

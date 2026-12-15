@@ -32,6 +32,15 @@ export function createTenantPortalRouter(deps: TenantPortalRouterDeps) {
     return db;
   };
 
+  // Public: Caddy on-demand TLS ask + custom-domain host resolution
+  router.get(['/resolve-domain', '/domain-allowed'], (req: Request, res: Response) => {
+    const domain = String(req.query.domain || '').trim().toLowerCase().replace(/\.$/, '');
+    const db = getStore();
+    const record = (db.customDomains || []).find((d) => d.domain === domain && d.status === 'VERIFIED');
+    if (!record) { res.status(404).json({ allowed: false, error: 'DOMAIN_NOT_VERIFIED' }); return; }
+    res.json({ allowed: true, domain: record.domain, tenantSlug: record.tenantSlug || deps.getActiveTenantSlug() });
+  });
+
   // List default subdomain + custom domains
   router.get('/domains', (_req: Request, res: Response) => {
     const db = getStore();
@@ -86,7 +95,7 @@ export function createTenantPortalRouter(deps: TenantPortalRouterDeps) {
     record.cnameVerified = live.cnameVerified;
     record.txtVerified = live.txtVerified;
     record.status = live.overallVerified ? 'VERIFIED' : 'PENDING_DNS';
-    record.sslStatus = live.overallVerified ? 'ACTIVE_AUTO_TLS' : 'PENDING_DNS';
+    record.sslStatus = live.overallVerified ? 'PROVISIONING' : 'PENDING_DNS';
     record.lastCheckedAt = new Date().toISOString();
     record.lastError = live.errorNote;
 

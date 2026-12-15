@@ -44,7 +44,7 @@ interface HtmlEmailTemplate {
   key: string;
   name: string;
   subject: string;
-  category: 'ONBOARDING' | 'BILLING' | 'PRICE_CHANGE' | 'AUTH_OTP' | 'MARKETING';
+  category: 'ONBOARDING' | 'BILLING' | 'PRICING' | 'SECURITY' | 'MARKETING';
   htmlBody: string;
   variables: string[];
   updatedAt: string;
@@ -61,7 +61,7 @@ interface SendqonConfig {
 
 interface BroadcastRecord {
   id: string;
-  type: 'PRICE_CHANGE' | 'FEATURE_RELEASE' | 'MAINTENANCE' | 'SYSTEM_ADVISORY';
+  type: 'PRICE_CHANGE' | 'FEATURE_UPDATE' | 'MAINTENANCE' | 'SYSTEM_ADVISORY';
   severity: 'INFO' | 'WARNING' | 'CRITICAL';
   title: string;
   body: string;
@@ -96,6 +96,7 @@ export function AdminCommsAndEmailPage() {
   const [tab, setTab] = useState<CommsTab>('smtp');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // SMTP
   const [smtp, setSmtp] = useState<SmtpSettings>({
@@ -149,6 +150,9 @@ export function AdminCommsAndEmailPage() {
         fetch('/api/v1/super-admin/sendqon', {credentials: 'include' }),
         fetch('/api/v1/super-admin/broadcasts', {credentials: 'include' }),
       ]);
+      const failed = [smtpRes, tplRes, sqRes, bcRes].find((r) => !r.ok);
+      if (failed) { const d = await failed.clone().json().catch(() => ({})); throw new Error(d.message || `Comms could not load (${failed.status}). Sign in again as master admin.`); }
+      setLoadError(null);
       if (smtpRes.ok) {
         const d = await smtpRes.json();
         if (d.smtp) setSmtp(d.smtp);
@@ -174,7 +178,7 @@ export function AdminCommsAndEmailPage() {
         const d = await bcRes.json();
         setBroadcasts(d.broadcasts || []);
       }
-    } finally {
+    } catch (err) { setLoadError(err instanceof Error ? err.message : 'Comms could not load.'); } finally {
       setLoading(false);
     }
   }, [selectedTplId]);
@@ -353,6 +357,7 @@ export function AdminCommsAndEmailPage() {
         </button>
       }
     >
+      {loadError && <div className="mb-6 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800 flex flex-wrap items-center justify-between gap-3"><span>{loadError}</span><button type="button" onClick={() => void loadAll()} className="px-3 py-1.5 rounded-lg bg-white border border-red-200 font-semibold cursor-pointer">Retry</button></div>}
       {/* Sub-Tabs */}
       <div className="flex flex-wrap gap-2 mb-6">
         {(
@@ -595,8 +600,8 @@ export function AdminCommsAndEmailPage() {
                 >
                   <option value="ONBOARDING">ONBOARDING</option>
                   <option value="BILLING">BILLING</option>
-                  <option value="PRICE_CHANGE">PRICE_CHANGE</option>
-                  <option value="AUTH_OTP">AUTH_OTP</option>
+                  <option value="PRICING">PRICING</option>
+                  <option value="SECURITY">SECURITY</option>
                   <option value="MARKETING">MARKETING</option>
                 </select>
               </div>
@@ -743,7 +748,7 @@ export function AdminCommsAndEmailPage() {
                   className="w-full px-3 py-2 text-xs border border-[#101820]/15 rounded-lg bg-white"
                 >
                   <option value="PRICE_CHANGE">PRICE_CHANGE</option>
-                  <option value="FEATURE_RELEASE">FEATURE_RELEASE</option>
+                  <option value="FEATURE_UPDATE">FEATURE_UPDATE</option>
                   <option value="MAINTENANCE">MAINTENANCE</option>
                   <option value="SYSTEM_ADVISORY">SYSTEM_ADVISORY</option>
                 </select>

@@ -1,5 +1,8 @@
 {
   email {$ACME_EMAIL}
+  on_demand_tls {
+    ask http://app:3000/api/v1/tenant-portal/domain-allowed
+  }
 }
 
 {$APP_DOMAIN} {
@@ -28,5 +31,19 @@
     health_uri /api/health
     health_interval 15s
     health_timeout 5s
+  }
+}
+
+# Verified tenant custom domains (dashboard -> Custom Domain): DNS CNAME/A points here,
+# Caddy asks the app before issuing a certificate (only VERIFIED domains allowed).
+https:// {
+  tls {
+    on_demand
+  }
+  encode zstd gzip
+  reverse_proxy app:3000 {
+    header_up X-Forwarded-Proto {scheme}
+    header_up X-Forwarded-Host {host}
+    header_up X-Forwarded-For {remote_host}
   }
 }

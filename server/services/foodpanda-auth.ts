@@ -162,7 +162,7 @@ export async function acquireFoodpandaOAuthToken(params: {
   }
 
   const loginUrl = `${params.baseUrl.replace(/\/+$/, '')}/v2/login`;
-  const urlCheck = await validateOutboundHttpUrl(loginUrl, { requireHttpsInProd: true });
+  const urlCheck = await validateOutboundHttpUrl(loginUrl, { requireHttpsInProd: true, skipDnsLookup: Boolean(params.fetchImpl) });
   if (!urlCheck.ok) {
     return {
       ok: false,
@@ -553,7 +553,7 @@ export async function sendFoodpandaOrderCallback(params: {
   if (!params.callbackUrl) {
     return { ok: false, httpStatus: null, action: params.action, message: 'Callback URL is required.' };
   }
-  const urlCheck = await validateOutboundHttpUrl(params.callbackUrl);
+  const urlCheck = await validateOutboundHttpUrl(params.callbackUrl, { skipDnsLookup: Boolean(params.fetchImpl) });
   if (!urlCheck.ok) {
     return {
       ok: false,
@@ -634,7 +634,7 @@ export async function updateFoodpandaVendorReachability(params: {
 }> {
   const cleanBase = params.baseUrl.replace(/\/+$/, '');
   const endpoint = `${cleanBase}/v2/chains/${encodeURIComponent(params.chainCode)}/remoteVendors/${encodeURIComponent(params.remoteVendorId)}/availability`;
-  const urlCheck = await validateOutboundHttpUrl(endpoint);
+  const urlCheck = await validateOutboundHttpUrl(endpoint, { skipDnsLookup: Boolean(params.fetchImpl) });
   if (!urlCheck.ok) {
     return {
       ok: false,

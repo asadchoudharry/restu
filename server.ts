@@ -1062,6 +1062,7 @@ function getPublicContext() {
     khataEvents: db.khataEvents || [],
     offlineCreditBufferCapPaisa: db.offlineCreditBufferCapPaisa ?? 500000,
     businessProfile: resolveBusinessProfile(db),
+    enterpriseProfile: db.enterpriseProfile || buildDefaultBusinessProfile(db.branchName),
     activeDeviceSessionsCount: listTenantDeviceSessions(tid).filter((s) => !s.revokedAt).length,
     isSupportReadOnly: Boolean((user as unknown as { isSupportReadOnly?: boolean })?.isSupportReadOnly),
     supportImpersonationNotice: (user as unknown as { isSupportReadOnly?: boolean })?.isSupportReadOnly
@@ -1550,6 +1551,8 @@ async function startServer() {
           req.path === '/sla-ops/public-status' ||
           req.path.startsWith('/loyalty-ordering/public/') ||
           req.path.startsWith('/table-qr-expo/public/') ||
+          req.path === '/tenant-portal/resolve-domain' ||
+          req.path === '/tenant-portal/domain-allowed' ||
           req.path.startsWith('/super-admin/crm/webhooks/');
 
         if (!isPublicApiPath && !req.sessionUser) {

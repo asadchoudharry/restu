@@ -15,6 +15,8 @@ export interface TenantCustomDomain {
   lastCheckedAt?: string;
   lastError?: string;
   createdAt: string;
+  tenantSlug?: string;
+  aRecordTarget?: string;
 }
 
 export interface TenantApiKeyRecord {
@@ -61,7 +63,9 @@ export function buildDomainRecord(domain: string, tenantSlug: string): TenantCus
     id: `dom-${Date.now().toString(36)}-${Math.floor(Math.random() * 900 + 100)}`,
     domain,
     cnameHost: domain,
-    cnameTarget: `${tenantSlug}.zillbill.com`,
+    cnameTarget: process.env.CUSTOM_DOMAIN_CNAME_TARGET || `${tenantSlug}.zillbill.com`,
+    aRecordTarget: process.env.CUSTOM_DOMAIN_A_RECORD || '129.146.96.133',
+    tenantSlug,
     txtHost: `_zillbill-verify.${domain}`,
     txtValue: `zillbill-site-verification=${token}`,
     cnameVerified: false,
@@ -70,6 +74,17 @@ export function buildDomainRecord(domain: string, tenantSlug: string): TenantCus
     sslStatus: 'PENDING_DNS',
     createdAt: new Date().toISOString(),
   };
+}
+
+
+async function dohQuery(name: string, type: 'CNAME' | 'TXT' | 'A'): Promise<string[]> {
+  try {
+    const res = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(name)}&type=${type}`, { headers: { accept: 'application/dns-json' }, signal: AbortSignal.timeout(4000) });
+    if (!res.ok) return [];
+    const data = await res.json() as { Answer?: Array<{ type: number; data: string }> };
+    const want = type === 'CNAME' ? 5 : type === 'TXT' ? 16 : 1;
+    return (data.Answer || []).filter((a) => a.type === want).map((a) => a.data.replace(/^"|"$/g, '').replace(/\.$/, '').toLowerCase());
+  } catch { return []; }
 }
 
 export async function verifyDomainDnsLive(record: TenantCustomDomain): Promise<{
@@ -99,9 +114,12 @@ export async function verifyDomainDnsLive(record: TenantCustomDomain): Promise<{
   }
 
   const expectedCname = record.cnameTarget.toLowerCase().replace(/\.$/, '');
-  const cnameVerified = observedCnames.some(
-    (c) => c === expectedCname || c === 'edge.zillbill.com' || c.endsWith('.zillbill.com')
-  );
+  if (observedCnames.length === 0) observedCnames = await dohQuery(record.cnameHost, 'CNAME');
+  if (observedTxt.length === 0) observedTxt = await dohQuery(record.txtHost, 'TXT');
+  let observedA: string[] = [];
+  try { observedA = await dns.resolve4(record.cnameHost); } catch { observedA = await dohQuery(record.cnameHost, 'A'); }
+  const aVerified = Boolean(record.aRecordTarget) && observedA.includes(record.aRecordTarget as string);
+  const cnameVerified = aVerified || observedCnames.some((c) => c === expectedCname);
   const txtVerified = observedTxt.some((t) => t === record.txtValue);
   const overallVerified = cnameVerified && txtVerified;
 
@@ -111,7 +129,7 @@ export async function verifyDomainDnsLive(record: TenantCustomDomain): Promise<{
     overallVerified,
     observedCnames,
     observedTxt,
-    errorNote: overallVerified ? undefined : errors.join(' · ') || 'DNS records do not match expected values yet.',
+    errorNote: overallVerified ? undefined : [errors.join(' · '), observedCnames.length ? `Observed CNAME: ${observedCnames.join(', ')} (expected ${expectedCname})` : observedA.length ? `Observed A: ${observedA.join(', ')} (expected ${record.aRecordTarget || 'edge IP'} or CNAME ${expectedCname})` : `No CNAME/A found — point ${record.cnameHost} via CNAME to ${expectedCname} or A to ${record.aRecordTarget || 'the edge IP'}`, observedTxt.length && !txtVerified ? 'Observed TXT does not match the verification value.' : ''].filter(Boolean).join(' · ') || 'DNS records do not match expected values yet.',
   };
 }
 

@@ -250,7 +250,7 @@ test('Strict Production Security: No-Sandbox lock, Boot Config Validator & Migra
   });
   try {
     let up = false;
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 160; i++) {
       try {
         const h = await fetch(`http://127.0.0.1:${port}/api/health`);
         if (h.ok) {

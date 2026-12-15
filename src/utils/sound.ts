@@ -240,14 +240,16 @@ export function speakAnnouncement(
   }
   try {
     const synth = window.speechSynthesis;
-    if (options.interrupt !== false) {
-      synth.cancel();
-    }
+    if (options.interrupt === true) synth.cancel();
+    if (synth.paused) synth.resume();
     const utterance = new SpeechSynthesisUtterance(text.trim());
     utterance.lang = options.lang || 'en-US';
     utterance.rate = options.rate ?? 1.05;
     utterance.pitch = options.pitch ?? 1.0;
     utterance.volume = options.volume ?? 1.0;
+    const voices = synth.getVoices();
+    const voice = voices.find((v) => v.lang.toLowerCase().startsWith('en') && v.default) || voices.find((v) => v.lang.toLowerCase().startsWith('en'));
+    if (voice) utterance.voice = voice;
     synth.speak(utterance);
     return true;
   } catch {

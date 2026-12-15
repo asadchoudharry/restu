@@ -7,6 +7,7 @@ export interface HostContext {
   tenantSlug: string | null;
   isProductionDomain: boolean;
   hostname: string;
+  isCustomDomain?: boolean;
 }
 
 const RESERVED_SUBDOMAINS = new Set(['www', 'app', 'api']);
@@ -38,13 +39,13 @@ export function getHostContext(): HostContext {
     }
   }
 
-  // Unified single-host deployment (AI Studio preview / localhost / custom single domain)
-  return {
-    kind: 'marketing',
-    tenantSlug: null,
-    isProductionDomain: false,
-    hostname,
-  };
+  // Verified tenant custom domain (dashboard -> Custom Domain): any other real
+  // hostname is resolved against /tenant-portal/resolve-domain by App.tsx.
+  const isLocalOrPreview = hostname === 'localhost' || hostname.endsWith('.sslip.io') || hostname.endsWith('.ai.studio') || /^\d+\.\d+\.\d+\.\d+$/.test(hostname);
+  if (!isLocalOrPreview) {
+    return { kind: 'tenant', tenantSlug: null, isProductionDomain: true, hostname, isCustomDomain: true };
+  }
+  return { kind: 'marketing', tenantSlug: null, isProductionDomain: false, hostname };
 }
 
 export function useHostContext(): HostContext {

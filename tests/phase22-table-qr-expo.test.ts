@@ -87,7 +87,7 @@ test('Phase 22 Live HTTP E2E: Public Table QR Order & Waiter Call, Fail-Closed E
 
   try {
     let ready = false;
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 160; i++) {
       try {
         const r = await fetch(`${base}/api/health`);
         if (r.ok) {

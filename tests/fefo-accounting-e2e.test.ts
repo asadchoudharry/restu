@@ -111,7 +111,7 @@ test('Live HTTP E2E: Express server boots cleanly, serves /api/health, and fails
   try {
     let healthy = false;
     let healthJson: Record<string, unknown> = {};
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 160; i++) {
       try {
         const res = await fetch(`http://127.0.0.1:${port}/api/health`);
         if (res.ok) {

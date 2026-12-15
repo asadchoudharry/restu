@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AlertCircle, Bell, Check, Edit3, ExternalLink, RefreshCw, Save, X } from 'lucide-react';
+import { AlertCircle, Bell, Check, Edit3, ExternalLink, Plus, RefreshCw, Save, X } from 'lucide-react';
 import { AdminLayout } from './AdminLayout';
 import { formatMonthlyPaisa } from '@zb/lib/money';
 import { useFeedback } from '@zb/components/ui/FeedbackProvider';
@@ -14,6 +14,7 @@ interface EditablePlanRecord {
   maxBranches: number;
   features: string[];
   highlighted: boolean;
+  active?: boolean;
   updatedAt: string;
 }
 
@@ -34,6 +35,13 @@ export function AdminPlansPage() {
     new Date(Date.now() + 15 * 86400_000).toISOString().slice(0, 10)
   );
   const [saving, setSaving] = useState(false);
+  const [showAdd, setShowAdd] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newTagline, setNewTagline] = useState('');
+  const [newMonthlyPkr, setNewMonthlyPkr] = useState('');
+  const [newMaxBranches, setNewMaxBranches] = useState('1');
+  const [newFeaturesText, setNewFeaturesText] = useState('');
+  const [newActive, setNewActive] = useState(true);
 
   const loadPlans = useCallback(async () => {
     setLoading(true);
@@ -99,12 +107,38 @@ export function AdminPlansPage() {
     }
   };
 
+  const handleAddPlan = async () => {
+    if (!newName.trim()) { toast.error('Plan name is required.'); return; }
+    setSaving(true);
+    try {
+      const res = await fetch('/api/v1/super-admin/plans', { credentials: 'include', method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: newName, tagline: newTagline, monthlyPkr: Number(newMonthlyPkr) || 0, maxBranches: Number(newMaxBranches) || 1, features: newFeaturesText.split('\n').map((l) => l.trim()).filter(Boolean), active: newActive }) });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.message || 'Failed to add plan.');
+      setPlans(d.plans || []); setShowAdd(false); setNewName(''); setNewTagline(''); setNewMonthlyPkr(''); setNewFeaturesText('');
+      toast.success(newActive ? 'New plan added and live on /pricing.' : 'New plan added as inactive (hidden from /pricing).');
+    } catch (err) { toast.error(err instanceof Error ? err.message : 'Add plan failed'); } finally { setSaving(false); }
+  };
+
+  const handleToggleActive = async (plan: EditablePlanRecord) => {
+    const nextActive = plan.active === false;
+    setSaving(true);
+    try {
+      const res = await fetch(`/api/v1/super-admin/plans/${plan.id}`, { credentials: 'include', method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ active: nextActive }) });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(d.message || 'Failed to update plan status.');
+      setPlans(d.plans || []);
+      toast.success(nextActive ? `${plan.name} is now active on /pricing.` : `${plan.name} is now inactive and hidden from /pricing.`);
+    } catch (err) { toast.error(err instanceof Error ? err.message : 'Status update failed'); } finally { setSaving(false); }
+  };
+
+
   return (
     <AdminLayout
       title="Live Frontend Pricing & Plans Editor"
       subtitle="Edit subscription rates & features directly from Super Admin — changes go live on /pricing immediately and can auto-notify tenants."
       action={
         <div className="flex items-center gap-2">
+          <button type="button" onClick={() => setShowAdd((s) => !s)} className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#101820] rounded-lg cursor-pointer"><Plus className="w-3.5 h-3.5" /><span>Add New Plan</span></button>
           <a
             href="/pricing"
             target="_blank"
@@ -145,6 +179,20 @@ export function AdminPlansPage() {
         </div>
       ) : (
         <div className="space-y-6">
+          {showAdd && (
+            <section className="rounded-2xl bg-white border border-[#101820]/12 p-5 space-y-3">
+              <h2 className="text-base font-bold">Add New Plan</h2>
+              <div className="grid sm:grid-cols-2 gap-3 text-xs">
+                <label className="space-y-1"><span className="font-semibold text-[#475569]">Plan Name</span><input value={newName} onChange={(e) => setNewName(e.target.value)} placeholder="e.g. Pro Chain" className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg" /></label>
+                <label className="space-y-1"><span className="font-semibold text-[#475569]">Tagline</span><input value={newTagline} onChange={(e) => setNewTagline(e.target.value)} className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg" /></label>
+                <label className="space-y-1"><span className="font-semibold text-[#475569]">Monthly Price (PKR)</span><input type="number" min="0" value={newMonthlyPkr} onChange={(e) => setNewMonthlyPkr(e.target.value)} className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg" /></label>
+                <label className="space-y-1"><span className="font-semibold text-[#475569]">Max Branches</span><input type="number" min="1" value={newMaxBranches} onChange={(e) => setNewMaxBranches(e.target.value)} className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg" /></label>
+              </div>
+              <label className="block text-xs space-y-1"><span className="font-semibold text-[#475569]">Features (1 per line)</span><textarea rows={4} value={newFeaturesText} onChange={(e) => setNewFeaturesText(e.target.value)} className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg" /></label>
+              <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer"><input type="checkbox" checked={newActive} onChange={(e) => setNewActive(e.target.checked)} /> Active — show on public /pricing immediately</label>
+              <button type="button" disabled={saving} onClick={() => void handleAddPlan()} className="min-h-[40px] px-4 py-2 text-xs font-semibold bg-[#C8F546] text-[#101820] rounded-lg border border-[#101820]/15 cursor-pointer disabled:opacity-50">{saving ? 'Adding…' : 'Add Plan'}</button>
+            </section>
+          )}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
             {plans.map((plan) => {
               const isEditing = editingId === plan.id;
@@ -256,7 +304,7 @@ export function AdminPlansPage() {
                             ID: {plan.id}
                           </span>
                           <span className={plan.highlighted ? 'text-slate-300' : 'text-[#64748B]'}>
-                            {plan.badge || `Up to ${plan.maxBranches} branch(es)`}
+                            {plan.active === false ? 'Inactive — hidden from /pricing' : plan.badge || `Up to ${plan.maxBranches} branch(es)`}
                           </span>
                         </div>
                         <div>
@@ -282,6 +330,7 @@ export function AdminPlansPage() {
                           ))}
                         </ul>
                       </div>
+                      <button type="button" disabled={saving} onClick={() => void handleToggleActive(plan)} className="w-full min-h-[40px] px-4 py-2 text-xs font-semibold rounded-lg border border-current/20 cursor-pointer disabled:opacity-50">{plan.active === false ? 'Activate Plan' : 'Deactivate Plan'}</button>
                       <button
                         type="button"
                         onClick={() => startEdit(plan)}

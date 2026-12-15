@@ -136,7 +136,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
       return true;
     }
   });
-  const announcedReadyIdsRef = useRef<Set<string>>(new Set(readyTickets.map((t) => t.id)));
+  const announcedReadyIdsRef = useRef<Set<string>>(new Set());
 
   // Relevant Waiter-Targeted Voice & Sound Announcement when Kitchen bumps an order to Ready
   useEffect(() => {

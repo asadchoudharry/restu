@@ -73,11 +73,14 @@ export function AdminSlaAndWhatsappPage() {
   const [incidents, setIncidents] = useState<DetectedIncident[]>([]);
   const [reportLogs, setReportLogs] = useState<WhatsappReportLog[]>([]);
   const [previewMsg, setPreviewMsg] = useState('');
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadSummary = useCallback(async () => {
     setLoading(true);
     try {
       const res = await fetch('/api/v1/sla-ops/summary', {credentials: 'include' });
+      if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.message || `SLA reports could not load (${res.status}). Sign in again as master admin.`); }
+      setLoadError(null);
       if (res.ok) {
         const d = await res.json();
         setMetrics(d.metrics);
@@ -86,7 +89,7 @@ export function AdminSlaAndWhatsappPage() {
         setReportLogs(d.reportLogs || []);
         setPreviewMsg(d.dailyReportPreview || '');
       }
-    } finally {
+    } catch (err) { setLoadError(err instanceof Error ? err.message : 'SLA reports could not load.'); } finally {
       setLoading(false);
     }
   }, []);
@@ -182,7 +185,9 @@ export function AdminSlaAndWhatsappPage() {
         </div>
       }
     >
-      {loading || !metrics || !config ? (
+      {loadError ? (
+        <div className="rounded-2xl bg-white border border-red-200 p-8 text-center space-y-3"><p className="text-sm text-red-800">{loadError}</p><button type="button" onClick={() => void loadSummary()} className="px-4 py-2 rounded-lg bg-[#C8F546] font-semibold cursor-pointer">Retry</button></div>
+      ) : loading || !metrics || !config ? (
         <div className="h-64 rounded-2xl bg-white border border-[#101820]/10 animate-pulse" />
       ) : (
         <div className="space-y-6">

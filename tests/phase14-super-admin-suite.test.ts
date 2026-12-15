@@ -13,6 +13,7 @@ import { createSuperAdminSuiteRouter, getSuperAdminSuiteState } from '../server/
 function startTestServer() {
   const app = express();
   app.use(express.json());
+  app.use((req, _res, next) => { (req as typeof req & { sessionUser?: { role: string } }).sessionUser = { role: 'PLATFORM_ADMIN' }; next(); });
   app.use('/api/v1/super-admin', createSuperAdminSuiteRouter());
   return new Promise<{ server: http.Server; baseUrl: string }>((resolve) => {
     const server = app.listen(0, '127.0.0.1', () => {
@@ -131,4 +132,23 @@ test('Phase 14: Super Admin UI pages & routes are wired cleanly', () => {
   assert.match(layoutSrc, /\/admin\/comms/);
   assert.match(layoutSrc, /\/admin\/crm/);
   assert.match(serverSrc, /\/api\/v1\/super-admin/);
+});
+
+test('Super Admin plans: add new plan and activate/deactivate controls public pricing', async () => {
+  const { server, baseUrl } = await startTestServer();
+  try {
+    const createRes = await fetch(`${baseUrl}/api/v1/super-admin/plans`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Pro Chain Test', monthlyPkr: 30000, maxBranches: 10, features: ['Everything'], active: false }) });
+    assert.equal(createRes.status, 201);
+    const created = await createRes.json();
+    assert.equal(created.plan.id, 'pro-chain-test');
+    assert.equal(created.plan.active, false);
+    let pub = await (await fetch(`${baseUrl}/api/v1/super-admin/plans/public`)).json();
+    assert.equal(pub.plans.some((p: { id: string }) => p.id === 'pro-chain-test'), false);
+    const actRes = await fetch(`${baseUrl}/api/v1/super-admin/plans/pro-chain-test`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ active: true }) });
+    assert.equal(actRes.status, 200);
+    pub = await (await fetch(`${baseUrl}/api/v1/super-admin/plans/public`)).json();
+    assert.equal(pub.plans.some((p: { id: string }) => p.id === 'pro-chain-test'), true);
+    const dupRes = await fetch(`${baseUrl}/api/v1/super-admin/plans`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Pro Chain Test' }) });
+    assert.equal(dupRes.status, 409);
+  } finally { server.close(); }
 });

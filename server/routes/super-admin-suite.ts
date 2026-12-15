@@ -24,9 +24,9 @@ export function createSuperAdminSuiteRouter(deps?: {
   const router = express.Router();
 
   // PUBLIC: Live Frontend Pricing Plans (consumed by /pricing so Super Admin edits go live immediately!)
-  router.get('/plans/public', (_req: Request, res: Response) => {
+  router.get(['/plans/public', '/pricing/public'], (_req: Request, res: Response) => {
     res.json({
-      plans: platformState.plans,
+      plans: platformState.plans.filter((plan) => plan.active !== false),
       updatedAt: new Date().toISOString(),
     });
   });
@@ -83,6 +83,16 @@ export function createSuperAdminSuiteRouter(deps?: {
       fb.lastSyncedAt = now;
     }
     res.status(201).json({ ok: true, lead });
+  });
+
+  // All remaining Super Admin routes require a verified platform-admin session.
+  router.use((req: Request, res: Response, next) => {
+    const role = (req as Request & { sessionUser?: { role?: string } }).sessionUser?.role;
+    if (role !== 'PLATFORM_ADMIN') {
+      res.status(403).json({ error: 'MASTER_ADMIN_REQUIRED', message: 'Master admin sign-in is required for this page.' });
+      return;
+    }
+    next();
   });
 
   // --- SMTP SETTINGS ---
@@ -254,6 +264,25 @@ export function createSuperAdminSuiteRouter(deps?: {
     res.json({ plans: platformState.plans });
   });
 
+  router.post('/plans', (req: Request, res: Response) => {
+    const body = (req.body || {}) as Partial<{ id: string; name: string; tagline: string; badge: string; monthlyPkr: number; annualDiscountPct: number; maxBranches: number; features: string[]; highlighted: boolean; active: boolean }>;
+    const name = body.name?.trim();
+    if (!name) { res.status(400).json({ error: 'PLAN_NAME_REQUIRED', message: 'Plan name is required.' }); return; }
+    const baseId = (body.id?.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-') || name.toLowerCase().replace(/[^a-z0-9]+/g, '-')).replace(/^-+|-+$/g, '');
+    if (!baseId) { res.status(400).json({ error: 'PLAN_ID_INVALID', message: 'Plan ID is invalid.' }); return; }
+    if (platformState.plans.some((plan) => plan.id === baseId)) { res.status(409).json({ error: 'PLAN_EXISTS', message: `Plan ID ${baseId} already exists.` }); return; }
+    const plan: EditablePlanRecord = {
+      id: baseId, name, tagline: body.tagline?.trim() || '', badge: body.badge?.trim() || undefined,
+      monthlyPaisa: Math.max(0, Math.round((Number(body.monthlyPkr) || 0) * 100)),
+      annualDiscountPct: Math.max(0, Math.min(50, Math.round(Number(body.annualDiscountPct) || 0))),
+      maxBranches: Math.max(1, Math.round(Number(body.maxBranches) || 1)),
+      features: Array.isArray(body.features) ? body.features.map((x) => String(x).trim()).filter(Boolean) : [],
+      highlighted: Boolean(body.highlighted), active: body.active !== false, updatedAt: new Date().toISOString(),
+    };
+    platformState.plans.push(plan);
+    res.status(201).json({ plan, plans: platformState.plans });
+  });
+
   router.put('/plans/:id', (req: Request, res: Response) => {
     const plan = platformState.plans.find((p) => p.id === req.params.id);
     if (!plan) {
@@ -269,6 +298,7 @@ export function createSuperAdminSuiteRouter(deps?: {
       maxBranches: number;
       features: string[];
       highlighted: boolean;
+      active: boolean;
       notifyTenantsOnPriceChange: boolean;
       effectiveDate: string;
     }>;
@@ -290,6 +320,7 @@ export function createSuperAdminSuiteRouter(deps?: {
       plan.features = body.features.map((f) => String(f).trim()).filter(Boolean);
     }
     if (typeof body.highlighted === 'boolean') plan.highlighted = body.highlighted;
+    if (typeof body.active === 'boolean') plan.active = body.active;
     plan.updatedAt = new Date().toISOString();
 
     let priceChangeBroadcast: TenantBroadcastRecord | null = null;
@@ -384,7 +415,7 @@ export function createSuperAdminSuiteRouter(deps?: {
       phone: body.phone?.trim() || '',
       email: body.email?.trim() || '',
       city: body.city?.trim() || 'Lahore',
-      source: body.source || 'WEBSITE',
+      source: (['FACEBOOK_LEAD_AD','WEBSITE','WHATSAPP','REFERRAL','OUTBOUND'] as const).includes(body.source as never) ? body.source! : 'WEBSITE',
       stage: 'NEW',
       estimatedMrrPaisa: Math.max(0, Math.round((Number(body.estimatedMrrPkr) || 19500) * 100)),
       branchesCount: Math.max(1, Math.round(Number(body.branchesCount) || 1)),
@@ -403,7 +434,7 @@ export function createSuperAdminSuiteRouter(deps?: {
       return;
     }
     const body = (req.body || {}) as Partial<{ stage: CrmStage; notes: string; provisionedSlug: string }>;
-    if (body.stage) lead.stage = body.stage;
+    if (body.stage && (['NEW','CONTACTED','DEMO_SCHEDULED','PROPOSAL_SENT','WON','LOST'] as const).includes(body.stage)) lead.stage = body.stage;
     if (body.notes !== undefined) lead.notes = body.notes;
     if (body.provisionedSlug) lead.provisionedSlug = body.provisionedSlug;
     lead.updatedAt = new Date().toISOString();

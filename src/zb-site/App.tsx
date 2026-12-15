@@ -1,4 +1,4 @@
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { SiteLayout } from '@zb/components/SiteLayout';
 import { FeedbackProvider } from '@zb/components/ui/FeedbackProvider';
@@ -106,6 +106,20 @@ function MarketingShell({ children }: { children: React.ReactNode }) {
 
 function HostRouter() {
   const host = useHostContext();
+  const [customSlug, setCustomSlug] = useState<string | null>(null);
+  const [customChecked, setCustomChecked] = useState(false);
+  useEffect(() => {
+    if (!host.isCustomDomain) return;
+    fetch(`/api/v1/tenant-portal/resolve-domain?domain=${encodeURIComponent(host.hostname)}`)
+      .then(async (r) => { if (r.ok) { const d = await r.json(); setCustomSlug(d.tenantSlug || null); } })
+      .catch(() => undefined)
+      .finally(() => setCustomChecked(true));
+  }, [host.isCustomDomain, host.hostname]);
+  if (host.isCustomDomain) {
+    if (!customChecked) return <RouteLoadingFallback />;
+    if (customSlug) return (<Suspense fallback={<RouteLoadingFallback />}><TenantHostRouter slug={customSlug} /></Suspense>);
+    return (<div className="min-h-screen grid place-items-center p-6 text-center"><div><h1 className="text-xl font-bold">Domain not connected yet</h1><p className="text-sm text-slate-600 mt-2">{host.hostname} is not verified for a restaurant workspace. Add it in Dashboard → Custom Domain, point DNS, then verify.</p></div></div>);
+  }
 
   // Production app.zillbill.com dedicated host
   if (host.isProductionDomain && host.kind === 'app') {

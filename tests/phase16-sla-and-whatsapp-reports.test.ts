@@ -17,6 +17,7 @@ function startTestServer() {
 
   const app = express();
   app.use(express.json());
+  app.use((req, _res, next) => { (req as typeof req & { sessionUser?: { role: string } }).sessionUser = { role: 'PLATFORM_ADMIN' }; next(); });
   app.use('/api/v1/sla-ops', createSlaAndWhatsappRouter());
   return new Promise<{ server: http.Server; baseUrl: string; sentMessages: typeof sentMessages }>((resolve) => {
     const server = app.listen(0, '127.0.0.1', () => {

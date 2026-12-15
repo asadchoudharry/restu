@@ -217,7 +217,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   };
 
   const ackIntercomPing = async (id: string) => {
-    const res = await fetch(`/api/v1/kds/intercom/${id}/ack`, { credentials: 'include', method: 'POST', credentials: 'include' });
+    const res = await fetch(`/api/v1/kds/intercom/${id}/ack`, { credentials: 'include', method: 'POST' });
     if (res.ok) {
       if (soundEnabled) playKdsBumpBeep();
       const data = await res.json();
@@ -317,6 +317,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
     if (soundEnabled) {
       playKdsBumpBeep();
     }
+    if (voiceEnabled) speakAnnouncement(`Order ${ticket.orderNumber} for ${ticket.tableName ? `Table ${ticket.tableName}` : ticket.channel.replace('_', ' ')} is ready`);
     setBagModalTicket(null);
 
     // Beat 1: Immediate emerald confirmation flash on the bumped ticket & KDS board rail
@@ -360,7 +361,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
 
   const ackDiff = async (ticketId: string) => {
     if (soundEnabled) playKdsChime('diff');
-    const res = await fetch(`/api/v1/kds/tickets/${ticketId}/ack-diff`, { credentials: 'include', method: 'POST', credentials: 'include' });
+    const res = await fetch(`/api/v1/kds/tickets/${ticketId}/ack-diff`, { credentials: 'include', method: 'POST' });
     if (res.ok) onRefresh(await res.json());
   };
 

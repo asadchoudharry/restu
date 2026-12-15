@@ -18,6 +18,7 @@ interface CustomDomainItem {
   domain: string;
   cnameHost: string;
   cnameTarget: string;
+  aRecordTarget?: string;
   txtHost: string;
   txtValue: string;
   cnameVerified: boolean;
@@ -36,17 +37,20 @@ export function TenantDomainDnsPanel({ tenantSlug }: { tenantSlug: string }) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [newDomain, setNewDomain] = useState('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadDomains = useCallback(async () => {
     setLoading(true);
     try {
       const res = await fetch('/api/v1/tenant-portal/domains', { credentials: 'include' });
+      if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d.message || `Domains could not load (${res.status}). Sign in again.`); }
+      setLoadError(null);
       if (res.ok) {
         const data = await res.json();
         setDefaultSubdomain(data.defaultSubdomain || `${tenantSlug}.zillbill.com`);
         setDomains(data.customDomains || []);
       }
-    } finally {
+    } catch (err) { setLoadError(err instanceof Error ? err.message : 'Domains could not load.'); } finally {
       setLoading(false);
     }
   }, [tenantSlug]);
@@ -100,7 +104,7 @@ export function TenantDomainDnsPanel({ tenantSlug }: { tenantSlug: string }) {
       }
       setDomains(data.customDomains || []);
       if (data.domain?.status === 'VERIFIED') {
-        toast.success(`${data.domain.domain} verified! Auto-TLS SSL is now ACTIVE.`);
+        toast.success(`${data.domain.domain} DNS verified. SSL provisioning has started.`);
       } else {
         toast.error(data.dnsResult?.errorNote || 'DNS records not detected yet. Wait for propagation and retry.');
       }
@@ -125,6 +129,7 @@ export function TenantDomainDnsPanel({ tenantSlug }: { tenantSlug: string }) {
 
   return (
     <div className="space-y-5">
+      {loadError && <div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-800 flex flex-wrap items-center justify-between gap-3"><span>{loadError}</span><button type="button" onClick={() => void loadDomains()} className="px-3 py-1.5 rounded-lg bg-white border border-red-200 font-semibold cursor-pointer">Retry</button></div>}
       {/* Default Zill Bill Subdomain */}
       <div className="rounded-2xl bg-white border border-[#101820]/12 p-5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
@@ -157,7 +162,7 @@ export function TenantDomainDnsPanel({ tenantSlug }: { tenantSlug: string }) {
         <div>
           <h3 className="text-sm font-bold text-[#101820]">Connect a Custom Domain (White-Label POS &amp; Ordering)</h3>
           <p className="text-xs text-[#64748B] mt-0.5">
-            Point your own domain (e.g. <code className="font-mono">order.yourbrand.pk</code> or <code className="font-mono">pos.yourbrand.com</code>) via CNAME &amp; TXT DNS verification.
+            Use a subdomain (e.g. <code className="font-mono">order.yourbrand.pk</code>) — apex/root domains cannot use a CNAME at most DNS providers. Add the TXT record plus either the CNAME (subdomain) or A record (apex/root) shown below, then press Verify.
           </p>
         </div>
         <div className="flex flex-wrap gap-2.5">
@@ -283,6 +288,7 @@ export function TenantDomainDnsPanel({ tenantSlug }: { tenantSlug: string }) {
                         </button>
                       </td>
                     </tr>
+                    {dom.aRecordTarget && (<tr><td className="py-2.5 px-3 font-bold text-sky-700">A (apex/root option)</td><td className="py-2.5 px-3 text-[#101820]">{dom.domain}</td><td className="py-2.5 px-3 text-[#101820]">{dom.aRecordTarget}</td><td className="py-2.5 px-3"><button type="button" onClick={() => void copyValue(`${dom.id}-a`, dom.aRecordTarget || '', 'A record')} className="text-indigo-700 hover:underline font-semibold cursor-pointer">{copiedKey === `${dom.id}-a` ? 'Copied' : 'Copy'}</button></td></tr>)}
                     <tr>
                       <td className="py-2.5 px-3 font-bold text-emerald-700">TXT</td>
                       <td className="py-2.5 px-3 text-[#101820]">{dom.txtHost}</td>

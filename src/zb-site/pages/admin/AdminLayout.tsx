@@ -277,7 +277,7 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
                 <X className="w-5 h-5" aria-hidden="true" />
               </button>
             </div>
-            <nav className="flex-1 p-4 space-y-1">
+            <nav className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 space-y-1 pb-[max(1rem,env(safe-area-inset-bottom))]">
               {ADMIN_NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = item.to === '/admin' ? pathname === '/admin' : pathname.startsWith(item.to);

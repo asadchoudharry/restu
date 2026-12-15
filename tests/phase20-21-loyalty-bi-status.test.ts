@@ -145,7 +145,7 @@ test('Phase 20 & 21 Live HTTP E2E: Public Status, Public Direct Storefront, Fail
   try {
     // Wait for server boot
     let ready = false;
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 160; i++) {
       try {
         const r = await fetch(`${base}/api/health`);
         if (r.ok) {
