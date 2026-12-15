@@ -59,7 +59,10 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 2 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,svg,woff2}'],
           globIgnores: ['**/mockups/**', 'src/assets/**', '**/*.{jpg,jpeg,webp,png}'],
-          navigateFallbackDenylist: [/^\/api\//],
+          // Auth/admin navigations must always hit the network for a fresh
+          // index.html: a stale precached shell predates newer routes
+          // (e.g. /admin/login) and renders NotFound for them.
+          navigateFallbackDenylist: [/^\/api\//, /^\/admin(\/|$)/, /^\/login(\/|$)/, /^\/reset-password(\/|$)/],
           runtimeCaching: [
             {
               urlPattern: ({request}) => request.destination === 'image',
