@@ -370,7 +370,7 @@ export default function App(props: LivePosEmbedProps = {}) {
   const handleSwitchSandbox = async (enterSandbox: boolean) => {
     setSandboxBusy(true);
     try {
-      const targetTenantId = enterSandbox ? 'rektrs-sandbox' : 'rektrs-flagship';
+      const targetTenantId = enterSandbox ? 'rektrs-sandbox' : 'rektrs';
       // Leaving sandbox or toggling on lock screen clears any sandbox token and loads the target lock screen cleanly.
       if (!ctx?.user || !enterSandbox) {
         if (ctx?.user) {

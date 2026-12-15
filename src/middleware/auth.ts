@@ -200,7 +200,7 @@ export function verifyZillBillSessionCookie(raw: string | undefined): ZillBillPo
 export function resolveAuthorizedTenantId(
   session: Pick<SessionPayload, 'tenantId' | 'role' | 'isSandboxSession'> | null | undefined,
   requestedTenantId: string | undefined,
-  defaultTenantId = 'rektrs-flagship'
+  defaultTenantId = 'rektrs'
 ): { tenantId: string; crossTenantBlocked: boolean } {
   const cleanRequested = (requestedTenantId || '').trim();
   if (!session) {
@@ -358,7 +358,7 @@ export async function attachSessionUser(req: AuthedRequest, res: Response, next:
         email: zb.email,
         role: zb.master_admin ? 'PLATFORM_ADMIN' : 'OWNER',
         authMode: 'OIDC',
-        tenantId: cookies['rektrs_tenant'] || 'rektrs-flagship',
+        tenantId: cookies['rektrs_tenant'] || 'rektrs',
         surface: zb.master_admin ? 'SUPER_ADMIN' : 'TENANT_PORTAL',
         iat: nowSec,
         exp: zb.exp > 1e12 ? Math.floor(zb.exp / 1000) : zb.exp,

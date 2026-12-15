@@ -282,7 +282,7 @@ import {
 import crypto from 'crypto';
 
 const PORT = Number(process.env.PORT) || 3000;
-const DEFAULT_TENANT_ID = 'rektrs-flagship';
+const DEFAULT_TENANT_ID = process.env['DEFAULT_TENANT_ID']?.trim() || 'rektrs';
 
 function createSeedForTenant(opts: {
   tenantId: string;
@@ -1610,7 +1610,8 @@ async function startServer() {
 
       // Enforce live tenant suspension across operational POS / KDS / Waiter / Owner routes
       const tenantMeta = tenantsDirectory.find((t) => t.id === loaded.tenantId || t.slug === loaded.tenantId);
-      if ((tenantMeta?.status === 'SUSPENDED' || tenantMeta?.status === 'ARCHIVED') && !req.path.startsWith('/platform/')) {
+      const isTenantExemptPublicPath = req.path.startsWith('/super-admin/') && req.path.endsWith('/public') || req.path === '/sla-ops/public-status';
+      if ((tenantMeta?.status === 'SUSPENDED' || tenantMeta?.status === 'ARCHIVED') && !req.path.startsWith('/platform/') && !isTenantExemptPublicPath) {
         res.status(403).json({
           error: tenantMeta.status === 'ARCHIVED' ? 'TENANT_ARCHIVED' : 'TENANT_SUSPENDED',
           message: tenantMeta.status === 'ARCHIVED'

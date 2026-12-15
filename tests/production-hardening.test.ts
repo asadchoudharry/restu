@@ -445,3 +445,11 @@ test('Production pilot: critical writes awaited, archived tenants blocked, PWA p
   assert.match(viteSrc, /maximumFileSizeToCacheInBytes: 2 \* 1024 \* 1024/);
   assert.match(viteSrc, /restu-images-cache/);
 });
+
+test('Pilot: default tenant is owner workspace, public plans exempt from archive block', () => {
+  const serverSrc = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
+  assert.match(serverSrc, /DEFAULT_TENANT_ID.*\|\| 'rektrs'/);
+  assert.match(serverSrc, /isTenantExemptPublicPath/);
+  const repoSrc = fs.readFileSync(path.join(process.cwd(), 'src/db/repository.ts'), 'utf8');
+  assert.match(repoSrc, /seedDefaults = isStrictProductionMode\(\)/);
+});

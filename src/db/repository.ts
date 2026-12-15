@@ -359,7 +359,10 @@ export async function ensureTenantsSeeded(
       },
     ];
 
-    for (const t of defaults) {
+    // Fresh production databases must not be seeded with demo/sample
+    // tenants; only the isolated training sandbox is created.
+    const seedDefaults = isStrictProductionMode() ? defaults.filter((t) => t.isSandbox) : defaults;
+    for (const t of seedDefaults) {
       const seedState = createSeedForTenant({
         tenantId: t.id,
         tenantName: t.name,
