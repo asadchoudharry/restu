@@ -29,9 +29,10 @@ import { formatPKR } from '../utils/money.ts';
 import { OperationsControlDeck } from './OperationsControlDeck.tsx';
 import { AiBusinessIntelligenceHub } from './AiBusinessIntelligenceHub.tsx';
 import { TableQrAndExpoHub } from './TableQrAndExpoHub.tsx';
+import { CateringAndCommissaryHub } from './CateringAndCommissaryHub.tsx';
 import { flushOfflineLanQueue, getOfflineLanQueue } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
@@ -664,6 +665,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     { id: 'OPS_CONTROLS', label: 'Ops Controls: Lock, FEFO & Hardware', icon: ShieldAlert },
     { id: 'AI_BI', label: 'AI Business Intelligence & Copilot', icon: Activity },
     { id: 'TABLE_QR_EXPO', label: 'Table QR, Expo & Multi-Branch', icon: Globe },
+    { id: 'CATERING_COMMISSARY', label: 'Catering Contracts & Commissary', icon: Truck },
   ];
 
   return (
@@ -1527,6 +1529,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         )}
         {activeTab === 'AI_BI' && <AiBusinessIntelligenceHub />}
         {activeTab === 'TABLE_QR_EXPO' && <TableQrAndExpoHub ctx={ctx} />}
+        {activeTab === 'CATERING_COMMISSARY' && <CateringAndCommissaryHub ctx={ctx} />}
       </div>
     </div>
   );
