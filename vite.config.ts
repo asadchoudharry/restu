@@ -53,6 +53,12 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          // Every deploy purges the previous precache: the new service
+          // worker activates immediately, claims open tabs and deletes
+          // outdated caches, then main.tsx reloads once on takeover.
+          cleanupOutdatedCaches: true,
+          skipWaiting: true,
+          clientsClaim: true,
           // Precache only the app shell. Marketing mockups and food
           // photography are heavy (previously ~20 MB precache) and load
           // on demand via runtime caching instead of blocking install.

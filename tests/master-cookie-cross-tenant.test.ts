@@ -15,6 +15,34 @@ test('PLATFORM_ADMIN is never cross-tenant blocked (modules page)', () => {
 
 test('master portal cookie wins over stale tenant POS session, sandbox stays isolated', () => {
   const src = fs.readFileSync(path.resolve(import.meta.dirname, '../src/middleware/auth.ts'), 'utf8');
-  assert.match(src, /masterWins = zb\.master_admin && !req\.sessionUser\?\.isSandboxSession/);
+  assert.match(src, /zb\.master_admin && \(!req\.sessionUser\?\.isSandboxSession \|\| isPortalApi\)/);
   assert.match(src, /if \(!req\.sessionUser \|\| isPortalApi \|\| masterWins\)/);
+});
+
+test('master cookie opens feature-modules even with stale sandbox POS session', async () => {
+  process.env.SESSION_SIGNING_SECRET = 'test-session-secret-at-least-32-characters-long';
+  const crypto = await import('node:crypto');
+  const { attachSessionUser, signSessionToken } = await import('../src/middleware/auth.ts');
+  const sandboxToken = signSessionToken({
+    id: 'sandbox-owner', name: 'Sandbox Owner', role: 'OWNER', authMode: 'OIDC',
+    tenantId: 'rektrs-sandbox', email: 'asadchoudhary@rektrs.com', isSandboxSession: true,
+  });
+  const body = Buffer.from(JSON.stringify({
+    email: 'asadchoudhary@rektrs.com', name: 'Asad Ahmad', master_admin: true,
+    exp: Date.now() + 60 * 60 * 1000,
+  })).toString('base64url');
+  const sig = crypto.createHmac('sha256', process.env.SESSION_SIGNING_SECRET).update(body).digest('base64url');
+  const req: any = {
+    path: '/feature-modules/overview',
+    method: 'GET',
+    headers: {
+      cookie: `rektrs_session=${encodeURIComponent(sandboxToken)}; zillbill_session=${body}.${sig}; rektrs_tenant=rektrs`,
+    },
+    query: {},
+  };
+  const res: any = { setHeader() {}, status() { return this; }, json() { return this; } };
+  await new Promise<void>((resolve) => { void attachSessionUser(req, res, () => resolve()); });
+  assert.equal(req.sessionUser.role, 'PLATFORM_ADMIN');
+  assert.equal(req.crossTenantBlocked, false);
+  assert.equal(req.activeTenantId, 'rektrs');
 });

@@ -87,3 +87,19 @@ Add to root/deploy crontab (`crontab -e`):
    docker compose -f deploy/docker-compose.prod.yml --env-file deploy/.env.production up -d --build app
    ```
 3. All forward migrations (`010_*`+) are strictly additive so rolling back the application container does not break existing schema columns.
+
+
+## Cache purge after every deploy (mandatory)
+
+After every deploy, purge and verify the cache before calling it live:
+
+```bash
+./scripts/purge-cache-after-deploy.sh https://restu.129.146.96.133.sslip.io
+```
+
+It forces revalidation of `/`, `/admin/login`, `/admin/modules`,
+`/admin/profile`, `/sw.js`, `/registerSW.js` and the manifest, checks
+`Cache-Control: no-store` on the shell/service worker, and verifies the
+fresh index bundle is served. Browsers delete the outdated Workbox
+precache when the new service worker activates
+(`cleanupOutdatedCaches` + `skipWaiting` + `clientsClaim`).

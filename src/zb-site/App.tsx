@@ -91,6 +91,9 @@ const AdminTeamRolesPage = lazy(() =>
 const AdminHiddenDemoPage = lazy(() =>
   import('@zb/pages/admin/AdminHiddenDemoPage').then((m) => ({ default: m.AdminHiddenDemoPage }))
 );
+const AdminProfilePage = lazy(() =>
+  import('@zb/pages/admin/AdminProfilePage').then((m) => ({ default: m.AdminProfilePage }))
+);
 
 /* ── Live Tenant Workspace & POS Runtime (<slug>.zillbill.com or /t/:slug/*) ── */
 const TenantHostRouter = lazy(() =>
@@ -155,6 +158,7 @@ function HostRouter() {
           <Route path="/admin/sla-reports" element={<AdminSlaAndWhatsappPage />} />
           <Route path="/admin/plans" element={<AdminPlansPage />} />
           <Route path="/admin/modules" element={<AdminModulesPage />} />
+          <Route path="/admin/profile" element={<AdminProfilePage />} />
           <Route path="/admin/login" element={<NativeAuthPage mode="login" adminLogin />} />
           <Route path="/admin/hidden-demo" element={<AdminHiddenDemoPage />} />
           <Route path="/status" element={<SystemStatusPage />} />
@@ -196,6 +200,7 @@ function HostRouter() {
         <Route path="/admin/sla-reports" element={<AdminSlaAndWhatsappPage />} />
         <Route path="/admin/plans" element={<AdminPlansPage />} />
           <Route path="/admin/modules" element={<AdminModulesPage />} />
+          <Route path="/admin/profile" element={<AdminProfilePage />} />
           <Route path="/admin/login" element={<NativeAuthPage mode="login" adminLogin />} />
           <Route path="/admin/hidden-demo" element={<AdminHiddenDemoPage />} />
 

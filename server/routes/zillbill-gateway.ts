@@ -1812,14 +1812,105 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       res.json({ authenticated: false });
       return;
     }
-    const adminRole = store.getAdminRole(session.email) || undefined;
+    const currentUser = store.usersByEmail.get(session.email.trim().toLowerCase());
+    const email = currentUser?.email || session.email;
+    const adminRole = store.getAdminRole(email) || undefined;
     res.json({
       authenticated: true,
       user: {
-        email: session.email,
-        name: session.name,
-        master_admin: Boolean(session.master_admin || adminRole !== undefined),
+        email,
+        name: currentUser?.name || session.name,
+        master_admin: Boolean(currentUser?.master_admin || session.master_admin || adminRole !== undefined),
         admin_role: adminRole,
+      },
+    });
+  });
+
+  // Profile edit for the signed-in account (Super Admin My Profile + owner).
+  // Name-only edits need just the session; email/password changes require the
+  // current password when the account has one. Master-admin rights, tenant
+  // slug binding and admin-team membership follow an email change.
+  router.patch('/api/v1/auth/profile', authLimiter, (req: Request, res: Response) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Please sign in again to edit your profile.' });
+      return;
+    }
+    const oldEmail = session.email.trim().toLowerCase();
+    const user = store.usersByEmail.get(oldEmail);
+    if (!user) {
+      res.status(404).json({ error: 'Account not found. Please sign in again.' });
+      return;
+    }
+    const b = (req.body || {}) as Record<string, unknown>;
+    const name = String(b.name ?? user.name).trim();
+    const email = String(b.email ?? user.email).trim().toLowerCase();
+    const currentPw = String(b.currentPassword || '');
+    const newPw = String(b.newPassword || '');
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Please enter your full name.' });
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (newPw && newPw.length < 8) {
+      res.status(400).json({ error: 'New password must be at least 8 characters long.' });
+      return;
+    }
+    const emailChanged = email !== oldEmail;
+    if (emailChanged && store.usersByEmail.has(email)) {
+      res.status(409).json({ error: 'An account with this email already exists.' });
+      return;
+    }
+    if ((emailChanged || newPw) && user.password_hash) {
+      if (!currentPw || !verifySecretScrypt(currentPw, user.password_hash)) {
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+    }
+    const wasMaster = Boolean(user.master_admin || isMasterAdminEmail(oldEmail) || store.getAdminRole(oldEmail));
+    user.name = name;
+    if (newPw) {
+      user.password_hash = hashSecretScrypt(newPw);
+      if (user.auth_provider === 'google') user.auth_provider = 'both';
+    }
+    if (emailChanged) {
+      store.usersByEmail.delete(oldEmail);
+      user.email = email;
+      user.master_admin = wasMaster;
+      store.usersByEmail.set(email, user);
+      const slug = store.slugByEmail.get(oldEmail);
+      if (slug) {
+        store.slugByEmail.delete(oldEmail);
+        store.slugByEmail.set(email, slug);
+        const bundle = store.bundlesBySlug.get(slug);
+        if (bundle) {
+          bundle.account.email = email;
+          bundle.account.owner_name = name;
+        }
+      }
+      for (const member of store.adminTeam) {
+        if (member.email.toLowerCase() === oldEmail) {
+          member.email = email;
+          member.name = name;
+          if (wasMaster) { member.admin_role = 'MASTER_ADMIN'; member.active = true; }
+        }
+      }
+    } else if (wasMaster) {
+      user.master_admin = true;
+    }
+    persistControlState();
+    const sess = issueSessionCookie(req, res, user);
+    res.json({
+      ok: true,
+      authenticated: true,
+      user: {
+        email: sess.email,
+        name: sess.name,
+        master_admin: sess.master_admin,
+        admin_role: store.getAdminRole(sess.email) || undefined,
       },
     });
   });

@@ -345,6 +345,7 @@ export async function attachSessionUser(req: AuthedRequest, res: Response, next:
   // Bridge Zill Bill Portal cookie (zillbill_session): always prefer valid Super Admin / Portal cookie on portal routes or when no POS session is set
   const isPortalApi =
     req.path.startsWith('/super-admin') ||
+    req.path.startsWith('/feature-modules') ||
     req.path.startsWith('/sla-ops') ||
     req.path.startsWith('/tenant-portal') ||
     req.path.startsWith('/security-push');
@@ -362,8 +363,12 @@ export async function attachSessionUser(req: AuthedRequest, res: Response, next:
       // A master-admin portal cookie always wins over a stale tenant-scoped
       // POS session (otherwise /admin/modules etc. hit CROSS_TENANT_FORBIDDEN
       // when the tenant cookie differs from the POS session tenant).
-      // Sandbox sessions stay isolated and are never overridden.
-      const masterWins = zb.master_admin && !req.sessionUser?.isSandboxSession;
+      // Sandbox POS sessions stay isolated on operational routes, but a
+      // master-admin portal cookie must still open Super Admin surfaces
+      // (e.g. /admin/modules -> /feature-modules) even when a stale hidden
+      // demo/sandbox POS session is present in the same browser.
+      const masterWins =
+        zb.master_admin && (!req.sessionUser?.isSandboxSession || isPortalApi);
       if (!req.sessionUser || isPortalApi || masterWins) {
       const nowSec = Math.floor(Date.now() / 1000);
       req.sessionUser = {

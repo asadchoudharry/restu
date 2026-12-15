@@ -18,6 +18,7 @@ import {
   Receipt,
   Shield,
   ShieldAlert,
+  UserRound,
   X,
 } from 'lucide-react';
 import { BRAND_ASSETS } from '@zb/data/assets';
@@ -38,6 +39,7 @@ const ADMIN_NAV_ITEMS = [
   { to: '/admin/sla-reports', label: 'SLA & WhatsApp Reports', icon: Activity },
   { to: '/admin/plans', label: 'Live Pricing & Plans', icon: Layers },
   { to: '/admin/modules', label: 'Modules & Switches', icon: Boxes },
+  { to: '/admin/profile', label: 'My Profile', icon: UserRound },
 ] as const;
 
 interface AdminLayoutProps {
@@ -160,7 +162,7 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
                 to={item.to}
                 className={`min-h-[40px] flex items-center gap-3 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors ${
                   active
-                    ? 'bg-white/10 text-[#C8F546]'
+                    ? 'bg-[#C8F546] text-[#101820] font-semibold'
                     : 'text-slate-300 hover:bg-white/5 hover:text-white'
                 }`}
               >
@@ -182,7 +184,7 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
         </nav>
 
         <div className="p-3.5 border-t border-white/10 space-y-2.5 shrink-0">
-          <div className="px-2 space-y-1">
+          <Link to="/admin/profile" className="block rounded-lg px-2 py-1.5 space-y-1 hover:bg-white/5" aria-label="Edit my profile">
             <div className="flex items-center justify-between gap-2">
               <div className="text-xs font-semibold text-white truncate">{session.name || 'Master Admin'}</div>
               <span className="text-[10px] font-mono-tabular px-1.5 py-0.5 rounded bg-[#C8F546]/15 text-[#C8F546] shrink-0">
@@ -190,7 +192,8 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
               </span>
             </div>
             <div className="text-[11px] text-slate-400 truncate">{session.email}</div>
-          </div>
+            <div className="text-[11px] font-medium text-[#C8F546]">Edit profile, email & password</div>
+          </Link>
           <button
             type="button"
             onClick={() => void handleLogout()}
@@ -245,7 +248,7 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
         aria-label="Mobile admin navigation"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-[#101820] border-t border-white/10 grid grid-cols-5"
       >
-        {ADMIN_NAV_ITEMS.slice(0, 5).map((item) => {
+        {ADMIN_NAV_ITEMS.filter((item) => ['/admin', '/admin/tenants', '/admin/plans', '/admin/modules', '/admin/profile'].includes(item.to)).map((item) => {
           const Icon = item.icon;
           const active = item.to === '/admin' ? pathname === '/admin' : pathname.startsWith(item.to);
           return (
@@ -289,7 +292,7 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
                     to={item.to}
                     onClick={() => setMobileOpen(false)}
                     className={`min-h-[44px] flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium ${
-                      active ? 'bg-white/10 text-[#C8F546]' : 'text-slate-300'
+                      active ? 'bg-[#C8F546] text-[#101820] font-semibold' : 'text-slate-300'
                     }`}
                   >
                     <Icon className="w-4 h-4" aria-hidden="true" />
@@ -298,7 +301,15 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-white/10">
+            <div className="p-4 border-t border-white/10 space-y-2">
+              <Link to="/admin/profile" onClick={() => setMobileOpen(false)} className="block rounded-lg bg-white/5 px-3.5 py-2.5">
+                <span className="block text-sm font-semibold text-white truncate">{session.name || 'Master Admin'}</span>
+                <span className="block text-xs text-slate-400 truncate">{session.email}</span>
+                <span className="block text-xs font-medium text-[#C8F546] mt-1">Edit profile, email & password</span>
+              </Link>
+              <Link to="/dashboard" onClick={() => setMobileOpen(false)} className="min-h-[44px] flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium text-slate-300">
+                <CreditCard className="w-4 h-4" aria-hidden="true" /><span>Customer Dashboard</span>
+              </Link>
               <button
                 type="button"
                 onClick={() => {
