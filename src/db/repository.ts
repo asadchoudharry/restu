@@ -423,7 +423,7 @@ export async function listTenantsFromSql(): Promise<TenantSummary[]> {
       branchName: r.branchName,
       currency: r.currency as CurrencyCode,
       packageTier: r.packageTier as TenantSummary['packageTier'],
-      status: r.status as 'ACTIVE' | 'SUSPENDED',
+      status: r.status as 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED',
       isSandbox: r.isSandbox,
       onboarded: r.onboarded,
       monthlyMrrPkr: r.monthlyMrrPkr,
@@ -772,7 +772,7 @@ export async function createTenantInSql(params: {
       branchName: inserted.branchName,
       currency: inserted.currency as CurrencyCode,
       packageTier: inserted.packageTier as TenantSummary['packageTier'],
-      status: inserted.status as 'ACTIVE' | 'SUSPENDED',
+      status: inserted.status as 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED',
       isSandbox: inserted.isSandbox,
       onboarded: inserted.onboarded,
       monthlyMrrPkr: inserted.monthlyMrrPkr,
@@ -784,7 +784,7 @@ export async function createTenantInSql(params: {
   }
 }
 
-export async function setTenantStatusInSql(tenantId: string, status: 'ACTIVE' | 'SUSPENDED'): Promise<void> {
+export async function setTenantStatusInSql(tenantId: string, status: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED'): Promise<void> {
   if (!isSqlConfigured()) {
     const store = getLocalPosStore();
     const existing = store.tenants[tenantId];

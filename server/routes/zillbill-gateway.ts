@@ -62,10 +62,10 @@ export interface ZillBillPosBridge {
   provisionLiveTenant: (
     input: ProvisionPosTenantInput & {
       monthlyMrrPkr: number;
-      status?: 'ACTIVE' | 'SUSPENDED';
+      status?: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED';
     }
   ) => Promise<void>;
-  syncTenantStatus: (slug: string, status: 'ACTIVE' | 'SUSPENDED') => Promise<void>;
+  syncTenantStatus: (slug: string, status: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED') => Promise<void>;
   syncTenantPlanModules?: (
     slug: string,
     plan: PlanId,

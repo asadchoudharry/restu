@@ -173,7 +173,7 @@ export function upsertLocalTenantWithExactSlug(params: {
   branchName: string;
   currency?: CurrencyCode;
   packageTier: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
-  status?: 'ACTIVE' | 'SUSPENDED';
+  status?: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED';
   monthlyMrrPkr: number;
   seedState: RektrsDatabase;
 }): TenantSummary {

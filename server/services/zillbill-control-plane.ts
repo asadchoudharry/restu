@@ -602,12 +602,12 @@ export async function upsertTenantWithExactSlugInSql(params: {
   branchName: string;
   currency?: CurrencyCode;
   packageTier: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
-  status?: 'ACTIVE' | 'SUSPENDED';
+  status?: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED';
   monthlyMrrPkr: number;
   seedState: RektrsDatabase;
 }): Promise<TenantSummary> {
   const currency: CurrencyCode = params.currency || 'PKR';
-  const status: 'ACTIVE' | 'SUSPENDED' = params.status || 'ACTIVE';
+  const status: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED' = params.status || 'ACTIVE';
   const nowIso = new Date().toISOString();
 
   if (!isSqlConfigured()) {

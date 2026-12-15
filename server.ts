@@ -622,9 +622,46 @@ function saveDb(eventReason?: string) {
         tenantId: tid,
         error: err instanceof Error ? err.message : String(err),
       });
+      // Rethrow so the await-critical-writes middleware can fail the
+      // response instead of reporting success for an unpersisted write.
+      throw err;
     });
   pendingSnapshotSaves.add(pending);
-  void pending.finally(() => pendingSnapshotSaves.delete(pending));
+  void pending.catch(() => undefined).finally(() => pendingSnapshotSaves.delete(pending));
+  return pending;
+}
+
+/**
+ * Critical-write durability: every mutating API response is held until
+ * snapshot saves triggered during the request have actually persisted.
+ * A persist failure turns a would-be success response into an honest
+ * 500 PERSIST_FAILED instead of silently losing the write on crash.
+ */
+function awaitCriticalWritesMiddleware(req: Request, res: Response, next: NextFunction) {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    next();
+    return;
+  }
+  const originalJson = res.json.bind(res);
+  let settled = false;
+  res.json = ((body: unknown) => {
+    if (settled || pendingSnapshotSaves.size === 0 || res.statusCode >= 400) {
+      return originalJson(body);
+    }
+    settled = true;
+    const pending = Array.from(pendingSnapshotSaves);
+    void Promise.all(pending)
+      .then(() => originalJson(body))
+      .catch(() => {
+        res.status(500);
+        originalJson({
+          error: 'PERSIST_FAILED',
+          message: 'Your change could not be saved to the database. Please retry.',
+        });
+      });
+    return res;
+  }) as Response['json'];
+  next();
 }
 
 function pushSendqonMessage(
@@ -1317,6 +1354,7 @@ async function startServer() {
   // Observability correlation IDs, structured JSON request logs & iframe-safe security headers
   app.use(requestCorrelationMiddleware);
   app.use(securityHeadersMiddleware);
+  app.use(awaitCriticalWritesMiddleware);
 
   // Clean URLs only: 301 redirect any legacy *.html requests to clean paths
   app.use((req, res, next) => {
@@ -1354,6 +1392,10 @@ async function startServer() {
       }
       const existingMeta = tenantsDirectory.find((t) => t.id === input.slug || t.slug === input.slug);
       if (existingMeta) {
+        // Archived demo/sample tenants must never be resurrected by a
+        // gateway re-sync; only an explicit platform-admin status change
+        // can bring a tenant back.
+        if (existingMeta.status === 'ARCHIVED') return;
         if (input.status && existingMeta.status !== input.status) {
           existingMeta.status = input.status;
         }
@@ -1380,6 +1422,8 @@ async function startServer() {
     },
 
     async syncTenantStatus(slug, status) {
+      const current = tenantsDirectory.find((t) => t.id === slug || t.slug === slug);
+      if (current?.status === 'ARCHIVED' && status !== 'ARCHIVED') return;
       try {
         await setTenantStatusInSql(slug, status);
       } catch (err) {
@@ -1566,10 +1610,12 @@ async function startServer() {
 
       // Enforce live tenant suspension across operational POS / KDS / Waiter / Owner routes
       const tenantMeta = tenantsDirectory.find((t) => t.id === loaded.tenantId || t.slug === loaded.tenantId);
-      if (tenantMeta?.status === 'SUSPENDED' && !req.path.startsWith('/platform/')) {
+      if ((tenantMeta?.status === 'SUSPENDED' || tenantMeta?.status === 'ARCHIVED') && !req.path.startsWith('/platform/')) {
         res.status(403).json({
-          error: 'TENANT_SUSPENDED',
-          message: 'This restaurant workspace is currently suspended. Contact Zill Bill support or settle your invoice to restore live access.',
+          error: tenantMeta.status === 'ARCHIVED' ? 'TENANT_ARCHIVED' : 'TENANT_SUSPENDED',
+          message: tenantMeta.status === 'ARCHIVED'
+            ? 'This restaurant workspace has been archived and is no longer available.'
+            : 'This restaurant workspace is currently suspended. Contact Zill Bill support or settle your invoice to restore live access.',
         });
         return;
       }
@@ -9559,8 +9605,8 @@ async function startServer() {
   });
 
   app.post('/api/v1/platform/tenants/:id/status', requireRoles('PLATFORM_ADMIN'), async (req, res) => {
-    const { status } = req.body as { status: 'ACTIVE' | 'SUSPENDED' };
-    if (status !== 'ACTIVE' && status !== 'SUSPENDED') {
+    const { status } = req.body as { status: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED' };
+    if (status !== 'ACTIVE' && status !== 'SUSPENDED' && status !== 'ARCHIVED') {
       res.status(400).json({ error: 'INVALID_STATUS' });
       return;
     }

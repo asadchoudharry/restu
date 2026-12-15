@@ -85,7 +85,7 @@ export const PlatformAdminConsole: React.FC<PlatformProps> = ({ ctx, onContextUp
     }
   };
 
-  const toggleStatus = async (tenantId: string, nextStatus: 'ACTIVE' | 'SUSPENDED') => {
+  const toggleStatus = async (tenantId: string, nextStatus: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED') => {
     setBusy(true);
     setError(null);
     try {

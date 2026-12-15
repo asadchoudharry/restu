@@ -16,7 +16,7 @@ export interface TenantSummary {
   branchName: string;
   currency: CurrencyCode;
   packageTier: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
-  status: 'ACTIVE' | 'SUSPENDED';
+  status: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED';
   isSandbox?: boolean;
   onboarded?: boolean;
   monthlyMrrPkr: number;

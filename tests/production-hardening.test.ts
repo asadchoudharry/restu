@@ -429,3 +429,19 @@ test('Sec 8: Exact 64-bit safe integer minor-unit calculations handle amounts ab
   assert.equal(result.digitalTaxPaisa, 400_000_000);
   assert.equal(result.cashTaxPaisa, 0);
 });
+
+test('Production pilot: critical writes awaited, archived tenants blocked, PWA precache trimmed', () => {
+  const serverSrc = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
+  const viteSrc = fs.readFileSync(path.join(process.cwd(), 'vite.config.ts'), 'utf8');
+  // Mutating responses wait for snapshot persistence; failure is honest 500.
+  assert.match(serverSrc, /awaitCriticalWritesMiddleware/);
+  assert.match(serverSrc, /PERSIST_FAILED/);
+  assert.match(serverSrc, /app\.use\(awaitCriticalWritesMiddleware\)/);
+  // Archived demo/sample tenants are blocked and cannot be resurrected by sync.
+  assert.match(serverSrc, /TENANT_ARCHIVED/);
+  assert.match(serverSrc, /existingMeta\.status === 'ARCHIVED'\) return/);
+  // Precache is app-shell only; heavy imagery is runtime-cached.
+  assert.match(viteSrc, /globIgnores: \['\*\*\/mockups\/\*\*', 'src\/assets\/\*\*'/);
+  assert.match(viteSrc, /maximumFileSizeToCacheInBytes: 2 \* 1024 \* 1024/);
+  assert.match(viteSrc, /restu-images-cache/);
+});
