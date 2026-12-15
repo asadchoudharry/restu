@@ -30,6 +30,7 @@ import { createKitchenSlaThrottleRouter } from './server/routes/kitchen-sla-thro
 import { createWasteSustainabilityRouter } from './server/routes/waste-sustainability.ts';
 import { createFeatureModulesRouter } from './server/routes/feature-modules.ts';
 import { createFeatureGateMiddleware } from './server/services/feature-modules-engine.ts';
+import { createMenuAbUpsellRouter } from './server/routes/menu-ab-upsell.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -7072,6 +7073,15 @@ async function startServer() {
   app.use(
     '/api/v1/feature-modules',
     createFeatureModulesRouter({
+      adminOnly,
+      tillRoles,
+    })
+  );
+
+  // Phase 40: Menu A/B Testing, Dynamic Upsell Cross-Sell & Basket-Size Lift Analytics
+  app.use(
+    '/api/v1/menu-ab-upsell',
+    createMenuAbUpsellRouter({
       adminOnly,
       tillRoles,
     })

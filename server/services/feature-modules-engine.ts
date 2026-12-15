@@ -204,6 +204,13 @@ function createDefaultModules(): CommercialModule[] {
           apiPrefixes: ['/api/v1/crm-churn'],
           enabled: true,
         },
+        {
+          featureId: 'MENU_AB_UPSELL',
+          name: 'Menu A/B Testing & Dynamic Upsell',
+          description: 'Live menu price/copy A/B experiments, 1-click winner promotion & POS upsell lift.',
+          apiPrefixes: ['/api/v1/menu-ab-upsell'],
+          enabled: true,
+        },
       ],
     },
     {
