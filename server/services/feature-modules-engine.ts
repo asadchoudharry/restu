@@ -173,6 +173,13 @@ function createDefaultModules(): CommercialModule[] {
           apiPrefixes: ['/api/v1/kitchen-sla'],
           enabled: true,
         },
+        {
+          featureId: 'KDS_RECIPE_ALLERGEN_GUIDES',
+          name: 'KDS Recipe Cards & Allergen Alerts',
+          description: 'Bilingual EN/Urdu station prep steps, CCP target temps & live allergen banners.',
+          apiPrefixes: ['/api/v1/kds-recipe-guides'],
+          enabled: true,
+        },
       ],
     },
     {
