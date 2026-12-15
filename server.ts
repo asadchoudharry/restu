@@ -26,6 +26,7 @@ import { createShiftHandoverAuditRouter } from './server/routes/shift-handover-a
 import { createStaffPerformanceLaborRouter } from './server/routes/staff-performance-labor.ts';
 import { createMarginContractAuditRouter } from './server/routes/margin-contract-audit.ts';
 import { createCrmChurnLoyaltyRouter } from './server/routes/crm-churn-loyalty.ts';
+import { createKitchenSlaThrottleRouter } from './server/routes/kitchen-sla-throttle.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -7039,6 +7040,15 @@ async function startServer() {
   app.use(
     '/api/v1/crm-churn',
     createCrmChurnLoyaltyRouter({
+      adminOnly,
+      tillRoles,
+    })
+  );
+
+  // Phase 37: Kitchen Prep-Time SLA Forecasting, Bottleneck Alerts & Dynamic Delivery ETA Throttling
+  app.use(
+    '/api/v1/kitchen-sla',
+    createKitchenSlaThrottleRouter({
       adminOnly,
       tillRoles,
     })
