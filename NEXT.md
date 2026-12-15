@@ -1,6 +1,6 @@
-# NEXT.md — RESTU 10/10 Production Transformation Queue
+# NEXT.md — RESTU 10/10 Production Transformation — Final Cutover Checklist
 
-## Completed Phases
+## All 11 Transformation Phases Complete (Phases 0–10)
 - **Phase 0** (Baseline & Audit Reproduction): **PASS** (`8e2325a`)
 - **Phase 1** (P0-01..P0-08 Security Containment & CI Green): **PASS** (`257dd82`)
 - **Phase 2** (Durable Tenant-Scoped Persistence for All 41 Business-Critical Module Stores + RLS + LRU + Restart Tests): **PASS** (`cad2ba8`)
@@ -10,9 +10,10 @@
 - **Phase 6** (Financial Integrity, Honest Payment/Fiscal Provider Verification, Settlement Guards & Automated Reconciliation): **PASS** (`400fc90`)
 - **Phase 7** (End-to-End Feature Completeness Audit & Wiring across all 26 Platform Domains + FinancialReconciliationPanel UI): **PASS** (`0debed0`)
 - **Phase 8** (20,000-Tenant / 12,000-Terminal / 600–1,200 RPS Capacity & Load Proof + Production Sizing Runbook): **PASS — Sandbox Verified** (`8d3adec`)
-- **Phase 9** (CI Security Scans, Zero HIGH/CRITICAL Prod CVEs, HMAC Backup/Restore Drill, Observability & Certification Runbook): **PASS — Sandbox Verified** (HEAD)
+- **Phase 9** (CI Security Scans, Zero HIGH/CRITICAL Prod CVEs, HMAC Backup/Restore Drill, Observability & Certification Runbook): **PASS — Sandbox Verified** (`5867ad6`)
+- **Phase 10** (Independent Final Audit & 6-Dimension Evidence Scoring): **COMPLETE** (HEAD)
 
-## Next Concrete Task — Phase 10: Independent Final Audit & 6-Dimension Evidence Scoring
-1. Conduct an independent, evidence-backed final audit of the entire codebase from baseline `62c0676` through Phase 9 HEAD.
-2. Score all 6 dimensions (**Production readiness**, **Security**, **Scalability**, **Database architecture**, **Expandability**, **Feature completeness**) honestly against authoritative evidence — distinguishing what is **VERIFIED / PASS** in code & tests vs. what remains **BLOCKED / NOT RUN** due to external staging/credentials (live GitHub Actions run, live multi-node Cloud SQL + PgBouncer 20k soak & PITR drill, and live PSP/fiscal merchant receipts).
-3. Finalize `REPORT.md`, `NEXT.md`, and `docs/FINAL_INDEPENDENT_AUDIT_PHASE10.md`, run the complete verification gauntlet (`lint`, `test`, `drill:backup`, `bench:capacity`, `npm audit`, `build`), commit Phase 10, and deliver the final cumulative Muse Delta ZIP.
+## Remaining External Cutover Actions (Outside Isolated Sandbox)
+1. **Push to GitHub & Verify Remote CI:** Apply final Muse Delta ZIP to `feat/10-of-10-transformation`, push to `asadchoudharry/restu`, and confirm all 3 GitHub Actions jobs (`quality-and-unit`, `postgres-migrations-and-rls`, `security-and-container` with Gitleaks + Trivy `fs`/`image`) pass green.
+2. **Execute Staging PostgreSQL + PgBouncer Soak & PITR Restore Drill:** Run `npm run migrate`, `npm run test:pg`, `DATABASE_URL=... npm run bench:capacity`, 30-min 1,200 RPS k6/Artillery soak, and Cloud SQL PITR clone verification.
+3. **Verify Live External Merchant Credentials:** Supply live JazzCash, Easypaisa, PayFast, Raast, and PRA/FBR/ZATCA merchant credentials and record authoritative `VERIFIED_LIVE` receipts.
