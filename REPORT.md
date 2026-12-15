@@ -93,3 +93,18 @@
   - `npx tsc --noEmit`: **PASS** (0 errors)
   - `npm test`: **PASS** (246 / 246 passed, 0 failed, 0 skipped)
   - `npm run build` (`vite build`): **PASS** (2.15s)
+
+---
+
+## Phase 3 Completion — Normalized Transactional POS, Idempotency & Optimistic Concurrency (PASS)
+
+- **Scope Completed**:
+  - Added `migrations/014_normalized_pos_transactions.sql` creating 5 relational, tenant-scoped PostgreSQL tables (`pos_orders`, `pos_order_items`, `pos_payments`, `pos_accounting_journals` with DB-level `CHECK (total_debit_paisa = total_credit_paisa)`, and `pos_stock_movements`), all with `FORCE ROW LEVEL SECURITY` and composite `(tenant_id, ...)` indexes.
+  - Built `server/services/idempotency-service.ts` (`createIdempotencyMiddleware`) backed by `api_idempotency_keys` (PostgreSQL RLS + `DurableTenantStore` fallback), enforcing SHA-256 request payload hashing, exact response replay (`X-Idempotency-Replayed: true`), `409 IDEMPOTENCY_KEY_PAYLOAD_MISMATCH`, and `409 IDEMPOTENCY_REQUEST_IN_FLIGHT`, mounted on `/api/v1/orders`, `/api/v1/payments`, and `/api/v1/cash/close-z`.
+  - Built `server/services/pos-transaction-ledger.ts` (`recordNormalizedPosTransaction`) enforcing balanced Dr === Cr accounting invariants (`UnbalancedJournalError` -> HTTP `422 UNBALANCED_JOURNAL_REJECTED`) and atomic RLS-scoped transactional writes, dual-wired into `POST /api/v1/orders`.
+  - Wired `SnapshotConflictError` & `ModuleStateConflictError` -> HTTP `409` (`retryable: true`) and `UnbalancedJournalError` -> HTTP `422` into the Express global JSON error handler in `server.ts`.
+  - Updated `tests/production-hardening.test.ts` migration discovery assertion to `'014'` and added `tests/phase53-pos-transactions-idempotency.test.ts`.
+- **Verification**:
+  - `npx tsc --noEmit`: **PASS** (0 errors)
+  - `npm test`: **PASS** (249 / 249 passed, 0 failed, 0 skipped)
+  - `npm run build` (`vite build`): **PASS** (2.16s)

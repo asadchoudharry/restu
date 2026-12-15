@@ -1,3 +1,7 @@
+import { createIdempotencyMiddleware } from './server/services/idempotency-service.ts';
+import { recordNormalizedPosTransaction, UnbalancedJournalError } from './server/services/pos-transaction-ledger.ts';
+import { SnapshotConflictError } from './src/db/repository.ts';
+import { ModuleStateConflictError } from './server/services/durable-module-store.ts';
 import { findStaffByPasswordLogin, getTenantAuthPolicyState, listStaffUsernames, setStaffPasswordCredential, updateTenantAuthPolicy } from './server/services/tenant-auth-policy.ts';
 import { createBulkImportRouter } from './server/routes/bulk-import.ts';
 import { createMediaRouter } from './server/routes/media.ts';
@@ -3452,6 +3456,12 @@ async function startServer() {
     }
   }
 
+  // Phase 3: Durable tenant-scoped Idempotency-Key enforcement on orders, payments & Close-Z
+  const idempotencyGuard = createIdempotencyMiddleware((req) => (req as unknown as { sessionUser?: { tenantId?: string } }).sessionUser?.tenantId || String(req.headers['x-tenant-id'] || 'rektrs'));
+  app.use('/api/v1/orders', idempotencyGuard);
+  app.use('/api/v1/payments', idempotencyGuard);
+  app.use('/api/v1/cash/close-z', idempotencyGuard);
+
   app.post('/api/v1/orders', async (req, res) => {
     const {
       idempotencyKey,
@@ -3939,6 +3949,44 @@ async function startServer() {
 
     await withTenantLock(activeTid, async () => {
       await saveDbAsync('ORDER_CREATED');
+      await recordNormalizedPosTransaction({
+        tenantId: activeTid,
+        order: {
+          id: order.id,
+          tenantId: activeTid,
+          branchId: activeTid || 'main',
+          orderNumber: order.orderNumber,
+          channel: order.channel,
+          status: order.status,
+          tableId: order.tableId ?? null,
+          customerId: order.customerId ?? null,
+          subtotalPaisa: order.subtotalPaisa,
+          discountPaisa: order.discountPaisa,
+          taxPaisa: order.taxPaisa,
+          serviceChargePaisa: order.serviceChargePaisa || 0,
+          tipPaisa: order.tipPaisa || 0,
+          totalPaisa: order.totalPaisa,
+          createdAt: order.createdAt,
+        },
+        items: order.items.map((it, idx) => ({
+          id: `${order.id}_it_${idx + 1}`,
+          orderId: order.id,
+          menuItemId: it.itemId,
+          name: it.name,
+          qty: it.qty,
+          unitPricePaisa: it.unitPricePaisa,
+          lineTotalPaisa: it.unitPricePaisa * it.qty,
+          modifiers: it.modifiers || [],
+        })),
+        payments: (order.tenders || []).map((t, idx) => ({
+          id: `${order.id}_pay_${idx + 1}`,
+          orderId: order.id,
+          method: t.method,
+          amountPaisa: t.amountPaisa,
+          reference: t.reference || null,
+          status: order.status === 'PAID' ? 'CAPTURED' : 'PENDING',
+        })),
+      });
       if (idempotencyKey) {
         await saveIdempotencyRecordToSql({
           tenantId: activeTid,
@@ -10343,6 +10391,21 @@ async function startServer() {
   app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     if (res.headersSent) {
       next(err);
+      return;
+    }
+    if (err instanceof SnapshotConflictError || err instanceof ModuleStateConflictError) {
+      res.status(409).json({
+        error: err.code,
+        message: err.message,
+        retryable: true,
+      });
+      return;
+    }
+    if (err instanceof UnbalancedJournalError) {
+      res.status(422).json({
+        error: err.code,
+        message: err.message,
+      });
       return;
     }
     const msg = err instanceof Error ? err.message : 'Unexpected server error';
