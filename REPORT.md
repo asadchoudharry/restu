@@ -137,3 +137,21 @@
   - `npx tsc --noEmit`: **PASS** (0 errors)
   - `npm test`: **PASS** (255 / 255 passed, 0 failed, 0 skipped)
   - `npm run build` (`vite build`): **PASS** (1.94s)
+
+---
+
+## Phase 6 — Financial Integrity, Honest Provider Verification & Reconciliation (PASS)
+
+- **Scope Completed**:
+  - Added `migrations/017_financial_reconciliation.sql` creating 2 RLS-enforced (`FORCE ROW LEVEL SECURITY`) tables: `financial_reconciliation_runs` (with DB-level `CHECK (trial_balance_balanced = (trial_balance_debit_paisa = trial_balance_credit_paisa))`) and `provider_verification_evidence` (with DB-level `CHECK (verification_status <> 'VERIFIED_LIVE' OR authoritative_receipt_ref IS NOT NULL)`).
+  - Built `server/services/financial-reconciliation.ts` implementing:
+    - Honest payment & fiscal provider readiness (`evaluatePaymentProviderReadiness`, `evaluateFiscalProviderReadiness`, `recordProviderVerificationEvidence`, `listProviderVerificationEvidence`) that rejects placeholder credentials as `CONFIG_MISSING`, refuses to claim `VERIFIED_LIVE` without an authoritative receipt + matching credential fingerprint, invalidates prior verification on credential rotation, and enforces Pakistan `PAKISTAN_NON_FILER` tax/fiscal suppression.
+    - Strict settlement transition guard (`assertHonestSettlementTransition` / `UnverifiedSettlementError` -> HTTP `422 UNVERIFIED_SETTLEMENT_REJECTED`) requiring verified IPN/inquiry proof + authoritative `providerTxnId` before marking `SETTLED`/`PAID`, and enforcing integer-paisa refund ceilings.
+    - Automated reconciliation engine (`runTenantFinancialReconciliation`, `listFinancialReconciliationRuns`) auditing Trial Balance `Dr === Cr`, Account `1020` digital payment clearing, Account `1205` aggregator receivables, fiscal outbox dead-letters, and `PROVISIONAL-*` fiscal invoice backlog, persisted durably across restarts.
+    - Dead-letter fiscal recovery helper (`requeueDeadLetterFiscalEntries`).
+  - Wired admin-guarded `/api/v1/finance/reconciliation`, `POST /api/v1/finance/reconciliation/run`, `GET /api/v1/finance/providers/verification`, `POST /api/v1/finance/fiscal/requeue-dead-letters`, and HTTP `422` handling for `UnverifiedSettlementError` in `server.ts`.
+  - Updated `tests/production-hardening.test.ts` migration discovery assertion to `'017'` and added `tests/phase56-financial-reconciliation-providers.test.ts`.
+- **Verification**:
+  - `npx tsc --noEmit`: **PASS** (0 errors)
+  - `npm test`: **PASS** (259 / 259 passed, 0 failed, 0 skipped)
+  - `npm run build` (`vite build`): **PASS** (1.86s)

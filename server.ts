@@ -1,4 +1,15 @@
 import { distributedBus } from './server/services/distributed-bus.ts';
+import {
+  evaluateFiscalProviderReadiness,
+  evaluatePaymentProviderReadiness,
+  listFinancialReconciliationRuns,
+  listProviderVerificationEvidence,
+  requeueDeadLetterFiscalEntries,
+  runTenantFinancialReconciliation,
+  UnverifiedSettlementError,
+} from './server/services/financial-reconciliation.ts';
+import { getTenantFiscalConfig } from './server/services/fiscal-zatca-engine.ts';
+import { listPaymentGatewayTxns, parseGatewaySecret, type PaymentGatewayProvider } from './server/services/payment-gateways.ts';
 import { appendTenantDeltaEvent, queryTenantDeltaEvents } from './server/services/distributed-coordination.ts';
 import { createIdempotencyMiddleware } from './server/services/idempotency-service.ts';
 import { recordNormalizedPosTransaction, UnbalancedJournalError } from './server/services/pos-transaction-ledger.ts';
@@ -1958,6 +1969,7 @@ async function startServer() {
   app.use('/api/v1/sync/lan-status', tillRoles);
   app.use('/api/v1/sync/lan-batch', tillRoles);
   app.use('/api/v1/fiscal/retry-queue', adminOnly);
+  app.use('/api/v1/finance', adminOnly);
   app.use('/api/v1/plugins/simulate-ipn', adminOnly);
   app.use('/api/v1/plugins/verify-ipn', tillRoles);
   app.use('/api/v1/aggregators/toggle-pause', adminOnly);
@@ -3465,6 +3477,80 @@ async function startServer() {
     const limit = Number(req.query.limit ?? 100);
     const delta = await queryTenantDeltaEvents(tid, sinceSeq, limit);
     res.json(delta);
+  });
+
+  // Phase 6: Financial Integrity, Honest Provider Verification & Reconciliation
+  app.get('/api/v1/finance/reconciliation', (req, res) => {
+    const tid = (req as unknown as { sessionUser?: { tenantId?: string } }).sessionUser?.tenantId || String(req.headers['x-tenant-id'] || 'rektrs');
+    const limit = Number(req.query.limit ?? 25);
+    res.json({
+      tenantId: tid,
+      runs: listFinancialReconciliationRuns(tid, limit),
+    });
+  });
+
+  app.post('/api/v1/finance/reconciliation/run', async (req, res) => {
+    const sess = (req as unknown as { sessionUser?: { tenantId?: string; name?: string; role?: string } }).sessionUser;
+    const tid = sess?.tenantId || String(req.headers['x-tenant-id'] || 'rektrs');
+    const run = await runTenantFinancialReconciliation({
+      tenantId: tid,
+      createdBy: sess?.name || sess?.role || 'OWNER',
+      periodStart: typeof req.body?.periodStart === 'string' ? req.body.periodStart : undefined,
+      periodEnd: typeof req.body?.periodEnd === 'string' ? req.body.periodEnd : undefined,
+      journalEntries: (db.journals || []).map((je) => ({
+        id: je.id,
+        lines: (je.lines || []).map((l) => ({
+          accountCode: l.accountCode,
+          debitPaisa: l.debitPaisa,
+          creditPaisa: l.creditPaisa,
+        })),
+      })),
+      paymentGatewayTxns: listPaymentGatewayTxns(tid),
+      fiscalOutbox: db.fiscalOutbox || [],
+      orders: (db.orders || []).map((o) => ({
+        id: o.id,
+        fiscalInvoiceNo: o.fiscalInvoiceNo,
+        status: o.status,
+      })),
+    });
+    res.json({ ok: true, run });
+  });
+
+  app.get('/api/v1/finance/providers/verification', (req, res) => {
+    const tid = (req as unknown as { sessionUser?: { tenantId?: string } }).sessionUser?.tenantId || String(req.headers['x-tenant-id'] || 'rektrs');
+    const integrations = tenantIntegrationsCache.get(tid) || [];
+    const providers: PaymentGatewayProvider[] = ['JAZZCASH', 'EASYPAISA', 'PAYFAST', 'RAAST'];
+    const paymentReadiness = providers.map((prov) => {
+      const match = integrations.find((i) => String(i.providerId || '').toUpperCase().includes(prov));
+      const rawSecret = match?.encryptedSecretJson ? decryptByocSecret(match.encryptedSecretJson) : '';
+      const creds = rawSecret ? parseGatewaySecret(rawSecret) : {};
+      const env = creds.environment === 'PRODUCTION' ? 'PRODUCTION' : 'SANDBOX';
+      return evaluatePaymentProviderReadiness({
+        tenantId: tid,
+        provider: prov,
+        environment: env,
+        credentials: creds,
+      });
+    });
+    const fiscalReadiness = evaluateFiscalProviderReadiness({
+      tenantId: tid,
+      config: getTenantFiscalConfig(tid),
+    });
+    res.json({
+      tenantId: tid,
+      paymentProviders: paymentReadiness,
+      fiscalProvider: fiscalReadiness,
+      recordedEvidence: listProviderVerificationEvidence(tid),
+    });
+  });
+
+  app.post('/api/v1/finance/fiscal/requeue-dead-letters', async (req, res) => {
+    const tid = (req as unknown as { sessionUser?: { tenantId?: string } }).sessionUser?.tenantId || String(req.headers['x-tenant-id'] || 'rektrs');
+    const result = requeueDeadLetterFiscalEntries(db.fiscalOutbox || []);
+    if (result.requeuedCount > 0) {
+      await saveDbAsync('fiscal:requeue-dead-letters');
+    }
+    res.json({ ok: true, tenantId: tid, ...result });
   });
 
   // Phase 3: Durable tenant-scoped Idempotency-Key enforcement on orders, payments & Close-Z
@@ -10422,6 +10508,13 @@ async function startServer() {
         error: err.code,
         message: err.message,
         retryable: true,
+      });
+      return;
+    }
+    if (err instanceof UnverifiedSettlementError) {
+      res.status(422).json({
+        error: err.message,
+        code: err.code,
       });
       return;
     }
