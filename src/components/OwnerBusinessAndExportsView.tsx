@@ -16,6 +16,7 @@ import {
 import type { BusinessBrandingProfile, SystemContextPayload } from '../types/rektrs.ts';
 import { printElementInIsolation } from '../utils/printDocument.ts';
 import { OdooTaxEnginePanel } from './OdooTaxEnginePanel.tsx';
+import { FinancialReconciliationPanel } from './FinancialReconciliationPanel.tsx';
 
 interface OwnerBusinessAndExportsViewProps {
   mode: 'BUSINESS_PROFILE' | 'EXPORT_CENTER';
@@ -532,6 +533,13 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
           tenantId={ctx.tenantId}
           isReadOnly={isReadOnly}
           onRefresh={onRefresh}
+          notify={notify}
+        />
+
+        {/* Phase 6 & 7: Financial Reconciliation & Honest Provider Verification */}
+        <FinancialReconciliationPanel
+          tenantId={ctx.tenantId}
+          isReadOnly={isReadOnly}
           notify={notify}
         />
       </div>
