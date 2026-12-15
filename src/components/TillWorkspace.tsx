@@ -20,6 +20,8 @@ import {
   Monitor,
   MessageSquare,
   Printer,
+  Maximize2,
+  Minimize2,
   Gift,
   Eye,
   FileText,
@@ -266,6 +268,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
 
   // Orders history filter (Held/Open vs Paid Reprint & Refund)
   const [ordersTab, setOrdersTab] = useState<'OPEN' | 'PAID'>('OPEN');
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [refundTargetOrder, setRefundTargetOrder] = useState<Order | null>(null);
 
   // CORE-01 / CORE-05 Drawers, Udhaar Override & Close-Z Blockers
@@ -1979,6 +1982,21 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   <span className="hidden md:inline">Last Receipt</span>
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => {
+                  if (!document.fullscreenElement) {
+                    void document.documentElement.requestFullscreen?.().then(() => setIsFullscreen(true)).catch(() => {});
+                  } else {
+                    void document.exitFullscreen?.().then(() => setIsFullscreen(false)).catch(() => {});
+                  }
+                }}
+                title={isFullscreen ? 'Exit Fullscreen' : 'POS Fullscreen'}
+                className="h-9 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                <span className="hidden md:inline">{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
+              </button>
 
               <button
                 type="button"
@@ -2353,7 +2371,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
           </div>
 
           {/* Right Cart / Order Panel */}
-          <div className="w-full lg:w-[400px] xl:w-[430px] bg-white border-t lg:border-t-0 lg:border-l border-slate-200 flex flex-col shrink-0">
+          <div className="w-full lg:w-[460px] xl:w-[500px] bg-white border-t lg:border-t-0 lg:border-l border-slate-200 flex flex-col shrink-0">
             {/* Channel & Table / Customer Header */}
             <div className="p-4 border-b border-slate-200 space-y-2.5">
               <div className="flex items-center justify-between gap-2">

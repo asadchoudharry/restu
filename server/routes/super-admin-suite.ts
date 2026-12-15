@@ -11,6 +11,7 @@ import {
   type SuperAdminSuiteState,
   type TenantBroadcastRecord,
 } from '../services/super-admin-suite.ts';
+import { ensureZillBillEmailTemplates } from '../services/zillbill-email-templates.ts';
 
 let platformState: SuperAdminSuiteState = buildDefaultSuperAdminState();
 
@@ -32,6 +33,7 @@ function ensureSuiteHydrated(): Promise<void> {
           if (parsed && Array.isArray(parsed.plans)) {
             platformState = { ...buildDefaultSuperAdminState(), ...parsed };
           }
+          if (ensureZillBillEmailTemplates(platformState)) persistSuiteState();
         }
       } catch (err) {
         console.warn('[super-admin-suite] hydrate failed, using defaults:', err instanceof Error ? err.message : String(err));

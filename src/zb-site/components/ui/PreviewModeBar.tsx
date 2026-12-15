@@ -12,7 +12,7 @@ export function PreviewModeBar() {
   const ctx = useHostContext();
   const { pathname } = useLocation();
 
-  if (ctx.isProductionDomain) return null;
+  return null; // Production: workspace/demo switcher patti removed (owner order 2026-12-15)
 
   // Hide while inside a live full-screen tenant operational surface so POS/KDS/Admin ERP has 100% viewport
   if (/^\/t\/[^/]+\/(pos|kitchen|waiter|pay|owner)/i.test(pathname)) {

@@ -43,6 +43,9 @@ const TermsPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ def
 const NativeAuthPage = lazy(() =>
   import('@zb/pages/auth/NativeAuthPage').then((m) => ({ default: m.NativeAuthPage }))
 );
+const ResetPasswordPage = lazy(() =>
+  import('@zb/pages/auth/ResetPasswordPage').then((m) => ({ default: m.ResetPasswordPage }))
+);
 const OnboardingPage = lazy(() =>
   import('@zb/pages/app/OnboardingPage').then((m) => ({ default: m.OnboardingPage }))
 );
@@ -81,6 +84,9 @@ const AdminPlatformHealthPage = lazy(() =>
 );
 const AdminTeamRolesPage = lazy(() =>
   import('@zb/pages/admin/AdminTeamRolesPage').then((m) => ({ default: m.AdminTeamRolesPage }))
+);
+const AdminHiddenDemoPage = lazy(() =>
+  import('@zb/pages/admin/AdminHiddenDemoPage').then((m) => ({ default: m.AdminHiddenDemoPage }))
 );
 
 /* ── Live Tenant Workspace & POS Runtime (<slug>.zillbill.com or /t/:slug/*) ── */
@@ -130,6 +136,8 @@ function HostRouter() {
           <Route path="/login" element={<NativeAuthPage mode="login" />} />
           <Route path="/signup" element={<NativeAuthPage mode="signup" />} />
           <Route path="/get-started" element={<NativeAuthPage mode="signup" />} />
+        <Route path="/reset-password" element={<ResetPasswordPage />} />
+          <Route path="/reset-password" element={<ResetPasswordPage />} />
           <Route path="/onboarding" element={<OnboardingPage />} />
           <Route path="/dashboard" element={<CustomerDashboardPage />} />
           <Route path="/admin" element={<AdminOverviewPage />} />
@@ -143,6 +151,7 @@ function HostRouter() {
           <Route path="/admin/crm" element={<AdminCrmPipelinePage />} />
           <Route path="/admin/sla-reports" element={<AdminSlaAndWhatsappPage />} />
           <Route path="/admin/plans" element={<AdminPlansPage />} />
+          <Route path="/admin/hidden-demo" element={<AdminHiddenDemoPage />} />
           <Route path="/status" element={<SystemStatusPage />} />
           <Route path="/t/:slug/*" element={<TenantHostRouter />} />
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
@@ -181,6 +190,7 @@ function HostRouter() {
         <Route path="/admin/crm" element={<AdminCrmPipelinePage />} />
         <Route path="/admin/sla-reports" element={<AdminSlaAndWhatsappPage />} />
         <Route path="/admin/plans" element={<AdminPlansPage />} />
+          <Route path="/admin/hidden-demo" element={<AdminHiddenDemoPage />} />
 
         {/* Live Provisioned Restaurant Workspaces & POS (/t/:slug/*) */}
         <Route path="/t/:slug/*" element={<TenantHostRouter />} />

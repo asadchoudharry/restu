@@ -350,12 +350,17 @@ export const BanquetProposalsHub: React.FC<{ ctx: SystemContextPayload }> = ({ c
               onChange={(e) => setEventDate(e.target.value)}
               className="px-3 py-2 text-xs border border-slate-200 rounded-xl"
             />
-            <input
-              placeholder="Venue / Hall Name"
-              value={venueName}
+            <select
+              value={venueName || 'Grand Marquee Hall'}
               onChange={(e) => setVenueName(e.target.value)}
-              className="px-3 py-2 text-xs border border-slate-200 rounded-xl"
-            />
+              className="px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white font-semibold"
+            >
+              <option value="Grand Marquee Hall">Grand Marquee Hall</option>
+              <option value="Royal Crystal Ballroom">Royal Crystal Ballroom</option>
+              <option value="Rooftop Terrace">Rooftop Terrace</option>
+              <option value="Executive Boardroom">Executive Boardroom</option>
+              <option value="Garden Lawn">Garden Lawn</option>
+            </select>
             <input
               type="number"
               min={10}
@@ -501,12 +506,18 @@ export const BanquetProposalsHub: React.FC<{ ctx: SystemContextPayload }> = ({ c
                     onChange={(e) => setSignerName(e.target.value)}
                     className="px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white flex-1 min-w-[180px]"
                   />
-                  <input
-                    placeholder="Designation"
+                  <select
                     value={signerDesignation}
                     onChange={(e) => setSignerDesignation(e.target.value)}
-                    className="px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white flex-1 min-w-[160px]"
-                  />
+                    className="px-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white font-semibold flex-1 min-w-[160px]"
+                  >
+                    <option value="Authorized Signatory">Authorized Signatory</option>
+                    <option value="Owner / Managing Partner">Owner / Managing Partner</option>
+                    <option value="Director">Director</option>
+                    <option value="Admin Manager">Admin Manager</option>
+                    <option value="Procurement Head">Procurement Head</option>
+                    <option value="Event Coordinator">Event Coordinator</option>
+                  </select>
                   <button
                     onClick={() => void handleSign(p.id)}
                     className="px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700"

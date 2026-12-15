@@ -13,7 +13,8 @@ import { playBeep } from '../utils/sound.ts';
 interface AuthLockScreenProps {
   branchName: string;
   isSandbox?: boolean;
-  onPinLogin: (pin: string) => Promise<{ ok: boolean; message?: string }>;
+  onPinLogin: (pin: string, branchId?: string) => Promise<{ ok: boolean; message?: string }>;
+  onPasswordLogin?: (username: string, password: string, branchId?: string) => Promise<{ ok: boolean; message?: string }>;
   onOidcLogin: (
     role: 'OWNER' | 'MANAGER' | 'PLATFORM_ADMIN',
     credentialPin?: string
@@ -27,6 +28,7 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
   branchName,
   isSandbox = false,
   onPinLogin,
+  onPasswordLogin,
   onOidcLogin,
   onFirebaseLogin,
   onOpenOnboarding,
@@ -38,13 +40,43 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
   const [loading, setLoading] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
   const [switchingSandbox, setSwitchingSandbox] = useState(false);
+  const [loginMode, setLoginMode] = useState<'PIN' | 'PASSWORD'>('PIN');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [selectedBranchId, setSelectedBranchId] = useState('branch-main');
+  const [branches, setBranches] = useState<Array<{ id: string; branchCode: string; branchName: string }>>([]);
+  const [authPolicy, setAuthPolicy] = useState({
+    pinLoginEnabled: true,
+    passwordLoginEnabled: true,
+    requireBranchOnLogin: true,
+    productionStrictNoSandbox: false,
+  });
+
+  useEffect(() => {
+    void fetch('/api/v1/auth/policy')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!data?.ok) return;
+        if (data.policy) {
+          setAuthPolicy(data.policy);
+          if (!data.policy.pinLoginEnabled && data.policy.passwordLoginEnabled) {
+            setLoginMode('PASSWORD');
+          }
+        }
+        if (Array.isArray(data.branches) && data.branches.length > 0) {
+          setBranches(data.branches);
+          setSelectedBranchId(data.branches[0].id);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   const submitPin = useCallback(
     async (code: string) => {
       if (code.length < 4) return;
       setLoading(true);
       setError(null);
-      const res = await onPinLogin(code);
+      const res = await onPinLogin(code, selectedBranchId);
       setLoading(false);
       if (!res.ok) {
         playBeep(260, 180);
@@ -130,7 +162,7 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
             <FlaskConical className="w-4 h-4 text-amber-700 shrink-0" />
             <span>Training Sandbox Active — Isolated practice branch with sample menu &amp; training PINs.</span>
           </div>
-          {onSwitchSandbox && (
+          {onSwitchSandbox && !authPolicy.productionStrictNoSandbox && (
             <button
               type="button"
               disabled={switchingSandbox}
@@ -164,6 +196,95 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
               <Lock className="w-5 h-5 text-slate-400" />
             </div>
 
+            {authPolicy.requireBranchOnLogin && branches.length > 0 && (
+              <div className="mb-3">
+                <label className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 mb-1">
+                  Select Branch
+                </label>
+                <select
+                  value={selectedBranchId}
+                  onChange={(e) => setSelectedBranchId(e.target.value)}
+                  className="w-full h-10 px-3 rounded-lg border border-slate-200 bg-slate-50 text-sm font-semibold text-slate-900"
+                >
+                  {branches.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.branchName} ({b.branchCode})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {authPolicy.pinLoginEnabled && authPolicy.passwordLoginEnabled && onPasswordLogin && (
+              <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl mb-3">
+                <button
+                  type="button"
+                  onClick={() => { setLoginMode('PIN'); setError(null); }}
+                  className={`py-1.5 rounded-lg text-xs font-bold cursor-pointer transition ${
+                    loginMode === 'PIN' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  Staff PIN
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setLoginMode('PASSWORD'); setError(null); }}
+                  className={`py-1.5 rounded-lg text-xs font-bold cursor-pointer transition ${
+                    loginMode === 'PASSWORD' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                  }`}
+                >
+                  Username &amp; Password
+                </button>
+              </div>
+            )}
+
+            {loginMode === 'PASSWORD' && authPolicy.passwordLoginEnabled && onPasswordLogin ? (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setLoading(true);
+                  setError(null);
+                  try {
+                    const res = await onPasswordLogin(username, password, selectedBranchId);
+                    if (!res.ok) setError(res.message || 'Invalid username or password.');
+                  } finally {
+                    setLoading(false);
+                  }
+                }}
+                className="space-y-3 my-2"
+              >
+                <input
+                  required
+                  autoComplete="username"
+                  placeholder="Staff Username"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  className="w-full h-11 px-3.5 rounded-lg border border-slate-200 bg-white text-sm"
+                />
+                <input
+                  required
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="Password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="w-full h-11 px-3.5 rounded-lg border border-slate-200 bg-white text-sm"
+                />
+                {error && (
+                  <div className="px-3 py-2 bg-red-50 border border-red-200 rounded-lg text-xs font-medium text-red-700">
+                    {error}
+                  </div>
+                )}
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="w-full h-11 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-sm font-semibold cursor-pointer"
+                >
+                  {loading ? 'Signing In...' : 'Sign In with Username & Password'}
+                </button>
+              </form>
+            ) : (
+              <>
             <p className="text-sm text-slate-600 mb-4">
               Cashier, Waiter &amp; Kitchen Staff: Enter 4–6 digit terminal PIN
             </p>
@@ -236,36 +357,11 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
                 {loading ? 'Verifying PIN...' : 'Unlock Staff Terminal'}
               </button>
             )}
+              </>
+            )}
           </div>
 
-          {isSandbox ? (
-            <div className="mt-6 pt-4 border-t border-slate-100 text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-1">
-              <span className="font-semibold text-amber-800">Sandbox Training PINs:</span>
-              <button
-                type="button"
-                onClick={() => void submitPin('1111')}
-                className="text-emerald-700 font-medium hover:underline cursor-pointer"
-              >
-                Cashier
-              </button>
-              <span aria-hidden="true">·</span>
-              <button
-                type="button"
-                onClick={() => void submitPin('2222')}
-                className="text-emerald-700 font-medium hover:underline cursor-pointer"
-              >
-                Waiter
-              </button>
-              <span aria-hidden="true">·</span>
-              <button
-                type="button"
-                onClick={() => void submitPin('3333')}
-                className="text-emerald-700 font-medium hover:underline cursor-pointer"
-              >
-                Head Chef
-              </button>
-            </div>
-          ) : (
+          {(
             <div className="mt-6 pt-4 border-t border-slate-100 text-xs text-slate-500">
               PINs are hashed with scrypt and locked for 15 minutes after 5 failed attempts.
             </div>
@@ -305,25 +401,7 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
                 <span>{googleBusy ? 'Verifying Google Account...' : 'Sign in with Google'}</span>
               </button>
 
-              {isSandbox ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => void onOidcLogin('OWNER')}
-                    className="w-full min-h-[46px] px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg flex items-center justify-center gap-2 transition-colors cursor-pointer text-sm"
-                  >
-                    <KeyRound className="w-4 h-4" />
-                    <span>Enter Sandbox as Owner</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void onOidcLogin('MANAGER')}
-                    className="w-full min-h-[42px] px-4 py-2 bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 font-medium rounded-lg transition-colors cursor-pointer text-xs"
-                  >
-                    Enter Sandbox as Manager (Isolated Training Mode)
-                  </button>
-                </>
-              ) : (
+              {(
                 <form onSubmit={handleAdminPasscodeSubmit} className="pt-2 space-y-2.5 border-t border-slate-200">
                   <label className="block text-xs font-semibold text-slate-700">
                     Owner / Manager Passcode
@@ -360,24 +438,6 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
                 >
                   <PlusCircle className="w-3.5 h-3.5 text-emerald-600" />
                   <span>Setup New Production Branch</span>
-                </button>
-              )}
-              {!isSandbox && onSwitchSandbox && (
-                <button
-                  type="button"
-                  disabled={switchingSandbox}
-                  onClick={async () => {
-                    setSwitchingSandbox(true);
-                    try {
-                      await onSwitchSandbox(true);
-                    } finally {
-                      setSwitchingSandbox(false);
-                    }
-                  }}
-                  className="px-3 py-2.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <FlaskConical className="w-3.5 h-3.5 text-amber-700" />
-                  <span>{switchingSandbox ? 'Opening...' : 'Try Training Sandbox'}</span>
                 </button>
               )}
             </div>

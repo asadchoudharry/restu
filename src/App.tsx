@@ -450,6 +450,25 @@ export default function App(props: LivePosEmbedProps = {}) {
           isSandbox={Boolean(ctx.isSandbox)}
           onOpenOnboarding={() => setOnboardingOpen(true)}
           onSwitchSandbox={handleSwitchSandbox}
+          onPasswordLogin={async (username, password, branchId) => {
+            const res = await fetch('/api/v1/auth/staff-password-login', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ username, password, branchId }),
+            });
+            const data = await res.json();
+            if (!res.ok) return { ok: false, message: data.message };
+            if (data.sessionToken) setMemorySessionToken(data.sessionToken);
+            if (data.context?.tenantId) setActiveTenantHeader(data.context.tenantId);
+            setCtx(data.context);
+            if (data.user.role === 'KITCHEN') setSurface('KDS');
+            else if (data.user.role === 'WAITER') setSurface('WAITER');
+            else {
+              setSurface('POS');
+              setPosRoute('TILL');
+            }
+            return { ok: true };
+          }}
           onPinLogin={async (pin) => {
             const res = await fetch('/api/v1/auth/pin-login', {
               method: 'POST',
@@ -1343,7 +1362,7 @@ export default function App(props: LivePosEmbedProps = {}) {
               <span>Self-Service Kiosk</span>
             </button>
             <a
-              href={`?view=pole-display&tenantId=${encodeURIComponent(ctx.tenantId || 'rektrs-flagship')}`}
+              href={`?view=pole-display&tenantId=${encodeURIComponent(ctx.tenantId || 'rektrs')}`}
               target="_blank"
               rel="noopener noreferrer"
               className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap ${

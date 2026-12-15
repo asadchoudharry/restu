@@ -1,3 +1,4 @@
+import { findStaffByPasswordLogin, getTenantAuthPolicyState, listStaffUsernames, setStaffPasswordCredential, updateTenantAuthPolicy } from './server/services/tenant-auth-policy.ts';
 import { createBulkImportRouter } from './server/routes/bulk-import.ts';
 import { createMediaRouter } from './server/routes/media.ts';
 import { createTaxEngineRouter } from './server/routes/tax-engine.ts';
@@ -30,6 +31,8 @@ import { createKitchenSlaThrottleRouter } from './server/routes/kitchen-sla-thro
 import { createWasteSustainabilityRouter } from './server/routes/waste-sustainability.ts';
 import { createFeatureModulesRouter } from './server/routes/feature-modules.ts';
 import { createFeatureGateMiddleware } from './server/services/feature-modules-engine.ts';
+import { createProductionReadinessRouter } from './server/routes/production-readiness.ts';
+import { createLicenseComplianceRouter } from './server/routes/license-compliance.ts';
 import { createMenuAbUpsellRouter } from './server/routes/menu-ab-upsell.ts';
 import { createSupplierRfqRouter } from './server/routes/supplier-rfq.ts';
 import { createCashflowPaymentsRouter } from './server/routes/cashflow-payments.ts';
@@ -242,7 +245,11 @@ import {
   processInboundOptOutKeyword,
   updateTenantWorkflow,
 } from './server/services/sendqon-automation-engine.ts';
-import { createZillBillGateway, type ZillBillPosBridge } from './server/routes/zillbill-gateway.ts';
+import {
+  createZillBillGateway,
+  resetNativeAuthPassword,
+  type ZillBillPosBridge,
+} from './server/routes/zillbill-gateway.ts';
 import {
   buildOwnerExportDataset,
   resolveBusinessProfile,
@@ -1621,7 +1628,14 @@ async function startServer() {
         return;
       }
 
-      if (req.crossTenantBlocked && !req.path.startsWith('/platform/switch-tenant') && !req.path.startsWith('/onboarding/')) {
+      const isPortalPath =
+        req.path.startsWith('/super-admin/') ||
+        req.path.startsWith('/sla-ops/') ||
+        req.path.startsWith('/platform/') ||
+        req.path.startsWith('/tenant-portal/') ||
+        req.path.startsWith('/security-push/') ||
+        req.path.startsWith('/auth/');
+      if (req.crossTenantBlocked && !isPortalPath && !req.path.startsWith('/onboarding/')) {
         res.status(403).json({
           error: 'CROSS_TENANT_FORBIDDEN',
           message: 'Your session is scoped to another branch. Switch branches explicitly as an Owner or Platform Admin.',
@@ -1634,7 +1648,7 @@ async function startServer() {
 
       // Enforce live tenant suspension across operational POS / KDS / Waiter / Owner routes
       const tenantMeta = tenantsDirectory.find((t) => t.id === loaded.tenantId || t.slug === loaded.tenantId);
-      const isTenantExemptPublicPath = req.path.startsWith('/super-admin/') && req.path.endsWith('/public') || req.path === '/sla-ops/public-status';
+      const isTenantExemptPublicPath = isPortalPath || req.path.startsWith('/onboarding/');
       if ((tenantMeta?.status === 'SUSPENDED' || tenantMeta?.status === 'ARCHIVED') && !req.path.startsWith('/platform/') && !isTenantExemptPublicPath) {
         res.status(403).json({
           error: tenantMeta.status === 'ARCHIVED' ? 'TENANT_ARCHIVED' : 'TENANT_SUSPENDED',
@@ -2002,7 +2016,131 @@ async function startServer() {
   });
 
   // 2. Dual-Mode Auth (R-16 + Unified 4–6 Digit Individual Staff PIN + Per-Staff/IP R-35 Lockout + Device Sessions)
+  app.get('/api/v1/auth/policy', (_req, res) => {
+    const tid = getActiveTenantId();
+    const state = getTenantAuthPolicyState(tid);
+    const branches = (db.franchiseBranches && db.franchiseBranches.length > 0)
+      ? db.franchiseBranches.map((b) => ({ id: b.id, branchCode: b.branchCode, branchName: b.branchName }))
+      : [{ id: 'branch-main', branchCode: 'MAIN', branchName: db.branchName || 'Main Branch' }];
+    res.json({
+      ok: true,
+      policy: state.policy,
+      branches,
+      isProductionEnv: process.env.NODE_ENV === 'production',
+    });
+  });
+
+  app.put('/api/v1/auth/policy', adminOnly, (req, res) => {
+    const tid = getActiveTenantId();
+    const result = updateTenantAuthPolicy(tid, req.body || {});
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, code: result.code, error: result.error });
+      return;
+    }
+    res.json({ ok: true, policy: result.policy });
+  });
+
+  app.get('/api/v1/staff/credentials-map', adminOnly, (_req, res) => {
+    const tid = getActiveTenantId();
+    res.json({ ok: true, usernames: listStaffUsernames(tid) });
+  });
+
+  app.put('/api/v1/staff/:id/credentials', adminOnly, (req, res) => {
+    const tid = getActiveTenantId();
+    const result = setStaffPasswordCredential(tid, db, req.params.id, req.body || {});
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, code: result.code, error: result.error });
+      return;
+    }
+    addAudit(getCurrentUser()?.name || 'Admin', getCurrentUser()?.role || 'OWNER', 'STAFF_CREDENTIALS_UPDATED', `Updated username (${result.username}) for staff ${result.staffId}.`);
+    res.json(result);
+  });
+
+  app.post('/api/v1/auth/staff-password-login', zillBillAuthLimiter, async (req, res) => {
+    const tid = getActiveTenantId();
+    const authState = getTenantAuthPolicyState(tid);
+    if (!authState.policy.passwordLoginEnabled) {
+      res.status(403).json({
+        error: 'PASSWORD_LOGIN_DISABLED',
+        message: 'Username & Password login is disabled by branch administrator. Use Staff PIN.',
+      });
+      return;
+    }
+    const { username, password, branchId, surface } = req.body as {
+      username?: string;
+      password?: string;
+      branchId?: string;
+      surface?: string;
+    };
+    const clientIp =
+      (typeof req.headers['x-forwarded-for'] === 'string'
+        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
+        : undefined) ||
+      req.ip ||
+      req.socket?.remoteAddress ||
+      'unknown';
+    const terminalId =
+      typeof req.headers['x-rektrs-client-id'] === 'string' ? req.headers['x-rektrs-client-id'] : undefined;
+
+    const ipLock = checkPinLockout({ tenantId: tid, ipAddress: clientIp, terminalId });
+    if (ipLock.locked) {
+      res.status(429).json({
+        error: 'AUTH_LOCKED',
+        message: 'Too many failed attempts. Terminal locked for 15 minutes.',
+      });
+      return;
+    }
+
+    const member = findStaffByPasswordLogin(tid, db, String(username || ''), String(password || ''));
+    if (!member) {
+      const failState = recordFailedPinAttempt({ tenantId: tid, ipAddress: clientIp, terminalId });
+      res.status(failState.locked ? 429 : 401).json({
+        error: failState.locked ? 'AUTH_LOCKED' : 'INVALID_CREDENTIALS',
+        message: failState.locked
+          ? 'Too many failed attempts. Terminal locked for 15 minutes.'
+          : `Invalid username or password. ${failState.remainingAttempts} attempt(s) remaining.`,
+      });
+      return;
+    }
+
+    if (member.status === 'DISABLED') {
+      res.status(403).json({ error: 'STAFF_DISABLED', message: 'This employee account has been disabled.' });
+      return;
+    }
+
+    clearPinLockout({ tenantId: tid, ipAddress: clientIp, terminalId, staffId: member.id });
+    const isSandboxTid = Boolean(tenantsDirectory.find((t) => t.id === tid)?.isSandbox || tid === 'rektrs-sandbox');
+    const devSession = registerDeviceSession({
+      tenantId: tid,
+      staffId: member.id,
+      staffName: member.name,
+      role: member.role,
+      surface: (surface || (member.role === 'KITCHEN' ? 'KITCHEN' : member.role === 'WAITER' ? 'WAITER' : 'POS')).toUpperCase(),
+      ipAddress: clientIp,
+      userAgent: String(req.headers['user-agent'] || ''),
+    });
+
+    const loggedInUser = { id: member.id, name: member.name, role: member.role, authMode: 'OIDC' as const };
+    setCurrentUser(loggedInUser);
+    const sessionToken = signSessionToken({
+      id: member.id,
+      name: member.name,
+      role: member.role,
+      authMode: 'OIDC',
+      tenantId: tid,
+      deviceSessionId: devSession.id,
+      surface: devSession.surface,
+      assignedBranchIds: branchId ? [branchId] : member.assignedBranchIds || [member.branch || db.branchName],
+      isSandboxSession: isSandboxTid,
+    });
+    addAudit(member.name, member.role, 'PASSWORD_LOGIN', `Logged in via Username & Password (${branchId || db.branchName}).`);
+    await saveDbAsync('PASSWORD_LOGIN');
+    setSessionCookies(req, res, sessionToken, tid);
+    res.json({ user: loggedInUser, sessionToken, deviceSessionId: devSession.id, context: getPublicContext() });
+  });
+
   app.post('/api/v1/auth/pin-login', async (req, res) => {
+    if (!getTenantAuthPolicyState(getActiveTenantId()).policy.pinLoginEnabled) { res.status(403).json({ error: 'PIN_LOGIN_DISABLED', message: 'Staff PIN login is disabled by branch administrator.' }); return; }
     const { pin, surface } = req.body as { pin?: string; surface?: string };
     if (!isValidStaffPin(pin)) {
       res.status(400).json({ error: 'INVALID_PIN_FORMAT', message: 'Enter a 4 to 6 digit numeric staff PIN.' });
@@ -2162,7 +2300,12 @@ async function startServer() {
     let resolvedUser: ScopedSessionUser;
 
     if (isSandbox) {
-      if (isSandboxDisabled()) {
+      const reqUser = (req as AuthedRequest).sessionUser;
+      if (!reqUser?.isSandboxSession && reqUser?.role !== 'PLATFORM_ADMIN') {
+        res.status(403).json({ error: 'HIDDEN_DEMO_MASTER_ONLY', message: 'Demo workspace sirf Super Admin ke hidden demo se khulta hai.' });
+        return;
+      }
+      if (isSandboxDisabled() && reqUser?.role !== 'PLATFORM_ADMIN' && !reqUser?.isSandboxSession) {
         res.status(403).json({
           error: 'SANDBOX_DISABLED_IN_PRODUCTION',
           message: 'Training sandbox sessions are disabled in strict production mode.',
@@ -2299,10 +2442,13 @@ async function startServer() {
       let boundTenantId = requestedTid;
 
       if (isSandbox) {
-        // Any verified Google account may evaluate the isolated sandbox as a sandbox-only Owner (never PLATFORM_ADMIN).
+        if (email !== 'asadchoudhary@rektrs.com' && !platformAdminEmails.has(email)) {
+          res.status(403).json({ error: 'HIDDEN_DEMO_MASTER_ONLY', message: 'Demo workspace sirf Super Admin ke hidden demo se khulta hai.' });
+          return;
+        }
         role = 'OWNER';
         boundTenantId = 'rektrs-sandbox';
-      } else if (email && platformAdminEmails.has(email)) {
+      } else if (email && (email === 'asadchoudhary@rektrs.com' || platformAdminEmails.has(email))) {
         role = 'PLATFORM_ADMIN';
       } else {
         // 1. Check authoritative Cloud SQL app_users binding first (prevents tenant/role spoofing)
@@ -6888,6 +7034,7 @@ async function startServer() {
   app.use(
     '/api/v1/security-push',
     createSecurityAndPushRouter({
+      onPasswordReset: resetNativeAuthPassword,
       onSendWhatsappOtp: (phone, messageBody) => {
         pushSendqonMessage({
           recipientPhone: phone,
@@ -7132,6 +7279,24 @@ async function startServer() {
   app.use(
     '/api/v1/kds-recipe-guides',
     createKdsRecipeGuidesRouter({
+      adminOnly,
+      tillRoles,
+    })
+  );
+
+  // Production Phase B: Live Production DB/Security Audit & Traceable Bank/Dropdown Catalog (COMPLIANCE_AI_COPILOT Module)
+  app.use(
+    '/api/v1/production-readiness',
+    createProductionReadinessRouter({
+      adminOnly,
+      tillRoles,
+    })
+  );
+
+  // Production Phase C: Multi-Authority License & Compliance Renewal Vault (COMPLIANCE_AI_COPILOT Module)
+  app.use(
+    '/api/v1/license-compliance',
+    createLicenseComplianceRouter({
       adminOnly,
       tillRoles,
     })

@@ -15,12 +15,14 @@ import {
   BookOpen,
   AlertTriangle,
   Printer,
+  Maximize2,
+  Minimize2,
   Mic,
   Radio,
   Send,
 } from 'lucide-react';
 import type { KdsTicket, MenuItem, SystemContextPayload } from '../types/rektrs.ts';
-import { playKdsBumpBeep, playKdsChime, playKdsRecallBeep, speakAnnouncement } from '../utils/sound.ts';
+import { getVoicePackPreference, playKdsBumpBeep, playKdsChime, playKdsRecallBeep, setVoicePackPreference, speakAnnouncement, speakLocalizedAnnouncement, VOICE_PACKS, type VoicePackId } from '../utils/sound.ts';
 import { hardwareHub, useHardwareHub } from '../lib/hardware-hub.ts';
 import {
   formatKeyCodeLabel,
@@ -60,6 +62,8 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   const [bagStickerTicket, setBagStickerTicket] = useState<KdsTicket | null>(null);
   const [kotModalTicket, setKotModalTicket] = useState<KdsTicket | null>(null);
   const [voiceActive, setVoiceActive] = useState(false);
+  const [voicePack, setVoicePack] = useState<VoicePackId>(() => getVoicePackPreference());
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [voiceHeard, setVoiceHeard] = useState<string | null>(null);
   const [intercomTarget, setIntercomTarget] = useState<string>('Tandoor');
   const [intercomDraft, setIntercomDraft] = useState<string>('');
@@ -144,7 +148,11 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
         const totalItems = latest.items.reduce((sum, item) => sum + item.qty, 0);
         const dest = latest.tableName ? `Table ${latest.tableName}` : latest.channel.replace('_', ' ');
         const prefix = latest.priority === 'RUSH' ? 'Rush order' : 'New order';
-        speakAnnouncement(`${prefix} ${latest.orderNumber} for ${dest}, ${totalItems} item${totalItems === 1 ? '' : 's'}`);
+        if (voicePack === 'ENGLISH_NATURAL') {
+          speakAnnouncement(`${prefix} ${latest.orderNumber} for ${dest}, ${totalItems} item${totalItems === 1 ? '' : 's'}`, { pack: voicePack });
+        } else {
+          speakLocalizedAnnouncement(latest.priority === 'RUSH' ? 'RUSH_ORDER' : 'NEW_ORDER', { orderNumber: latest.orderNumber, destination: dest, itemCount: totalItems, pack: voicePack });
+        }
       }
     }
   }, [ctx.intercomPings, ctx.kdsTickets, soundEnabled, voiceEnabled]);
@@ -217,7 +225,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   };
 
   const ackIntercomPing = async (id: string) => {
-    const res = await fetch(`/api/v1/kds/intercom/${id}/ack`, { credentials: 'include', method: 'POST' });
+    const res = await fetch(`/api/v1/kds/intercom/${id}/ack`, { method: 'POST', credentials: 'include' });
     if (res.ok) {
       if (soundEnabled) playKdsBumpBeep();
       const data = await res.json();
@@ -317,7 +325,6 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
     if (soundEnabled) {
       playKdsBumpBeep();
     }
-    if (voiceEnabled) speakAnnouncement(`Order ${ticket.orderNumber} for ${ticket.tableName ? `Table ${ticket.tableName}` : ticket.channel.replace('_', ' ')} is ready`);
     setBagModalTicket(null);
 
     // Beat 1: Immediate emerald confirmation flash on the bumped ticket & KDS board rail
@@ -361,7 +368,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
 
   const ackDiff = async (ticketId: string) => {
     if (soundEnabled) playKdsChime('diff');
-    const res = await fetch(`/api/v1/kds/tickets/${ticketId}/ack-diff`, { credentials: 'include', method: 'POST' });
+    const res = await fetch(`/api/v1/kds/tickets/${ticketId}/ack-diff`, { method: 'POST', credentials: 'include' });
     if (res.ok) onRefresh(await res.json());
   };
 
@@ -717,7 +724,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
               } catch {
                 // ignore storage quota errors
               }
-              if (next) speakAnnouncement('Kitchen voice announcements enabled');
+              if (next) speakLocalizedAnnouncement('VOICE_ENABLED', { pack: voicePack });
             }}
             title={voiceEnabled ? 'Mute Kitchen Voice Announcements' : 'Enable Kitchen Voice Announcements'}
             className={`min-h-[42px] px-3 rounded-lg border text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors ${
@@ -729,6 +736,22 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
             {voiceEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
             <span>{voiceEnabled ? 'Voice: ON' : 'Voice: OFF'}</span>
           </button>
+          <select
+            aria-label="KDS Voice Pack"
+            value={voicePack}
+            onChange={(e) => {
+              const nextPack = setVoicePackPreference(e.target.value as VoicePackId);
+              setVoicePack(nextPack);
+              if (voiceEnabled) {
+                speakLocalizedAnnouncement('VOICE_ENABLED', { pack: nextPack });
+              }
+            }}
+            className="min-h-[42px] px-2.5 rounded-lg bg-slate-900 border border-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+          >
+            {VOICE_PACKS.map((vp) => (
+              <option key={vp.id} value={vp.id}>{vp.label}</option>
+            ))}
+          </select>
           <button
             type="button"
             onClick={() => setKotModalTicket(activeTickets[0] || ctx.kdsTickets[0] || null)}
@@ -736,6 +759,21 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
           >
             <Printer className="w-3.5 h-3.5" />
             <span>Printer: Online (KOT)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (!document.fullscreenElement) {
+                void document.documentElement.requestFullscreen?.().then(() => setIsFullscreen(true)).catch(() => {});
+              } else {
+                void document.exitFullscreen?.().then(() => setIsFullscreen(false)).catch(() => {});
+              }
+            }}
+            title={isFullscreen ? 'Exit Fullscreen' : 'Enter KDS Fullscreen'}
+            className="min-h-[42px] px-3 rounded-lg bg-slate-800 border border-slate-700 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+          >
+            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            <span>{isFullscreen ? 'Exit' : 'Fullscreen'}</span>
           </button>
         </div>
       </div>

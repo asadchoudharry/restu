@@ -206,10 +206,31 @@ export function createOnboardingRouter(deps: OnboardingRouterDeps): Router {
     }
   );
 
+
+  // Hidden demo: master-admin only, installed/opened from Super Admin console.
+  router.post('/hidden-demo/install', requireRoles('PLATFORM_ADMIN'), async (req: AuthedRequest, res: Response) => {
+    const reset = Boolean((req.body || {}).reset);
+    let db = deps.tenantCache.get('rektrs-sandbox');
+    if (reset || !db) {
+      db = deps.createSandboxSeed();
+      deps.tenantCache.set('rektrs-sandbox', db);
+      await saveTenantSnapshotToSql('rektrs-sandbox', db);
+    }
+    replaceScopedDb(db, 'rektrs-sandbox', true);
+    const current = req.sessionUser;
+    const sessionToken = signSessionToken({
+      id: current?.id || 'hidden-demo-owner', name: current?.name || 'Master Admin',
+      role: 'OWNER', authMode: 'OIDC', tenantId: 'rektrs-sandbox',
+      email: current?.email, isSandboxSession: true,
+    });
+    setSessionCookies(req, res, sessionToken, 'rektrs-sandbox');
+    res.json({ installed: true, reset, tenantId: 'rektrs-sandbox', link: '/t/rektrs-sandbox/pos', sessionToken });
+  });
+
   // Explicit Sandbox / Training Mode switch (strictly isolated from production books)
   router.post(
     '/switch-sandbox',
-    requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN', 'CASHIER', 'WAITER', 'KITCHEN'),
+    requireRoles('PLATFORM_ADMIN'),
     async (req: AuthedRequest, res: Response) => {
       const { enableSandbox, returnTenantId } = (req.body || {}) as {
         enableSandbox?: boolean;
@@ -278,7 +299,7 @@ export function createOnboardingRouter(deps: OnboardingRouterDeps): Router {
   // Reset ONLY the isolated Sandbox training branch (never wipes live production branches)
   router.post(
     '/reset-sandbox',
-    requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN'),
+    requireRoles('PLATFORM_ADMIN'),
     async (_req: AuthedRequest, res: Response) => {
       const freshSandbox = deps.createSandboxSeed();
       deps.tenantCache.set('rektrs-sandbox', freshSandbox);

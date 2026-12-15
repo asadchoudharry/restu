@@ -363,6 +363,20 @@ function createDefaultModules(): CommercialModule[] {
           apiPrefixes: ['/api/v1/ai-bi'],
           enabled: true,
         },
+        {
+          featureId: 'PRODUCTION_READINESS_AUDIT',
+          name: 'Production DB, Security & Bank Registry',
+          description: 'Live PostgreSQL/TLS, HMAC/AES key, Trial Balance & traceable bank dropdown audit.',
+          apiPrefixes: ['/api/v1/production-readiness'],
+          enabled: true,
+        },
+        {
+          featureId: 'LICENSE_COMPLIANCE_VAULT',
+          name: 'License & Compliance Renewal Vault',
+          description: 'Multi-authority (PFA, PRA/FBR, Fire NOC, Municipal, Gas) renewal tracking & inspection readiness score.',
+          apiPrefixes: ['/api/v1/license-compliance'],
+          enabled: true,
+        },
       ],
     },
   ];

@@ -36,6 +36,16 @@ export const StaffAndDevicesPanel: React.FC<StaffAndDevicesPanelProps> = ({
 
   const [sessions, setSessions] = useState<DeviceSessionRecord[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(true);
+  const [authPolicy, setAuthPolicy] = useState({
+    pinLoginEnabled: true,
+    passwordLoginEnabled: true,
+    requireBranchOnLogin: true,
+    productionStrictNoSandbox: false,
+  });
+  const [credStaffId, setCredStaffId] = useState(ctx.staff[0]?.id || '');
+  const [credUsername, setCredUsername] = useState('');
+  const [credPassword, setCredPassword] = useState('');
+  const [usernamesMap, setUsernamesMap] = useState<Record<string, string>>({});
   const [confirmDisableStaff, setConfirmDisableStaff] = useState<StaffMember | null>(null);
   const [resetPinStaff, setResetPinStaff] = useState<StaffMember | null>(null);
   const [newResetPin, setNewResetPin] = useState('');
@@ -56,7 +66,49 @@ export const StaffAndDevicesPanel: React.FC<StaffAndDevicesPanelProps> = ({
 
   useEffect(() => {
     void fetchSessions();
+    void fetch('/api/v1/auth/policy')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.ok && d.policy) setAuthPolicy(d.policy);
+      })
+      .catch(() => {});
+    void fetch('/api/v1/staff/credentials-map')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.ok && d.usernames) setUsernamesMap(d.usernames);
+      })
+      .catch(() => {});
   }, [fetchSessions]);
+
+  const updatePolicyFlag = async (patch: Partial<typeof authPolicy>) => {
+    const res = await fetch('/api/v1/auth/policy', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      notify(data.error || 'Could not update login policy.');
+      return;
+    }
+    setAuthPolicy(data.policy);
+    notify('Updated branch authentication policy.');
+  };
+
+  const handleAssignCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!credStaffId) return notify('Select a staff member from the dropdown.');
+    const res = await fetch(`/api/v1/staff/${encodeURIComponent(credStaffId)}/credentials`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: credUsername, password: credPassword }),
+    });
+    const data = await res.json();
+    if (!res.ok) return notify(data.error || 'Could not save credentials.');
+    setUsernamesMap((prev) => ({ ...prev, [credStaffId]: data.username }));
+    setCredPassword('');
+    notify(`Saved login credentials for ${data.username}.`);
+  };
 
   const handleSaveStaff = async () => {
     if (!staffName.trim()) return notify('Enter employee full name.');
@@ -171,6 +223,91 @@ export const StaffAndDevicesPanel: React.FC<StaffAndDevicesPanelProps> = ({
           <p className="text-sm text-slate-500">
             Manage 4–6 digit scrypt-hashed PINs, Accountant read-only access, instant offboarding revocation, and active POS/KDS devices.
           </p>
+        </div>
+
+        {/* Login Policy ON/OFF & Staff Username/Password Assignment */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+            <h3 className="text-sm font-bold text-slate-900">Authentication Methods (Live ON/OFF Switches)</h3>
+            <p className="text-xs text-slate-500">
+              Enable or disable Staff PIN login, Username/Password login, Branch selector, and Production No-Sandbox lock.
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+              <label className="flex items-center justify-between p-2.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
+                <span className="font-semibold text-slate-800">Staff PIN Login</span>
+                <input
+                  type="checkbox"
+                  checked={authPolicy.pinLoginEnabled}
+                  onChange={(e) => void updatePolicyFlag({ pinLoginEnabled: e.target.checked })}
+                />
+              </label>
+              <label className="flex items-center justify-between p-2.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
+                <span className="font-semibold text-slate-800">Username &amp; Password</span>
+                <input
+                  type="checkbox"
+                  checked={authPolicy.passwordLoginEnabled}
+                  onChange={(e) => void updatePolicyFlag({ passwordLoginEnabled: e.target.checked })}
+                />
+              </label>
+              <label className="flex items-center justify-between p-2.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
+                <span className="font-semibold text-slate-800">Branch Dropdown on Login</span>
+                <input
+                  type="checkbox"
+                  checked={authPolicy.requireBranchOnLogin}
+                  onChange={(e) => void updatePolicyFlag({ requireBranchOnLogin: e.target.checked })}
+                />
+              </label>
+              <label className="flex items-center justify-between p-2.5 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
+                <span className="font-semibold text-slate-800">Strict Production (Hide Sandbox)</span>
+                <input
+                  type="checkbox"
+                  checked={authPolicy.productionStrictNoSandbox}
+                  onChange={(e) => void updatePolicyFlag({ productionStrictNoSandbox: e.target.checked })}
+                />
+              </label>
+            </div>
+          </div>
+
+          <form onSubmit={handleAssignCredentials} className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+            <h3 className="text-sm font-bold text-slate-900">Assign Staff Username &amp; Password</h3>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <select
+                value={credStaffId}
+                onChange={(e) => {
+                  setCredStaffId(e.target.value);
+                  setCredUsername(usernamesMap[e.target.value] || '');
+                }}
+                className="h-10 px-2.5 border border-slate-300 rounded-lg text-xs font-semibold bg-white"
+              >
+                {ctx.staff.map((st) => (
+                  <option key={st.id} value={st.id}>
+                    {st.name} ({st.role})
+                  </option>
+                ))}
+              </select>
+              <input
+                required
+                placeholder="Username (e.g. ali.cashier)"
+                value={credUsername}
+                onChange={(e) => setCredUsername(e.target.value)}
+                className="h-10 px-3 border border-slate-300 rounded-lg text-xs"
+              />
+              <input
+                required
+                type="password"
+                placeholder="Password (min 6 chars)"
+                value={credPassword}
+                onChange={(e) => setCredPassword(e.target.value)}
+                className="h-10 px-3 border border-slate-300 rounded-lg text-xs"
+              />
+            </div>
+            <button
+              type="submit"
+              className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+            >
+              Save Username &amp; Password
+            </button>
+          </form>
         </div>
 
         {/* Staff Editor + Roster */}

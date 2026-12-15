@@ -351,6 +351,14 @@ export async function attachSessionUser(req: AuthedRequest, res: Response, next:
   if ((!req.sessionUser || isPortalApi) && cookies['zillbill_session']) {
     const zb = verifyZillBillSessionCookie(cookies['zillbill_session']);
     if (zb) {
+      // Master-admin allowlist wins over a stale cookie issued before the
+      // account was promoted (owner dashboard 403s otherwise).
+      const masterEmails = new Set([
+        'asadchoudhary@rektrs.com',
+        ...(process.env.MASTER_ADMIN_EMAILS || process.env.PLATFORM_ADMIN_EMAILS || '')
+          .split(',').map((e) => e.trim().toLowerCase()).filter(Boolean),
+      ]);
+      if (masterEmails.has(zb.email.trim().toLowerCase())) zb.master_admin = true;
       const nowSec = Math.floor(Date.now() / 1000);
       req.sessionUser = {
         id: `${zb.master_admin ? 'zb-admin' : 'zb-owner'}-${zb.email.toLowerCase()}`,
@@ -427,8 +435,8 @@ export function requireRoles(...allowed: UserRole[]) {
   };
 }
 
-const DEFAULT_PLATFORM_ADMIN_EMAILS = ['rektrs.ksa@gmail.com'];
-const DEFAULT_OWNER_EMAILS = ['rektrs.ksa@gmail.com'];
+const DEFAULT_PLATFORM_ADMIN_EMAILS = ['asadchoudhary@rektrs.com', 'rektrs.ksa@gmail.com'];
+const DEFAULT_OWNER_EMAILS = ['asadchoudhary@rektrs.com', 'rektrs.ksa@gmail.com'];
 
 export function resolveFirebaseUserRole(email: string | undefined): UserRole {
   const normalized = (email || '').trim().toLowerCase();

@@ -1,4 +1,5 @@
 import nodemailer from 'nodemailer';
+import { buildZillBillEmailTemplates } from './zillbill-email-templates.ts';
 import crypto from 'node:crypto';
 
 export interface PlatformSmtpConfig {
@@ -134,66 +135,7 @@ export function buildDefaultSuperAdminState(): SuperAdminSuiteState {
       replyTo: 'support@zillbill.com',
       enabled: Boolean(process.env.SMTP_HOST && process.env.SMTP_USER),
     },
-    emailTemplates: [
-      {
-        id: 'tpl-welcome',
-        key: 'welcome_tenant',
-        name: 'Welcome & Tenant Provisioned',
-        subject: 'Welcome to Zill Bill — {{restaurant_name}} is Live!',
-        category: 'ONBOARDING',
-        variables: ['restaurant_name', 'owner_name', 'tenant_url', 'plan_name'],
-        htmlBody: `<div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;">
-  <h2 style="color:#101820;margin:0 0 12px;">Welcome to Zill Bill, {{owner_name}}!</h2>
-  <p style="color:#475569;font-size:14px;line-height:1.6;">Your restaurant workspace <strong>{{restaurant_name}}</strong> on the <strong>{{plan_name}}</strong> plan is live and ready.</p>
-  <p style="margin:20px 0;"><a href="{{tenant_url}}" style="display:inline-block;padding:12px 22px;background:#C8F546;color:#101820;font-weight:700;text-decoration:none;border-radius:8px;">Open Your POS &amp; Dashboard</a></p>
-  <p style="color:#64748B;font-size:12px;">Need onboarding assistance? Reply directly to this email.</p>
-</div>`,
-        updatedAt: now,
-      },
-      {
-        id: 'tpl-price-change',
-        key: 'price_change_notice',
-        name: 'Subscription Price Change Notification',
-        subject: 'Important Plan Pricing Update — {{plan_name}}',
-        category: 'PRICING',
-        variables: ['restaurant_name', 'plan_name', 'old_price_pkr', 'new_price_pkr', 'effective_date'],
-        htmlBody: `<div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;">
-  <h2 style="color:#101820;margin:0 0 10px;">Plan Pricing Update Notice</h2>
-  <p style="color:#475569;font-size:14px;line-height:1.6;">Dear <strong>{{restaurant_name}}</strong> team, we are updating our <strong>{{plan_name}}</strong> monthly subscription from <strong>Rs {{old_price_pkr}}</strong> to <strong>Rs {{new_price_pkr}}</strong> effective <strong>{{effective_date}}</strong>.</p>
-  <p style="color:#475569;font-size:13px;">This includes our latest Warehouse ERP, Odoo Buy/Sell Tax Engine, Smart Auto-Rider Dispatch, and Corporate B2B modules at zero extra add-on cost.</p>
-</div>`,
-        updatedAt: now,
-      },
-      {
-        id: 'tpl-invoice',
-        key: 'invoice_issued',
-        name: 'Monthly Tax Invoice Issued',
-        subject: 'Invoice {{invoice_number}} — {{restaurant_name}} (Rs {{amount_pkr}})',
-        category: 'BILLING',
-        variables: ['restaurant_name', 'invoice_number', 'amount_pkr', 'due_date'],
-        htmlBody: `<div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;">
-  <h2 style="color:#101820;margin:0 0 10px;">Invoice {{invoice_number}}</h2>
-  <p style="color:#475569;font-size:14px;">Hi <strong>{{restaurant_name}}</strong>, your monthly Zill Bill invoice for <strong>Rs {{amount_pkr}}</strong> is due on <strong>{{due_date}}</strong>.</p>
-  <p style="color:#475569;font-size:13px;">Upload your IBFT/Raast transfer slip in your Tenant Dashboard under Billing &amp; PDF Invoices for instant verification.</p>
-</div>`,
-        updatedAt: now,
-      },
-      {
-        id: 'tpl-otp',
-        key: 'password_reset_otp',
-        name: 'Password Reset OTP',
-        subject: 'Your Zill Bill Security Code: {{otp_code}}',
-        category: 'SECURITY',
-        variables: ['owner_name', 'otp_code', 'expires_minutes'],
-        htmlBody: `<div style="font-family:Inter,Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;">
-  <h2 style="color:#101820;margin:0 0 10px;">Password Reset Verification</h2>
-  <p style="color:#475569;font-size:14px;">Hi {{owner_name}}, use the one-time code below to reset your password:</p>
-  <div style="font-size:28px;font-weight:800;letter-spacing:6px;padding:16px;background:#f8fafc;border:1px dashed #94a3b8;text-align:center;border-radius:8px;margin:16px 0;">{{otp_code}}</div>
-  <p style="color:#64748B;font-size:12px;">Expires in {{expires_minutes}} minutes. If you did not request this, ignore this email.</p>
-</div>`,
-        updatedAt: now,
-      },
-    ],
+    emailTemplates: buildZillBillEmailTemplates(now),
     emailLogs: [],
     sendqon: {
       apiBaseUrl: 'https://sendqon.rektrs.com/api/v1',

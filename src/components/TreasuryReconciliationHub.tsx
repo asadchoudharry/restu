@@ -100,6 +100,7 @@ export const TreasuryReconciliationHub: React.FC<{ ctx: SystemContextPayload }> 
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   // Bank Statement Import Form
+  const [registeredBanks, setRegisteredBanks] = useState<Array<{ id: string; bankName: string; accountLast4: string; accountTitle: string }>>([]);
   const [bankName, setBankName] = useState('Meezan Bank');
   const [accountLast4, setAccountLast4] = useState('4401');
   const [txnDate, setTxnDate] = useState(new Date().toISOString().slice(0, 10));
@@ -145,6 +146,14 @@ export const TreasuryReconciliationHub: React.FC<{ ctx: SystemContextPayload }> 
 
   useEffect(() => {
     void loadOverview();
+    void fetch('/api/v1/production-readiness/dropdown-catalog', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.ok && Array.isArray(d.bankAccounts) && d.bankAccounts.length > 0) {
+          setRegisteredBanks(d.bankAccounts);
+        }
+      })
+      .catch(() => {});
   }, [loadOverview]);
 
   const handleImportLine = async (e: React.FormEvent) => {
@@ -428,13 +437,31 @@ export const TreasuryReconciliationHub: React.FC<{ ctx: SystemContextPayload }> 
             </p>
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="block text-[11px] font-semibold text-slate-600">Bank Name</label>
-                <input
-                  value={bankName}
-                  onChange={(e) => setBankName(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
-                  required
-                />
+                <label className="block text-[11px] font-semibold text-slate-600">Registered Bank Account</label>
+                {registeredBanks.length > 0 ? (
+                  <select
+                    value={`${bankName}|${accountLast4}`}
+                    onChange={(e) => {
+                      const [bn, l4] = e.target.value.split('|');
+                      setBankName(bn || '');
+                      setAccountLast4(l4 || '');
+                    }}
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs bg-white font-semibold"
+                  >
+                    {registeredBanks.map((b) => (
+                      <option key={b.id} value={`${b.bankName}|${b.accountLast4}`}>
+                        {b.bankName} (****{b.accountLast4})
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    value={bankName}
+                    onChange={(e) => setBankName(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
+                    required
+                  />
+                )}
               </div>
               <div>
                 <label className="block text-[11px] font-semibold text-slate-600">Acct Last 4</label>

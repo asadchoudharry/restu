@@ -66,7 +66,14 @@ interface OverviewPayload {
 const ALL_STATIONS: KitchenStation[] = ['GRILL', 'KARAHI_WOK', 'TANDOOR', 'COLD_GARDE', 'BEVERAGE_BAR', 'DESSERT'];
 const ALL_ALLERGENS: AllergenCode[] = ['DAIRY', 'NUTS', 'GLUTEN', 'EGG', 'SHELLFISH', 'SOY', 'SESAME'];
 
-export const KdsRecipeGuidesHub: React.FC<{ ctx: SystemContextPayload }> = () => {
+export const KdsRecipeGuidesHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx }) => {
+  const menuDishOptions = Array.from(new Set([
+    ...(ctx.catalog || []).map((m) => m.name),
+    'Chicken Karahi Special',
+    'Malai Chicken Boti Platter',
+    'Mutton Shinwari Karahi',
+    'Zinger Crunch Burger',
+  ]));
   const [data, setData] = useState<OverviewPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [subTab, setSubTab] = useState<'GUIDES' | 'ALERTS'>('GUIDES');
@@ -331,13 +338,15 @@ export const KdsRecipeGuidesHub: React.FC<{ ctx: SystemContextPayload }> = () =>
         <form onSubmit={handleSaveGuide} className="bg-white border border-orange-200 rounded-2xl p-5 space-y-3 shadow-sm">
           <div className="text-sm font-bold text-slate-900">Create / Update KDS Station Recipe Card</div>
           <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
-            <input
-              required
-              placeholder="Dish Name"
-              value={dishName}
+            <select
+              value={dishName || menuDishOptions[0] || ''}
               onChange={(e) => setDishName(e.target.value)}
-              className="px-3 py-2 text-xs border border-slate-200 rounded-xl"
-            />
+              className="px-3 py-2 text-xs border border-slate-200 rounded-xl bg-white font-semibold"
+            >
+              {menuDishOptions.map((d) => (
+                <option key={d} value={d}>{d}</option>
+              ))}
+            </select>
             <select
               value={station}
               onChange={(e) => setStation(e.target.value as KitchenStation)}
@@ -582,13 +591,15 @@ export const KdsRecipeGuidesHub: React.FC<{ ctx: SystemContextPayload }> = () =>
             >
               {ALL_STATIONS.map((s) => <option key={s} value={s}>{s}</option>)}
             </select>
-            <input
-              required
-              value={alertDish}
+            <select
+              value={alertDish || menuDishOptions[0] || ''}
               onChange={(e) => setAlertDish(e.target.value)}
-              placeholder="Dish Name"
-              className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg flex-1 min-w-[160px]"
-            />
+              className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white font-semibold flex-1 min-w-[160px]"
+            >
+              {menuDishOptions.map((d) => (
+                <option key={d} value={d}>{d}</option>
+              ))}
+            </select>
             <select
               value={alertAllergen}
               onChange={(e) => setAlertAllergen(e.target.value as AllergenCode)}

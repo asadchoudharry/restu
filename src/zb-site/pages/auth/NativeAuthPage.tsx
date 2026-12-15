@@ -566,43 +566,6 @@ export function NativeAuthPage({ mode }: NativeAuthPageProps) {
           )}
         </div>
 
-        {/* Helpful non-production quick credentials & live Demo Restaurant shortcut */}
-        {!host.isProductionDomain && (
-          <div className="rounded-xl bg-[#101820] text-white p-4 space-y-3 border border-white/10">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold text-[#C8F546] uppercase tracking-wider">
-                Quick Access Accounts
-              </span>
-              <Link
-                to="/t/rektrs/pos"
-                className="inline-flex items-center gap-1 text-xs font-semibold text-[#C8F546] hover:underline"
-              >
-                <Store className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Open Live Demo POS</span>
-              </Link>
-            </div>
-            {!isSignup && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => fillQuickCredentials('demo@rektrs.com', 'Demo@1234')}
-                  className="text-left p-2.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 transition-colors cursor-pointer"
-                >
-                  <div className="text-xs font-semibold text-white">Demo Owner</div>
-                  <div className="text-[11px] font-mono-tabular text-slate-300 truncate">demo@rektrs.com</div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => fillQuickCredentials('admin@zillbill.com', 'Admin@1234')}
-                  className="text-left p-2.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 transition-colors cursor-pointer"
-                >
-                  <div className="text-xs font-semibold text-[#C8F546]">Super Admin</div>
-                  <div className="text-[11px] font-mono-tabular text-slate-300 truncate">admin@zillbill.com</div>
-                </button>
-              </div>
-            )}
-          </div>
-        )}
       </div>
     </div>
   );

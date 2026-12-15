@@ -1000,13 +1000,18 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                   onChange={(e) => setWastePin(e.target.value)}
                   className="h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
                 />
-                <input
-                  type="text"
-                  placeholder="Reason (Burnt / Expired / Staff Lunch)"
-                  value={wasteReason}
+                <select
+                  value={wasteReason || 'Burnt / Overcooked'}
                   onChange={(e) => setWasteReason(e.target.value)}
-                  className="col-span-2 h-11 px-3 border border-slate-300 rounded-lg text-sm"
-                />
+                  className="col-span-2 h-11 px-3 border border-slate-300 rounded-lg text-sm bg-white font-semibold"
+                >
+                  <option value="Burnt / Overcooked">Burnt / Overcooked</option>
+                  <option value="Expired / Spoiled">Expired / Spoiled</option>
+                  <option value="Damaged in Transit">Damaged in Transit</option>
+                  <option value="Staff Lunch / Meal">Staff Lunch / Meal</option>
+                  <option value="Kitchen Spillage">Kitchen Spillage</option>
+                  <option value="Prep Trim Loss">Prep Trim Loss</option>
+                </select>
               </div>
               <button
                 type="button"

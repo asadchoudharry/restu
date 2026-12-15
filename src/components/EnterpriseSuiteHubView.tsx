@@ -26,6 +26,7 @@ import {
   GraduationCap,
   FileSignature,
   BookOpenCheck,
+  FileCheck2,
 } from 'lucide-react';
 import type {
   BusinessProfileConfig,
@@ -62,9 +63,11 @@ import { CashflowPaymentsHub } from './CashflowPaymentsHub.tsx';
 import { StaffTrainingSopHub } from './StaffTrainingSopHub.tsx';
 import { BanquetProposalsHub } from './BanquetProposalsHub.tsx';
 import { KdsRecipeGuidesHub } from './KdsRecipeGuidesHub.tsx';
+import { ProductionReadinessHub } from './ProductionReadinessHub.tsx';
+import { LicenseComplianceVaultHub } from './LicenseComplianceVaultHub.tsx';
 import { flushOfflineLanQueue, getLanHubConfig, getOfflineLanQueue, pingLanHub, saveLanHubConfig } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT' | 'CRM_CHURN' | 'KITCHEN_SLA' | 'WASTE_SUSTAINABILITY' | 'MODULES_CONTROL' | 'MENU_AB_UPSELL' | 'SUPPLIER_RFQ_PORTAL' | 'CASHFLOW_PAYMENTS' | 'STAFF_TRAINING_SOP' | 'BANQUET_PROPOSALS_MILESTONES' | 'KDS_RECIPE_ALLERGEN_GUIDES';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT' | 'CRM_CHURN' | 'KITCHEN_SLA' | 'WASTE_SUSTAINABILITY' | 'MODULES_CONTROL' | 'MENU_AB_UPSELL' | 'SUPPLIER_RFQ_PORTAL' | 'CASHFLOW_PAYMENTS' | 'STAFF_TRAINING_SOP' | 'BANQUET_PROPOSALS_MILESTONES' | 'KDS_RECIPE_ALLERGEN_GUIDES' | 'PRODUCTION_READINESS_AUDIT' | 'LICENSE_COMPLIANCE_VAULT';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
@@ -152,16 +155,20 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
   initialTab = 'FRANCHISE',
 }) => {
   type HubCategoryId =
-    | 'WAREHOUSE_SUPPLY'
-    | 'FRANCHISE_MULTI'
-    | 'KITCHEN_GUEST'
-    | 'EVENTS_CATERING'
-    | 'TREASURY_FINANCE'
-    | 'HR_LOSS_PREV'
-    | 'CRM_SAFETY_OPS';
+    | 'HR_DEPT'
+    | 'FRANCHISE_DEPT'
+    | 'BRANCH_FLOOR_DEPT'
+    | 'SUPPLIER_PROC_DEPT'
+    | 'WAREHOUSE_INV_DEPT'
+    | 'FINANCE_DEPT'
+    | 'EVENTS_CATERING_DEPT'
+    | 'AI_BI_DEPT'
+    | 'BRAND_GUEST_DEPT'
+    | 'SAFETY_COMPLIANCE_DEPT'
+    | 'IMPORT_EXPORT_LAN_DEPT';
 
   const [activeTab, setActiveTab] = useState<HubTab>(initialTab);
-  const [activeCategory, setActiveCategory] = useState<HubCategoryId>('WAREHOUSE_SUPPLY');
+  const [activeCategory, setActiveCategory] = useState<HubCategoryId>('FRANCHISE_DEPT');
   const [lanCfg, setLanCfg] = useState(() => getLanHubConfig());
   const [lanPingResult, setLanPingResult] = useState<{ ok: boolean; targetUrl: string; latencyMs: number; error?: string } | null>(null);
   const [enabledFeatureIds, setEnabledFeatureIds] = useState<string[] | null>(null);
@@ -723,54 +730,64 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
   };
 
   const categories: Array<{ id: HubCategoryId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-    { id: 'WAREHOUSE_SUPPLY', label: 'Warehouse & Supply ERP', icon: Factory },
-    { id: 'FRANCHISE_MULTI', label: 'Franchise & Multi-Branch', icon: Building2 },
-    { id: 'KITCHEN_GUEST', label: 'Kitchen, QR & Guest Flow', icon: Flame },
-    { id: 'EVENTS_CATERING', label: 'Events & Catering', icon: Calendar },
-    { id: 'TREASURY_FINANCE', label: 'Treasury & Finance', icon: Landmark },
-    { id: 'HR_LOSS_PREV', label: 'HR & Loss Prevention', icon: ShieldAlert },
-    { id: 'CRM_SAFETY_OPS', label: 'CRM, Safety & Offline LAN', icon: Globe },
+    { id: 'FRANCHISE_DEPT', label: 'Franchise & Multi-Branch', icon: Building2 },
+    { id: 'BRANCH_FLOOR_DEPT', label: 'Branch & Floor Ops', icon: Flame },
+    { id: 'HR_DEPT', label: 'Human Resources (HR)', icon: GraduationCap },
+    { id: 'SUPPLIER_PROC_DEPT', label: 'Supplier & Procurement', icon: Scale },
+    { id: 'WAREHOUSE_INV_DEPT', label: 'Warehouse & Stock', icon: Factory },
+    { id: 'FINANCE_DEPT', label: 'Finance & Treasury', icon: Landmark },
+    { id: 'EVENTS_CATERING_DEPT', label: 'Events & Catering', icon: Calendar },
+    { id: 'AI_BI_DEPT', label: 'AI Business Intelligence', icon: Activity },
+    { id: 'BRAND_GUEST_DEPT', label: 'Brand, Loyalty & Guest', icon: Crown },
+    { id: 'SAFETY_COMPLIANCE_DEPT', label: 'Safety & Compliance', icon: ShieldAlert },
+    { id: 'IMPORT_EXPORT_LAN_DEPT', label: 'Import, Export & LAN', icon: Wifi },
   ];
 
   const tabs: { id: HubTab; category: HubCategoryId; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
-    // Warehouse & Supply ERP
-    { id: 'WAREHOUSE', category: 'WAREHOUSE_SUPPLY', label: 'Warehouse ERP & Fraud', icon: Factory },
-    { id: 'PROCUREMENT_AP', category: 'WAREHOUSE_SUPPLY', label: 'POs, 3-Way Match & AP', icon: Layers },
-    { id: 'SUPPLIER_RFQ_PORTAL', category: 'WAREHOUSE_SUPPLY', label: 'Supplier Portal & RFQ Bids', icon: Scale },
-    { id: 'MARGIN_AUDIT', category: 'WAREHOUSE_SUPPLY', label: 'Vendor Rate Audit & Re-Pricing', icon: AlertTriangle },
-    { id: 'WASTE_SUSTAINABILITY', category: 'WAREHOUSE_SUPPLY', label: 'Food Waste & ESG Carbon', icon: Leaf },
-    // Franchise & Multi-Branch
-    { id: 'FRANCHISE', category: 'FRANCHISE_MULTI', label: 'Franchise & Branches', icon: Store },
-    { id: 'FRANCHISE_BOARDROOM', category: 'FRANCHISE_MULTI', label: 'Royalty Billing & Boardroom', icon: Building2 },
-    { id: 'PRICEBOOK_PROMOS', category: 'FRANCHISE_MULTI', label: 'Price-Books & Happy-Hour', icon: Layers },
-    // Kitchen, QR & Guest Flow
-    { id: 'TABLE_QR_EXPO', category: 'KITCHEN_GUEST', label: 'Table QR, Expo & Multi-Branch', icon: Globe },
-    { id: 'RESERVATIONS_WAITLIST', category: 'KITCHEN_GUEST', label: 'Reservations & Waitlist', icon: Store },
-    { id: 'KITCHEN_SLA', category: 'KITCHEN_GUEST', label: 'Kitchen SLA & ETA Throttle', icon: Flame },
-    { id: 'KDS_RECIPE_ALLERGEN_GUIDES', category: 'KITCHEN_GUEST', label: 'KDS Recipes & Allergens', icon: BookOpenCheck },
-    // Events & Catering
-    { id: 'EVENTS', category: 'EVENTS_CATERING', label: 'Events & Banquets', icon: Calendar },
-    { id: 'CATERING_COMMISSARY', category: 'EVENTS_CATERING', label: 'Catering & Commissary', icon: Truck },
-    { id: 'BANQUET_PROPOSALS_MILESTONES', category: 'EVENTS_CATERING', label: 'Banquet Proposals & E-Sign', icon: FileSignature },
-    // Treasury & Finance
-    { id: 'TREASURY_RECON', category: 'TREASURY_FINANCE', label: 'Bank Recon, CIT & P&L', icon: CreditCard },
-    { id: 'CASHFLOW_PAYMENTS', category: 'TREASURY_FINANCE', label: 'Cash Flow & IBFT Batches', icon: Landmark },
-    { id: 'BRANDING', category: 'TREASURY_FINANCE', label: 'Tax / Without-Tax & Receipts', icon: Printer },
-    // HR & Loss Prevention
-    { id: 'HR_PAYROLL', category: 'HR_LOSS_PREV', label: 'HR, Roster & Payroll', icon: Calendar },
-    { id: 'SHIFT_AUDIT', category: 'HR_LOSS_PREV', label: 'Shift Handover & LP Audit', icon: ShieldAlert },
-    { id: 'STAFF_PERFORMANCE', category: 'HR_LOSS_PREV', label: 'Staff Scorecards & Labor', icon: Activity },
-    { id: 'STAFF_TRAINING_SOP', category: 'HR_LOSS_PREV', label: 'Staff Certs & SOP Compliance', icon: GraduationCap },
-    // CRM, Safety & Offline LAN
-    { id: 'CRM_CHURN', category: 'CRM_SAFETY_OPS', label: 'Churn Radar & VIP Loyalty', icon: Crown },
-    { id: 'MENU_AB_UPSELL', category: 'CRM_SAFETY_OPS', label: 'Menu A/B & Upsell Engine', icon: FlaskConical },
-    { id: 'GIFT_CARDS', category: 'CRM_SAFETY_OPS', label: 'Gift Cards & Liability', icon: Gift },
-    { id: 'GUEST_EXPERIENCE_TIPS', category: 'CRM_SAFETY_OPS', label: 'Guest Recovery & Tip-Pool', icon: Gift },
-    { id: 'HACCP_SAFETY', category: 'CRM_SAFETY_OPS', label: 'HACCP Food Safety', icon: ShieldAlert },
-    { id: 'EQUIPMENT_UTILITY', category: 'CRM_SAFETY_OPS', label: 'Equipment & Utilities', icon: Factory },
-    { id: 'OPS_CONTROLS', category: 'CRM_SAFETY_OPS', label: 'Period Lock, FEFO & Hardware', icon: ShieldAlert },
-    { id: 'AI_BI', category: 'CRM_SAFETY_OPS', label: 'AI Business Intelligence', icon: Activity },
-    { id: 'LAN_SYNC', category: 'CRM_SAFETY_OPS', label: 'Offline LAN Sync & Local IP', icon: Wifi },
+    // 1. Franchise & Multi-Branch
+    { id: 'FRANCHISE', category: 'FRANCHISE_DEPT', label: 'Franchise & Branches', icon: Store },
+    { id: 'FRANCHISE_BOARDROOM', category: 'FRANCHISE_DEPT', label: 'Royalty Billing & Boardroom', icon: Building2 },
+    { id: 'PRICEBOOK_PROMOS', category: 'FRANCHISE_DEPT', label: 'Price-Books & Happy-Hour', icon: Layers },
+    // 2. Branch & Floor Ops
+    { id: 'TABLE_QR_EXPO', category: 'BRANCH_FLOOR_DEPT', label: 'Table QR, Expo & Multi-Branch', icon: Globe },
+    { id: 'RESERVATIONS_WAITLIST', category: 'BRANCH_FLOOR_DEPT', label: 'Reservations & Waitlist', icon: Store },
+    { id: 'KITCHEN_SLA', category: 'BRANCH_FLOOR_DEPT', label: 'Kitchen SLA & ETA Throttle', icon: Flame },
+    { id: 'KDS_RECIPE_ALLERGEN_GUIDES', category: 'BRANCH_FLOOR_DEPT', label: 'KDS Recipes & Allergens', icon: BookOpenCheck },
+    // 3. Human Resources (HR)
+    { id: 'HR_PAYROLL', category: 'HR_DEPT', label: 'HR, Roster & Payroll', icon: Calendar },
+    { id: 'STAFF_TRAINING_SOP', category: 'HR_DEPT', label: 'Staff Certs & SOP Compliance', icon: GraduationCap },
+    { id: 'STAFF_PERFORMANCE', category: 'HR_DEPT', label: 'Staff Scorecards & Labor', icon: Activity },
+    { id: 'SHIFT_AUDIT', category: 'HR_DEPT', label: 'Shift Handover & LP Audit', icon: ShieldAlert },
+    // 4. Supplier & Procurement
+    { id: 'SUPPLIER_RFQ_PORTAL', category: 'SUPPLIER_PROC_DEPT', label: 'Supplier Portal & RFQ Bids', icon: Scale },
+    { id: 'PROCUREMENT_AP', category: 'SUPPLIER_PROC_DEPT', label: 'POs, 3-Way Match & AP', icon: Layers },
+    { id: 'MARGIN_AUDIT', category: 'SUPPLIER_PROC_DEPT', label: 'Vendor Rate Audit & Re-Pricing', icon: AlertTriangle },
+    // 5. Warehouse & Stock
+    { id: 'WAREHOUSE', category: 'WAREHOUSE_INV_DEPT', label: 'Warehouse ERP & Fraud', icon: Factory },
+    { id: 'OPS_CONTROLS', category: 'WAREHOUSE_INV_DEPT', label: 'Period Lock, FEFO & Hardware', icon: ShieldAlert },
+    { id: 'WASTE_SUSTAINABILITY', category: 'WAREHOUSE_INV_DEPT', label: 'Food Waste & ESG Carbon', icon: Leaf },
+    // 6. Finance & Treasury
+    { id: 'TREASURY_RECON', category: 'FINANCE_DEPT', label: 'Bank Recon, CIT & P&L', icon: CreditCard },
+    { id: 'CASHFLOW_PAYMENTS', category: 'FINANCE_DEPT', label: 'Cash Flow & IBFT Batches', icon: Landmark },
+    { id: 'BRANDING', category: 'FINANCE_DEPT', label: 'Tax / Without-Tax & Receipts', icon: Printer },
+    // 7. Events & Catering
+    { id: 'BANQUET_PROPOSALS_MILESTONES', category: 'EVENTS_CATERING_DEPT', label: 'Banquet Proposals & E-Sign', icon: FileSignature },
+    { id: 'EVENTS', category: 'EVENTS_CATERING_DEPT', label: 'Events & Banquets', icon: Calendar },
+    { id: 'CATERING_COMMISSARY', category: 'EVENTS_CATERING_DEPT', label: 'Catering & Commissary', icon: Truck },
+    // 8. AI Business Intelligence
+    { id: 'AI_BI', category: 'AI_BI_DEPT', label: 'AI Business Intelligence', icon: Activity },
+    { id: 'MENU_AB_UPSELL', category: 'AI_BI_DEPT', label: 'Menu A/B & Upsell Engine', icon: FlaskConical },
+    { id: 'CRM_CHURN', category: 'AI_BI_DEPT', label: 'Churn Radar & VIP Loyalty', icon: Crown },
+    // 9. Brand, Loyalty & Guest
+    { id: 'GIFT_CARDS', category: 'BRAND_GUEST_DEPT', label: 'Gift Cards & Liability', icon: Gift },
+    { id: 'GUEST_EXPERIENCE_TIPS', category: 'BRAND_GUEST_DEPT', label: 'Guest Recovery & Tip-Pool', icon: Gift },
+    // 10. Safety & Compliance
+    { id: 'HACCP_SAFETY', category: 'SAFETY_COMPLIANCE_DEPT', label: 'HACCP Food Safety', icon: ShieldAlert },
+    { id: 'EQUIPMENT_UTILITY', category: 'SAFETY_COMPLIANCE_DEPT', label: 'Equipment & Utilities', icon: Factory },
+    { id: 'PRODUCTION_READINESS_AUDIT', category: 'SAFETY_COMPLIANCE_DEPT', label: 'Production Security & Bank Registry', icon: ShieldAlert },
+    { id: 'LICENSE_COMPLIANCE_VAULT', category: 'SAFETY_COMPLIANCE_DEPT', label: 'License & Compliance Vault', icon: FileCheck2 },
+    // 11. Import, Export & LAN
+    { id: 'LAN_SYNC', category: 'IMPORT_EXPORT_LAN_DEPT', label: 'Offline LAN Sync & Local IP', icon: Wifi },
   ];
 
   const isTabEnabled = (id: HubTab) =>
@@ -1768,6 +1785,8 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         {activeTab === 'STAFF_TRAINING_SOP' && <StaffTrainingSopHub ctx={ctx} />}
         {activeTab === 'BANQUET_PROPOSALS_MILESTONES' && <BanquetProposalsHub ctx={ctx} />}
         {activeTab === 'KDS_RECIPE_ALLERGEN_GUIDES' && <KdsRecipeGuidesHub ctx={ctx} />}
+        {activeTab === 'PRODUCTION_READINESS_AUDIT' && <ProductionReadinessHub ctx={ctx} />}
+        {activeTab === 'LICENSE_COMPLIANCE_VAULT' && <LicenseComplianceVaultHub ctx={ctx} />}
       </div>
     </div>
   );

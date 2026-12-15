@@ -207,7 +207,14 @@ export function createSecurityAndPushRouter(deps?: {
     }
 
     otpStore.delete(email);
-    const updated = deps?.onPasswordReset ? await deps.onPasswordReset(email, newPassword) : true;
+    const updated = deps?.onPasswordReset ? await deps.onPasswordReset(email, newPassword) : false;
+    if (!updated) {
+      res.status(404).json({
+        error: 'ACCOUNT_NOT_FOUND',
+        message: 'No account found for this email. Please sign up or check the email address.',
+      });
+      return;
+    }
     emitPushNotification({
       audience: 'TENANT',
       severity: 'INFO',

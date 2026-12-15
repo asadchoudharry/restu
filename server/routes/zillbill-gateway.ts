@@ -21,7 +21,9 @@ import type {
 } from '../types/zillbill.ts';
 import type { UserRole } from '../../src/types/rektrs.ts';
 import {
+  loadKeyedControlState,
   loadZillBillControlState,
+  saveKeyedControlState,
   saveZillBillControlState,
   type NormalizedSyncPayload,
   type ProvisionPosTenantInput,
@@ -626,6 +628,18 @@ export class ZillBillEngineStore {
 
   private ensureSeededAuthUsers(): void {
     const now = new Date().toISOString();
+    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_SEEDS !== 'true') {
+      for (const email of ['demo@rektrs.com', 'owner@samplebistro.pk', 'admin@zillbill.com']) {
+        this.usersByEmail.delete(email);
+      }
+      const asad = this.usersByEmail.get('asadchoudhary@rektrs.com');
+      if (asad) { asad.master_admin = true; }
+      if (!this.adminTeam.some((m) => m.email.toLowerCase() === 'asadchoudhary@rektrs.com')) {
+        this.adminTeam.unshift({ id: 'team_asad_master', email: 'asadchoudhary@rektrs.com', name: 'Asad Choudhary', admin_role: 'MASTER_ADMIN', active: true, created_at: now } as AdminTeamMember);
+      } else {
+        for (const m of this.adminTeam) if (m.email.toLowerCase() === 'asadchoudhary@rektrs.com') { m.admin_role = 'MASTER_ADMIN'; m.active = true; }
+      }
+    }
     const allowDemoSeeds =
       process.env.NODE_ENV !== 'production' || process.env.ALLOW_DEMO_SEEDS === 'true';
 
@@ -687,6 +701,10 @@ export class ZillBillEngineStore {
   }
 
   private seedInitialData(): void {
+    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_DEMO_SEEDS !== 'true') {
+      this.ensureSeededAuthUsers();
+      return;
+    }
     const now = new Date();
     const created20DaysAgo = addDaysIso(now, -20);
     const periodEnd = addDaysIso(now, 10);
@@ -1353,6 +1371,23 @@ function resolveSlugFromHost(req: Request): string | null {
   return null;
 }
 
+let activePasswordResetHandler:
+  | ((email: string, newPassword: string) => Promise<boolean>)
+  | null = null;
+
+/**
+ * Reset a native (email/password) account password in the live gateway store.
+ * Wired into the forgot-password OTP flow in server.ts; returns false when
+ * the account does not exist so callers never claim a fake success.
+ */
+export async function resetNativeAuthPassword(
+  email: string,
+  newPassword: string
+): Promise<boolean> {
+  if (!activePasswordResetHandler) return false;
+  return activePasswordResetHandler(email.trim().toLowerCase(), newPassword);
+}
+
 export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
   const router = express.Router();
   const store = new ZillBillEngineStore();
@@ -1425,6 +1460,17 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
   function persistControlState(): void {
     void saveZillBillControlState(store.exportSnapshot());
   }
+
+  activePasswordResetHandler = async (email, newPassword) => {
+    await ensureControlPlaneHydrated();
+    const user = store.usersByEmail.get(email);
+    if (!user) return false;
+    user.password_hash = hashSecretScrypt(newPassword);
+    if (user.auth_provider === 'google') user.auth_provider = 'both';
+    if (isMasterAdminEmail(email)) user.master_admin = true;
+    persistControlState();
+    return true;
+  };
 
   // Periodic background billing scheduler (every 15 min, unref'd so tests exit cleanly)
   const billingTicker = setInterval(() => {
@@ -1664,6 +1710,42 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
         master_admin: sess.master_admin,
       },
     });
+  });
+
+  // One-time password reset link (server-generated, hash-only in DB, burns on use).
+  // Recovery route when SMTP is not configured for OTP email delivery.
+  router.post('/api/v1/auth/reset-with-token', authLimiter, async (req: Request, res: Response) => {
+    const b = (req.body || {}) as { token?: string; newPassword?: string };
+    const token = String(b.token || '').trim();
+    const newPassword = String(b.newPassword || '');
+    if (!token || newPassword.length < 8) {
+      res.status(400).json({ error: 'A valid reset link and a password of at least 8 characters are required.' });
+      return;
+    }
+    const record = await loadKeyedControlState<{
+      email: string;
+      tokenHash: string;
+      expiresAt: number;
+      used: boolean;
+    }>('password-reset-token');
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    if (
+      !record ||
+      record.used ||
+      Date.now() > record.expiresAt ||
+      tokenHash.length !== record.tokenHash.length ||
+      !crypto.timingSafeEqual(Buffer.from(tokenHash), Buffer.from(record.tokenHash))
+    ) {
+      res.status(400).json({ error: 'This reset link is invalid or has expired. Please request a new one.' });
+      return;
+    }
+    const updated = await resetNativeAuthPassword(record.email, newPassword);
+    if (!updated) {
+      res.status(404).json({ error: 'No account found for this reset link.' });
+      return;
+    }
+    await saveKeyedControlState('password-reset-token', { ...record, used: true });
+    res.json({ ok: true, email: record.email, message: 'Password updated. You can now sign in.' });
   });
 
   router.post('/api/v1/auth/google', authLimiter, async (req: Request, res: Response) => {

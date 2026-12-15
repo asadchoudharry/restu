@@ -231,28 +231,140 @@ export function playWaiterReadyAlert() {
  * and Waiter Handheld (Expo Ready orders for assigned tables).
  * Gracefully no-ops in headless / unsupported browsers.
  */
+export type VoicePackId = 'ENGLISH_NATURAL' | 'URDU_PK' | 'ARABIC_GCC' | 'BILINGUAL_UR_EN';
+
+const VOICE_PACK_KEY = 'zillbill_voice_pack_v1';
+
+export const VOICE_PACKS: Array<{ id: VoicePackId; label: string; lang: string; sample: string }> = [
+  { id: 'ENGLISH_NATURAL', label: 'English (Natural)', lang: 'en-GB', sample: 'Kitchen voice pack ready.' },
+  { id: 'URDU_PK', label: 'Urdu (اردو)', lang: 'ur-PK', sample: 'کچن وائس پیک آن ہے۔' },
+  { id: 'ARABIC_GCC', label: 'Arabic (العربية)', lang: 'ar-SA', sample: 'حزمة الصوت العربية جاهزة.' },
+  { id: 'BILINGUAL_UR_EN', label: 'Bilingual (Urdu + English)', lang: 'ur-PK', sample: 'Naya order kitchen mein aa gaya hai.' },
+];
+
+export function getVoicePackPreference(): VoicePackId {
+  if (typeof window === 'undefined') return 'ENGLISH_NATURAL';
+  try {
+    const saved = window.localStorage.getItem(VOICE_PACK_KEY) as VoicePackId | null;
+    if (saved && VOICE_PACKS.some((v) => v.id === saved)) return saved;
+  } catch {
+    // ignore
+  }
+  return 'ENGLISH_NATURAL';
+}
+
+export function setVoicePackPreference(pack: VoicePackId): VoicePackId {
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(VOICE_PACK_KEY, pack);
+    } catch {
+      // ignore
+    }
+  }
+  return pack;
+}
+
+function selectBestVoice(synth: SpeechSynthesis, targetLang: string): SpeechSynthesisVoice | null {
+  const voices = synth.getVoices ? synth.getVoices() : [];
+  if (!voices || voices.length === 0) return null;
+  const prefix = targetLang.split('-')[0].toLowerCase();
+  const candidates = voices.filter(
+    (v) => v.lang.toLowerCase() === targetLang.toLowerCase() || v.lang.toLowerCase().startsWith(prefix)
+  );
+  if (candidates.length === 0) return null;
+  const score = (v: SpeechSynthesisVoice) => {
+    const name = v.name.toLowerCase();
+    let pts = 0;
+    if (v.lang.toLowerCase() === targetLang.toLowerCase()) pts += 4;
+    if (name.includes('natural') || name.includes('neural') || name.includes('online')) pts += 6;
+    if (name.includes('google') || name.includes('microsoft')) pts += 3;
+    if (!v.localService) pts += 2;
+    return pts;
+  };
+  candidates.sort((a, b) => score(b) - score(a));
+  return candidates[0] || null;
+}
+
 export function speakAnnouncement(
   text: string,
-  options: { lang?: string; rate?: number; pitch?: number; volume?: number; interrupt?: boolean } = {}
+  options: { lang?: string; rate?: number; pitch?: number; volume?: number; interrupt?: boolean; pack?: VoicePackId } = {}
 ): boolean {
   if (typeof window === 'undefined' || !('speechSynthesis' in window) || !text.trim()) {
     return false;
   }
   try {
     const synth = window.speechSynthesis;
-    if (options.interrupt === true) synth.cancel();
-    if (synth.paused) synth.resume();
+    if (options.interrupt !== false) {
+      synth.cancel();
+    }
+    const activePack = options.pack || getVoicePackPreference();
+    const packMeta = VOICE_PACKS.find((v) => v.id === activePack);
+    const targetLang = options.lang || packMeta?.lang || 'en-GB';
     const utterance = new SpeechSynthesisUtterance(text.trim());
-    utterance.lang = options.lang || 'en-US';
-    utterance.rate = options.rate ?? 1.05;
+    utterance.lang = targetLang;
+    const bestVoice = selectBestVoice(synth, targetLang);
+    if (bestVoice) {
+      utterance.voice = bestVoice;
+    }
+    utterance.rate = options.rate ?? (activePack === 'URDU_PK' || activePack === 'ARABIC_GCC' ? 0.96 : 1.02);
     utterance.pitch = options.pitch ?? 1.0;
     utterance.volume = options.volume ?? 1.0;
-    const voices = synth.getVoices();
-    const voice = voices.find((v) => v.lang.toLowerCase().startsWith('en') && v.default) || voices.find((v) => v.lang.toLowerCase().startsWith('en'));
-    if (voice) utterance.voice = voice;
     synth.speak(utterance);
     return true;
   } catch {
     return false;
   }
+}
+
+export function speakLocalizedAnnouncement(
+  kind: 'NEW_ORDER' | 'RUSH_ORDER' | 'ORDER_READY' | 'VOICE_ENABLED',
+  params: { orderNumber?: string; destination?: string; itemCount?: number; pack?: VoicePackId } = {}
+): boolean {
+  const pack = params.pack || getVoicePackPreference();
+  const num = params.orderNumber || '';
+  const dest = params.destination || 'Counter';
+  const count = params.itemCount ?? 1;
+
+  if (kind === 'VOICE_ENABLED') {
+    const packMeta = VOICE_PACKS.find((v) => v.id === pack);
+    return speakAnnouncement(packMeta?.sample || 'Voice announcements enabled.', { pack, lang: packMeta?.lang });
+  }
+
+  if (pack === 'URDU_PK') {
+    const msg =
+      kind === 'RUSH_ORDER'
+        ? `فوری آرڈر ${num}، ${dest} کے لیے، ${count} آئٹمز۔`
+        : kind === 'ORDER_READY'
+        ? `آرڈر نمبر ${num} تیار ہے، ${dest} پر پیش کریں۔`
+        : `نیا آرڈر ${num}، ${dest} کے لیے، ${count} آئٹمز۔`;
+    return speakAnnouncement(msg, { pack, lang: 'ur-PK' });
+  }
+
+  if (pack === 'ARABIC_GCC') {
+    const msg =
+      kind === 'RUSH_ORDER'
+        ? `طلب عاجل رقم ${num}، ${dest}، ${count} أصناف.`
+        : kind === 'ORDER_READY'
+        ? `الطلب رقم ${num} جاهز للتقديم، ${dest}.`
+        : `طلب جديد رقم ${num}، ${dest}، ${count} أصناف.`;
+    return speakAnnouncement(msg, { pack, lang: 'ar-SA' });
+  }
+
+  if (pack === 'BILINGUAL_UR_EN') {
+    const msg =
+      kind === 'RUSH_ORDER'
+        ? `Rush order ${num} for ${dest}. Fauri order ${num} tayyar karein.`
+        : kind === 'ORDER_READY'
+        ? `Order ${num} ready for ${dest}. Order ${num} tayyar hai.`
+        : `New order ${num} for ${dest}, ${count} items.`;
+    return speakAnnouncement(msg, { pack, lang: 'en-GB' });
+  }
+
+  const msg =
+    kind === 'RUSH_ORDER'
+      ? `Rush order ${num} for ${dest}, ${count} items.`
+      : kind === 'ORDER_READY'
+      ? `Order ${num} is ready for ${dest}.`
+      : `New order ${num} for ${dest}, ${count} items.`;
+  return speakAnnouncement(msg, { pack, lang: 'en-GB' });
 }
