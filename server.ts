@@ -1853,6 +1853,61 @@ async function startServer() {
     })
   );
 
+  // Phase 1 P0-01 & P0-07: Global Default-Deny /api/v1 Authentication & Cross-Tenant Isolation Boundary
+  app.use('/api/v1', (req: AuthedRequest, res, next) => {
+    if (req.crossTenantBlocked) {
+      res.status(403).json({
+        error: 'CROSS_TENANT_FORBIDDEN',
+        message: 'Cross-tenant access denied. Session is bound to a different tenant.',
+      });
+      return;
+    }
+    if (req.sessionUser || req.firebaseUser) {
+      next();
+      return;
+    }
+    const p = req.path || '';
+    const isPublicAllowlisted =
+      p === '/health' ||
+      p === '/status' ||
+      p === '/packages' ||
+      p === '/plans' ||
+      p.startsWith('/plans/') ||
+      p === '/demo-request' ||
+      p === '/inquiries' ||
+      p === '/session/context' ||
+      p.startsWith('/auth/') ||
+      p.startsWith('/onboarding') ||
+      p.startsWith('/tenant/pin') ||
+      /^\/tenant\/[^/]+\/(pin|enter-owner|public-info)$/.test(p) ||
+      p.startsWith('/webhooks/') ||
+      p.startsWith('/aggregator/webhook') ||
+      p.startsWith('/payments/ipn') ||
+      p.startsWith('/direct-order') ||
+      p.startsWith('/loyalty/public') ||
+      p.startsWith('/loyalty-ordering/public') ||
+      p.startsWith('/table-qr/public') ||
+      p.startsWith('/table-qr-expo/public') ||
+      p === '/sla-ops/status' ||
+      p === '/tenant-portal/resolve-domain' ||
+      p === '/tenant-portal/domain-allowed' ||
+      p === '/sla-ops/public-status' ||
+      p.startsWith('/security-push/forgot-password') ||
+      p === '/super-admin/pricing/public' ||
+      p === '/super-admin/plans/public' ||
+      p === '/super-admin/broadcasts/public' ||
+      p === '/super-admin/leads/facebook-webhook' ||
+      p === '/leads/facebook-webhook';
+    if (isPublicAllowlisted) {
+      next();
+      return;
+    }
+    res.status(401).json({
+      error: 'AUTH_REQUIRED',
+      message: 'Authentication required. Default-deny API policy rejected unauthenticated access.',
+    });
+  });
+
   // Strict Server-Side RBAC Guard on ALL Privileged / Operational Endpoints
   const adminOnly = requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN');
   const financeReadRoles = requireRoles('OWNER', 'MANAGER', 'ACCOUNTANT', 'PLATFORM_ADMIN');
@@ -1871,6 +1926,7 @@ async function startServer() {
   app.use('/api/v1/catalog/happy-hour', adminOnly);
   app.use('/api/v1/catalog/toggle-86', kitchenOrAdmin);
   app.use('/api/v1/enterprise', adminOnly);
+  app.use('/api/v1/analytics/consolidated-pnl', requireRoles('PLATFORM_ADMIN'));
   app.use('/api/v1/analytics', financeReadRoles);
   app.use('/api/v1/inventory', adminOnly);
   app.use('/api/v1/warehouses', adminOnly);
@@ -7565,10 +7621,16 @@ async function startServer() {
     res.json(check);
   });
 
-  app.post('/api/v1/enterprise/backup/restore', async (req, res) => {
-    const check = verifyTenantBackupEnvelope(req.body);
+  app.post('/api/v1/enterprise/backup/restore', requireRoles('OWNER', 'PLATFORM_ADMIN'), async (req, res) => {
+    const activeTid = getActiveTenantId();
+    const check = verifyTenantBackupEnvelope(req.body, activeTid);
     if (!check.ok) {
-      res.status(400).json({ error: check.error, message: check.message });
+      const code = check.error === 'CROSS_TENANT_BACKUP_FORBIDDEN' ? 403 : 400;
+      res.status(code).json({ error: check.error, message: check.message });
+      return;
+    }
+    if ((req.body as { dryRun?: boolean })?.dryRun === true) {
+      res.json({ ok: true, dryRun: true, tenantId: activeTid, counts: check.counts, checksumSha256: check.checksumSha256 });
       return;
     }
     const snap = (req.body as { snapshot: Record<string, unknown> }).snapshot;
@@ -8462,7 +8524,7 @@ async function startServer() {
   });
 
   // Core Staff, Roles & PINs CRUD (Standardized 4–6 digit numeric PINs + Lifecycle Endpoints)
-  app.post('/api/v1/staff/save', (req, res) => {
+  app.post('/api/v1/staff/save', requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN'), (req: AuthedRequest, res) => {
     const { id, name, email, role, pin, baseSalaryPaisa, shiftBlock, status, assignedBranchIds } = req.body as {
       id?: string;
       name: string;
@@ -8474,6 +8536,15 @@ async function startServer() {
       status?: 'ACTIVE' | 'DISABLED';
       assignedBranchIds?: string[];
     };
+    const actorRole = req.sessionUser?.role;
+    if (role === 'PLATFORM_ADMIN') {
+      res.status(403).json({ error: 'FORBIDDEN_ROLE', message: 'PLATFORM_ADMIN cannot be assigned via branch staff management.' });
+      return;
+    }
+    if (role === 'OWNER' && actorRole !== 'OWNER' && actorRole !== 'PLATFORM_ADMIN') {
+      res.status(403).json({ error: 'PRIVILEGED_ROLE_ESCALATION_BLOCKED', message: 'Only OWNER or PLATFORM_ADMIN can create or promote an OWNER account.' });
+      return;
+    }
     const cleanPin = pin ? pin.trim() : '';
     if (!name?.trim() || (cleanPin && !isValidStaffPin(cleanPin))) {
       res.status(400).json({ error: 'INVALID_STAFF', message: 'Staff name and optional 4 to 6 digit numeric PIN required.' });

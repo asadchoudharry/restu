@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { DurableTenantStore } from './durable-module-store.ts';
 import type { RektrsDatabase } from '../seed.ts';
 
 export interface TenantAuthPolicy {
@@ -21,7 +22,24 @@ interface TenantAuthPolicyState {
   credentials: Map<string, StaffPasswordCredential>; // keyed by staffId
 }
 
+interface PersistedAuthPolicyRecord {
+  policy: TenantAuthPolicy;
+  credentials: Record<string, StaffPasswordCredential>;
+}
+export const durableAuthPolicyStore = new DurableTenantStore<PersistedAuthPolicyRecord>('tenant_auth_policy');
 const tenantAuthStates = new Map<string, TenantAuthPolicyState>();
+
+export function persistTenantAuthState(tenantId: string, state: TenantAuthPolicyState): void {
+  durableAuthPolicyStore.set(tenantId, {
+    policy: state.policy,
+    credentials: Object.fromEntries(state.credentials.entries()),
+  });
+}
+
+export function clearTenantAuthMemoryCache(): void {
+  tenantAuthStates.clear();
+  durableAuthPolicyStore.clearMemoryCacheOnly();
+}
 
 export function hashStaffPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -47,6 +65,16 @@ export function verifyStaffPassword(password: string, storedHash: string): boole
 export function getTenantAuthPolicyState(tenantId: string): TenantAuthPolicyState {
   const existing = tenantAuthStates.get(tenantId);
   if (existing) return existing;
+
+  const persisted = durableAuthPolicyStore.get(tenantId);
+  if (persisted) {
+    const hydrated: TenantAuthPolicyState = {
+      policy: persisted.policy,
+      credentials: new Map(Object.entries(persisted.credentials || {})),
+    };
+    tenantAuthStates.set(tenantId, hydrated);
+    return hydrated;
+  }
 
   const isProd = process.env.NODE_ENV === 'production';
   const fresh: TenantAuthPolicyState = {
@@ -103,6 +131,7 @@ export function updateTenantAuthPolicy(
     updatedAt: new Date().toISOString(),
   };
 
+  persistTenantAuthState(tenantId, state);
   return { ok: true, policy: state.policy };
 }
 

@@ -372,6 +372,7 @@ export interface TenantBackupEnvelope {
     giftCards: number;
   };
   checksumSha256: string;
+  signatureHmac?: string;
   snapshot: Record<string, unknown>;
 }
 
@@ -391,6 +392,8 @@ export function buildTenantBackupEnvelope(params: {
   }
   const canonical = JSON.stringify(safeSnapshot);
   const checksumSha256 = crypto.createHash('sha256').update(canonical).digest('hex');
+  const backupSecret = process.env.BACKUP_SIGNING_SECRET || process.env.SESSION_SIGNING_SECRET || 'rektrs-dev-backup-key';
+  const signatureHmac = crypto.createHmac('sha256', backupSecret).update(`${params.tenantId}:${checksumSha256}`).digest('hex');
   const arrLen = (k: string) => (Array.isArray(safeSnapshot[k]) ? (safeSnapshot[k] as unknown[]).length : 0);
 
   return {
@@ -409,15 +412,20 @@ export function buildTenantBackupEnvelope(params: {
       giftCards: arrLen('giftCards'),
     },
     checksumSha256,
+    signatureHmac,
     snapshot: safeSnapshot,
   };
 }
 
 export function verifyTenantBackupEnvelope(
-  envelope: Partial<TenantBackupEnvelope> | null | undefined
+  envelope: Partial<TenantBackupEnvelope> | null | undefined,
+  expectedTenantId?: string
 ): { ok: true; checksumSha256: string; counts: TenantBackupEnvelope['counts'] } | { ok: false; error: string; message: string } {
   if (!envelope || envelope.schemaVersion !== 'zillbill-backup-v1' || !envelope.snapshot || typeof envelope.snapshot !== 'object') {
     return { ok: false, error: 'INVALID_BACKUP_SCHEMA', message: 'Backup file must be a valid zillbill-backup-v1 JSON envelope.' };
+  }
+  if (expectedTenantId && envelope.tenantId && envelope.tenantId !== expectedTenantId) {
+    return { ok: false, error: 'CROSS_TENANT_BACKUP_FORBIDDEN', message: 'Backup tenantId does not match the active authenticated tenant.' };
   }
   const expected = crypto.createHash('sha256').update(JSON.stringify(envelope.snapshot)).digest('hex');
   if (!envelope.checksumSha256 || envelope.checksumSha256 !== expected) {
@@ -426,6 +434,15 @@ export function verifyTenantBackupEnvelope(
       error: 'BACKUP_CHECKSUM_MISMATCH',
       message: 'Backup integrity check failed: SHA-256 checksum does not match snapshot content.',
     };
+  }
+  if (envelope.signatureHmac) {
+    const backupSecret = process.env.BACKUP_SIGNING_SECRET || process.env.SESSION_SIGNING_SECRET || 'rektrs-dev-backup-key';
+    const expectedHmac = crypto.createHmac('sha256', backupSecret).update(`${envelope.tenantId || ''}:${expected}`).digest('hex');
+    const a = Buffer.from(envelope.signatureHmac);
+    const b = Buffer.from(expectedHmac);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return { ok: false, error: 'INVALID_BACKUP_SIGNATURE', message: 'Backup HMAC signature verification failed.' };
+    }
   }
   return {
     ok: true,

@@ -1,0 +1,81 @@
+# RESTU 10/10 Production Transformation — Audit & Execution Report
+
+**Repository:** `asadchoudharry/restu`
+**Audit Baseline SHA:** `9f9cd06d14307fefad3bd3dd95e9f3d9295d22e5`
+**Current Imported Snapshot SHA:** `62c067684c59a6718c0ba46dcad3663eae5296e4`
+**Working Feature Branch:** `feat/10-of-10-transformation`
+**Report Date:** 2026-12-15
+
+---
+
+## Phase 0 — Repository Baseline & Audit Verification
+
+### 0.1 Repository & Tooling Baseline
+- Tracked files at `62c0676`: 44 route modules (`server/routes/`), 63 service modules (`server/services/`), 12 SQL migrations (`migrations/`), 67 test files (`tests/`), `server.ts` (10,362 lines).
+- `npx tsc --noEmit`: **PASS** (0 errors)
+- `npm test`: **FAIL** (238 passed, 1 failed — `tests/phase15-security-and-push.test.ts:128` returned HTTP 404 instead of 200 on `/api/v1/security-push/forgot-password/reset` because the test fixture omits the password-reset callback)
+- Remote GitHub push: **BLOCKED** (uploaded archive does not include `.git` remote credentials in this isolated sandbox; all commits are recorded cleanly on local branch `feat/10-of-10-transformation` and packaged as delta archives for owner review/push).
+
+### 0.2 Reproduction of Independent Audit Findings at `62c0676`
+
+| Audit ID | Finding | Status at `62c0676` | Exact File/Line Evidence |
+| :--- | :--- | :--- | :--- |
+| **P0-01** | No default-deny API boundary; `POST /api/v1/staff/save` unauthenticated; `resolveAuthorizedTenantId` trusts untrusted tenant without session | **STILL PRESENT** | `src/middleware/auth.ts:206-211`; `server.ts:8465` (`app.post('/api/v1/staff/save', ...)` has no auth/role guard) |
+| **P0-02** | Tenant portal administration (`/domains`, `/api-keys`) unauthenticated | **STILL PRESENT** | `server/routes/tenant-portal.ts:45-215` (no router-wide or route-level auth middleware) |
+| **P0-03** | Full tenant backup export/restore authorization & tenant binding | **PARTIALLY FIXED / HARDENING NEEDED** | `server.ts:1892` already mounts `app.use('/api/v1/enterprise/backup', adminOnly)`, however `verifyTenantBackupEnvelope` at `server.ts:7568` lacks HMAC server-side signature verification and strict `envelope.tenantId === activeTenantId` enforcement |
+| **P0-04** | Cross-tenant `GET /api/v1/analytics/consolidated-pnl` lacks `PLATFORM_ADMIN` guard | **STILL PRESENT** | `server.ts:9570` (`app.get('/api/v1/analytics/consolidated-pnl', ...)` has no `requireRoles('PLATFORM_ADMIN')`) |
+| **P0-05** | Zill Bill self-registration grants `master_admin` by email allowlist without mailbox verification | **STILL PRESENT** | `server/routes/zillbill-gateway.ts:1667` (`master_admin: isMasterAdminEmail(email)`) |
+| **P0-06** | Any admin-team role (`BILLING_OPS`, `SUPPORT_ENGINEER`, `SALES_REP`) escalates to `master_admin: true` | **STILL PRESENT** | `server/routes/zillbill-gateway.ts:1170, 1631, 1823` (`adminRole !== null` sets `master_admin: true`) |
+| **P0-07** | Zill Bill → POS bridge derives tenant ID from client-editable `rektrs_tenant` cookie instead of signed portal session | **STILL PRESENT** | `src/middleware/auth.ts:398` (`tenantId: cookies['rektrs_tenant'] || 'rektrs'`) |
+| **P0-08** | Unauthenticated `enter-owner` bypass for demo slug `rektrs` | **STILL PRESENT** | `server/routes/zillbill-gateway.ts:2553-2561` (`if (!isOwnerOrAdmin && !isDemoTenant)`) |
+| **P1-08** | Synchronous `crypto.scryptSync` blocks event loop during PIN verification | **STILL PRESENT** | `src/middleware/auth.ts:65-80` |
+| **P1-11** | Tenant snapshot writes lack compare-and-swap (`expectedVersion`) optimistic concurrency guard | **STILL PRESENT** | `src/db/repository.ts:478-540` |
+| **P1-16** | 27 enterprise engine modules + tenant-auth-policy store business state in process-local `Map`s | **STILL PRESENT** | `server/services/*-engine.ts`, `server/services/tenant-auth-policy.ts` |
+| **CI-01** | `tests/phase15-security-and-push.test.ts` fails (404 !== 200) | **STILL PRESENT** | `tests/phase15-security-and-push.test.ts:128` |
+
+### 0.3 Current Dimension Scores (Baseline at `62c0676`)
+- Production readiness: 2/10
+- Security: 1/10
+- Scalability: 2/10
+- Database architecture: 3/10
+- Expandability: 4/10
+- Feature completeness: 6/10 (breadth 8/10, durability/auth gaps remain)
+
+---
+
+## Phase 1 — P0 Security Containment & CI Green (PASS)
+
+### 1.1 Fixes Verified
+| ID | Fix Applied | Verification Status |
+| :--- | :--- | :--- |
+| **P0-01** | Added global default-deny `/api/v1` authentication + `CROSS_TENANT_FORBIDDEN` (403) middleware in `server.ts` with explicit public allowlist; guarded `POST /api/v1/staff/save` with `requireRoles('OWNER','MANAGER','PLATFORM_ADMIN')` and blocked `MANAGER` → `OWNER` and any `PLATFORM_ADMIN` escalation | **FIXED** (Live HTTP 401/403 verified in `phase50-p0-security-containment.test.ts`) |
+| **P0-02** | Guarded `server/routes/tenant-portal.ts` with `router.use(requireRoles('OWNER','PLATFORM_ADMIN'))` after public Caddy TLS routes (`/resolve-domain`, `/domain-allowed`) | **FIXED** (Live HTTP 401 verified) |
+| **P0-03** | Added server-held HMAC-SHA256 `signatureHmac` to `buildTenantBackupEnvelope`, strict `expectedTenantId` cross-tenant check & timing-safe HMAC verification in `verifyTenantBackupEnvelope`, and `dryRun` support on `/api/v1/enterprise/backup/restore` | **FIXED** (Unit + Live HTTP 401/403 verified) |
+| **P0-04** | Guarded `/api/v1/analytics/consolidated-pnl` with `requireRoles('PLATFORM_ADMIN')` | **FIXED** (Anonymous 401 & Tenant OWNER 403 verified) |
+| **P0-05** | Removed `master_admin: isMasterAdminEmail(email)` from public `POST /api/v1/auth/register` (`master_admin: false` unconditionally) | **FIXED** (Live HTTP 201 `master_admin: false` verified) |
+| **P0-06** | Restricted `master_admin: true` in `zillbill-gateway.ts` to explicit `user.master_admin` or `adminRole === 'MASTER_ADMIN'` (no escalation from `BILLING_OPS`/`SALES_REP`/`SUPPORT_ENGINEER`) | **FIXED** |
+| **P0-07** | Cryptographically bound `tenant_slug` into signed `zillbill_session` cookie; non-master portal sessions in `src/middleware/auth.ts` NEVER read unsigned `rektrs_tenant` cookie; global `crossTenantBlocked` returns `403 CROSS_TENANT_FORBIDDEN` | **FIXED** (Live HTTP 403 verified) |
+| **P0-08** | Restricted unauthenticated `enter-owner` demo bypass in `zillbill-gateway.ts` to explicit `NODE_ENV !== 'production' && ALLOW_DEMO_SEEDS === 'true'` | **FIXED** (Live HTTP 401 verified) |
+| **CI-01** | Supplied `onPasswordReset: () => true` in `tests/phase15-security-and-push.test.ts` test fixture | **FIXED** (241/241 passing) |
+
+### 1.2 Verification Evidence
+- `npx tsc --noEmit`: **PASS** (0 errors)
+- `npm test`: **PASS** (241 / 241 passed, 0 failed, 0 skipped)
+- `npm run build` (`vite build`): **PASS** (2.21s)
+
+---
+
+## Phase 2 & Phase 3 Foundations — Durable Module Store, Snapshot CAS & Retention Caps (IN PROGRESS — Core Verified)
+
+### 2.1 Implemented & Verified
+- **`migrations/013_durable_module_state_and_cas.sql`**: Added RLS-enforced (`FORCE ROW LEVEL SECURITY`) `tenant_module_states` (composite PK `(tenant_id, module_key)`, `version` column for CAS) and `api_idempotency_keys` tables.
+- **`server/services/durable-module-store.ts`**: Implemented `DurableTenantStore<T>` (bounded LRU cache + PostgreSQL RLS / atomic local durable fallback), `loadDurableModuleState`, `saveDurableModuleState` with `ModuleStateConflictError` (`MODULE_STATE_CONFLICT`).
+- **`server/services/tenant-auth-policy.ts` (P1-15)**: Migrated tenant auth policy & staff password credentials onto `DurableTenantStore` — verified restart-proof across RAM cache clear with strict tenant isolation.
+- **`src/db/repository.ts` (P1-11 & P1-17)**: Added `SnapshotConflictError` (`STALE_SNAPSHOT_CONFLICT`) + optional `expectedVersion` Compare-And-Swap (`WHERE tenant_id = $1 AND version = $2`) on `saveTenantSnapshotToSql`, plus `applyHistoryRetentionCaps()` bounding `orders`, `stockLogs`, and `auditLogs`.
+- **`tests/phase51-durability-and-cas.test.ts`**: Verified restart survival, LRU cache eviction, module CAS conflict rejection, snapshot CAS conflict rejection, and retention caps.
+
+### 2.2 Verification Evidence
+- `npx tsc --noEmit`: **PASS** (0 errors)
+- `npm test`: **PASS** (244 / 244 passed, 0 failed, 0 skipped)
+- `npm run build` (`vite build`): **PASS** (2.17s)
+- Remaining Phase 2–10 work (migrating remaining 26 enterprise engine Maps onto `DurableTenantStore`, normalized POS write path, Zill Bill control-plane normalization, Redis/Streams horizontal fanout, live PSP/fiscal certification, 20,000-tenant load test, and remote GitHub push): **NOT RUN / QUEUED** (documented in `NEXT.md`).

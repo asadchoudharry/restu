@@ -17,6 +17,7 @@ function startTestServer() {
   app.use(
     '/api/v1/security-push',
     createSecurityAndPushRouter({
+      onPasswordReset: () => true,
       onSendWhatsappOtp: (phone, msg) => sentWhatsapps.push({ phone, msg }),
     })
   );

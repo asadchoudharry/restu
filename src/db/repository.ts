@@ -468,6 +468,42 @@ const activeTenantSaves = new Map<string, Promise<number>>();
 const queuedTenantSnapshots = new Map<string, RektrsDatabase>();
 const tenantSnapshotVersions = new Map<string, number>();
 
+export class SnapshotConflictError extends Error {
+  public readonly code = 'STALE_SNAPSHOT_CONFLICT';
+  public readonly tenantId: string;
+  public readonly expectedVersion: number;
+  public readonly actualVersion: number;
+  constructor(tenantId: string, expectedVersion: number, actualVersion: number) {
+    super(`Stale snapshot write rejected for ${tenantId}: expected v${expectedVersion}, actual v${actualVersion}`);
+    this.name = 'SnapshotConflictError';
+    this.tenantId = tenantId;
+    this.expectedVersion = expectedVersion;
+    this.actualVersion = actualVersion;
+  }
+}
+
+export function applyHistoryRetentionCaps(state: RektrsDatabase): { trimmedOrders: number; trimmedStockLogs: number; trimmedAudits: number } {
+  const maxOrders = Math.max(200, Number(process.env.MAX_INLINE_ORDERS || 2000));
+  const maxStockLogs = Math.max(200, Number(process.env.MAX_INLINE_STOCK_LOGS || 3000));
+  const maxAudits = Math.max(200, Number(process.env.MAX_INLINE_AUDIT_LOGS || 2000));
+  let trimmedOrders = 0;
+  let trimmedStockLogs = 0;
+  let trimmedAudits = 0;
+  if (Array.isArray(state.orders) && state.orders.length > maxOrders) {
+    trimmedOrders = state.orders.length - maxOrders;
+    state.orders = state.orders.slice(-maxOrders);
+  }
+  if (Array.isArray(state.stockLogs) && state.stockLogs.length > maxStockLogs) {
+    trimmedStockLogs = state.stockLogs.length - maxStockLogs;
+    state.stockLogs = state.stockLogs.slice(-maxStockLogs);
+  }
+  if (Array.isArray(state.auditLogs) && state.auditLogs.length > maxAudits) {
+    trimmedAudits = state.auditLogs.length - maxAudits;
+    state.auditLogs = state.auditLogs.slice(0, maxAudits);
+  }
+  return { trimmedOrders, trimmedStockLogs, trimmedAudits };
+}
+
 export function getCachedSnapshotVersion(tenantId: string): number {
   return tenantSnapshotVersions.get(tenantId) || 1;
 }
@@ -476,7 +512,7 @@ export function setCachedSnapshotVersion(tenantId: string, version: number): voi
   tenantSnapshotVersions.set(tenantId, version);
 }
 
-async function persistTenantSnapshotOnce(tenantId: string, state: RektrsDatabase): Promise<number> {
+async function persistTenantSnapshotOnce(tenantId: string, state: RektrsDatabase, expectedVersion?: number): Promise<number> {
   const activePaid = state.modules.filter((m) => m.active && m.pricePkr > 0);
   const grossMrr = activePaid.reduce((s, m) => s + m.pricePkr, 0);
   const netMrr = activePaid.length > 0 ? Math.max(0, grossMrr - Math.min(2000, activePaid[0].pricePkr)) : 0;
@@ -501,23 +537,39 @@ async function persistTenantSnapshotOnce(tenantId: string, state: RektrsDatabase
         })
         .onConflictDoNothing();
 
-      const [upserted] = await tx
-        .insert(tenantSnapshots)
-        .values({
-          tenantId,
-          version: 1,
-          stateJson: state,
-          updatedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: tenantSnapshots.tenantId,
-          set: {
-            version: sql`${tenantSnapshots.version} + 1`,
+      let upserted: { version: number } | undefined;
+      if (expectedVersion !== undefined) {
+        const casRows = await tx.execute(
+          sql`UPDATE tenant_snapshots
+              SET version = version + 1, state_json = ${JSON.stringify(state)}::jsonb, updated_at = NOW()
+              WHERE tenant_id = ${tenantId} AND version = ${expectedVersion}
+              RETURNING version`
+        );
+        const rows = (casRows as unknown as { rows?: Array<{ version: number }> }).rows || [];
+        if (rows.length === 0) {
+          throw new SnapshotConflictError(tenantId, expectedVersion, tenantSnapshotVersions.get(tenantId) || -1);
+        }
+        upserted = { version: Number(rows[0].version) };
+      } else {
+        const [row] = await tx
+          .insert(tenantSnapshots)
+          .values({
+            tenantId,
+            version: 1,
             stateJson: state,
             updatedAt: new Date(),
-          },
-        })
-        .returning({ version: tenantSnapshots.version });
+          })
+          .onConflictDoUpdate({
+            target: tenantSnapshots.tenantId,
+            set: {
+              version: sql`${tenantSnapshots.version} + 1`,
+              stateJson: state,
+              updatedAt: new Date(),
+            },
+          })
+          .returning({ version: tenantSnapshots.version });
+        upserted = row;
+      }
 
       await tx
         .update(tenants)
@@ -545,10 +597,18 @@ async function persistTenantSnapshotOnce(tenantId: string, state: RektrsDatabase
   );
 }
 
-export async function saveTenantSnapshotToSql(tenantId: string, state: RektrsDatabase): Promise<number> {
+export async function saveTenantSnapshotToSql(
+  tenantId: string,
+  state: RektrsDatabase,
+  expectedVersion?: number
+): Promise<number> {
+  applyHistoryRetentionCaps(state);
   if (!isSqlConfigured()) {
     const store = getLocalPosStore();
     const prevVersion = store.snapshots[tenantId]?.version || tenantSnapshotVersions.get(tenantId) || 0;
+    if (expectedVersion !== undefined && prevVersion > 0 && prevVersion !== expectedVersion) {
+      throw new SnapshotConflictError(tenantId, expectedVersion, prevVersion);
+    }
     const nextVersion = prevVersion + 1;
     store.snapshots[tenantId] = {
       version: nextVersion,
@@ -573,6 +633,9 @@ export async function saveTenantSnapshotToSql(tenantId: string, state: RektrsDat
     return nextVersion;
   }
 
+  if (expectedVersion !== undefined) {
+    return await persistTenantSnapshotOnce(tenantId, state, expectedVersion);
+  }
   queuedTenantSnapshots.set(tenantId, state);
   const inFlight = activeTenantSaves.get(tenantId);
   if (inFlight) {

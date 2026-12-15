@@ -304,6 +304,8 @@ interface SessionTokenPayload {
   email: string;
   name: string;
   master_admin: boolean;
+  admin_role?: AdminPlatformRole;
+  tenant_slug?: string;
   exp: number;
 }
 
@@ -1167,7 +1169,7 @@ export class ZillBillEngineStore {
       user: {
         email: user.email,
         name: user.name,
-        master_admin: Boolean(user.master_admin || adminRole !== undefined),
+        master_admin: Boolean(user.master_admin || adminRole === 'MASTER_ADMIN'),
         admin_role: adminRole,
       },
       onboarded: false,
@@ -1625,10 +1627,14 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
 
   function issueSessionCookie(req: Request, res: Response, user: NativeAuthUser): SessionTokenPayload {
     const adminRole = store.getAdminRole(user.email);
+    const isTrueMasterAdmin = Boolean(user.master_admin || adminRole === 'MASTER_ADMIN');
+    const boundTenantSlug = store.slugByEmail.get(user.email.toLowerCase());
     const sessionPayload: SessionTokenPayload = {
       email: user.email,
       name: user.name,
-      master_admin: Boolean(user.master_admin || isMasterAdminEmail(user.email) || adminRole !== null),
+      master_admin: isTrueMasterAdmin,
+      admin_role: adminRole || undefined,
+      tenant_slug: boundTenantSlug || undefined,
       exp: Date.now() + 8 * 60 * 60 * 1000, // 8-hour TTL
     };
     setZillBillCookie(req, res, 'zillbill_session', signCookiePayload(sessionPayload), 8 * 60 * 60);
@@ -1664,7 +1670,7 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       name,
       auth_provider: 'password',
       password_hash: hashSecretScrypt(password),
-      master_admin: isMasterAdminEmail(email),
+      master_admin: false, // P0-05: Never grant master_admin via unverified self-registration
       created_at: new Date().toISOString(),
     };
     store.usersByEmail.set(email, user);
@@ -1820,7 +1826,7 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       user: {
         email,
         name: currentUser?.name || session.name,
-        master_admin: Boolean(currentUser?.master_admin || session.master_admin || adminRole !== undefined),
+        master_admin: Boolean(currentUser?.master_admin || session.master_admin || adminRole === 'MASTER_ADMIN'),
         admin_role: adminRole,
       },
     });
@@ -2550,7 +2556,10 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     }
 
     const session = getZillBillSession(req);
-    const isDemoTenant = slug === 'rektrs';
+    const isDemoTenant =
+      slug === 'rektrs' &&
+      process.env.NODE_ENV !== 'production' &&
+      process.env.ALLOW_DEMO_SEEDS === 'true';
     const isOwnerOrAdmin =
       Boolean(session?.master_admin) ||
       (session?.email && session.email.toLowerCase() === bundle.account.email.toLowerCase());

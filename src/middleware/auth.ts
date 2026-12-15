@@ -168,6 +168,8 @@ export interface ZillBillPortalCookiePayload {
   email: string;
   name: string;
   master_admin: boolean;
+  admin_role?: string;
+  tenant_slug?: string;
   exp: number;
 }
 
@@ -388,18 +390,22 @@ export async function attachSessionUser(req: AuthedRequest, res: Response, next:
       const masterWins =
         zb.master_admin && (!req.sessionUser?.isSandboxSession || isPortalApi);
       if (!req.sessionUser || isPortalApi || masterWins) {
-      const nowSec = Math.floor(Date.now() / 1000);
-      req.sessionUser = {
-        id: `${zb.master_admin ? 'zb-admin' : 'zb-owner'}-${zb.email.toLowerCase()}`,
-        name: zb.name || zb.email,
-        email: zb.email,
-        role: zb.master_admin ? 'PLATFORM_ADMIN' : 'OWNER',
-        authMode: 'OIDC',
-        tenantId: cookies['rektrs_tenant'] || 'rektrs',
-        surface: zb.master_admin ? 'SUPER_ADMIN' : 'TENANT_PORTAL',
-        iat: nowSec,
-        exp: zb.exp > 1e12 ? Math.floor(zb.exp / 1000) : zb.exp,
-      };
+        // P0-07: Non-master portal sessions NEVER trust unsigned rektrs_tenant cookie; bind strictly to signed zb.tenant_slug (or default 'rektrs')
+        const resolvedBridgeTenant = zb.master_admin
+          ? (cookies['rektrs_tenant'] || zb.tenant_slug || 'rektrs')
+          : (zb.tenant_slug || 'rektrs');
+        const nowSec = Math.floor(Date.now() / 1000);
+        req.sessionUser = {
+          id: `${zb.master_admin ? 'zb-admin' : 'zb-owner'}-${zb.email.toLowerCase()}`,
+          name: zb.name || zb.email,
+          email: zb.email,
+          role: zb.master_admin ? 'PLATFORM_ADMIN' : 'OWNER',
+          authMode: 'OIDC',
+          tenantId: resolvedBridgeTenant,
+          surface: zb.master_admin ? 'SUPER_ADMIN' : 'TENANT_PORTAL',
+          iat: nowSec,
+          exp: zb.exp > 1e12 ? Math.floor(zb.exp / 1000) : zb.exp,
+        };
       }
     }
   }

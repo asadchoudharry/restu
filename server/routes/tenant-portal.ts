@@ -1,4 +1,5 @@
 import express, { type Request, type Response } from 'express';
+import { requireRoles } from '../../src/middleware/auth.ts';
 import type { RektrsDatabase } from '../seed.ts';
 import {
   buildDomainRecord,
@@ -40,6 +41,9 @@ export function createTenantPortalRouter(deps: TenantPortalRouterDeps) {
     if (!record) { res.status(404).json({ allowed: false, error: 'DOMAIN_NOT_VERIFIED' }); return; }
     res.json({ allowed: true, domain: record.domain, tenantSlug: record.tenantSlug || deps.getActiveTenantSlug() });
   });
+
+  // P0-02: Require authenticated OWNER or PLATFORM_ADMIN for all tenant portal domain/API-key/service management routes
+  router.use(requireRoles('OWNER', 'PLATFORM_ADMIN'));
 
   // List default subdomain + custom domains
   router.get('/domains', (_req: Request, res: Response) => {
