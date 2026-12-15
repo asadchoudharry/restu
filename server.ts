@@ -1,4 +1,6 @@
 import { distributedBus } from './server/services/distributed-bus.ts';
+import { getDurableStoreMetrics } from './server/services/durable-module-store.ts';
+import { getControlPlaneWriteTelemetry } from './server/services/zillbill-control-plane-repo.ts';
 import {
   evaluateFiscalProviderReadiness,
   evaluatePaymentProviderReadiness,
@@ -3471,6 +3473,32 @@ async function startServer() {
   }
 
   // Phase 5: Incremental O(delta) terminal sync endpoint (replaces full snapshot polling)
+  // Phase 9: Admin-guarded structured runtime observability & durability telemetry
+  app.get('/api/v1/observability/metrics', requireRoles('OWNER', 'PLATFORM_ADMIN'), (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const mem = process.memoryUsage();
+    const durableStores = getDurableStoreMetrics();
+    res.json({
+      service: 'restu-pos-enterprise',
+      mode: getAppOperatingMode(),
+      uptimeSeconds: Math.floor(process.uptime()),
+      nodeVersion: process.version,
+      distributedBusInstanceId: distributedBus.instanceId,
+      memory: {
+        rssMb: Number((mem.rss / (1024 ** 2)).toFixed(2)),
+        heapUsedMb: Number((mem.heapUsed / (1024 ** 2)).toFixed(2)),
+        heapTotalMb: Number((mem.heapTotal / (1024 ** 2)).toFixed(2)),
+      },
+      durableStores: {
+        registeredModuleCount: durableStores.length,
+        totalCachedEntries: durableStores.reduce((sum, m) => sum + m.cacheSize, 0),
+        modules: durableStores,
+      },
+      controlPlaneWrites: getControlPlaneWriteTelemetry(),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
   app.get('/api/v1/sync/delta', async (req, res) => {
     const tid = (req as unknown as { sessionUser?: { tenantId?: string } }).sessionUser?.tenantId || String(req.headers['x-tenant-id'] || 'rektrs');
     const sinceSeq = Number(req.query.sinceSeq ?? req.query.sinceVersion ?? 0);

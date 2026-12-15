@@ -189,3 +189,21 @@
   - `npm test`: **PASS** (266 / 266 passed, 0 failed, 0 skipped)
   - `npm run build` (`vite build`): **PASS** (1.95s)
   - `npm run bench:capacity`: **PASS** (exit code 0, all 4 sandbox proofs PASS)
+
+---
+
+## Phase 9 — CI Security Scans, Backup/Restore Drill, Observability & Production Certification (PASS — Sandbox Verified; Remote CI/PITR Queued)
+
+- **Scope Completed**:
+  - Remediated **2 HIGH severity production CVEs** (`unzipper <= 0.12.4` Zip Slip `GHSA-2756-j7rr-9464`) by pinning `overrides.unzipper: ">=0.12.5"` in `package.json` & `package-lock.json` — verified `npm audit --omit=dev --audit-level=high` exits **0** (`0` HIGH, `0` CRITICAL).
+  - Hardened `.github/workflows/ci.yml`: added `"feat/**"` push trigger, wired `npm run drill:backup` and `npm run bench:capacity`, and added fail-closed Trivy filesystem + lockfile scan (`scan-type: 'fs'`) alongside Trivy Docker image scan (`scan-type: 'image'`), both enforcing `exit-code: '1'` on `CRITICAL,HIGH` with zero `continue-on-error: true`.
+  - Created & executed repeatable HMAC-signed Tenant Backup/Restore Drill `scripts/backup-restore-drill.ts` (`npm run drill:backup`): **PASS** (`1.01 ms`, 7/7 checks — HMAC signature, PIN stripping, owning-tenant verification, cross-tenant rejection, payload tamper rejection, forged HMAC rejection, and round-trip `Dr === Cr` financial integrity).
+  - Wired admin-guarded observability endpoint `GET /api/v1/observability/metrics` (`requireRoles('OWNER', 'PLATFORM_ADMIN')`) in `server.ts` exposing RSS/heap telemetry, `DurableTenantStore` LRU utilization, O(1) Zill Bill control-plane write counters, and `DistributedEventBus` replica ID.
+  - Documented full certification checklist and remaining staging/external gates in `docs/PRODUCTION_CERTIFICATION_RUNBOOK.md`.
+  - Added automated Phase 9 Gate suite `tests/phase59-ci-backup-drill-observability.test.ts` (4/4 PASS).
+- **Verification**:
+  - `npm run drill:backup`: **PASS** (7/7 checks)
+  - `npm audit --omit=dev --audit-level=high`: **PASS** (0 HIGH, 0 CRITICAL)
+  - `npx tsc --noEmit`: **PASS** (0 errors)
+  - `npm test`: **PASS** (270 / 270 passed, 0 failed, 0 skipped)
+  - `npm run build` (`vite build`): **PASS** (1.96s)

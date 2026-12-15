@@ -18,7 +18,8 @@
     "test:pg": "tsx --test tests/integration/postgres-rls.integration.test.ts",
     "migrate": "tsx scripts/migrate.ts",
     "migrate:dry-run": "tsx scripts/migrate.ts --dry-run",
-    "bench:capacity": "tsx scripts/capacity-benchmark.ts"
+    "bench:capacity": "tsx scripts/capacity-benchmark.ts",
+    "drill:backup": "tsx scripts/backup-restore-drill.ts"
   },
   "dependencies": {
     "@google/genai": "^3.9.0",
@@ -61,5 +62,8 @@
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "unzipper": ">=0.12.5"
   }
 }

@@ -9,12 +9,10 @@
 - **Phase 5** (Horizontal Scaling, PostgreSQL LISTEN/NOTIFY Cross-Instance Bus, Distributed Rate Limits & Lease Locks, RLS Incremental Delta Sync): **PASS** (`5465e65`)
 - **Phase 6** (Financial Integrity, Honest Payment/Fiscal Provider Verification, Settlement Guards & Automated Reconciliation): **PASS** (`400fc90`)
 - **Phase 7** (End-to-End Feature Completeness Audit & Wiring across all 26 Platform Domains + FinancialReconciliationPanel UI): **PASS** (`0debed0`)
-- **Phase 8** (20,000-Tenant / 12,000-Terminal / 600–1,200 RPS Capacity & Load Proof + Production Sizing Runbook): **PASS — Sandbox Verified** (HEAD)
+- **Phase 8** (20,000-Tenant / 12,000-Terminal / 600–1,200 RPS Capacity & Load Proof + Production Sizing Runbook): **PASS — Sandbox Verified** (`8d3adec`)
+- **Phase 9** (CI Security Scans, Zero HIGH/CRITICAL Prod CVEs, HMAC Backup/Restore Drill, Observability & Certification Runbook): **PASS — Sandbox Verified** (HEAD)
 
-## Next Concrete Task — Phase 9: CI Security Scans (Trivy Fix), Backup/Restore Drill, Observability & Production Certification
-1. Inspect `.github/workflows/` CI and security workflows: fix any `continue-on-error: true` or non-blocking Trivy/audit/test gates so CI fails closed on HIGH/CRITICAL CVEs, TypeScript errors, or test regressions, and wire `npm run bench:capacity` + migration dry-run checks.
-2. Execute a real, repeatable HMAC-signed Tenant Backup/Restore Drill (including tamper rejection, cross-tenant restore rejection, dry-run validation, and clean round-trip state restoration) and verify structured JSON observability/health/metrics endpoints (`/api/health`, `/api/v1/observability/metrics` or SLA telemetry).
-3. Add Phase 9 Gate tests (`tests/phase59-ci-backup-drill-observability.test.ts`) and `docs/PRODUCTION_CERTIFICATION_RUNBOOK.md`.
-
-## Queued Subsequent Phase
-- **Phase 10**: Independent Final Audit & 6-Dimension Evidence Scoring.
+## Next Concrete Task — Phase 10: Independent Final Audit & 6-Dimension Evidence Scoring
+1. Conduct an independent, evidence-backed final audit of the entire codebase from baseline `62c0676` through Phase 9 HEAD.
+2. Score all 6 dimensions (**Production readiness**, **Security**, **Scalability**, **Database architecture**, **Expandability**, **Feature completeness**) honestly against authoritative evidence — distinguishing what is **VERIFIED / PASS** in code & tests vs. what remains **BLOCKED / NOT RUN** due to external staging/credentials (live GitHub Actions run, live multi-node Cloud SQL + PgBouncer 20k soak & PITR drill, and live PSP/fiscal merchant receipts).
+3. Finalize `REPORT.md`, `NEXT.md`, and `docs/FINAL_INDEPENDENT_AUDIT_PHASE10.md`, run the complete verification gauntlet (`lint`, `test`, `drill:backup`, `bench:capacity`, `npm audit`, `build`), commit Phase 10, and deliver the final cumulative Muse Delta ZIP.
