@@ -17,3 +17,5 @@
 | OPS-001 | P2 | Local engineering environment | BLOCKED | Container git clone failed due runtime network restriction | Use remote CI or an approved checkout/runtime; do not claim local commands executed |
 
 Finding status must be updated only when the specific acceptance test or production evidence is executed. A source-level change alone does not make a security or data-integrity finding VERIFIED.
+
+| CI-003 | P1 | CI branch triggering | OPEN | .github/workflows/ci.yml push filter is main/master/feature/**; this branch is agent/restu-enterprise-remediation-20261215 and no branch run exists | Add agent/** to push filters for this workstream or use a feature/** branch; verify an Actions run is actually created |
