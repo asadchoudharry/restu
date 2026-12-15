@@ -36,9 +36,10 @@ import { ReservationsWaitlistHub } from './ReservationsWaitlistHub.tsx';
 import { HaccpFoodSafetyHub } from './HaccpFoodSafetyHub.tsx';
 import { EquipmentUtilityHub } from './EquipmentUtilityHub.tsx';
 import { GuestExperienceTipsHub } from './GuestExperienceTipsHub.tsx';
+import { PriceBookPromoHub } from './PriceBookPromoHub.tsx';
 import { flushOfflineLanQueue, getOfflineLanQueue } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
@@ -678,6 +679,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     { id: 'HACCP_SAFETY', label: 'HACCP Food Safety & Allergens', icon: ShieldAlert },
     { id: 'EQUIPMENT_UTILITY', label: 'Equipment Maintenance & Utilities', icon: Factory },
     { id: 'GUEST_EXPERIENCE_TIPS', label: 'Guest Recovery, Audits & Tip-Pool', icon: Gift },
+    { id: 'PRICEBOOK_PROMOS', label: 'Price-Books, Happy-Hour & Combos', icon: Layers },
   ];
 
   return (
@@ -1548,6 +1550,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         {activeTab === 'HACCP_SAFETY' && <HaccpFoodSafetyHub ctx={ctx} />}
         {activeTab === 'EQUIPMENT_UTILITY' && <EquipmentUtilityHub ctx={ctx} />}
         {activeTab === 'GUEST_EXPERIENCE_TIPS' && <GuestExperienceTipsHub ctx={ctx} />}
+        {activeTab === 'PRICEBOOK_PROMOS' && <PriceBookPromoHub ctx={ctx} />}
       </div>
     </div>
   );
