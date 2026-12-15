@@ -310,6 +310,30 @@ function createSeedForTenant(opts: {
     m.active = activeSet.includes(m.id);
     if (opts.currency === 'SAR' && m.id === 'P-09') m.active = true;
   });
+  // Production hardening: a real (non-sandbox) tenant must never inherit the
+  // publicly known demo PINs or demo operational history from the seed.
+  // Starter catalog/tables/ingredients stay so onboarding is not empty;
+  // the owner sets real staff PINs from the staff panel.
+  if (!opts.isSandbox && opts.tenantId !== 'rektrs-sandbox' && isStrictProductionMode()) {
+    fresh.staff.forEach((member) => {
+      delete member.pin;
+      delete member.pinHash;
+    });
+    fresh.orders = [];
+    fresh.kdsTickets = [];
+    fresh.customers = [];
+    fresh.giftCards = [];
+    fresh.corporates = [];
+    fresh.journals = [];
+    fresh.zReports = [];
+    fresh.auditLogs = [];
+    fresh.feedbacks = [];
+    fresh.khataEvents = [];
+    fresh.stockLogs = [];
+    fresh.reservations = [];
+    fresh.waitlist = [];
+    fresh.currentShift = null;
+  }
   return fresh;
 }
 
@@ -382,9 +406,30 @@ function verifyChefOrManagerPin(pin?: string): StaffMember | null {
   );
 }
 
-function ensureSecurityMigrations(snapshot: RektrsDatabase): boolean {
+const KNOWN_DEMO_PINS = ['1111', '2222', '3333', '9999'];
+
+function ensureSecurityMigrations(snapshot: RektrsDatabase, tenantId?: string): boolean {
   let mutated = false;
+  // Production hardening: known demo PINs survive only in the training
+  // sandbox (or when demo seeds are explicitly allowed). On a real tenant
+  // they are cleared so the owner must set real PINs before terminal use.
+  const clearKnownDemoPins =
+    isStrictProductionMode() &&
+    tenantId !== 'rektrs-sandbox' &&
+    process.env['ALLOW_DEMO_SEEDS'] !== 'true';
   for (const s of snapshot.staff) {
+    if (clearKnownDemoPins) {
+      const knownPlain = Boolean(s.pin && KNOWN_DEMO_PINS.includes(s.pin));
+      const knownHashed = Boolean(
+        s.pinHash && KNOWN_DEMO_PINS.some((candidate) => verifyStaffPin(candidate, s.pinHash as string))
+      );
+      if (knownPlain || knownHashed) {
+        delete s.pin;
+        delete s.pinHash;
+        mutated = true;
+        continue;
+      }
+    }
     if (s.pin && !s.pinHash) {
       s.pinHash = hashStaffPin(s.pin);
       delete s.pin;
@@ -443,10 +488,20 @@ async function ensureTenantLoadedForRequest(
       sqlBootstrapped = true;
     }
   }
-  const matchedMeta =
-    tenantsDirectory.find((t) => t.id === targetTenantId || t.slug === targetTenantId) ||
-    tenantsDirectory.find((t) => t.id === DEFAULT_TENANT_ID) ||
-    tenantsDirectory[0];
+  const matchedMeta = tenantsDirectory.find(
+    (t) => t.id === targetTenantId || t.slug === targetTenantId
+  );
+  if (!matchedMeta && isStrictProductionMode()) {
+    // Fail closed: an unknown tenant must never silently resolve to the
+    // flagship/default tenant (cross-tenant data exposure).
+    const notFound = new Error(`Tenant "${targetTenantId}" not found.`) as Error & {
+      statusCode?: number;
+      code?: string;
+    };
+    notFound.statusCode = 404;
+    notFound.code = 'TENANT_NOT_FOUND';
+    throw notFound;
+  }
   const resolvedId = matchedMeta?.id || targetTenantId || DEFAULT_TENANT_ID;
 
   let cached = tenantCache.get(resolvedId);
@@ -465,7 +520,9 @@ async function ensureTenantLoadedForRequest(
     if (fromSql) {
       cached = fromSql.state;
       setCachedSnapshotVersion(resolvedId, fromSql.version);
-    } else if (isStrictProductionMode() && !matchedMeta) {
+    } else if (isStrictProductionMode()) {
+      // A directory tenant with no snapshot is data corruption, not a cue
+      // to fabricate demo data in production.
       throw new ProductionDatabaseRequiredError(
         `Tenant "${resolvedId}" snapshot not found in PostgreSQL.`
       );
@@ -478,10 +535,10 @@ async function ensureTenantLoadedForRequest(
         packageTier: matchedMeta?.packageTier || 'SCALE',
         isSandbox: matchedMeta?.isSandbox,
       });
-      ensureSecurityMigrations(cached);
+      ensureSecurityMigrations(cached, resolvedId);
       void saveTenantSnapshotToSql(resolvedId, cached).catch(() => {});
     }
-    const migrated = ensureSecurityMigrations(cached);
+    const migrated = ensureSecurityMigrations(cached, resolvedId);
     tenantCache.set(resolvedId, cached);
     if (migrated) {
       void saveTenantSnapshotToSql(resolvedId, cached).catch(() => {});
@@ -548,13 +605,15 @@ async function saveDbAsync(eventReason?: string): Promise<number> {
   return version;
 }
 
+const pendingSnapshotSaves = new Set<Promise<unknown>>();
+
 function saveDb(eventReason?: string) {
   const scope = getRequestScopeOrNull();
   const tid = scope?.tenantId || DEFAULT_TENANT_ID;
   const snapshot = scope?.db || fallbackDb;
   tenantCache.set(tid, snapshot);
   broadcastSnapshotSync(tid, snapshot, eventReason);
-  void saveTenantSnapshotToSql(tid, snapshot)
+  const pending = saveTenantSnapshotToSql(tid, snapshot)
     .then(() => {
       updateDirectoryMetadata(tid, snapshot);
     })
@@ -564,6 +623,8 @@ function saveDb(eventReason?: string) {
         error: err instanceof Error ? err.message : String(err),
       });
     });
+  pendingSnapshotSaves.add(pending);
+  void pending.finally(() => pendingSnapshotSaves.delete(pending));
 }
 
 function pushSendqonMessage(
@@ -977,6 +1038,12 @@ function getPublicContext() {
     };
   }
 
+  // Role-scoped context: operational terminals (waiter/kitchen/cashier)
+  // must not receive finance/audit/customer-PII datasets they never use.
+  const financeRoles = ['OWNER', 'MANAGER', 'ACCOUNTANT', 'PLATFORM_ADMIN'];
+  const canSeeFinance = financeRoles.includes(user.role);
+  const canSeeCustomers = canSeeFinance || user.role === 'CASHIER';
+
   // Only verified non-sandbox Platform Admins may view the full cross-tenant directory.
   const visibleTenants =
     user.role === 'PLATFORM_ADMIN' && tid !== 'rektrs-sandbox'
@@ -1024,18 +1091,18 @@ function getPublicContext() {
     ingredients: isModuleActive('M-04') ? db.ingredients : [],
     stockLogs: isModuleActive('M-04') ? db.stockLogs : [],
     riders: isModuleActive('M-06') ? db.riders : [],
-    customers: db.customers,
-    giftCards: db.giftCards,
-    corporates: isModuleActive('M-07') ? db.corporates : [],
-    journals: db.journals,
-    zReports: db.zReports,
-    auditLogs: db.auditLogs,
+    customers: canSeeCustomers ? db.customers : [],
+    giftCards: canSeeCustomers ? db.giftCards : [],
+    corporates: canSeeFinance && isModuleActive('M-07') ? db.corporates : [],
+    journals: canSeeFinance ? db.journals : [],
+    zReports: canSeeFinance ? db.zReports : [],
+    auditLogs: canSeeFinance ? db.auditLogs : [],
     staff: db.staff.map((s) => ({ ...s, pin: undefined, pinHash: undefined })), // Never expose PINs or hashes to client
     aggregators: isModuleActive('M-10') || isModuleActive('P-08') ? db.aggregators : [],
     feedbacks: isModuleActive('M-14') ? db.feedbacks : [],
-    enterprise: db.enterprise,
+    enterprise: canSeeFinance ? db.enterprise : { ...db.enterprise, whatsappAiOrders: [], commissaryTransfers: [], franchises: [], cateringEvents: [], prepForecasts: [], supplierPOs: [] },
     happyHourActive: db.happyHourActive,
-    sendqonOutbox: tenantSendqonCache.get(tid) || [],
+    sendqonOutbox: canSeeFinance ? tenantSendqonCache.get(tid) || [] : [],
     intercomPings: isModuleActive('M-01') ? db.intercomPings || [] : [],
     nvrWebhook: db.nvrWebhook || {
       enabled: false,
@@ -1046,12 +1113,12 @@ function getPublicContext() {
     },
     fiscalOutbox: db.fiscalOutbox || [],
     branchIntegrations,
-    webhookEvents: tenantWebhookEventsCache.get(tid) || [],
+    webhookEvents: canSeeFinance ? tenantWebhookEventsCache.get(tid) || [] : [],
     aggregatorItemMappings:
       db.aggregatorItemMappings && db.aggregatorItemMappings.length > 0
         ? db.aggregatorItemMappings
         : buildDefaultAggregatorMappings(db.catalog),
-    aggregatorPayoutBatches: db.aggregatorPayoutBatches || [],
+    aggregatorPayoutBatches: canSeeFinance ? db.aggregatorPayoutBatches || [] : [],
     taxConfig: db.taxConfig || {
       cashTaxBps: 1600,
       digitalTaxBps: 800,
@@ -1059,7 +1126,7 @@ function getPublicContext() {
       taxAuthority: isModuleActive('P-09') ? 'ZATCA' : 'PRA',
     },
     coaAccounts: V31_COA_SEED,
-    khataEvents: db.khataEvents || [],
+    khataEvents: canSeeCustomers ? db.khataEvents || [] : [],
     offlineCreditBufferCapPaisa: db.offlineCreditBufferCapPaisa ?? 500000,
     businessProfile: resolveBusinessProfile(db),
     enterpriseProfile: db.enterpriseProfile || buildDefaultBusinessProfile(db.branchName),
@@ -1569,6 +1636,14 @@ async function startServer() {
         requestId: req.requestId,
         error: err instanceof Error ? err.message : String(err),
       });
+      const statusCode = (err as { statusCode?: number })?.statusCode;
+      if (statusCode === 404) {
+        res.status(404).json({
+          error: 'TENANT_NOT_FOUND',
+          message: 'This restaurant workspace does not exist.',
+        });
+        return;
+      }
       res.status(503).json({
         error: 'DATABASE_UNAVAILABLE',
         message: 'Could not load restaurant workspace from PostgreSQL. Please retry.',
@@ -9743,6 +9818,9 @@ async function startServer() {
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
+    app.use('/api', (_req, res) => {
+      res.status(404).json({ error: 'NOT_FOUND', message: 'Unknown API route.' });
+    });
     app.get('*', (_req, res) => {
       res.sendFile(path.resolve(distDir, 'index.html'));
     });
@@ -9765,7 +9843,10 @@ async function startServer() {
     shuttingDown = true;
     logJson('INFO', 'server_shutdown_started', { signal });
     httpServer.close(() => {
-      void closePool()
+      // Flush in-flight snapshot saves before closing the pool so a deploy
+      // restart cannot drop the last seconds of acknowledged writes.
+      void Promise.allSettled(Array.from(pendingSnapshotSaves))
+        .then(() => closePool())
         .catch(() => {})
         .finally(() => {
           logJson('INFO', 'server_shutdown_complete', { signal });

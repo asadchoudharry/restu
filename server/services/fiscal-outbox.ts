@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import type { ModuleId } from '../../src/types/rektrs.ts';
-import { createPool, isSqlConfigured } from '../../src/db/index.ts';
+import { isSqlConfigured, withPlatformTransaction, withTenantTransaction } from '../../src/db/index.ts';
 import type { ProviderLifecycleStatus } from './foodpanda-auth.ts';
 
 export type OutboxJobStatus = 'PENDING' | 'RETRYING' | 'SUCCEEDED' | 'DEAD_LETTER';
@@ -172,9 +172,8 @@ export function enqueueIntegrationOutboxJob(params: {
   outboxByTenant.set(params.tenantId, list.slice(0, 150));
 
   if (isDurableSqlStoreEnabled()) {
-    const pool = createPool();
-    void pool
-      .query(
+    void withTenantTransaction(job.tenantId, (client) =>
+      client.query(
         `INSERT INTO integration_outbox_jobs
          (id, tenant_id, provider_id, job_type, reference_id, idempotency_key, payload_json,
           status, provider_state, attempts, max_attempts, next_retry_at, last_http_status, last_error, created_at, updated_at)
@@ -199,7 +198,7 @@ export function enqueueIntegrationOutboxJob(params: {
           job.updatedAt,
         ]
       )
-      .catch(() => {});
+    ).catch(() => {});
   }
 
   return job;
@@ -219,8 +218,7 @@ export async function claimNextOutboxJobsFromSql(
   leaseSeconds = 60
 ): Promise<IntegrationOutboxJob[]> {
   if (!isDurableSqlStoreEnabled()) return [];
-  const pool = createPool();
-  const res = await pool.query<{
+  const res = await withPlatformTransaction((client) => client.query<{
     id: string;
     tenant_id: string;
     provider_id: string;
@@ -263,7 +261,7 @@ export async function claimNextOutboxJobsFromSql(
      WHERE j.id = claimable.id
      RETURNING j.*`,
     [workerId, Math.max(1, Math.min(100, limit)), String(Math.max(10, leaseSeconds))]
-  );
+  ));
 
   return res.rows.map((r) => ({
     id: r.id,
@@ -296,15 +294,14 @@ export async function heartbeatOutboxJobLease(
   leaseSeconds = 60
 ): Promise<boolean> {
   if (!isDurableSqlStoreEnabled()) return false;
-  const pool = createPool();
-  const res = await pool.query(
+  const res = await withPlatformTransaction((client) => client.query(
     `UPDATE integration_outbox_jobs
      SET heartbeat_at = NOW(),
          lease_expires_at = NOW() + ($3 || ' seconds')::interval,
          updated_at = NOW()
      WHERE id = $1 AND locked_by = $2 AND status IN ('PENDING', 'RETRYING')`,
     [jobId, workerId, String(Math.max(10, leaseSeconds))]
-  );
+  ));
   return (res.rowCount || 0) > 0;
 }
 
@@ -346,9 +343,8 @@ export function markOutboxJobAttempt(
   }
 
   if (isDurableSqlStoreEnabled()) {
-    const pool = createPool();
-    void pool
-      .query(
+    void withTenantTransaction(job.tenantId, (client) =>
+      client.query(
         `UPDATE integration_outbox_jobs
          SET status = $3,
              provider_state = $4,
@@ -376,7 +372,7 @@ export function markOutboxJobAttempt(
           job.updatedAt,
         ]
       )
-      .catch(() => {});
+    ).catch(() => {});
   }
 
   return job;
@@ -443,9 +439,8 @@ export function recordFiscalUsinNonBlocking(params: {
   fiscalUsinByTenant.set(params.tenantId, list.slice(0, 200));
 
   if (isDurableSqlStoreEnabled()) {
-    const pool = createPool();
-    void pool
-      .query(
+    void withTenantTransaction(record.tenantId, (client) =>
+      client.query(
         `INSERT INTO fiscal_usin_records
          (id, tenant_id, order_id, order_number, authority, module_id, usin, authority_invoice_no,
           endpoint_mode, status, taxable_paisa, cash_tax_paisa, digital_tax_paisa, total_paisa,
@@ -473,7 +468,7 @@ export function recordFiscalUsinNonBlocking(params: {
           record.createdAt,
         ]
       )
-      .catch(() => {});
+    ).catch(() => {});
   }
 
   const outboxJob = enqueueIntegrationOutboxJob({

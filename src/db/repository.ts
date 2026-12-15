@@ -90,6 +90,31 @@ export async function withTransientSqlRetry<T>(operation: () => Promise<T>): Pro
   throw new Error('Unexpected retry exhaustion');
 }
 
+
+type SqlTx = Parameters<Parameters<typeof sqlDb.transaction>[0]>[0];
+
+/** Run tenant-scoped SQL with transaction-local RLS context (FORCE RLS tables). */
+async function tenantSql<T>(tenantId: string, fn: (tx: SqlTx) => Promise<T>): Promise<T> {
+  return withTransientSqlRetry(() =>
+    sqlDb.transaction(async (tx) => {
+      await tx.execute(sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`);
+      await tx.execute(sql`SELECT set_config('app.bypass_tenant_rls', '', true)`);
+      return fn(tx);
+    })
+  );
+}
+
+/** Run platform-directory SQL with explicit transaction-local bypass context. */
+async function platformSql<T>(fn: (tx: SqlTx) => Promise<T>): Promise<T> {
+  return withTransientSqlRetry(() =>
+    sqlDb.transaction(async (tx) => {
+      await tx.execute(sql`SELECT set_config('app.current_tenant_id', '', true)`);
+      await tx.execute(sql`SELECT set_config('app.bypass_tenant_rls', 'platform_admin', true)`);
+      return fn(tx);
+    })
+  );
+}
+
 function safeTimestamp(value?: string): Date {
   if (!value) return new Date();
   const parsed = new Date(value);
@@ -233,13 +258,11 @@ export async function ensureTenantsSeeded(
   }
 
   try {
-    const existing = await withTransientSqlRetry(() =>
-      sqlDb.select({ id: tenants.id }).from(tenants).limit(1)
+    const existing = await platformSql((tx) => tx.select({ id: tenants.id }).from(tenants).limit(1)
     );
     if (existing.length > 0) {
       // Ensure dedicated Sandbox / Training tenant exists alongside production branches
-      const sandboxExists = await withTransientSqlRetry(() =>
-        sqlDb.select({ id: tenants.id }).from(tenants).where(eq(tenants.id, 'rektrs-sandbox')).limit(1)
+      const sandboxExists = await platformSql((tx) => tx.select({ id: tenants.id }).from(tenants).where(eq(tenants.id, 'rektrs-sandbox')).limit(1)
       );
       if (sandboxExists.length === 0) {
         const sandboxState = createSeedForTenant({
@@ -252,6 +275,8 @@ export async function ensureTenantsSeeded(
         });
         await withTransientSqlRetry(() =>
           sqlDb.transaction(async (tx) => {
+            await tx.execute(sql`SELECT set_config('app.current_tenant_id', 'rektrs-sandbox', true)`);
+            await tx.execute(sql`SELECT set_config('app.bypass_tenant_rls', '', true)`);
             await tx
               .insert(tenants)
               .values({
@@ -346,6 +371,8 @@ export async function ensureTenantsSeeded(
 
       await withTransientSqlRetry(() =>
         sqlDb.transaction(async (tx) => {
+          await tx.execute(sql`SELECT set_config('app.current_tenant_id', ${t.id}, true)`);
+          await tx.execute(sql`SELECT set_config('app.bypass_tenant_rls', '', true)`);
           await tx
             .insert(tenants)
             .values({
@@ -387,8 +414,7 @@ export async function listTenantsFromSql(): Promise<TenantSummary[]> {
     return Object.values(store.tenants).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
   try {
-    const rows = await withTransientSqlRetry(() =>
-      sqlDb.select().from(tenants).orderBy(tenants.createdAt)
+    const rows = await platformSql((tx) => tx.select().from(tenants).orderBy(tenants.createdAt)
     );
     return rows.map((r) => ({
       id: r.id,
@@ -417,8 +443,7 @@ export async function loadTenantSnapshotFromSql(
     return entry ? { state: entry.state, version: entry.version } : null;
   }
   try {
-    const rows = await withTransientSqlRetry(() =>
-      sqlDb
+    const rows = await tenantSql(tenantId, (tx) => tx
         .select({ stateJson: tenantSnapshots.stateJson, version: tenantSnapshots.version })
         .from(tenantSnapshots)
         .where(eq(tenantSnapshots.tenantId, tenantId))
@@ -457,6 +482,7 @@ async function persistTenantSnapshotOnce(tenantId: string, state: RektrsDatabase
     sqlDb.transaction(async (tx) => {
       // Ensure PostgreSQL RLS tenant context is bound inside this transaction
       await tx.execute(sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`);
+      await tx.execute(sql`SELECT set_config('app.bypass_tenant_rls', '', true)`);
 
       // Ensure parent tenant row exists before snapshot upsert (prevents FK 23503 on fresh VPS DBs)
       await tx
@@ -708,6 +734,8 @@ export async function createTenantInSql(params: {
   try {
     const inserted = await withTransientSqlRetry(() =>
       sqlDb.transaction(async (tx) => {
+        await tx.execute(sql`SELECT set_config('app.current_tenant_id', ${id}, true)`);
+        await tx.execute(sql`SELECT set_config('app.bypass_tenant_rls', '', true)`);
         const [row] = await tx
           .insert(tenants)
           .values({
@@ -767,8 +795,7 @@ export async function setTenantStatusInSql(tenantId: string, status: 'ACTIVE' | 
     return;
   }
   try {
-    await withTransientSqlRetry(() =>
-      sqlDb.update(tenants).set({ status }).where(eq(tenants.id, tenantId))
+    await tenantSql(tenantId, (tx) => tx.update(tenants).set({ status }).where(eq(tenants.id, tenantId))
     );
   } catch (error) {
     console.error('Failed updating tenant status:', error);
@@ -797,8 +824,7 @@ export async function upsertFirebaseUserInSql(params: {
     return;
   }
   try {
-    await withTransientSqlRetry(() =>
-      sqlDb
+    await tenantSql(params.tenantId, (tx) => tx
         .insert(appUsers)
         .values({
           uid: params.uid,
@@ -833,8 +859,7 @@ export async function getAppUserByUid(uid: string): Promise<{
     return getLocalPosStore().appUsers[uid] ?? null;
   }
   try {
-    const rows = await withTransientSqlRetry(() =>
-      sqlDb.select().from(appUsers).where(eq(appUsers.uid, uid)).limit(1)
+    const rows = await platformSql((tx) => tx.select().from(appUsers).where(eq(appUsers.uid, uid)).limit(1)
     );
     if (rows.length === 0 || !rows[0].uid) return null;
     return {
@@ -854,8 +879,7 @@ export async function countAppUsersForTenant(tenantId: string): Promise<number> 
     return Object.values(getLocalPosStore().appUsers).filter((u) => u.tenantId === tenantId).length;
   }
   try {
-    const rows = await withTransientSqlRetry(() =>
-      sqlDb.select({ uid: appUsers.uid }).from(appUsers).where(eq(appUsers.tenantId, tenantId))
+    const rows = await tenantSql(tenantId, (tx) => tx.select({ uid: appUsers.uid }).from(appUsers).where(eq(appUsers.tenantId, tenantId))
     );
     return rows.length;
   } catch {
@@ -868,8 +892,7 @@ export async function listSendqonOutboxFromSql(tenantId: string): Promise<Sendqo
     return (getLocalPosStore().sendqonOutbox[tenantId] || []).slice(0, 80);
   }
   try {
-    const rows = await withTransientSqlRetry(() =>
-      sqlDb
+    const rows = await tenantSql(tenantId, (tx) => tx
         .select()
         .from(sendqonOutbox)
         .where(eq(sendqonOutbox.tenantId, tenantId))
@@ -910,8 +933,7 @@ export async function logSendqonMessageToSql(
     return record;
   }
   try {
-    await withTransientSqlRetry(() =>
-      sqlDb.insert(sendqonOutbox).values({
+    await tenantSql(tenantId, (tx) => tx.insert(sendqonOutbox).values({
         id,
         tenantId,
         recipientPhone: msg.recipientPhone,
@@ -938,8 +960,7 @@ export async function getIdempotencyRecordFromSql(
     return getLocalPosStore().idempotency[rowId] ?? null;
   }
   try {
-    const rows = await withTransientSqlRetry(() =>
-      sqlDb
+    const rows = await tenantSql(tenantId, (tx) => tx
         .select({ statusCode: idempotencyKeys.statusCode, responseJson: idempotencyKeys.responseJson })
         .from(idempotencyKeys)
         .where(eq(idempotencyKeys.id, rowId))
@@ -971,8 +992,7 @@ export async function saveIdempotencyRecordToSql(params: {
     return;
   }
   try {
-    await withTransientSqlRetry(() =>
-      sqlDb
+    await tenantSql(params.tenantId, (tx) => tx
         .insert(idempotencyKeys)
         .values({
           id: rowId,
@@ -1000,8 +1020,7 @@ export async function hasWebhookEventInSql(
     return list.some((e) => e.provider === provider && e.externalEventId === externalEventId);
   }
   try {
-    const rows = await withTransientSqlRetry(() =>
-      sqlDb
+    const rows = await tenantSql(tenantId, (tx) => tx
         .select({ id: webhookEvents.id })
         .from(webhookEvents)
         .where(
@@ -1047,8 +1066,7 @@ export async function recordWebhookEventToSql(params: {
     return summary;
   }
   try {
-    await withTransientSqlRetry(() =>
-      sqlDb.insert(webhookEvents).values({
+    await tenantSql(params.tenantId, (tx) => tx.insert(webhookEvents).values({
         id,
         tenantId: params.tenantId,
         provider: params.provider,
@@ -1071,8 +1089,7 @@ export async function listWebhookEventsFromSql(tenantId: string): Promise<Webhoo
     return (getLocalPosStore().webhookEvents[tenantId] || []).slice(0, 30);
   }
   try {
-    const rows = await withTransientSqlRetry(() =>
-      sqlDb
+    const rows = await tenantSql(tenantId, (tx) => tx
         .select()
         .from(webhookEvents)
         .where(eq(webhookEvents.tenantId, tenantId))
@@ -1106,8 +1123,7 @@ export async function listBranchIntegrationsFromSql(
     return Object.values(map).sort((a, b) => a.providerId.localeCompare(b.providerId));
   }
   try {
-    const rows = await withTransientSqlRetry(() =>
-      sqlDb
+    const rows = await tenantSql(tenantId, (tx) => tx
         .select()
         .from(branchIntegrations)
         .where(eq(branchIntegrations.tenantId, tenantId))
@@ -1170,8 +1186,7 @@ export async function upsertBranchIntegrationToSql(params: {
     markLocalPosStoreDirty();
     return;
   }
-  await withTransientSqlRetry(() =>
-    sqlDb
+  await tenantSql(params.tenantId, (tx) => tx
       .insert(branchIntegrations)
       .values({
         id,
@@ -1220,8 +1235,7 @@ export async function upsertAggregatorOrderToSql(params: {
   const rowId = `${params.tenantId}:${params.meta.platform}:${params.meta.aggregatorOrderId}`;
   const now = new Date();
   try {
-    await withTransientSqlRetry(() =>
-      sqlDb
+    await tenantSql(params.tenantId, (tx) => tx
         .insert(aggregatorOrders)
         .values({
           id: rowId,
@@ -1282,8 +1296,7 @@ export async function upsertAggregatorItemMappingToSql(
   if (!isSqlConfigured()) return;
   const rowId = `${tenantId}:${mapping.platform}:${mapping.externalSku}`;
   try {
-    await withTransientSqlRetry(() =>
-      sqlDb
+    await tenantSql(tenantId, (tx) => tx
         .insert(aggregatorItemMappings)
         .values({
           id: rowId,
@@ -1322,6 +1335,8 @@ export async function saveAggregatorPayoutBatchToSql(
   try {
     await withTransientSqlRetry(() =>
       sqlDb.transaction(async (tx) => {
+        await tx.execute(sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`);
+        await tx.execute(sql`SELECT set_config('app.bypass_tenant_rls', '', true)`);
         await tx
           .insert(aggregatorPayoutBatches)
           .values({
@@ -1389,8 +1404,7 @@ export async function upsertAggregatorConnectionToSql(params: {
   if (!isSqlConfigured()) return;
   const rowId = `${params.tenantId}:${params.platform}`;
   try {
-    await withTransientSqlRetry(() =>
-      sqlDb
+    await tenantSql(params.tenantId, (tx) => tx
         .insert(aggregatorConnections)
         .values({
           id: rowId,

@@ -404,6 +404,49 @@ export async function loadZillBillControlState<T>(): Promise<T | null> {
   }
 }
 
+/**
+ * Generic keyed platform state (same durable table, separate row id).
+ * Used for super-admin suite state so plans/CRM/comms survive restarts.
+ * Callers must encrypt secrets before handing state over.
+ */
+export async function loadKeyedControlState<T>(id: string): Promise<T | null> {
+  if (!isSqlConfigured()) return null;
+  const ok = await ensureZillBillControlTable();
+  if (!ok) return null;
+  try {
+    const result = await withTransientSqlRetry(() =>
+      sqlDb.execute(sql`SELECT state_json FROM zillbill_control_state WHERE id = ${id} LIMIT 1`)
+    );
+    const rows = (result as { rows?: Array<{ state_json?: unknown }> }).rows ?? [];
+    if (rows.length === 0 || !rows[0]?.state_json) return null;
+    return rows[0].state_json as T;
+  } catch (err) {
+    console.warn('[zillbill-control-plane] Could not read keyed state:', err instanceof Error ? err.message : String(err));
+    return null;
+  }
+}
+
+export async function saveKeyedControlState(id: string, state: unknown): Promise<boolean> {
+  if (!isSqlConfigured()) return false;
+  const ok = await ensureZillBillControlTable();
+  if (!ok) return false;
+  try {
+    const serialized = JSON.stringify(state);
+    await withTransientSqlRetry(() =>
+      sqlDb.execute(sql`
+        INSERT INTO zillbill_control_state (id, state_json, updated_at)
+        VALUES (${id}, ${serialized}::jsonb, NOW())
+        ON CONFLICT (id)
+        DO UPDATE SET state_json = EXCLUDED.state_json, updated_at = NOW()
+      `)
+    );
+    return true;
+  } catch (err) {
+    console.warn('[zillbill-control-plane] Could not save keyed state:', err instanceof Error ? err.message : String(err));
+    return false;
+  }
+}
+
 export interface NormalizedSyncPayload {
   users: Array<{
     id: string;

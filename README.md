@@ -33,4 +33,4 @@ docker build -t zillbill-platform .
 docker run -p 3000:3000 --env-file .env zillbill-platform
 ```
 
-Health probes are exposed at `GET /api/health` and `GET /api/health/ready`.
+Health probes are exposed at `GET /api/health` and `GET /api/ready`.

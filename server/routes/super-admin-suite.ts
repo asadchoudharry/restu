@@ -14,6 +14,47 @@ import {
 
 let platformState: SuperAdminSuiteState = buildDefaultSuperAdminState();
 
+// Durable persistence: plans/CRM/comms/SLA edits must survive restarts and
+// deploys. State can hold SMTP/CRM secrets, so it is stored AES-256-GCM
+// encrypted (BYOC vault) in the platform control-state table.
+let suiteHydrated: Promise<void> | null = null;
+function ensureSuiteHydrated(): Promise<void> {
+  if (!suiteHydrated) {
+    suiteHydrated = (async () => {
+      try {
+        const { loadKeyedControlState } = await import('../services/zillbill-control-plane.ts');
+        const { decryptByocSecret } = await import('../../src/lib/crypto-vault.ts');
+        const stored = await loadKeyedControlState<{ encryptedState?: unknown }>('super-admin-suite');
+        if (stored?.encryptedState) {
+          const parsed = JSON.parse(
+            decryptByocSecret(stored.encryptedState as Parameters<typeof decryptByocSecret>[0])
+          ) as SuperAdminSuiteState;
+          if (parsed && Array.isArray(parsed.plans)) {
+            platformState = { ...buildDefaultSuperAdminState(), ...parsed };
+          }
+        }
+      } catch (err) {
+        console.warn('[super-admin-suite] hydrate failed, using defaults:', err instanceof Error ? err.message : String(err));
+      }
+    })();
+  }
+  return suiteHydrated;
+}
+
+function persistSuiteState(): void {
+  void (async () => {
+    try {
+      const { saveKeyedControlState } = await import('../services/zillbill-control-plane.ts');
+      const { encryptByocSecret } = await import('../../src/lib/crypto-vault.ts');
+      await saveKeyedControlState('super-admin-suite', {
+        encryptedState: encryptByocSecret(JSON.stringify(platformState)),
+      });
+    } catch (err) {
+      console.warn('[super-admin-suite] persist failed:', err instanceof Error ? err.message : String(err));
+    }
+  })();
+}
+
 export function getSuperAdminSuiteState(): SuperAdminSuiteState {
   return platformState;
 }
@@ -22,6 +63,17 @@ export function createSuperAdminSuiteRouter(deps?: {
   onBroadcastCreated?: (bc: TenantBroadcastRecord) => void;
 }) {
   const router = express.Router();
+
+  router.use((_req: Request, res: Response, next: express.NextFunction) => {
+    void ensureSuiteHydrated().then(() => {
+      if (_req.method !== 'GET' && _req.method !== 'HEAD') {
+        res.on('finish', () => {
+          if (res.statusCode < 400) persistSuiteState();
+        });
+      }
+      next();
+    });
+  });
 
   // PUBLIC: Live Frontend Pricing Plans (consumed by /pricing so Super Admin edits go live immediately!)
   router.get(['/plans/public', '/pricing/public'], (_req: Request, res: Response) => {

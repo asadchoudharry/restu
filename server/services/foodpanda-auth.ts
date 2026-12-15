@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { safeOutboundFetch, validateOutboundHttpUrl } from './security.ts';
 import type { AggregatorPlatform, MenuItem } from '../../src/types/rektrs.ts';
-import { createPool, isSqlConfigured } from '../../src/db/index.ts';
+import { isSqlConfigured, withTenantTransaction } from '../../src/db/index.ts';
 import {
   decryptByocSecret,
   encryptByocSecret,
@@ -69,9 +69,8 @@ async function getDurableFoodpandaTokenFromSql(
 ): Promise<FoodpandaOAuthTokenEntry | null> {
   if (!isDurableSqlStoreEnabled()) return null;
   try {
-    const pool = createPool();
     const key = cacheKey(tenantId, vendorCode);
-    const res = await pool.query<{
+    const res = await withTenantTransaction(tenantId, (client) => client.query<{
       encrypted_access_token_json: EncryptedSecretEnvelope;
       expires_at: Date;
       updated_at: Date;
@@ -81,7 +80,7 @@ async function getDurableFoodpandaTokenFromSql(
        WHERE cache_key = $1 AND tenant_id = $2 AND expires_at > NOW() + INTERVAL '60 seconds'
        LIMIT 1`,
       [key, tenantId]
-    );
+    ));
     const row = res.rows[0];
     if (!row) return null;
     const accessToken = decryptByocSecret(row.encrypted_access_token_json);
@@ -106,9 +105,8 @@ export function setCachedFoodpandaToken(entry: FoodpandaOAuthTokenEntry): void {
   if (isDurableSqlStoreEnabled()) {
     try {
       const encryptedEnvelope = encryptByocSecret(entry.accessToken);
-      const pool = createPool();
-      void pool
-        .query(
+      void withTenantTransaction(entry.tenantId, (client) =>
+        client.query(
           `INSERT INTO provider_oauth_tokens (cache_key, tenant_id, provider, encrypted_access_token_json, expires_at, updated_at)
            VALUES ($1, $2, 'FOODPANDA', $3::jsonb, $4, NOW())
            ON CONFLICT (cache_key) DO UPDATE SET
@@ -117,7 +115,7 @@ export function setCachedFoodpandaToken(entry: FoodpandaOAuthTokenEntry): void {
              updated_at = NOW()`,
           [key, entry.tenantId, JSON.stringify(encryptedEnvelope), new Date(entry.expiresAtMs).toISOString()]
         )
-        .catch(() => {});
+      ).catch(() => {});
     } catch {
       // Ignore SQL persist failure during dev fallback
     }
@@ -412,9 +410,8 @@ export function recordAggregatorCatalogSync(
   catalogSyncLogsByTenant.set(tenantId, existing.slice(0, 60));
 
   if (isDurableSqlStoreEnabled()) {
-    const pool = createPool();
-    void pool
-      .query(
+    void withTenantTransaction(rec.tenantId, (client) =>
+      client.query(
         `INSERT INTO aggregator_catalog_sync_logs
          (id, tenant_id, platform, sync_kind, items_count, status, external_import_id, detail, created_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
@@ -430,7 +427,7 @@ export function recordAggregatorCatalogSync(
           rec.createdAt,
         ]
       )
-      .catch(() => {});
+    ).catch(() => {});
   }
 
   return rec;
