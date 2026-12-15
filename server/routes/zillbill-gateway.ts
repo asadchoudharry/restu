@@ -599,7 +599,19 @@ export class ZillBillEngineStore {
   }
 
   importSnapshot(data: SerializedControlPlaneState): void {
-    if (!data || !Array.isArray(data.bundles) || data.bundles.length === 0) return;
+    if (!data) return;
+    // Users must import even when no bundles are present, otherwise a
+    // users-only hydration silently drops every login (incl. master admin).
+    if (!Array.isArray(data.bundles) || data.bundles.length === 0) {
+      if (Array.isArray(data.users) && data.users.length > 0) {
+        for (const u of data.users) {
+          if (!u?.email) continue;
+          this.usersByEmail.set(u.email.toLowerCase(), { ...u, email: u.email.toLowerCase(), master_admin: Boolean(u.master_admin || isMasterAdminEmail(u.email)) });
+        }
+      }
+      this.ensureSeededAuthUsers();
+      return;
+    }
 
     this.bundlesBySlug.clear();
     this.slugByEmail.clear();
@@ -1445,6 +1457,7 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     }
   }
 
+  let hydrationSucceeded = false;
   async function ensureControlPlaneHydrated(): Promise<void> {
     if (!hydratedPromise) {
       hydratedPromise = (async () => {
@@ -1473,10 +1486,39 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
             void upsertZbTenantBundle(b as unknown as Parameters<typeof upsertZbTenantBundle>[0]);
           }
         }
+        // Merge legacy snapshot extras (demo requests/reminders, any bundle
+        // the normalized tables do not know yet) without overwriting users.
+        const legacy = await loadZillBillControlState<SerializedControlPlaneState>().catch(() => null);
+        if (legacy) {
+          if (Array.isArray(legacy.demoRequests) && legacy.demoRequests.length > 0 && store.demoRequests.length === 0) store.demoRequests = legacy.demoRequests;
+          if (Array.isArray(legacy.reminders) && legacy.reminders.length > 0 && store.reminders.length === 0) store.reminders = legacy.reminders;
+          if (Array.isArray(legacy.bundles)) {
+            for (const b of legacy.bundles) {
+              if (b?.tenant?.slug && !store.bundlesBySlug.has(b.tenant.slug)) {
+                store.bundlesBySlug.set(b.tenant.slug, b);
+                if (b.account?.email) store.slugByEmail.set(b.account.email.toLowerCase(), b.tenant.slug);
+              }
+            }
+          }
+          if (Array.isArray(legacy.users)) {
+            for (const u of legacy.users) {
+              if (u?.email && u.password_hash && !store.usersByEmail.has(u.email.toLowerCase())) {
+                store.usersByEmail.set(u.email.toLowerCase(), { ...u, email: u.email.toLowerCase(), master_admin: Boolean(u.master_admin || isMasterAdminEmail(u.email)) });
+              }
+            }
+          }
+        }
         for (const bundle of store.bundlesBySlug.values()) {
           await ensureLiveTenantSynced(bundle);
         }
-      })();
+        hydrationSucceeded = true;
+      })().catch((err) => {
+        // Allow the next request to retry instead of caching the failure,
+        // and never persist a degraded/empty store over the real snapshot.
+        hydratedPromise = null;
+        console.warn('[zillbill-engine] Control plane hydration failed, will retry:', err instanceof Error ? err.message : String(err));
+        throw err;
+      });
     }
     await hydratedPromise;
   }
@@ -1496,8 +1538,10 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
         void upsertZbTenantBundle(b as unknown as Parameters<typeof upsertZbTenantBundle>[0]);
       }
     }
-    // Only write legacy snapshot when no O(1) scope was supplied (e.g. bulk admin ops)
-    if (!scope?.userEmail && !scope?.tenantSlug) {
+    // Only write legacy snapshot when no O(1) scope was supplied (e.g. bulk admin ops),
+    // and only after a successful hydration — a failed hydration must never
+    // overwrite the real snapshot with a degraded in-memory store.
+    if (!scope?.userEmail && !scope?.tenantSlug && hydrationSucceeded) {
       void saveZillBillControlState(store.exportSnapshot());
     }
   }
@@ -1531,7 +1575,9 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
   }, 15 * 60 * 1000);
   if (typeof billingTicker.unref === 'function') billingTicker.unref();
 
-  const hydrateMiddleware = (_req: Request, _res: Response, next: NextFunction) => {
+  const hydrateMiddleware = (req: Request, _res: Response, next: NextFunction) => {
+    // Liveness/readiness probes must never wait on control-plane hydration.
+    if (req.path === '/health' || req.path === '/ready' || req.path === '/v1/health' || req.path === '/v1/ready') { next(); return; }
     void ensureControlPlaneHydrated()
       .then(() => next())
       .catch(() => next());

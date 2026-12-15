@@ -256,6 +256,44 @@ export async function recordZbAuditEvent(event: NormalizedZbAuditEvent): Promise
   );
 }
 
+
+/** Legacy normalized tables fallback (pre-migration-013 schema). */
+async function loadLegacyZbControlPlaneRecords(): Promise<{
+  users: NormalizedZbUser[];
+  bundles: NormalizedZbTenantBundle[];
+} | null> {
+  const [aRes, tRes, sRes] = await Promise.all([
+    sqlDb.execute(sql`SELECT id, email, owner_name, restaurant_name, slug, auth_provider, password_hash, master_admin, created_at FROM zb_accounts`),
+    sqlDb.execute(sql`SELECT id, account_id, slug, status, branch_name, tables_count, menu_items, staff_pin_hash, created_at FROM zb_tenants`),
+    sqlDb.execute(sql`SELECT id, account_id, plan_id, status, sendqon_addon, monthly_paisa, trial_ends_at, current_period_end, created_at FROM zb_subscriptions`),
+  ]);
+  const accounts = ((aRes as unknown as { rows?: Array<Record<string, unknown>> }).rows || []);
+  const tenants = ((tRes as unknown as { rows?: Array<Record<string, unknown>> }).rows || []);
+  const subs = ((sRes as unknown as { rows?: Array<Record<string, unknown>> }).rows || []);
+  const users: NormalizedZbUser[] = accounts
+    .filter((a) => a.email && a.password_hash)
+    .map((a) => ({
+      id: String(a.id), email: String(a.email).toLowerCase(), name: String(a.owner_name || ''),
+      password_hash: String(a.password_hash), auth_provider: String(a.auth_provider || 'password'),
+      master_admin: Boolean(a.master_admin), slug: (a.slug as string) || null,
+      restaurant_name: String(a.restaurant_name || ''), created_at: a.created_at ? new Date(a.created_at as string).toISOString() : undefined,
+    }));
+  const bundles = tenants.map((t) => {
+    const acc = accounts.find((a) => a.id === t.account_id) || accounts.find((a) => a.slug === t.slug);
+    const sub = subs.find((x) => x.account_id === t.account_id);
+    const iso = (v: unknown) => (v ? new Date(v as string).toISOString() : new Date().toISOString());
+    return {
+      account: { id: String(acc?.id || t.account_id), email: String(acc?.email || '').toLowerCase(), owner_name: String(acc?.owner_name || ''), restaurant_name: String(acc?.restaurant_name || t.slug), slug: String(t.slug), created_at: iso(acc?.created_at || t.created_at) },
+      tenant: { id: String(t.id), account_id: String(t.account_id), slug: String(t.slug), status: String(t.status || 'provisioned'), branch_name: String(t.branch_name || 'Main Branch'), tables_count: Number(t.tables_count || 0), menu_items: Array.isArray(t.menu_items) ? t.menu_items : [] },
+      staffPinHash: (t.staff_pin_hash as string) || null,
+      subscription: { id: String(sub?.id || `sub_${t.slug}`), status: String(sub?.status || 'trial'), plan_id: String(sub?.plan_id || 'growth'), sendqon_addon: Boolean(sub?.sendqon_addon), monthly_paisa: Number(sub?.monthly_paisa || 0), trial_ends_at: iso(sub?.trial_ends_at), current_period_end: iso(sub?.current_period_end) },
+      invoices: [],
+    } as unknown as NormalizedZbTenantBundle;
+  }).filter((b) => b.account.email);
+  if (users.length === 0 && bundles.length === 0) return null;
+  return { users, bundles };
+}
+
 /**
  * Cold hydration helper for startup / admin listing — loads all normalized records cleanly.
  */
@@ -290,17 +328,24 @@ export async function loadAllZbControlPlaneRecords(): Promise<{
     return { users, bundles };
   }
 
-  const [uRes, tRes] = await Promise.all([
-    sqlDb.execute(
-      sql`SELECT id, email, name, password_hash, auth_provider, master_admin, slug, restaurant_name, created_at FROM zb_users`
-    ),
-    sqlDb.execute(sql`SELECT bundle_json FROM zb_tenants`),
-  ]);
-
-  const users = ((uRes as unknown as { rows?: NormalizedZbUser[] }).rows || []);
-  const bundles = ((tRes as unknown as { rows?: Array<{ bundle_json: NormalizedZbTenantBundle }> }).rows || []).map(
-    (r) => r.bundle_json
-  );
-  if (users.length === 0 && bundles.length === 0) return null;
-  return { users, bundles };
+  try {
+    const [uRes, tRes] = await Promise.all([
+      sqlDb.execute(
+        sql`SELECT id, email, name, password_hash, auth_provider, master_admin, slug, restaurant_name, created_at FROM zb_users`
+      ),
+      sqlDb.execute(sql`SELECT bundle_json FROM zb_tenants`),
+    ]);
+    const users = ((uRes as unknown as { rows?: NormalizedZbUser[] }).rows || []);
+    const bundles = ((tRes as unknown as { rows?: Array<{ bundle_json: NormalizedZbTenantBundle }> }).rows || [])
+      .map((r) => r.bundle_json)
+      .filter(Boolean);
+    if (users.length > 0 || bundles.length > 0) return { users, bundles };
+  } catch (err) {
+    // Migrations 013+ (zb_users / zb_tenants.bundle_json) may not be applied yet.
+    // Never let that abort hydration: fall through to the legacy normalized
+    // tables (zb_accounts / zb_tenants / zb_subscriptions) that hold the
+    // real accounts, including the master admin password hash.
+    console.warn('[zillbill-control-plane] Normalized tables unavailable, using legacy tables:', err instanceof Error ? err.message : String(err));
+  }
+  return loadLegacyZbControlPlaneRecords();
 }
