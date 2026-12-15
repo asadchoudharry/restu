@@ -16,6 +16,7 @@ import { createCateringAndCommissaryRouter } from './server/routes/catering-and-
 import { createHrPayrollRouter } from './server/routes/hr-payroll.ts';
 import { createProcurementApRouter } from './server/routes/procurement-ap.ts';
 import { createReservationsWaitlistRouter } from './server/routes/reservations-waitlist.ts';
+import { createHaccpFoodSafetyRouter } from './server/routes/haccp-food-safety.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -6932,6 +6933,15 @@ async function startServer() {
           status: 'SENT',
         });
       },
+    })
+  );
+
+  // Phase 27: HACCP Food Safety, Prep Batch Shelf-Life Timers, Hygiene & Allergen Matrix
+  app.use(
+    '/api/v1/haccp-safety',
+    createHaccpFoodSafetyRouter({
+      adminOnly,
+      tillRoles,
     })
   );
 
