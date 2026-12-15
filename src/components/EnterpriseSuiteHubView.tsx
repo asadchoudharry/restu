@@ -18,6 +18,7 @@ import {
   Wifi,
   Crown,
   Flame,
+  Leaf,
 } from 'lucide-react';
 import type {
   BusinessProfileConfig,
@@ -46,9 +47,10 @@ import { StaffPerformanceLaborHub } from './StaffPerformanceLaborHub.tsx';
 import { MarginContractAuditHub } from './MarginContractAuditHub.tsx';
 import { CrmChurnLoyaltyHub } from './CrmChurnLoyaltyHub.tsx';
 import { KitchenSlaThrottleHub } from './KitchenSlaThrottleHub.tsx';
+import { WasteSustainabilityHub } from './WasteSustainabilityHub.tsx';
 import { flushOfflineLanQueue, getOfflineLanQueue } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT' | 'CRM_CHURN' | 'KITCHEN_SLA';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT' | 'CRM_CHURN' | 'KITCHEN_SLA' | 'WASTE_SUSTAINABILITY';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
@@ -696,6 +698,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     { id: 'MARGIN_AUDIT', label: 'Vendor Rate Audit & Re-Pricing', icon: AlertTriangle },
     { id: 'CRM_CHURN', label: 'Churn Radar & VIP Loyalty', icon: Crown },
     { id: 'KITCHEN_SLA', label: 'Kitchen SLA & ETA Throttle', icon: Flame },
+    { id: 'WASTE_SUSTAINABILITY', label: 'Food Waste & ESG Carbon', icon: Leaf },
   ];
 
   return (
@@ -1574,6 +1577,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         {activeTab === 'MARGIN_AUDIT' && <MarginContractAuditHub ctx={ctx} />}
         {activeTab === 'CRM_CHURN' && <CrmChurnLoyaltyHub ctx={ctx} />}
         {activeTab === 'KITCHEN_SLA' && <KitchenSlaThrottleHub ctx={ctx} />}
+        {activeTab === 'WASTE_SUSTAINABILITY' && <WasteSustainabilityHub ctx={ctx} />}
       </div>
     </div>
   );
