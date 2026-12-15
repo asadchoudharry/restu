@@ -386,9 +386,25 @@ function createDefaultModules(): CommercialModule[] {
 export function getTenantFeatureModulesState(tenantId: string): TenantFeatureModulesState {
   let state = tenantStates.get(tenantId);
   if (!state) {
+    // SaaS-001: In production mode, unprovisioned tenants MUST fail closed to STARTER
+    // (only core-protected + STARTER modules enabled) instead of silently defaulting to ENTERPRISE.
+    const isProdFailClosed =
+      process.env.NODE_ENV === 'production' || process.env.APP_MODE === 'production';
+    const defaultPlan: PricingPlanTier = isProdFailClosed ? 'STARTER' : 'ENTERPRISE';
+    const modules = createDefaultModules();
+    if (defaultPlan === 'STARTER') {
+      for (const mod of modules) {
+        const isStarterOrCore =
+          mod.includedFromPlan === 'STARTER' || mod.features.some((f) => f.coreProtected);
+        mod.enabled = isStarterOrCore;
+        for (const f of mod.features) {
+          f.enabled = isStarterOrCore || Boolean(f.coreProtected);
+        }
+      }
+    }
     state = {
-      activePlan: 'ENTERPRISE',
-      modules: createDefaultModules(),
+      activePlan: defaultPlan,
+      modules,
       auditLogs: [],
     };
     tenantStates.set(tenantId, state);

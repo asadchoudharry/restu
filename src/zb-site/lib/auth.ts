@@ -128,4 +128,25 @@ export async function logoutSession(): Promise<void> {
   } catch {
     // ignore firebase signout error if not logged in with Google
   }
+  // PWA-001: Purge any cached authenticated context and terminal session state on logout
+  try {
+    if (typeof window !== 'undefined' && 'caches' in window) {
+      const keys = await window.caches.keys();
+      await Promise.all(
+        keys
+          .filter((k) => k.includes('context') || k.includes('rektrs-api') || k.includes('session'))
+          .map((k) => window.caches.delete(k))
+      );
+    }
+  } catch {
+    // ignore cache purge errors in restricted browser contexts
+  }
+  try {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage.removeItem('rektrs_terminal_client_id');
+      window.sessionStorage.removeItem('rektrs_active_tenant');
+    }
+  } catch {
+    // ignore storage errors
+  }
 }

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { Response } from 'express';
+import { DurableTenantStore } from './durable-module-store.ts';
 
 export type NotificationAudience =
   | 'ALL'
@@ -12,6 +13,7 @@ export type NotificationAudience =
 
 export interface PushNotificationRecord {
   id: string;
+  tenantId: string;
   audience: NotificationAudience;
   severity: 'INFO' | 'WARNING' | 'CRITICAL';
   category: 'PRICE_CHANGE' | 'ORDER' | 'SLA_ERROR' | 'SYSTEM' | 'SECURITY' | 'DELIVERY';
@@ -39,6 +41,8 @@ export interface TwoFactorRecord {
   recoveryCodeHashes: string[];
   enrolledAt: string;
   verifiedAt?: string;
+  failedAttempts?: number;
+  lockedUntil?: number;
 }
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -125,29 +129,34 @@ export function generateSixDigitOtp(): string {
   return String(crypto.randomInt(100000, 999999));
 }
 
-// --- In-memory Real-Time Push Notification Hub + SSE subscribers ---
-const notifications: PushNotificationRecord[] = [
-  {
-    id: 'notif-welcome-1',
-    audience: 'ALL',
-    severity: 'INFO',
-    category: 'SYSTEM',
-    title: 'Real-Time Cross-Dashboard Push Active',
-    body: 'Instant alerts for new orders, price updates, rider dispatch, and SLA incidents are now live across Super Admin, Tenant Portal, POS, KDS, and Waiter screens.',
-    read: false,
-    createdAt: new Date().toISOString(),
-  },
-];
+// NOTIF-001: Durable, tenant-partitioned push notification store + tenant-scoped SSE subscribers
+const notificationStore = new DurableTenantStore<PushNotificationRecord[]>('push_notifications');
 
-const sseClients = new Set<{ res: Response; audience: NotificationAudience }>();
+function getTenantNotifications(tenantId: string): PushNotificationRecord[] {
+  const tid = (tenantId || 'rektrs').trim().toLowerCase() || 'rektrs';
+  let list = notificationStore.get(tid);
+  if (!list) {
+    list = [];
+    notificationStore.set(tid, list);
+    list = notificationStore.get(tid)!;
+  }
+  return list;
+}
 
-export function listNotificationsForAudience(audience: NotificationAudience): PushNotificationRecord[] {
-  return notifications
+const sseClients = new Set<{ res: Response; audience: NotificationAudience; tenantId: string }>();
+
+export function listNotificationsForAudience(
+  audience: NotificationAudience,
+  tenantId = 'rektrs'
+): PushNotificationRecord[] {
+  const list = getTenantNotifications(tenantId);
+  return list
     .filter((n) => audience === 'ALL' || n.audience === 'ALL' || n.audience === audience)
     .slice(0, 50);
 }
 
 export function emitPushNotification(input: {
+  tenantId?: string;
   audience: NotificationAudience;
   severity?: PushNotificationRecord['severity'];
   category?: PushNotificationRecord['category'];
@@ -155,8 +164,10 @@ export function emitPushNotification(input: {
   body: string;
   actionUrl?: string;
 }): PushNotificationRecord {
+  const tid = (input.tenantId || 'rektrs').trim().toLowerCase() || 'rektrs';
   const rec: PushNotificationRecord = {
     id: `notif-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+    tenantId: tid,
     audience: input.audience,
     severity: input.severity || 'INFO',
     category: input.category || 'SYSTEM',
@@ -166,12 +177,16 @@ export function emitPushNotification(input: {
     read: false,
     createdAt: new Date().toISOString(),
   };
-  notifications.unshift(rec);
-  if (notifications.length > 250) notifications.length = 250;
+  const list = getTenantNotifications(tid);
+  list.unshift(rec);
+  if (list.length > 250) list.length = 250;
 
   const payload = `event: notification\ndata: ${JSON.stringify(rec)}\n\n`;
   for (const client of sseClients) {
-    if (client.audience === 'ALL' || rec.audience === 'ALL' || client.audience === rec.audience) {
+    if (
+      client.tenantId === tid &&
+      (client.audience === 'ALL' || rec.audience === 'ALL' || client.audience === rec.audience)
+    ) {
       try {
         client.res.write(payload);
       } catch {
@@ -182,16 +197,18 @@ export function emitPushNotification(input: {
   return rec;
 }
 
-export function markNotificationRead(id: string): boolean {
-  const item = notifications.find((n) => n.id === id);
+export function markNotificationRead(id: string, tenantId = 'rektrs'): boolean {
+  const list = getTenantNotifications(tenantId);
+  const item = list.find((n) => n.id === id);
   if (!item) return false;
   item.read = true;
   return true;
 }
 
-export function markAllNotificationsRead(audience: NotificationAudience): number {
+export function markAllNotificationsRead(audience: NotificationAudience, tenantId = 'rektrs'): number {
+  const list = getTenantNotifications(tenantId);
   let count = 0;
-  for (const n of notifications) {
+  for (const n of list) {
     if (!n.read && (audience === 'ALL' || n.audience === 'ALL' || n.audience === audience)) {
       n.read = true;
       count += 1;
@@ -200,8 +217,13 @@ export function markAllNotificationsRead(audience: NotificationAudience): number
   return count;
 }
 
-export function registerNotificationSseClient(res: Response, audience: NotificationAudience): () => void {
-  const client = { res, audience };
+export function registerNotificationSseClient(
+  res: Response,
+  audience: NotificationAudience,
+  tenantId = 'rektrs'
+): () => void {
+  const tid = (tenantId || 'rektrs').trim().toLowerCase() || 'rektrs';
+  const client = { res, audience, tenantId: tid };
   sseClients.add(client);
   return () => {
     sseClients.delete(client);

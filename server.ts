@@ -287,6 +287,7 @@ import {
   validateAndPlanTenderMutations,
   validateOrderAuthorizations,
 } from './server/services/order-validation.ts';
+import { issueOfflineReplayToken, verifyOfflineReplayToken } from './server/services/offline-auth.ts';
 import {
   buildCashEventJournalLines,
   computeAllDayPrepTotals,
@@ -645,15 +646,56 @@ function broadcastSnapshotSync(tid: string, snapshot: RektrsDatabase, eventReaso
   );
 }
 
+function getTrustedClientIp(req: Request): string {
+  // SEC-003: Rely on Express req.ip (governed by app.set('trust proxy', getTrustedProxyCidrs()))
+  // instead of trusting spoofable raw x-forwarded-for headers directly.
+  return (req.ip || req.socket?.remoteAddress || 'unknown').trim();
+}
+
+function resolveTenantTaxConfig(
+  dbSnapshot: RektrsDatabase,
+  dualTaxEnabled: boolean,
+  zatcaEnabled: boolean,
+  explicitTaxExempt = false
+): { effectiveTaxExempt: boolean; taxCfg: { cashTaxBps: number; digitalTaxBps: number } } {
+  const taxCfg = dbSnapshot.taxConfig || {
+    cashTaxBps: 1600,
+    digitalTaxBps: 800,
+    dualTaxEnabled,
+    taxAuthority: zatcaEnabled ? 'ZATCA' : 'PRA',
+  };
+  const activeProfile = dbSnapshot.enterpriseProfile || buildDefaultBusinessProfile(dbSnapshot.branchName);
+  const effectiveTaxExempt =
+    Boolean(explicitTaxExempt) || !activeProfile.taxRegistered || activeProfile.taxMode === 'NONE';
+  const flatVatBps =
+    activeProfile.taxMode === 'VAT_FLAT'
+      ? Math.round(Math.max(0, Math.min(30, Number(activeProfile.flatTaxRatePct ?? 15))) * 100)
+      : null;
+  return {
+    effectiveTaxExempt,
+    taxCfg: {
+      cashTaxBps: flatVatBps !== null ? flatVatBps : taxCfg.cashTaxBps,
+      digitalTaxBps: flatVatBps !== null ? flatVatBps : taxCfg.digitalTaxBps,
+    },
+  };
+}
+
 async function saveDbAsync(eventReason?: string): Promise<number> {
   const scope = getRequestScopeOrNull();
   const tid = scope?.tenantId || DEFAULT_TENANT_ID;
   const snapshot = scope?.db || fallbackDb;
-  tenantCache.set(tid, snapshot);
-  broadcastSnapshotSync(tid, snapshot, eventReason);
-  const version = await saveTenantSnapshotToSql(tid, snapshot);
-  updateDirectoryMetadata(tid, snapshot);
-  return version;
+  // DB-003: Persist durably FIRST; only update cache & broadcast after commit succeeds.
+  try {
+    const version = await saveTenantSnapshotToSql(tid, snapshot);
+    tenantCache.set(tid, snapshot);
+    updateDirectoryMetadata(tid, snapshot);
+    broadcastSnapshotSync(tid, snapshot, eventReason);
+    return version;
+  } catch (err) {
+    // Evict potentially mutated in-memory snapshot so subsequent reads re-hydrate from durable SQL
+    tenantCache.delete(tid);
+    throw err;
+  }
 }
 
 const pendingSnapshotSaves = new Set<Promise<unknown>>();
@@ -662,13 +704,15 @@ function saveDb(eventReason?: string) {
   const scope = getRequestScopeOrNull();
   const tid = scope?.tenantId || DEFAULT_TENANT_ID;
   const snapshot = scope?.db || fallbackDb;
-  tenantCache.set(tid, snapshot);
-  broadcastSnapshotSync(tid, snapshot, eventReason);
+  // DB-003: Commit to durable storage BEFORE broadcasting sync events to terminals.
   const pending = saveTenantSnapshotToSql(tid, snapshot)
     .then(() => {
+      tenantCache.set(tid, snapshot);
       updateDirectoryMetadata(tid, snapshot);
+      broadcastSnapshotSync(tid, snapshot, eventReason);
     })
     .catch((err) => {
+      tenantCache.delete(tid);
       logJson('ERROR', 'snapshot_persist_failed', {
         tenantId: tid,
         error: err instanceof Error ? err.message : String(err),
@@ -2181,13 +2225,7 @@ async function startServer() {
       branchId?: string;
       surface?: string;
     };
-    const clientIp =
-      (typeof req.headers['x-forwarded-for'] === 'string'
-        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
-        : undefined) ||
-      req.ip ||
-      req.socket?.remoteAddress ||
-      'unknown';
+    const clientIp = getTrustedClientIp(req);
     const terminalId =
       typeof req.headers['x-rektrs-client-id'] === 'string' ? req.headers['x-rektrs-client-id'] : undefined;
 
@@ -2257,13 +2295,7 @@ async function startServer() {
     }
     const cleanPin = pin.trim();
     const tid = getActiveTenantId();
-    const clientIp =
-      (typeof req.headers['x-forwarded-for'] === 'string'
-        ? req.headers['x-forwarded-for'].split(',')[0]?.trim()
-        : undefined) ||
-      req.ip ||
-      req.socket?.remoteAddress ||
-      'unknown';
+    const clientIp = getTrustedClientIp(req);
     const terminalId =
       typeof req.headers['x-rektrs-client-id'] === 'string' ? req.headers['x-rektrs-client-id'] : undefined;
 
@@ -2483,7 +2515,7 @@ async function startServer() {
     res.json({ user: resolvedUser, sessionToken, context: getPublicContext() });
 
     // Non-blocking GeoJS Anti-Fraud Login Location Check (never slows auth)
-    const loginIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0]?.trim();
+    const loginIp = getTrustedClientIp(req);
     const expectedCc = db.currency === 'SAR' ? 'SA' : db.currency === 'AED' ? 'AE' : db.currency === 'GBP' ? 'GB' : db.currency === 'KWD' ? 'KW' : db.currency === 'BHD' ? 'BH' : 'PK';
     void lookupGeoIp(loginIp, expectedCc).then((env) => {
       const geo = env.data;
@@ -2639,7 +2671,7 @@ async function startServer() {
       setSessionCookies(req, res, sessionToken, boundTenantId);
       res.json({ user: fbUser, sessionToken, context: getPublicContext() });
 
-      const fbIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0]?.trim();
+      const fbIp = getTrustedClientIp(req);
       const expectedCc = db.currency === 'SAR' ? 'SA' : db.currency === 'AED' ? 'AE' : db.currency === 'GBP' ? 'GB' : 'PK';
       void lookupGeoIp(fbIp, expectedCc).then((env) => {
         const geo = env.data;
@@ -3587,6 +3619,31 @@ async function startServer() {
   app.use('/api/v1/payments', idempotencyGuard);
   app.use('/api/v1/cash/close-z', idempotencyGuard);
 
+  // FIN-001: Server-issued, tenant-bound, expiring offline replay authorization token
+  app.post('/api/v1/offline/authorize', (req, res) => {
+    const actor = getCurrentUser();
+    if (!actor) {
+      res.status(401).json({ error: 'AUTH_REQUIRED', message: 'Authenticated terminal session required.' });
+      return;
+    }
+    const terminalId =
+      typeof req.headers['x-rektrs-client-id'] === 'string' && req.headers['x-rektrs-client-id'].trim()
+        ? req.headers['x-rektrs-client-id'].trim()
+        : String((req.body as { terminalId?: string })?.terminalId || 'pos-terminal');
+    const grant = issueOfflineReplayToken({
+      tenantId: getActiveTenantId(),
+      terminalId,
+      staffId: actor.id,
+      staffRole: actor.role,
+    });
+    res.json({
+      ok: true,
+      offlineReplayToken: grant.token,
+      expiresAt: grant.expiresAt,
+      tenantId: grant.payload.tenantId,
+    });
+  });
+
   app.post('/api/v1/orders', async (req, res) => {
     const {
       idempotencyKey,
@@ -3611,6 +3668,7 @@ async function startServer() {
       mode = 'PAY',
       virtualBrand,
       offlineSyncReplay = false,
+      offlineReplayToken,
       couponCode,
       customerPhone,
       priceLevel,
@@ -3637,10 +3695,28 @@ async function startServer() {
       mode?: 'PAY' | 'FIRE' | 'HOLD';
       virtualBrand?: string;
       offlineSyncReplay?: boolean;
+      offlineReplayToken?: string;
       couponCode?: string;
       customerPhone?: string;
       priceLevel?: PriceLevel;
     };
+
+    const activeTidForReplay = getActiveTenantId();
+    // FIN-001: Never trust a raw client-controlled offlineSyncReplay boolean to bypass tender balance checks.
+    // Require a server-issued, tenant-bound, HMAC-signed offlineReplayToken.
+    let verifiedOfflineReplay = false;
+    if (offlineSyncReplay) {
+      const tokenCheck = verifyOfflineReplayToken(offlineReplayToken, activeTidForReplay);
+      if (!tokenCheck.ok) {
+        res.status(403).json({
+          error: 'INVALID_OFFLINE_REPLAY_AUTH',
+          reason: tokenCheck.error,
+          message: 'Offline replay requires a valid server-issued terminal authorization token for this tenant.',
+        });
+        return;
+      }
+      verifiedOfflineReplay = true;
+    }
 
     if (!db.currentShift || db.currentShift.status !== 'OPEN') {
       res.status(409).json({ error: 'NO_OPEN_SHIFT', message: 'Open a shift before creating orders.' });
@@ -3787,7 +3863,7 @@ async function startServer() {
         giftCards: db.giftCards,
         corporates: db.corporates,
         m07Active: isModuleActive('M-07'),
-        offlineSyncReplay,
+        offlineSyncReplay: verifiedOfflineReplay,
         udhaarManagerOverride: udhaarOverrideMgr
           ? { verified: true, managerName: udhaarOverrideMgr.name }
           : undefined,
@@ -4005,7 +4081,7 @@ async function startServer() {
 
     // Deplete recipes (incl. combo sub-items & cheese modifiers) + M-06 Auto-Packaging if M-04 active & PAID/FIRED
     if (mode !== 'HOLD') {
-      const invConflicts = depleteOrderInventory(sanitizedItems, channel, orderNumber, offlineSyncReplay);
+      const invConflicts = depleteOrderInventory(sanitizedItems, channel, orderNumber, verifiedOfflineReplay);
       syncConflicts.push(...invConflicts);
     }
 
@@ -4728,7 +4804,15 @@ async function startServer() {
     const netSubtotal = Math.max(0, subtotalPaisa - discountPaisa);
     const zatcaEnabled = isModuleActive('P-09');
     const dualTaxEnabled = isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03');
-    const { taxPaisa, taxRateLabel } = computeDualTax(netSubtotal, target.tenders, dualTaxEnabled, zatcaEnabled, Boolean(target.taxExempt));
+    const mergeTax = resolveTenantTaxConfig(db, dualTaxEnabled, zatcaEnabled, Boolean(target.taxExempt));
+    const { taxPaisa, taxRateLabel } = computeDualTax(
+      netSubtotal,
+      target.tenders,
+      dualTaxEnabled,
+      zatcaEnabled,
+      mergeTax.effectiveTaxExempt,
+      mergeTax.taxCfg
+    );
     const totalPaisa = netSubtotal + taxPaisa + serviceChargePaisa + target.deliveryFeePaisa + target.tipPaisa;
 
     target.items = mergedItems;
@@ -5988,11 +6072,16 @@ async function startServer() {
       });
     });
 
+    const ccDualTax = isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03');
+    const ccZatca = isModuleActive('P-09');
+    const ccTax = resolveTenantTaxConfig(db, ccDualTax, ccZatca, false);
     const { taxPaisa, taxRateLabel } = computeDualTax(
       subtotalPaisa,
       [{ method: 'CASH', amountPaisa: subtotalPaisa }],
-      isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03'),
-      isModuleActive('P-09')
+      ccDualTax,
+      ccZatca,
+      ccTax.effectiveTaxExempt,
+      ccTax.taxCfg
     );
     const totalPaisa = subtotalPaisa + taxPaisa + feePaisa;
 
@@ -8416,11 +8505,16 @@ async function startServer() {
     const unitPrice = primaryCat.channelPrices?.[priceKey] || Math.round(primaryCat.pricePaisa * 1.2);
     const qty = 2;
     const subtotalPaisa = unitPrice * qty;
+    const aggDualTax = isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03');
+    const aggZatca = isModuleActive('P-09');
+    const aggTax = resolveTenantTaxConfig(db, aggDualTax, aggZatca, false);
     const { taxPaisa, taxRateLabel } = computeDualTax(
       subtotalPaisa,
       [{ method: 'CARD', amountPaisa: subtotalPaisa }],
-      isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03'),
-      isModuleActive('P-09')
+      aggDualTax,
+      aggZatca,
+      aggTax.effectiveTaxExempt,
+      aggTax.taxCfg
     );
     const totalPaisa = subtotalPaisa + taxPaisa;
     const commissionPaisa = Math.round((totalPaisa * agg.commissionPct) / 100);
@@ -10005,7 +10099,7 @@ async function startServer() {
   });
 
   app.get('/api/v1/open-apis/geo', async (req, res) => {
-    const reqIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0]?.trim();
+    const reqIp = getTrustedClientIp(req);
     const expectedCc = db.currency === 'SAR' ? 'SA' : db.currency === 'AED' ? 'AE' : db.currency === 'GBP' ? 'GB' : db.currency === 'KWD' ? 'KW' : db.currency === 'BHD' ? 'BH' : 'PK';
     const result = await lookupGeoIp(reqIp, expectedCc);
     res.json(result);

@@ -100,7 +100,7 @@ export default function HomePage() {
               <div
                 role="tablist"
                 aria-label="Hero showcase view"
-                className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#101820]/6 border border-[#101820]/10"
+                className="inline-flex flex-wrap justify-center max-w-full items-center gap-1 p-1 rounded-lg bg-[#101820]/6 border border-[#101820]/10"
               >
                 <button
                   type="button"

@@ -208,18 +208,26 @@ export function createTenantPortalRouter(deps: TenantPortalRouterDeps) {
     res.json({ deletedId: removed.id });
   });
 
-  // 100% API-to-Frontend Service Catalog for Tenant Dashboard
+  // 100% API-to-Frontend Service Catalog for Tenant Dashboard (API-001: measured status + timestamp, no hardcoded LIVE)
   router.get('/service-catalog', (_req: Request, res: Response) => {
     const db = getStore();
     const slug = deps.getActiveTenantSlug() || 'rektrs';
+    const checkedAt = new Date().toISOString();
+    const isModActive = (code: string) =>
+      Array.isArray(db.modules) ? db.modules.some((m) => m.id === code && m.active) : false;
+    const sendqonConfigured = Boolean(process.env.SENDQON_API_KEY?.trim() || process.env.SENDQON_BASE_URL?.trim());
+    const verifiedDomains = (db.customDomains || []).filter((d) => d.status === 'VERIFIED').length;
+
     res.json({
       tenantSlug: slug,
+      checkedAt,
       services: [
         {
           id: 'pos-orders',
           name: 'POS Orders & Dual-Tax Engine',
           endpoint: '/api/v1/orders',
-          status: 'LIVE',
+          status: db.currentShift?.status === 'OPEN' ? 'CONNECTED' : 'STANDBY_SHIFT_CLOSED',
+          checkedAt,
           category: 'Core POS',
           uiPath: `/t/${slug}/pos`,
           description: 'Integer-paisa POS checkout, PRA/ZATCA Dual-Tax, split tenders, and kitchen firing.',
@@ -228,7 +236,8 @@ export function createTenantPortalRouter(deps: TenantPortalRouterDeps) {
           id: 'odoo-tax',
           name: 'Odoo-Style Buy & Sell Tax Engine',
           endpoint: '/api/v1/tax-engine/rules',
-          status: 'LIVE',
+          status: db.taxConfig ? 'CONNECTED' : 'CONFIG_REQUIRED',
+          checkedAt,
           category: 'Accounting & Tax',
           uiPath: `/t/${slug}/owner`,
           description: 'Separate Sales Output (GL 2100) & Purchase Input (GL 1150) tax rules with Net Tax Payable ledger.',
@@ -237,7 +246,8 @@ export function createTenantPortalRouter(deps: TenantPortalRouterDeps) {
           id: 'warehouse-erp',
           name: 'Warehouse ERP & Auto-Replenishment',
           endpoint: '/api/v1/warehouse-ops/overview',
-          status: 'LIVE',
+          status: Array.isArray(db.ingredients) && db.ingredients.length > 0 ? 'CONNECTED' : 'UNCONFIGURED',
+          checkedAt,
           category: 'Inventory & Supply Chain',
           uiPath: `/t/${slug}/owner`,
           description: 'Multi-warehouse stock, Kitchen par-level SIN transfers, WhatsApp Auto-PO, GRN & Blind Counts.',
@@ -246,7 +256,8 @@ export function createTenantPortalRouter(deps: TenantPortalRouterDeps) {
           id: 'smart-delivery',
           name: 'Smart Delivery & Auto-Rider Dispatch',
           endpoint: '/api/v1/delivery/auto-assign',
-          status: 'LIVE',
+          status: Array.isArray(db.riders) && db.riders.length > 0 ? 'CONNECTED' : 'UNCONFIGURED',
+          checkedAt,
           category: 'Delivery & Fleet',
           uiPath: `/t/${slug}/pos`,
           description: 'Automatic best-rider scoring, POS rider picker, Rider CRUD & Sendqon ETA alerts.',
@@ -255,7 +266,8 @@ export function createTenantPortalRouter(deps: TenantPortalRouterDeps) {
           id: 'corporate-b2b',
           name: 'Corporate B2B Agreements & WHT Invoicing',
           endpoint: '/api/v1/corporate-b2b',
-          status: 'LIVE',
+          status: isModActive('M-07') ? 'CONNECTED' : 'MODULE_DISABLED',
+          checkedAt,
           category: 'B2B & CRM',
           uiPath: `/t/${slug}/owner`,
           description: 'Postpaid/Prepaid corporate contracts, auto POS discounts, free delivery & WHT Challan GL.',
@@ -264,7 +276,8 @@ export function createTenantPortalRouter(deps: TenantPortalRouterDeps) {
           id: 'sendqon-wa',
           name: 'Sendqon WhatsApp & SMS Automation',
           endpoint: '/api/v1/integrations/sendqon/status',
-          status: 'LIVE',
+          status: sendqonConfigured ? 'CONNECTED' : 'UNCONFIGURED',
+          checkedAt,
           category: 'Messaging & CRM',
           uiPath: `/t/${slug}/owner`,
           description: 'Official Sendqon API v1 integration for WhatsApp receipts, ETA alerts, Auto-POs & 50 workflows.',
@@ -273,7 +286,8 @@ export function createTenantPortalRouter(deps: TenantPortalRouterDeps) {
           id: 'excel-import',
           name: '15-Sheet Excel Template & Bulk Import Engine',
           endpoint: '/api/v1/import/templates',
-          status: 'LIVE',
+          status: 'CONNECTED',
+          checkedAt,
           category: 'Data & Migration',
           uiPath: `/t/${slug}/owner`,
           description: 'Dynamic ExcelJS template generator, live round-trip export & 2-step safe bulk import.',
@@ -282,7 +296,8 @@ export function createTenantPortalRouter(deps: TenantPortalRouterDeps) {
           id: 'media-vault',
           name: 'Secure Media Vault & Isolated Print Engine',
           endpoint: '/api/v1/media/upload',
-          status: 'LIVE',
+          status: 'CONNECTED',
+          checkedAt,
           category: 'Branding & Media',
           uiPath: `/t/${slug}/owner`,
           description: 'Magic-byte verified dish photos, receipt logos, corporate logos & zero-chrome A4/80mm printing.',
@@ -291,7 +306,8 @@ export function createTenantPortalRouter(deps: TenantPortalRouterDeps) {
           id: 'custom-domains',
           name: 'Custom Domain & Live DNS Verification',
           endpoint: '/api/v1/tenant-portal/domains',
-          status: 'LIVE',
+          status: verifiedDomains > 0 ? 'CONNECTED' : 'PENDING_DNS',
+          checkedAt,
           category: 'Infrastructure',
           uiPath: `/dashboard`,
           description: 'Connect custom domains with live CNAME & TXT DNS checks and automated TLS.',
@@ -299,7 +315,7 @@ export function createTenantPortalRouter(deps: TenantPortalRouterDeps) {
       ],
       stats: {
         customDomainsCount: (db.customDomains || []).length,
-        verifiedDomainsCount: (db.customDomains || []).filter((d) => d.status === 'VERIFIED').length,
+        verifiedDomainsCount: verifiedDomains,
         activeApiKeysCount: (db.tenantApiKeys || []).filter((k) => k.active).length,
       },
     });

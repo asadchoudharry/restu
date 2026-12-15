@@ -173,15 +173,17 @@ export function registerSseClient(params: {
   return () => {
     clearInterval(heartbeat);
     const currentMap = tenantClients.get(tenantId);
-    if (currentMap) {
+    // RT-001: Identity-safe cleanup — only delete if this exact connection entry is still registered
+    // so an older closing socket never evicts a newer reconnected stream for the same clientId.
+    if (currentMap && currentMap.get(clientId) === entry) {
       currentMap.delete(clientId);
       if (currentMap.size === 0) {
         tenantClients.delete(tenantId);
       }
+      broadcastTenantEvent(tenantId, 'presence:update', {
+        presence: getTenantPresence(tenantId),
+      });
     }
-    broadcastTenantEvent(tenantId, 'presence:update', {
-      presence: getTenantPresence(tenantId),
-    });
   };
 }
 

@@ -160,8 +160,12 @@ export default function App(props: LivePosEmbedProps = {}) {
   const [adminRoute, setAdminRoute] = useState<AdminRoute>('PULSE');
   const [guestRoute, setGuestRoute] = useState<GuestRoute>('QR_GUEST');
 
-  // Offline Edge Bridge Outbox Simulation
+  // Offline Edge Bridge Outbox (OFF-003: tenant & user scoped, surface storage quota failures)
   const [offlineMode, setOfflineMode] = useState(false);
+  const [offlineReplayToken, setOfflineReplayToken] = useState<string | null>(null);
+  const scopedOutboxKey = ctx?.tenantId && ctx?.user?.id
+    ? `${OFFLINE_OUTBOX_KEY}:${ctx.tenantId}:${ctx.user.id}`
+    : OFFLINE_OUTBOX_KEY;
   const [offlineOutbox, setOfflineOutbox] = useState<Record<string, unknown>[]>(() => {
     try {
       const saved = localStorage.getItem(OFFLINE_OUTBOX_KEY);
@@ -281,12 +285,25 @@ export default function App(props: LivePosEmbedProps = {}) {
   }, [ctx?.currency]);
 
   useEffect(() => {
+    if (!ctx?.tenantId || !ctx?.user?.id) return;
     try {
-      localStorage.setItem(OFFLINE_OUTBOX_KEY, JSON.stringify(offlineOutbox));
+      const saved = localStorage.getItem(scopedOutboxKey);
+      if (saved) {
+        setOfflineOutbox(JSON.parse(saved) as Record<string, unknown>[]);
+      }
     } catch {
-      // ignore storage quota
+      setSyncNotice('Warning: Could not read tenant-scoped offline queue from browser storage.');
     }
-  }, [offlineOutbox]);
+  }, [scopedOutboxKey, ctx?.tenantId, ctx?.user?.id]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(scopedOutboxKey, JSON.stringify(offlineOutbox));
+    } catch {
+      // OFF-003: Surface durable storage quota error instead of silently swallowing it
+      setSyncNotice('CRITICAL: Browser offline storage quota exceeded — reconnect and sync before taking more offline orders.');
+    }
+  }, [offlineOutbox, scopedOutboxKey]);
 
   useEffect(() => {
     try {
@@ -314,11 +331,27 @@ export default function App(props: LivePosEmbedProps = {}) {
   // Toggle LAN Offline Edge Bridge & deterministically replay outbox on reconnect
   const toggleOfflineBridge = async () => {
     if (!offlineMode) {
+      // FIN-001: Obtain server-issued, tenant-bound signed offline replay authorization before going offline
+      try {
+        const authRes = await fetch('/api/v1/offline/authorize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ terminalId: ctx?.user?.id || 'pos-terminal' }),
+        });
+        if (authRes.ok) {
+          const authData = (await authRes.json()) as { offlineReplayToken?: string };
+          if (authData.offlineReplayToken) {
+            setOfflineReplayToken(authData.offlineReplayToken);
+          }
+        }
+      } catch {
+        // If already offline, replay will require manager reconciliation upon reconnect
+      }
       setOfflineMode(true);
       return;
     }
 
-    // Reconnect: Replay outbox in causal order, retaining only failed entries
+    // Reconnect: Replay outbox in causal order, retaining failed AND conflicted entries
     setOfflineMode(false);
     await replayOfflineOutbox();
   };
@@ -335,15 +368,26 @@ export default function App(props: LivePosEmbedProps = {}) {
           const res = await fetch('/api/v1/orders', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...payload, offlineSyncReplay: true }),
+            body: JSON.stringify({
+              ...payload,
+              offlineSyncReplay: true,
+              offlineReplayToken: offlineReplayToken || undefined,
+            }),
           });
           if (res.ok) {
-            syncedCount++;
             const d = await res.json();
+            if (d.context) setCtx(d.context);
+            // OFF-002: Never drop an offline order that returned syncConflicts — retain as pending reconciliation
             if (Array.isArray(d.syncConflicts) && d.syncConflicts.length > 0) {
               allConflicts.push(...d.syncConflicts);
+              remaining.push({
+                ...payload,
+                _syncStatus: 'CONFLICT_PENDING_RECONCILIATION',
+                _syncConflicts: d.syncConflicts,
+              });
+            } else {
+              syncedCount++;
             }
-            if (d.context) setCtx(d.context);
           } else {
             const errData = await res.json().catch(() => ({}));
             allConflicts.push(errData.message || `Order rejected (HTTP ${res.status})`);

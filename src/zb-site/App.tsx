@@ -142,7 +142,6 @@ function HostRouter() {
           <Route path="/login" element={<NativeAuthPage mode="login" />} />
           <Route path="/signup" element={<NativeAuthPage mode="signup" />} />
           <Route path="/get-started" element={<NativeAuthPage mode="signup" />} />
-        <Route path="/reset-password" element={<ResetPasswordPage />} />
           <Route path="/reset-password" element={<ResetPasswordPage />} />
           <Route path="/onboarding" element={<OnboardingPage />} />
           <Route path="/dashboard" element={<CustomerDashboardPage />} />
@@ -186,6 +185,7 @@ function HostRouter() {
         <Route path="/login" element={<NativeAuthPage mode="login" />} />
         <Route path="/signup" element={<NativeAuthPage mode="signup" />} />
         <Route path="/get-started" element={<NativeAuthPage mode="signup" />} />
+        <Route path="/reset-password" element={<ResetPasswordPage />} />
         <Route path="/onboarding" element={<OnboardingPage />} />
         <Route path="/dashboard" element={<CustomerDashboardPage />} />
         <Route path="/admin" element={<AdminOverviewPage />} />

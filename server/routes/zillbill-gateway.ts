@@ -1,4 +1,5 @@
 import { loadAllZbControlPlaneRecords, upsertZbTenantBundle, upsertZbUser, recordZbAuditEvent } from '../services/zillbill-control-plane-repo.ts';
+import { isTwoFactorEnabledForEmail, verifyTwoFactorCodeForEmail } from './auth-security-and-push.ts';
 import crypto from 'crypto';
 import express, { type NextFunction, type Request, type Response, type Router } from 'express';
 import { adminAuth } from '../../src/lib/firebase-admin.ts';
@@ -1701,6 +1702,13 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       res.status(409).json({ error: 'An account with this email already exists. Please log in instead.' });
       return;
     }
+    if (isMasterAdminEmail(email)) {
+      res.status(403).json({
+        error: 'RESERVED_ADMIN_EMAIL',
+        message: 'Platform administrator accounts must be pre-provisioned by an authorized operator.',
+      });
+      return;
+    }
 
     const user: NativeAuthUser = {
       id: `usr_${crypto.randomBytes(6).toString('hex')}`,
@@ -1728,7 +1736,7 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
   });
 
   router.post('/api/v1/auth/login', authLimiter, (req: Request, res: Response) => {
-    const b = (req.body || {}) as { email?: string; password?: string };
+    const b = (req.body || {}) as { email?: string; password?: string; totpCode?: string };
     const email = String(b.email || '').trim().toLowerCase();
     const password = String(b.password || '');
 
@@ -1741,6 +1749,31 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     if (!user || !user.password_hash || !verifySecretScrypt(password, user.password_hash)) {
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
+    }
+
+    // 2FA-001: Enforce TOTP / recovery code when two-factor authentication is enabled for this account
+    if (isTwoFactorEnabledForEmail(email)) {
+      const totpCode = String(b.totpCode || '').trim();
+      if (!totpCode) {
+        res.status(401).json({
+          error: 'TWO_FACTOR_REQUIRED',
+          twoFactorRequired: true,
+          message: 'Two-factor authentication code is required to complete sign-in.',
+        });
+        return;
+      }
+      const mfaCheck = verifyTwoFactorCodeForEmail(email, totpCode);
+      if (!mfaCheck.ok) {
+        res.status(mfaCheck.error === 'TWO_FA_LOCKED' ? 429 : 401).json({
+          error: mfaCheck.error || 'INVALID_2FA_CODE',
+          twoFactorRequired: true,
+          message:
+            mfaCheck.error === 'TWO_FA_LOCKED'
+              ? 'Too many invalid 2FA attempts. Account 2FA temporarily locked.'
+              : 'Invalid two-factor authentication or recovery code.',
+        });
+        return;
+      }
     }
 
     const sess = issueSessionCookie(req, res, user);

@@ -262,7 +262,13 @@ export function parseCookieHeader(cookieHeader: string | undefined): Record<stri
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (k) out[k] = decodeURIComponent(v);
+    if (!k) continue;
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      // SEC-004: Ignore malformed percent-encoded cookie values instead of throwing URIError before auth guards
+      continue;
+    }
   }
   return out;
 }
@@ -372,21 +378,9 @@ export async function attachSessionUser(req: AuthedRequest, res: Response, next:
   if (cookies['zillbill_session']) {
     const zb = verifyZillBillSessionCookie(cookies['zillbill_session']);
     if (zb) {
-      // Master-admin allowlist wins over a stale cookie issued before the
-      // account was promoted (owner dashboard 403s otherwise).
-      const masterEmails = new Set([
-        'asadchoudhary@rektrs.com',
-        ...(process.env.MASTER_ADMIN_EMAILS || process.env.PLATFORM_ADMIN_EMAILS || '')
-          .split(',').map((e) => e.trim().toLowerCase()).filter(Boolean),
-      ]);
-      if (masterEmails.has(zb.email.trim().toLowerCase())) zb.master_admin = true;
-      // A master-admin portal cookie always wins over a stale tenant-scoped
-      // POS session (otherwise /admin/modules etc. hit CROSS_TENANT_FORBIDDEN
-      // when the tenant cookie differs from the POS session tenant).
-      // Sandbox POS sessions stay isolated on operational routes, but a
-      // master-admin portal cookie must still open Super Admin surfaces
-      // (e.g. /admin/modules -> /feature-modules) even when a stale hidden
-      // demo/sandbox POS session is present in the same browser.
+      // SEC-001: Never promote an unprivileged signed session to master_admin
+      // purely from an email string. Platform admin authority must come from the
+      // signed session claim issued only to pre-provisioned/promoted admins.
       const masterWins =
         zb.master_admin && (!req.sessionUser?.isSandboxSession || isPortalApi);
       if (!req.sessionUser || isPortalApi || masterWins) {

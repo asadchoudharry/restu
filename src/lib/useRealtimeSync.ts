@@ -145,8 +145,9 @@ export function useRealtimeSync({
         };
         if (data.presence) setPresence(data.presence);
         const serverSeq = typeof data.seq === 'number' ? data.seq : 0;
-        // Full catch-up pull if reconnecting after a disconnect or sequence gap
-        if (hasConnectedOnceRef.current && serverSeq > lastSeqRef.current) {
+        // RT-002: On any reconnect (even if routed to a different replica with a lower
+        // process-local sequence), always trigger authoritative catch-up sync.
+        if (hasConnectedOnceRef.current) {
           onRemoteSyncRef.current({
             seq: serverSeq,
             reason: 'RECONNECT_CATCHUP',
@@ -154,7 +155,7 @@ export function useRealtimeSync({
             timestamp: new Date().toISOString(),
           });
         }
-        lastSeqRef.current = Math.max(lastSeqRef.current, serverSeq);
+        lastSeqRef.current = serverSeq;
         hasConnectedOnceRef.current = true;
       } catch {
         // ignore malformed frame

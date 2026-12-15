@@ -26,6 +26,17 @@ if [[ -z "$BACKUP_FILE" || ! -f "$BACKUP_FILE" ]]; then
   exit 1
 fi
 
+HMAC_FILE="${BACKUP_FILE}.hmac"
+if [[ -f "$HMAC_FILE" ]]; then
+  echo "[restore-test] Verifying keyed HMAC-SHA256 authentication tag (DR-001)..."
+  EXPECTED_HMAC="$(cat "$HMAC_FILE")"
+  ACTUAL_HMAC="$(openssl dgst -sha256 -hmac "$BACKUP_ENCRYPTION_PASSPHRASE" "$BACKUP_FILE" | awk '{print $2}')"
+  if [[ "$EXPECTED_HMAC" != "$ACTUAL_HMAC" ]]; then
+    echo "ERROR: Backup HMAC-SHA256 authentication tag verification failed! Refusing to decrypt." >&2
+    exit 1
+  fi
+fi
+
 CHECKSUM_FILE="${BACKUP_FILE}.sha256"
 if [[ -f "$CHECKSUM_FILE" ]]; then
   echo "[restore-test] Verifying SHA-256 checksum..."
@@ -52,7 +63,7 @@ openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:BACKUP_ENCRYPTION_PAS
   | docker compose -f "$COMPOSE_FILE" exec -T postgres \
       psql -U "$PG_USER" -d "$TEMP_DB" -v ON_ERROR_STOP=1 >/dev/null
 
-echo "[restore-test] Running post-restore integrity & RLS verification queries..."
+echo "[restore-test] Running post-restore integrity, RLS & financial balance reconciliation queries (DR-001)..."
 docker compose -f "$COMPOSE_FILE" exec -T postgres \
   psql -U "$PG_USER" -d "$TEMP_DB" -v ON_ERROR_STOP=1 -c "
     SELECT 'schema_migrations' AS check_name, COUNT(*) AS count FROM schema_migrations
@@ -62,6 +73,8 @@ docker compose -f "$COMPOSE_FILE" exec -T postgres \
     SELECT 'orders_ledger', COUNT(*) FROM orders_ledger
     UNION ALL
     SELECT 'journal_entries', COUNT(*) FROM journal_entries
+    UNION ALL
+    SELECT 'unbalanced_journals', COUNT(*) FROM journal_entries WHERE total_debit_paisa <> total_credit_paisa
     UNION ALL
     SELECT 'forced_rls_tables', COUNT(*) FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace

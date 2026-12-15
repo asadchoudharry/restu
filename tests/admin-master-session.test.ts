@@ -29,8 +29,13 @@ async function attach(cookie: string, path = '/super-admin/plans') {
   return req;
 }
 
-test('stale master cookie (master_admin=false) still gets PLATFORM_ADMIN', async () => {
+test('SEC-001: unprivileged cookie (master_admin=false) must NOT escalate to PLATFORM_ADMIN by email string', async () => {
   const req = await attach(zbCookie('asadchoudhary@rektrs.com', false));
+  assert.equal(req.sessionUser?.role, 'OWNER');
+});
+
+test('SEC-001: signed master cookie (master_admin=true) receives PLATFORM_ADMIN', async () => {
+  const req = await attach(zbCookie('asadchoudhary@rektrs.com', true));
   assert.equal(req.sessionUser?.role, 'PLATFORM_ADMIN');
 });
 

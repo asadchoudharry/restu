@@ -580,14 +580,24 @@ async function persistTenantSnapshotOnce(tenantId: string, state: RektrsDatabase
         })
         .where(eq(tenants.id, tenantId));
 
-      // Guard normalized reporting table sync behind a SAVEPOINT so primary POS snapshot commits never 500
+      // DB-004: Guard normalized reporting table sync behind a SAVEPOINT, and enqueue a
+      // durable outbox reconciliation record if it fails so divergence is never silent.
       try {
         await tx.execute(sql`SAVEPOINT sync_normalized_ledger`);
         await syncNormalizedLedgerTables(tx, tenantId, state);
         await tx.execute(sql`RELEASE SAVEPOINT sync_normalized_ledger`);
       } catch (normErr) {
         await tx.execute(sql`ROLLBACK TO SAVEPOINT sync_normalized_ledger`);
-        console.error('Non-fatal normalized ledger sync warning (primary snapshot committed):', normErr);
+        const errMsg = normErr instanceof Error ? normErr.message : String(normErr);
+        console.error('Normalized ledger sync failed; enqueuing reconciliation outbox item:', errMsg);
+        try {
+          await tx.execute(
+            sql`INSERT INTO normalized_sync_outbox (tenant_id, snapshot_version, status, error_message)
+                VALUES (${tenantId}, ${upserted?.version ?? 0}, 'PENDING', ${errMsg.slice(0, 500)})`
+          );
+        } catch {
+          // Table may not exist on older schemas prior to migration 018; keep error logged
+        }
       }
 
       const nextVersion = upserted?.version ?? (tenantSnapshotVersions.get(tenantId) || 1) + 1;
