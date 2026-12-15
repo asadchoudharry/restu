@@ -85,7 +85,7 @@ export function FeatureModulesHub({
       const res = await fetch('/api/v1/feature-modules/overview', { credentials: 'include' });
       const json = await res.json();
       if (!res.ok || !json.ok) {
-        setBanner({ kind: 'err', msg: json.error || 'Failed to load modules configuration.' });
+        setBanner({ kind: 'err', msg: json.error || json.message || 'Failed to load modules configuration. Sign in as Super Admin and retry.' });
       } else {
         setData(json);
         onModulesChanged?.(json.enabledFeatureIds || []);
@@ -221,9 +221,9 @@ export function FeatureModulesHub({
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900/90 p-5">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#101820] bg-[#101820] p-5">
         <div>
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-400">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#C8F546]">
             <Boxes className="h-4 w-4" />
             Phase 39 • Modular Feature Control Plane & Pricing Entitlements
           </div>
@@ -259,6 +259,9 @@ export function FeatureModulesHub({
             <AlertTriangle className="h-4 w-4" />
           )}
           <span>{banner.msg}</span>
+          {banner.kind === 'err' && (
+            <button type="button" onClick={() => void loadOverview()} className="ml-auto shrink-0 rounded-lg bg-[#C8F546] px-3 py-1 font-bold text-[#101820]">Retry</button>
+          )}
         </div>
       )}
 

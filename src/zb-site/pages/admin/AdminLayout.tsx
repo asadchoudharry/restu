@@ -9,6 +9,7 @@ import {
   Inbox,
   LayoutDashboard,
   Layers,
+  Boxes,
   Lock,
   LogOut,
   Mail,
@@ -36,6 +37,7 @@ const ADMIN_NAV_ITEMS = [
   { to: '/admin/crm', label: 'CRM & Facebook Ads', icon: Target },
   { to: '/admin/sla-reports', label: 'SLA & WhatsApp Reports', icon: Activity },
   { to: '/admin/plans', label: 'Live Pricing & Plans', icon: Layers },
+  { to: '/admin/modules', label: 'Modules & Switches', icon: Boxes },
 ] as const;
 
 interface AdminLayoutProps {
@@ -89,7 +91,7 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
             </p>
           </div>
           <Link
-            to={`/login?returnTo=${encodeURIComponent(targetReturn)}`}
+            to={`/admin/login?returnTo=${encodeURIComponent(targetReturn)}`}
             className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] rounded-lg border border-[#101820]/15 transition-colors"
           >
             <span>Log in as Master Admin</span>

@@ -21,9 +21,10 @@ import { getHostContext } from '@zb/lib/host';
 
 interface NativeAuthPageProps {
   mode: 'login' | 'signup';
+  adminLogin?: boolean;
 }
 
-export function NativeAuthPage({ mode }: NativeAuthPageProps) {
+export function NativeAuthPage({ mode, adminLogin = false }: NativeAuthPageProps) {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { loginWithEmail, registerWithEmail, loginWithGoogle } = useAuth();
@@ -32,7 +33,7 @@ export function NativeAuthPage({ mode }: NativeAuthPageProps) {
 
   const isSignup = mode === 'signup';
   const selectedPlan = searchParams.get('plan') || '';
-  const returnTo = searchParams.get('returnTo') || '';
+  const returnTo = searchParams.get('returnTo') || (adminLogin ? '/admin' : '');
 
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -394,7 +395,7 @@ export function NativeAuthPage({ mode }: NativeAuthPageProps) {
             <>
               <div className="space-y-1.5">
                 <h1 className="text-2xl font-bold text-[#101820]">
-                  {isSignup ? 'Start your Zill Bill trial' : 'Log in to Zill Bill'}
+                  {isSignup ? 'Start your Zill Bill trial' : adminLogin ? 'Super Admin Login' : 'Log in to Zill Bill'}
                 </h1>
                 <p className="text-sm text-[#475569] leading-relaxed">
                   {isSignup

@@ -67,6 +67,9 @@ const AdminDemoRequestsPage = lazy(() =>
 const AdminPlansPage = lazy(() =>
   import('@zb/pages/admin/AdminPlansPage').then((m) => ({ default: m.AdminPlansPage }))
 );
+const AdminModulesPage = lazy(() =>
+  import('@zb/pages/admin/AdminModulesPage').then((m) => ({ default: m.AdminModulesPage }))
+);
 const AdminCommsAndEmailPage = lazy(() =>
   import('@zb/pages/admin/AdminCommsAndEmailPage').then((m) => ({ default: m.AdminCommsAndEmailPage }))
 );
@@ -151,6 +154,8 @@ function HostRouter() {
           <Route path="/admin/crm" element={<AdminCrmPipelinePage />} />
           <Route path="/admin/sla-reports" element={<AdminSlaAndWhatsappPage />} />
           <Route path="/admin/plans" element={<AdminPlansPage />} />
+          <Route path="/admin/modules" element={<AdminModulesPage />} />
+          <Route path="/admin/login" element={<NativeAuthPage mode="login" adminLogin />} />
           <Route path="/admin/hidden-demo" element={<AdminHiddenDemoPage />} />
           <Route path="/status" element={<SystemStatusPage />} />
           <Route path="/t/:slug/*" element={<TenantHostRouter />} />
@@ -190,6 +195,8 @@ function HostRouter() {
         <Route path="/admin/crm" element={<AdminCrmPipelinePage />} />
         <Route path="/admin/sla-reports" element={<AdminSlaAndWhatsappPage />} />
         <Route path="/admin/plans" element={<AdminPlansPage />} />
+          <Route path="/admin/modules" element={<AdminModulesPage />} />
+          <Route path="/admin/login" element={<NativeAuthPage mode="login" adminLogin />} />
           <Route path="/admin/hidden-demo" element={<AdminHiddenDemoPage />} />
 
         {/* Live Provisioned Restaurant Workspaces & POS (/t/:slug/*) */}

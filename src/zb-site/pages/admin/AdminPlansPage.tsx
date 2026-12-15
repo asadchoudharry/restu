@@ -3,7 +3,6 @@ import { AlertCircle, Bell, Check, Edit3, ExternalLink, Plus, RefreshCw, Save, X
 import { AdminLayout } from './AdminLayout';
 import { formatMonthlyPaisa } from '@zb/lib/money';
 import { useFeedback } from '@zb/components/ui/FeedbackProvider';
-import { FeatureModulesHub } from '../../../components/FeatureModulesHub';
 
 interface EditablePlanRecord {
   id: string;
@@ -353,8 +352,12 @@ export function AdminPlansPage() {
         </div>
       )}
 
-      <div className="mt-8 pt-6 border-t border-[#101820]/10">
-        <FeatureModulesHub mode="SUPER_ADMIN" />
+      <div className="mt-8 rounded-2xl bg-[#101820] text-white p-5 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-base font-bold">Modules & Feature Switches</h2>
+          <p className="text-xs text-slate-300 mt-1">Module selection, ON/OFF switches and module pricing now live in their own Super Admin section.</p>
+        </div>
+        <a href="/admin/modules" className="min-h-[40px] inline-flex items-center px-4 py-2 text-xs font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] rounded-lg">Open Modules</a>
       </div>
     </AdminLayout>
   );
