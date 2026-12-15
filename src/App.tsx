@@ -974,7 +974,7 @@ export default function App(props: LivePosEmbedProps = {}) {
 
       {/* Surface 1: POS Till + Left Vertical Icon Rail (72px) */}
       {activeSurface === 'POS' && canUsePos && (
-        <div className="flex-1 flex overflow-hidden">
+        <div className="flex-1 min-h-0 flex overflow-hidden">
           <aside className="w-[74px] bg-white border-r border-slate-200 flex flex-col items-center py-3 gap-2 shrink-0 overflow-y-auto">
             {[
               { id: 'TILL' as const, label: 'Till', icon: LayoutGrid, show: true },
@@ -1013,7 +1013,7 @@ export default function App(props: LivePosEmbedProps = {}) {
               })}
           </aside>
 
-          <main className="flex-1 overflow-hidden">
+          <main className="flex-1 min-h-0 overflow-y-auto">
             {posRoute === 'TABLES' && tablesActive ? (
               <FloorAndWaitlistView
                 ctx={ctx}
@@ -1062,7 +1062,7 @@ export default function App(props: LivePosEmbedProps = {}) {
 
       {/* Surface 1B: Dedicated Waiter Handheld App (Mobile Thumb-Zone + Course Hold & Fire) */}
       {activeSurface === 'WAITER' && canUseWaiter && (
-        <main className="flex-1 overflow-hidden">
+        <main className="flex-1 min-h-0 overflow-y-auto">
           <WaiterHandheldWorkspace
             ctx={ctx}
             onContextUpdate={setCtx}
@@ -1079,14 +1079,14 @@ export default function App(props: LivePosEmbedProps = {}) {
 
       {/* Surface 2: KDS Kitchen (M-01 High-Contrast Dark Mode) */}
       {activeSurface === 'KDS' && canUseKds && (
-        <main className="flex-1 overflow-hidden">
+        <main className="flex-1 min-h-0 overflow-y-auto">
           <KdsWorkspace ctx={ctx} onRefresh={safeSetCtx} />
         </main>
       )}
 
       {/* Surface 3: Admin Portal & Operqon App Store */}
       {activeSurface === 'ADMIN' && canUseAdmin && (
-        <div className="flex-1 flex overflow-hidden">
+        <div className="flex-1 min-h-0 flex overflow-hidden">
           <aside className="w-60 bg-white border-r border-slate-200 p-4 overflow-y-auto shrink-0 hidden md:block">
             <div className="space-y-5">
               <div>
@@ -1177,7 +1177,7 @@ export default function App(props: LivePosEmbedProps = {}) {
           </aside>
 
           {/* Mobile Admin Strip */}
-          <div className="flex-1 flex flex-col overflow-hidden">
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <div className="md:hidden px-3 py-2 bg-white border-b border-slate-200 flex gap-2 overflow-x-auto">
               {[
                 { id: 'PULSE' as const, label: pulseActive ? 'Dashboard & Pulse' : 'Dashboard', show: true },
@@ -1221,7 +1221,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                 ))}
             </div>
 
-            <main className="flex-1 overflow-hidden">
+            <main className="flex-1 min-h-0 overflow-y-auto">
               <Suspense fallback={<div className="p-8 text-sm font-semibold text-slate-500">Loading module...</div>}>
               {adminRoute === 'INTEGRATIONS' ? (
                 <div className="h-full overflow-y-auto p-6">
@@ -1294,7 +1294,7 @@ export default function App(props: LivePosEmbedProps = {}) {
 
       {/* Surface 4: Guest & Digital Display Surfaces */}
       {activeSurface === 'GUEST' && canUseGuest && (
-        <div className="flex-1 flex flex-col overflow-hidden">
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
           <div className={`px-5 py-2.5 border-b flex items-center gap-2 overflow-x-auto ${isDarkSurface ? 'bg-[#111827] border-slate-800' : 'bg-white border-slate-200'}`}>
             {qrGuestActive && (
               <button
@@ -1367,7 +1367,7 @@ export default function App(props: LivePosEmbedProps = {}) {
             )}
           </div>
 
-          <main className="flex-1 overflow-hidden">
+          <main className="flex-1 min-h-0 overflow-y-auto">
             {guestRoute === 'KIOSK' ? (
               <SelfServiceKioskView ctx={ctx} onRefresh={safeSetCtx} />
             ) : (

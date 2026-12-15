@@ -4,6 +4,7 @@ import {
   AlertCircle,
   ArrowRight,
   BarChart3,
+  Boxes,
   Bell,
   Check,
   ChefHat,
@@ -25,6 +26,7 @@ import { SetupQrAndChecklistCard } from '@zb/components/dashboard/SetupQrAndChec
 import { TenantDomainDnsPanel } from '@zb/components/dashboard/TenantDomainDnsPanel';
 import { TenantApiServicesPanel } from '@zb/components/dashboard/TenantApiServicesPanel';
 import { TwoFactorSecurityCard } from '@zb/components/dashboard/TwoFactorSecurityCard';
+import { FeatureModulesHub } from '../../../components/FeatureModulesHub';
 import { RealtimeNotificationBell } from '../../../components/RealtimeNotificationBell';
 import { useFeedback } from '@zb/components/ui/FeedbackProvider';
 import {
@@ -38,7 +40,7 @@ import {
 import { getTenantHref } from '@zb/lib/host';
 import { formatDateShort, formatMonthlyPaisa, formatPaisa } from '@zb/lib/money';
 
-type TenantPortalTab = 'OVERVIEW' | 'APPS' | 'DOMAINS' | 'BILLING' | 'API_SERVICES' | 'NOTIFICATIONS' | 'ACCOUNT';
+type TenantPortalTab = 'OVERVIEW' | 'APPS' | 'MODULES' | 'DOMAINS' | 'BILLING' | 'API_SERVICES' | 'NOTIFICATIONS' | 'ACCOUNT';
 
 function getSurfaceIcon(id: string) {
   switch (id) {
@@ -171,6 +173,7 @@ export function CustomerDashboardPage() {
   const navItems: Array<{ id: TenantPortalTab; label: string; icon: typeof LayoutDashboard; badge?: number }> = [
     { id: 'OVERVIEW', label: 'Overview', icon: LayoutDashboard },
     { id: 'APPS', label: 'POS & Apps Hub', icon: Monitor },
+    { id: 'MODULES', label: 'Modules & ON/OFF', icon: Boxes },
     { id: 'DOMAINS', label: 'Domain & DNS', icon: Globe },
     { id: 'BILLING', label: 'Billing & PDF Invoices', icon: Receipt },
     { id: 'API_SERVICES', label: 'API Keys & Services', icon: KeyRound },
@@ -422,6 +425,12 @@ export function CustomerDashboardPage() {
             )}
 
             {/* TAB: CUSTOM DOMAIN & DNS */}
+            {activeTab === 'MODULES' && (
+              <div className="space-y-4">
+                <FeatureModulesHub mode="TENANT" />
+              </div>
+            )}
+
             {activeTab === 'DOMAINS' && (
               <TenantDomainDnsPanel tenantSlug={data.tenant?.slug || 'rektrs'} />
             )}

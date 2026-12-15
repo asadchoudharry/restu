@@ -65,9 +65,11 @@ interface FeatureModulesOverview {
 
 export function FeatureModulesHub({
   ctx,
+  mode = 'RESTAURANT_ADMIN',
   onModulesChanged,
 }: {
-  ctx: SystemContextPayload;
+  ctx?: SystemContextPayload;
+  mode?: 'TENANT' | 'SUPER_ADMIN' | 'RESTAURANT_ADMIN';
   onModulesChanged?: (enabledFeatureIds: string[]) => void;
 }) {
   const [data, setData] = useState<FeatureModulesOverview | null>(null);
@@ -229,7 +231,7 @@ export function FeatureModulesHub({
             Modules, ON/OFF Feature Switches & Plan Coverage Manager
           </h2>
           <p className="mt-0.5 text-xs text-slate-400">
-            Branch: <span className="text-slate-200">{ctx.branchName}</span> • Safely toggle any module or individual feature ON/OFF at runtime. Disabled features hide their UI tab & fail-closed (403) without affecting core POS or other modules.
+            Branch: <span className="text-slate-200">{ctx?.branchName || (mode === 'SUPER_ADMIN' ? 'Global Plan & Module Pricing' : 'Tenant Workspace')}</span> • Safely toggle any module or individual feature ON/OFF at runtime. Disabled features hide their UI tab & fail-closed (403) without affecting core POS or other modules.
           </p>
         </div>
         <button

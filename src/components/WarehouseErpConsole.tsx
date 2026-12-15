@@ -346,6 +346,13 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
             </p>
           </div>
           <div className="flex items-center gap-2">
+            <a
+              href="/api/v1/import/templates/master_all?mode=export_live"
+              download
+              className="px-3.5 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5"
+            >
+              Export Live Stock (.xlsx)
+            </a>
             <button
               type="button"
               disabled={busy}

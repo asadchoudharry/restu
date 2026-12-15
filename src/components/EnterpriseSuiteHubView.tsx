@@ -62,7 +62,7 @@ import { CashflowPaymentsHub } from './CashflowPaymentsHub.tsx';
 import { StaffTrainingSopHub } from './StaffTrainingSopHub.tsx';
 import { BanquetProposalsHub } from './BanquetProposalsHub.tsx';
 import { KdsRecipeGuidesHub } from './KdsRecipeGuidesHub.tsx';
-import { flushOfflineLanQueue, getOfflineLanQueue } from '../utils/offlineQueue.ts';
+import { flushOfflineLanQueue, getLanHubConfig, getOfflineLanQueue, pingLanHub, saveLanHubConfig } from '../utils/offlineQueue.ts';
 
 type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT' | 'CRM_CHURN' | 'KITCHEN_SLA' | 'WASTE_SUSTAINABILITY' | 'MODULES_CONTROL' | 'MENU_AB_UPSELL' | 'SUPPLIER_RFQ_PORTAL' | 'CASHFLOW_PAYMENTS' | 'STAFF_TRAINING_SOP' | 'BANQUET_PROPOSALS_MILESTONES' | 'KDS_RECIPE_ALLERGEN_GUIDES';
 
@@ -151,7 +151,19 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
   onRefresh,
   initialTab = 'FRANCHISE',
 }) => {
+  type HubCategoryId =
+    | 'WAREHOUSE_SUPPLY'
+    | 'FRANCHISE_MULTI'
+    | 'KITCHEN_GUEST'
+    | 'EVENTS_CATERING'
+    | 'TREASURY_FINANCE'
+    | 'HR_LOSS_PREV'
+    | 'CRM_SAFETY_OPS';
+
   const [activeTab, setActiveTab] = useState<HubTab>(initialTab);
+  const [activeCategory, setActiveCategory] = useState<HubCategoryId>('WAREHOUSE_SUPPLY');
+  const [lanCfg, setLanCfg] = useState(() => getLanHubConfig());
+  const [lanPingResult, setLanPingResult] = useState<{ ok: boolean; targetUrl: string; latencyMs: number; error?: string } | null>(null);
   const [enabledFeatureIds, setEnabledFeatureIds] = useState<string[] | null>(null);
 
   useEffect(() => {
@@ -710,44 +722,73 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     }
   };
 
-  const tabs: { id: HubTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
-    { id: 'MODULES_CONTROL', label: 'Modules & ON/OFF Switches', icon: Boxes },
-    { id: 'FRANCHISE', label: 'Franchise & Branches', icon: Store },
-    { id: 'EVENTS', label: 'Events & Banquets', icon: Calendar },
-    { id: 'BRANDING', label: 'Tax / Without-Tax & Receipts', icon: Printer },
-    { id: 'GIFT_CARDS', label: 'Gift Cards & Liability', icon: Gift },
-    { id: 'LAN_SYNC', label: 'Offline LAN Sync', icon: Wifi },
-    { id: 'WAREHOUSE', label: 'Warehouse ERP & Fraud', icon: Factory },
-    { id: 'OPS_CONTROLS', label: 'Ops Controls: Lock, FEFO & Hardware', icon: ShieldAlert },
-    { id: 'AI_BI', label: 'AI Business Intelligence & Copilot', icon: Activity },
-    { id: 'TABLE_QR_EXPO', label: 'Table QR, Expo & Multi-Branch', icon: Globe },
-    { id: 'CATERING_COMMISSARY', label: 'Catering Contracts & Commissary', icon: Truck },
-    { id: 'HR_PAYROLL', label: 'HR, Roster, Attendance & Payroll', icon: Calendar },
-    { id: 'PROCUREMENT_AP', label: 'Purchase Orders, 3-Way Match & AP', icon: Layers },
-    { id: 'RESERVATIONS_WAITLIST', label: 'Reservations, Waitlist & Deposits', icon: Store },
-    { id: 'HACCP_SAFETY', label: 'HACCP Food Safety & Allergens', icon: ShieldAlert },
-    { id: 'EQUIPMENT_UTILITY', label: 'Equipment Maintenance & Utilities', icon: Factory },
-    { id: 'GUEST_EXPERIENCE_TIPS', label: 'Guest Recovery, Audits & Tip-Pool', icon: Gift },
-    { id: 'PRICEBOOK_PROMOS', label: 'Price-Books, Happy-Hour & Combos', icon: Layers },
-    { id: 'FRANCHISE_BOARDROOM', label: 'Franchise Billing & Boardroom Pack', icon: Building2 },
-    { id: 'TREASURY_RECON', label: 'Bank Recon, CIT Vault & P&L Budgets', icon: CreditCard },
-    { id: 'SHIFT_AUDIT', label: 'Shift Handover & Loss-Prevention', icon: ShieldAlert },
-    { id: 'STAFF_PERFORMANCE', label: 'Staff Scorecards & Labor Ratio', icon: Activity },
-    { id: 'MARGIN_AUDIT', label: 'Vendor Rate Audit & Re-Pricing', icon: AlertTriangle },
-    { id: 'CRM_CHURN', label: 'Churn Radar & VIP Loyalty', icon: Crown },
-    { id: 'KITCHEN_SLA', label: 'Kitchen SLA & ETA Throttle', icon: Flame },
-    { id: 'WASTE_SUSTAINABILITY', label: 'Food Waste & ESG Carbon', icon: Leaf },
-    { id: 'MENU_AB_UPSELL', label: 'Menu A/B & Upsell Engine', icon: FlaskConical },
-    { id: 'SUPPLIER_RFQ_PORTAL', label: 'Supplier Portal & RFQ Bids', icon: Scale },
-    { id: 'CASHFLOW_PAYMENTS', label: 'Cash Flow & IBFT Batches', icon: Landmark },
-    { id: 'STAFF_TRAINING_SOP', label: 'Staff Certs & SOP Compliance', icon: GraduationCap },
-    { id: 'BANQUET_PROPOSALS_MILESTONES', label: 'Banquet Proposals & E-Sign', icon: FileSignature },
-    { id: 'KDS_RECIPE_ALLERGEN_GUIDES', label: 'KDS Recipes & Allergens', icon: BookOpenCheck },
+  const categories: Array<{ id: HubCategoryId; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+    { id: 'WAREHOUSE_SUPPLY', label: 'Warehouse & Supply ERP', icon: Factory },
+    { id: 'FRANCHISE_MULTI', label: 'Franchise & Multi-Branch', icon: Building2 },
+    { id: 'KITCHEN_GUEST', label: 'Kitchen, QR & Guest Flow', icon: Flame },
+    { id: 'EVENTS_CATERING', label: 'Events & Catering', icon: Calendar },
+    { id: 'TREASURY_FINANCE', label: 'Treasury & Finance', icon: Landmark },
+    { id: 'HR_LOSS_PREV', label: 'HR & Loss Prevention', icon: ShieldAlert },
+    { id: 'CRM_SAFETY_OPS', label: 'CRM, Safety & Offline LAN', icon: Globe },
   ];
+
+  const tabs: { id: HubTab; category: HubCategoryId; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+    // Warehouse & Supply ERP
+    { id: 'WAREHOUSE', category: 'WAREHOUSE_SUPPLY', label: 'Warehouse ERP & Fraud', icon: Factory },
+    { id: 'PROCUREMENT_AP', category: 'WAREHOUSE_SUPPLY', label: 'POs, 3-Way Match & AP', icon: Layers },
+    { id: 'SUPPLIER_RFQ_PORTAL', category: 'WAREHOUSE_SUPPLY', label: 'Supplier Portal & RFQ Bids', icon: Scale },
+    { id: 'MARGIN_AUDIT', category: 'WAREHOUSE_SUPPLY', label: 'Vendor Rate Audit & Re-Pricing', icon: AlertTriangle },
+    { id: 'WASTE_SUSTAINABILITY', category: 'WAREHOUSE_SUPPLY', label: 'Food Waste & ESG Carbon', icon: Leaf },
+    // Franchise & Multi-Branch
+    { id: 'FRANCHISE', category: 'FRANCHISE_MULTI', label: 'Franchise & Branches', icon: Store },
+    { id: 'FRANCHISE_BOARDROOM', category: 'FRANCHISE_MULTI', label: 'Royalty Billing & Boardroom', icon: Building2 },
+    { id: 'PRICEBOOK_PROMOS', category: 'FRANCHISE_MULTI', label: 'Price-Books & Happy-Hour', icon: Layers },
+    // Kitchen, QR & Guest Flow
+    { id: 'TABLE_QR_EXPO', category: 'KITCHEN_GUEST', label: 'Table QR, Expo & Multi-Branch', icon: Globe },
+    { id: 'RESERVATIONS_WAITLIST', category: 'KITCHEN_GUEST', label: 'Reservations & Waitlist', icon: Store },
+    { id: 'KITCHEN_SLA', category: 'KITCHEN_GUEST', label: 'Kitchen SLA & ETA Throttle', icon: Flame },
+    { id: 'KDS_RECIPE_ALLERGEN_GUIDES', category: 'KITCHEN_GUEST', label: 'KDS Recipes & Allergens', icon: BookOpenCheck },
+    // Events & Catering
+    { id: 'EVENTS', category: 'EVENTS_CATERING', label: 'Events & Banquets', icon: Calendar },
+    { id: 'CATERING_COMMISSARY', category: 'EVENTS_CATERING', label: 'Catering & Commissary', icon: Truck },
+    { id: 'BANQUET_PROPOSALS_MILESTONES', category: 'EVENTS_CATERING', label: 'Banquet Proposals & E-Sign', icon: FileSignature },
+    // Treasury & Finance
+    { id: 'TREASURY_RECON', category: 'TREASURY_FINANCE', label: 'Bank Recon, CIT & P&L', icon: CreditCard },
+    { id: 'CASHFLOW_PAYMENTS', category: 'TREASURY_FINANCE', label: 'Cash Flow & IBFT Batches', icon: Landmark },
+    { id: 'BRANDING', category: 'TREASURY_FINANCE', label: 'Tax / Without-Tax & Receipts', icon: Printer },
+    // HR & Loss Prevention
+    { id: 'HR_PAYROLL', category: 'HR_LOSS_PREV', label: 'HR, Roster & Payroll', icon: Calendar },
+    { id: 'SHIFT_AUDIT', category: 'HR_LOSS_PREV', label: 'Shift Handover & LP Audit', icon: ShieldAlert },
+    { id: 'STAFF_PERFORMANCE', category: 'HR_LOSS_PREV', label: 'Staff Scorecards & Labor', icon: Activity },
+    { id: 'STAFF_TRAINING_SOP', category: 'HR_LOSS_PREV', label: 'Staff Certs & SOP Compliance', icon: GraduationCap },
+    // CRM, Safety & Offline LAN
+    { id: 'CRM_CHURN', category: 'CRM_SAFETY_OPS', label: 'Churn Radar & VIP Loyalty', icon: Crown },
+    { id: 'MENU_AB_UPSELL', category: 'CRM_SAFETY_OPS', label: 'Menu A/B & Upsell Engine', icon: FlaskConical },
+    { id: 'GIFT_CARDS', category: 'CRM_SAFETY_OPS', label: 'Gift Cards & Liability', icon: Gift },
+    { id: 'GUEST_EXPERIENCE_TIPS', category: 'CRM_SAFETY_OPS', label: 'Guest Recovery & Tip-Pool', icon: Gift },
+    { id: 'HACCP_SAFETY', category: 'CRM_SAFETY_OPS', label: 'HACCP Food Safety', icon: ShieldAlert },
+    { id: 'EQUIPMENT_UTILITY', category: 'CRM_SAFETY_OPS', label: 'Equipment & Utilities', icon: Factory },
+    { id: 'OPS_CONTROLS', category: 'CRM_SAFETY_OPS', label: 'Period Lock, FEFO & Hardware', icon: ShieldAlert },
+    { id: 'AI_BI', category: 'CRM_SAFETY_OPS', label: 'AI Business Intelligence', icon: Activity },
+    { id: 'LAN_SYNC', category: 'CRM_SAFETY_OPS', label: 'Offline LAN Sync & Local IP', icon: Wifi },
+  ];
+
+  const isTabEnabled = (id: HubTab) =>
+    id === 'MODULES_CONTROL' || enabledFeatureIds === null || enabledFeatureIds.includes(id);
+
+  const visibleCategoryTabs = tabs.filter((t) => t.category === activeCategory && isTabEnabled(t.id));
+
+  const handleSelectCategory = (catId: HubCategoryId) => {
+    setActiveCategory(catId);
+    const firstMatch = tabs.find((t) => t.category === catId && isTabEnabled(t.id));
+    if (firstMatch) {
+      setActiveTab(firstMatch.id);
+    }
+  };
 
   return (
     <div className="h-full overflow-y-auto bg-slate-50 p-5 md:p-6">
-      <div className="max-w-7xl mx-auto space-y-5">
+      <div className="max-w-7xl mx-auto space-y-4">
         {/* Zill Bill Brand Header */}
         <div className="rounded-2xl bg-slate-950 text-white p-5 border border-slate-800 shadow-sm flex flex-col md:flex-row md:items-center md:justify-between gap-4">
           <div className="flex items-center gap-3.5">
@@ -766,14 +807,28 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
               </h1>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => void loadTabData(activeTab)}
-            className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-100 inline-flex items-center gap-2 self-start md:self-auto cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            Refresh Live Data
-          </button>
+          <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
+            <button
+              type="button"
+              onClick={() => setActiveTab('MODULES_CONTROL')}
+              className={`px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-2 cursor-pointer border transition ${
+                activeTab === 'MODULES_CONTROL'
+                  ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                  : 'bg-slate-900 hover:bg-slate-800 text-emerald-400 border-emerald-500/30'
+              }`}
+            >
+              <Boxes className="w-3.5 h-3.5" />
+              Module Switches &amp; Pricing
+            </button>
+            <button
+              type="button"
+              onClick={() => void loadTabData(activeTab)}
+              className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-100 inline-flex items-center gap-2 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Refresh Live Data
+            </button>
+          </div>
         </div>
 
         {/* Toast Banner */}
@@ -790,27 +845,52 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
           </div>
         )}
 
-        {/* Sub-Tab Bar */}
-        <div className="flex flex-wrap gap-2 bg-white p-2 rounded-xl border border-slate-200 shadow-xs">
-          {tabs.filter((t) => t.id === 'MODULES_CONTROL' || enabledFeatureIds === null || enabledFeatureIds.includes(t.id)).map((t) => {
-            const Icon = t.icon;
-            const active = activeTab === t.id;
-            return (
-              <button
-                key={t.id}
-                type="button"
-                onClick={() => setActiveTab(t.id)}
-                className={`px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-2 transition cursor-pointer ${
-                  active
-                    ? 'bg-slate-950 text-white shadow-xs'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                }`}
-              >
-                <Icon className={`w-3.5 h-3.5 ${active ? 'text-emerald-400' : 'text-slate-400'}`} />
-                {t.label}
-              </button>
-            );
-          })}
+        {/* 7-Pillar Category Navigation + Organized Sub-Tabs */}
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-2.5 space-y-2.5">
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 border-b border-slate-100">
+            {categories.map((cat) => {
+              const Icon = cat.icon;
+              const isCatActive = activeCategory === cat.id && activeTab !== 'MODULES_CONTROL';
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => handleSelectCategory(cat.id)}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-2 whitespace-nowrap transition cursor-pointer ${
+                    isCatActive
+                      ? 'bg-slate-950 text-white shadow-xs'
+                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  <Icon className={`w-3.5 h-3.5 ${isCatActive ? 'text-emerald-400' : 'text-slate-400'}`} />
+                  {cat.label}
+                </button>
+              );
+            })}
+          </div>
+          {activeTab !== 'MODULES_CONTROL' && (
+            <div className="flex flex-wrap gap-1.5">
+              {visibleCategoryTabs.map((t) => {
+                const Icon = t.icon;
+                const active = activeTab === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setActiveTab(t.id)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer border ${
+                      active
+                        ? 'bg-emerald-50 text-emerald-900 border-emerald-300 shadow-2xs'
+                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <Icon className={`w-3.5 h-3.5 ${active ? 'text-emerald-600' : 'text-slate-400'}`} />
+                    {t.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* TAB 1: FRANCHISE & BRANCHES */}
@@ -1316,11 +1396,70 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void flushOfflineLanQueue().then((res) => notify('ok', `Flushed ${res.flushed} offline item(s), ${res.duplicates} duplicate(s), ${res.remaining} remaining.`))}
-                className="px-3.5 py-2 rounded-lg bg-emerald-600 text-white text-xs font-bold cursor-pointer"
+                onClick={() => void flushOfflineLanQueue().then((res) => notify('ok', `Flushed ${res.flushed} offline item(s), ${res.duplicates} duplicate(s), ${res.remaining} remaining${res.endpointUsed ? ` via ${res.endpointUsed}` : ''}.`))}
+                className="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer"
               >
                 Flush Browser Offline Queue Now
               </button>
+
+              <div className="pt-3 border-t border-slate-200 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-900">Primary Branch LAN Hub IP (Offline Screen Sync)</span>
+                  <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={lanCfg.enabled}
+                      onChange={(e) => {
+                        const next = saveLanHubConfig({ ...lanCfg, enabled: e.target.checked });
+                        setLanCfg(next);
+                        notify('ok', next.enabled ? 'Offline LAN IP routing enabled for all screens.' : 'Switched to default relative sync.');
+                      }}
+                    />
+                    Route Offline Sync via LAN IP
+                  </label>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    placeholder="e.g. http://192.168.1.50:3000"
+                    value={lanCfg.lanBaseUrl}
+                    onChange={(e) => setLanCfg((prev) => ({ ...prev, lanBaseUrl: e.target.value }))}
+                    className="px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg"
+                  />
+                  <input
+                    placeholder="Terminal Label (e.g. Waiter-Tab-02)"
+                    value={lanCfg.terminalLabel}
+                    onChange={(e) => setLanCfg((prev) => ({ ...prev, terminalLabel: e.target.value }))}
+                    className="px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const saved = saveLanHubConfig(lanCfg);
+                      setLanCfg(saved);
+                      notify('ok', `Saved LAN Hub address: ${saved.lanBaseUrl || 'local origin'}`);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-slate-950 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Save LAN IP
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void pingLanHub(lanCfg.lanBaseUrl).then((res) => setLanPingResult(res))}
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold cursor-pointer"
+                  >
+                    Ping LAN Hub
+                  </button>
+                  {lanPingResult && (
+                    <span className={`text-xs font-semibold ${lanPingResult.ok ? 'text-emerald-700' : 'text-rose-600'}`}>
+                      {lanPingResult.ok
+                        ? `Reachable (${lanPingResult.latencyMs}ms)`
+                        : `Unreachable (${lanPingResult.error})`}
+                    </span>
+                  )}
+                </div>
+              </div>
             </div>
 
             <form onSubmit={handlePushLanBatch} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3.5">

@@ -3,6 +3,7 @@ import { AlertCircle, Bell, Check, Edit3, ExternalLink, Plus, RefreshCw, Save, X
 import { AdminLayout } from './AdminLayout';
 import { formatMonthlyPaisa } from '@zb/lib/money';
 import { useFeedback } from '@zb/components/ui/FeedbackProvider';
+import { FeatureModulesHub } from '../../../components/FeatureModulesHub';
 
 interface EditablePlanRecord {
   id: string;
@@ -351,6 +352,10 @@ export function AdminPlansPage() {
           </div>
         </div>
       )}
+
+      <div className="mt-8 pt-6 border-t border-[#101820]/10">
+        <FeatureModulesHub mode="SUPER_ADMIN" />
+      </div>
     </AdminLayout>
   );
 }
