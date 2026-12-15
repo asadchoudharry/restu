@@ -41,9 +41,10 @@ import { FranchiseBoardroomHub } from './FranchiseBoardroomHub.tsx';
 import { TreasuryReconciliationHub } from './TreasuryReconciliationHub.tsx';
 import { ShiftHandoverAuditHub } from './ShiftHandoverAuditHub.tsx';
 import { StaffPerformanceLaborHub } from './StaffPerformanceLaborHub.tsx';
+import { MarginContractAuditHub } from './MarginContractAuditHub.tsx';
 import { flushOfflineLanQueue, getOfflineLanQueue } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
@@ -688,6 +689,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     { id: 'TREASURY_RECON', label: 'Bank Recon, CIT Vault & P&L Budgets', icon: CreditCard },
     { id: 'SHIFT_AUDIT', label: 'Shift Handover & Loss-Prevention', icon: ShieldAlert },
     { id: 'STAFF_PERFORMANCE', label: 'Staff Scorecards & Labor Ratio', icon: Activity },
+    { id: 'MARGIN_AUDIT', label: 'Vendor Rate Audit & Re-Pricing', icon: AlertTriangle },
   ];
 
   return (
@@ -1563,6 +1565,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         {activeTab === 'TREASURY_RECON' && <TreasuryReconciliationHub ctx={ctx} />}
         {activeTab === 'SHIFT_AUDIT' && <ShiftHandoverAuditHub ctx={ctx} />}
         {activeTab === 'STAFF_PERFORMANCE' && <StaffPerformanceLaborHub ctx={ctx} />}
+        {activeTab === 'MARGIN_AUDIT' && <MarginContractAuditHub ctx={ctx} />}
       </div>
     </div>
   );
