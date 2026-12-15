@@ -23,6 +23,7 @@ import { createPriceBookPromoRouter } from './server/routes/pricebook-promo.ts';
 import { createFranchiseBoardroomRouter } from './server/routes/franchise-boardroom.ts';
 import { createTreasuryReconciliationRouter } from './server/routes/treasury-reconciliation.ts';
 import { createShiftHandoverAuditRouter } from './server/routes/shift-handover-audit.ts';
+import { createStaffPerformanceLaborRouter } from './server/routes/staff-performance-labor.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -7009,6 +7010,15 @@ async function startServer() {
   app.use(
     '/api/v1/shift-audit',
     createShiftHandoverAuditRouter({
+      adminOnly,
+      tillRoles,
+    })
+  );
+
+  // Phase 34: Multi-Branch Staff Performance Scorecards, Upsell Incentive / Commission Tracker & Shift Labor Cost-to-Sales Monitor
+  app.use(
+    '/api/v1/staff-performance',
+    createStaffPerformanceLaborRouter({
       adminOnly,
       tillRoles,
     })
