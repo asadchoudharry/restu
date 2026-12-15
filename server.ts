@@ -25,6 +25,7 @@ import { createTreasuryReconciliationRouter } from './server/routes/treasury-rec
 import { createShiftHandoverAuditRouter } from './server/routes/shift-handover-audit.ts';
 import { createStaffPerformanceLaborRouter } from './server/routes/staff-performance-labor.ts';
 import { createMarginContractAuditRouter } from './server/routes/margin-contract-audit.ts';
+import { createCrmChurnLoyaltyRouter } from './server/routes/crm-churn-loyalty.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -7029,6 +7030,15 @@ async function startServer() {
   app.use(
     '/api/v1/margin-audit',
     createMarginContractAuditRouter({
+      adminOnly,
+      tillRoles,
+    })
+  );
+
+  // Phase 36: Customer Churn Prediction, VIP Win-Back Campaigns & Dynamic Loyalty Tier Rules
+  app.use(
+    '/api/v1/crm-churn',
+    createCrmChurnLoyaltyRouter({
       adminOnly,
       tillRoles,
     })

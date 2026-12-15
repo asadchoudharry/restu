@@ -16,6 +16,7 @@ import {
   Store,
   Truck,
   Wifi,
+  Crown,
 } from 'lucide-react';
 import type {
   BusinessProfileConfig,
@@ -42,9 +43,10 @@ import { TreasuryReconciliationHub } from './TreasuryReconciliationHub.tsx';
 import { ShiftHandoverAuditHub } from './ShiftHandoverAuditHub.tsx';
 import { StaffPerformanceLaborHub } from './StaffPerformanceLaborHub.tsx';
 import { MarginContractAuditHub } from './MarginContractAuditHub.tsx';
+import { CrmChurnLoyaltyHub } from './CrmChurnLoyaltyHub.tsx';
 import { flushOfflineLanQueue, getOfflineLanQueue } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT' | 'CRM_CHURN';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
@@ -690,6 +692,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     { id: 'SHIFT_AUDIT', label: 'Shift Handover & Loss-Prevention', icon: ShieldAlert },
     { id: 'STAFF_PERFORMANCE', label: 'Staff Scorecards & Labor Ratio', icon: Activity },
     { id: 'MARGIN_AUDIT', label: 'Vendor Rate Audit & Re-Pricing', icon: AlertTriangle },
+    { id: 'CRM_CHURN', label: 'Churn Radar & VIP Loyalty', icon: Crown },
   ];
 
   return (
@@ -1566,6 +1569,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         {activeTab === 'SHIFT_AUDIT' && <ShiftHandoverAuditHub ctx={ctx} />}
         {activeTab === 'STAFF_PERFORMANCE' && <StaffPerformanceLaborHub ctx={ctx} />}
         {activeTab === 'MARGIN_AUDIT' && <MarginContractAuditHub ctx={ctx} />}
+        {activeTab === 'CRM_CHURN' && <CrmChurnLoyaltyHub ctx={ctx} />}
       </div>
     </div>
   );
