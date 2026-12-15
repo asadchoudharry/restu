@@ -21,6 +21,7 @@ import {
   Leaf,
   Boxes,
   FlaskConical,
+  Scale,
 } from 'lucide-react';
 import type {
   BusinessProfileConfig,
@@ -52,9 +53,10 @@ import { KitchenSlaThrottleHub } from './KitchenSlaThrottleHub.tsx';
 import { WasteSustainabilityHub } from './WasteSustainabilityHub.tsx';
 import { FeatureModulesHub } from './FeatureModulesHub.tsx';
 import { MenuAbUpsellHub } from './MenuAbUpsellHub.tsx';
+import { SupplierRfqHub } from './SupplierRfqHub.tsx';
 import { flushOfflineLanQueue, getOfflineLanQueue } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT' | 'CRM_CHURN' | 'KITCHEN_SLA' | 'WASTE_SUSTAINABILITY' | 'MODULES_CONTROL' | 'MENU_AB_UPSELL';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT' | 'CRM_CHURN' | 'KITCHEN_SLA' | 'WASTE_SUSTAINABILITY' | 'MODULES_CONTROL' | 'MENU_AB_UPSELL' | 'SUPPLIER_RFQ_PORTAL';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
@@ -728,6 +730,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     { id: 'KITCHEN_SLA', label: 'Kitchen SLA & ETA Throttle', icon: Flame },
     { id: 'WASTE_SUSTAINABILITY', label: 'Food Waste & ESG Carbon', icon: Leaf },
     { id: 'MENU_AB_UPSELL', label: 'Menu A/B & Upsell Engine', icon: FlaskConical },
+    { id: 'SUPPLIER_RFQ_PORTAL', label: 'Supplier Portal & RFQ Bids', icon: Scale },
   ];
 
   return (
@@ -1609,6 +1612,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         {activeTab === 'WASTE_SUSTAINABILITY' && <WasteSustainabilityHub ctx={ctx} />}
         {activeTab === 'MODULES_CONTROL' && <FeatureModulesHub ctx={ctx} onModulesChanged={handleModulesChanged} />}
         {activeTab === 'MENU_AB_UPSELL' && <MenuAbUpsellHub ctx={ctx} />}
+        {activeTab === 'SUPPLIER_RFQ_PORTAL' && <SupplierRfqHub ctx={ctx} />}
       </div>
     </div>
   );

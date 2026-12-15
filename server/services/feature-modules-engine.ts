@@ -135,6 +135,13 @@ function createDefaultModules(): CommercialModule[] {
           apiPrefixes: ['/api/v1/waste-sustainability'],
           enabled: true,
         },
+        {
+          featureId: 'SUPPLIER_RFQ_PORTAL',
+          name: 'Supplier Portal & Bid RFQ Comparison',
+          description: 'Multi-vendor RFQ bidding, weighted price/lead/quality scoring & 1-click PO award.',
+          apiPrefixes: ['/api/v1/supplier-rfq'],
+          enabled: true,
+        },
       ],
     },
     {
