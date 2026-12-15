@@ -28,6 +28,8 @@ import { createMarginContractAuditRouter } from './server/routes/margin-contract
 import { createCrmChurnLoyaltyRouter } from './server/routes/crm-churn-loyalty.ts';
 import { createKitchenSlaThrottleRouter } from './server/routes/kitchen-sla-throttle.ts';
 import { createWasteSustainabilityRouter } from './server/routes/waste-sustainability.ts';
+import { createFeatureModulesRouter } from './server/routes/feature-modules.ts';
+import { createFeatureGateMiddleware } from './server/services/feature-modules-engine.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -1836,6 +1838,8 @@ async function startServer() {
   app.use('/api/v1/enterprise/business-profile', adminOnly);
   app.use('/api/v1/enterprise/backup', adminOnly);
   app.use('/api/v1/enterprise/receipt-preview', tillRoles);
+  // Phase 39: Safe Runtime Feature-Gate Middleware (403 FEATURE_MODULE_DISABLED for switched-OFF features)
+  app.use(createFeatureGateMiddleware());
   app.use('/api/v1/sync/lan-status', tillRoles);
   app.use('/api/v1/sync/lan-batch', tillRoles);
   app.use('/api/v1/fiscal/retry-queue', adminOnly);
@@ -7059,6 +7063,15 @@ async function startServer() {
   app.use(
     '/api/v1/waste-sustainability',
     createWasteSustainabilityRouter({
+      adminOnly,
+      tillRoles,
+    })
+  );
+
+  // Phase 39: Modular Feature Entitlements, Pricing-Plan Registry & Safe ON/OFF Kill-Switch Control Plane
+  app.use(
+    '/api/v1/feature-modules',
+    createFeatureModulesRouter({
       adminOnly,
       tillRoles,
     })

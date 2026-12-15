@@ -19,6 +19,7 @@ import {
   Crown,
   Flame,
   Leaf,
+  Boxes,
 } from 'lucide-react';
 import type {
   BusinessProfileConfig,
@@ -48,9 +49,10 @@ import { MarginContractAuditHub } from './MarginContractAuditHub.tsx';
 import { CrmChurnLoyaltyHub } from './CrmChurnLoyaltyHub.tsx';
 import { KitchenSlaThrottleHub } from './KitchenSlaThrottleHub.tsx';
 import { WasteSustainabilityHub } from './WasteSustainabilityHub.tsx';
+import { FeatureModulesHub } from './FeatureModulesHub.tsx';
 import { flushOfflineLanQueue, getOfflineLanQueue } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT' | 'CRM_CHURN' | 'KITCHEN_SLA' | 'WASTE_SUSTAINABILITY';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT' | 'CRM_CHURN' | 'KITCHEN_SLA' | 'WASTE_SUSTAINABILITY' | 'MODULES_CONTROL';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
@@ -138,6 +140,29 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
   initialTab = 'FRANCHISE',
 }) => {
   const [activeTab, setActiveTab] = useState<HubTab>(initialTab);
+  const [enabledFeatureIds, setEnabledFeatureIds] = useState<string[] | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/v1/feature-modules/overview', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (alive && json?.ok && Array.isArray(json.enabledFeatureIds)) {
+          setEnabledFeatureIds(json.enabledFeatureIds);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const handleModulesChanged = (nextIds: string[]) => {
+    setEnabledFeatureIds(nextIds);
+    if (activeTab !== 'MODULES_CONTROL' && !nextIds.includes(activeTab)) {
+      setActiveTab('MODULES_CONTROL');
+    }
+  };
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -674,6 +699,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
   };
 
   const tabs: { id: HubTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+    { id: 'MODULES_CONTROL', label: 'Modules & ON/OFF Switches', icon: Boxes },
     { id: 'FRANCHISE', label: 'Franchise & Branches', icon: Store },
     { id: 'EVENTS', label: 'Events & Banquets', icon: Calendar },
     { id: 'BRANDING', label: 'Tax / Without-Tax & Receipts', icon: Printer },
@@ -748,7 +774,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
 
         {/* Sub-Tab Bar */}
         <div className="flex flex-wrap gap-2 bg-white p-2 rounded-xl border border-slate-200 shadow-xs">
-          {tabs.map((t) => {
+          {tabs.filter((t) => t.id === 'MODULES_CONTROL' || enabledFeatureIds === null || enabledFeatureIds.includes(t.id)).map((t) => {
             const Icon = t.icon;
             const active = activeTab === t.id;
             return (
@@ -1578,6 +1604,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         {activeTab === 'CRM_CHURN' && <CrmChurnLoyaltyHub ctx={ctx} />}
         {activeTab === 'KITCHEN_SLA' && <KitchenSlaThrottleHub ctx={ctx} />}
         {activeTab === 'WASTE_SUSTAINABILITY' && <WasteSustainabilityHub ctx={ctx} />}
+        {activeTab === 'MODULES_CONTROL' && <FeatureModulesHub ctx={ctx} onModulesChanged={handleModulesChanged} />}
       </div>
     </div>
   );
