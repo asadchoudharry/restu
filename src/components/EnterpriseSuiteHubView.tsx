@@ -24,6 +24,7 @@ import {
   Scale,
   Landmark,
   GraduationCap,
+  FileSignature,
 } from 'lucide-react';
 import type {
   BusinessProfileConfig,
@@ -58,9 +59,10 @@ import { MenuAbUpsellHub } from './MenuAbUpsellHub.tsx';
 import { SupplierRfqHub } from './SupplierRfqHub.tsx';
 import { CashflowPaymentsHub } from './CashflowPaymentsHub.tsx';
 import { StaffTrainingSopHub } from './StaffTrainingSopHub.tsx';
+import { BanquetProposalsHub } from './BanquetProposalsHub.tsx';
 import { flushOfflineLanQueue, getOfflineLanQueue } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT' | 'CRM_CHURN' | 'KITCHEN_SLA' | 'WASTE_SUSTAINABILITY' | 'MODULES_CONTROL' | 'MENU_AB_UPSELL' | 'SUPPLIER_RFQ_PORTAL' | 'CASHFLOW_PAYMENTS' | 'STAFF_TRAINING_SOP';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT' | 'CRM_CHURN' | 'KITCHEN_SLA' | 'WASTE_SUSTAINABILITY' | 'MODULES_CONTROL' | 'MENU_AB_UPSELL' | 'SUPPLIER_RFQ_PORTAL' | 'CASHFLOW_PAYMENTS' | 'STAFF_TRAINING_SOP' | 'BANQUET_PROPOSALS_MILESTONES';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
@@ -737,6 +739,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     { id: 'SUPPLIER_RFQ_PORTAL', label: 'Supplier Portal & RFQ Bids', icon: Scale },
     { id: 'CASHFLOW_PAYMENTS', label: 'Cash Flow & IBFT Batches', icon: Landmark },
     { id: 'STAFF_TRAINING_SOP', label: 'Staff Certs & SOP Compliance', icon: GraduationCap },
+    { id: 'BANQUET_PROPOSALS_MILESTONES', label: 'Banquet Proposals & E-Sign', icon: FileSignature },
   ];
 
   return (
@@ -1621,6 +1624,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         {activeTab === 'SUPPLIER_RFQ_PORTAL' && <SupplierRfqHub ctx={ctx} />}
         {activeTab === 'CASHFLOW_PAYMENTS' && <CashflowPaymentsHub ctx={ctx} />}
         {activeTab === 'STAFF_TRAINING_SOP' && <StaffTrainingSopHub ctx={ctx} />}
+        {activeTab === 'BANQUET_PROPOSALS_MILESTONES' && <BanquetProposalsHub ctx={ctx} />}
       </div>
     </div>
   );

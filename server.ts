@@ -34,6 +34,7 @@ import { createMenuAbUpsellRouter } from './server/routes/menu-ab-upsell.ts';
 import { createSupplierRfqRouter } from './server/routes/supplier-rfq.ts';
 import { createCashflowPaymentsRouter } from './server/routes/cashflow-payments.ts';
 import { createStaffTrainingSopRouter } from './server/routes/staff-training-sop.ts';
+import { createBanquetProposalsRouter } from './server/routes/banquet-proposals.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -7112,6 +7113,15 @@ async function startServer() {
   app.use(
     '/api/v1/staff-training-sop',
     createStaffTrainingSopRouter({
+      adminOnly,
+      tillRoles,
+    })
+  );
+
+  // Phase 44: Corporate & Banquet Digital Proposal, E-Signature Approval & Automated Milestone Invoice Engine (EVENTS_CATERING_SUITE Module)
+  app.use(
+    '/api/v1/banquet-proposals',
+    createBanquetProposalsRouter({
       adminOnly,
       tillRoles,
     })

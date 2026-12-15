@@ -318,6 +318,13 @@ function createDefaultModules(): CommercialModule[] {
           apiPrefixes: ['/api/v1/catering-commissary'],
           enabled: true,
         },
+        {
+          featureId: 'BANQUET_PROPOSALS_MILESTONES',
+          name: 'Banquet Proposals, E-Sign & Milestones',
+          description: 'Tamper-evident SHA-256 client e-signatures, 30/40/30 milestone invoicing & balanced GL.',
+          apiPrefixes: ['/api/v1/banquet-proposals'],
+          enabled: true,
+        },
       ],
     },
     {
