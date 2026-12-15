@@ -15,6 +15,7 @@ import { createTableQrAndExpoRouter } from './server/routes/table-qr-and-expo.ts
 import { createCateringAndCommissaryRouter } from './server/routes/catering-and-commissary.ts';
 import { createHrPayrollRouter } from './server/routes/hr-payroll.ts';
 import { createProcurementApRouter } from './server/routes/procurement-ap.ts';
+import { createReservationsWaitlistRouter } from './server/routes/reservations-waitlist.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -6915,6 +6916,23 @@ async function startServer() {
   app.use(
     '/api/v1/procurement-ap',
     createProcurementApRouter({ adminOnly, financeReadRoles })
+  );
+
+  // Phase 26: Reservations, Waitlist, Table-Ready SMS/WhatsApp Alerts & No-Show Deposit Policy
+  app.use(
+    '/api/v1/reservations-waitlist',
+    createReservationsWaitlistRouter({
+      tillRoles,
+      onSendTableReadyAlert: (phone, guestName, messageBody) => {
+        pushSendqonMessage({
+          recipientPhone: phone,
+          recipientName: guestName,
+          category: 'WAITLIST',
+          messageBody,
+          status: 'SENT',
+        });
+      },
+    })
   );
 
   // Phase 21: Real-Data AI Business Intelligence & Profit Copilot
