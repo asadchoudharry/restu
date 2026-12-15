@@ -1,3 +1,4 @@
+import { loadAllZbControlPlaneRecords, upsertZbTenantBundle, upsertZbUser, recordZbAuditEvent } from '../services/zillbill-control-plane-repo.ts';
 import crypto from 'crypto';
 import express, { type NextFunction, type Request, type Response, type Router } from 'express';
 import { adminAuth } from '../../src/lib/firebase-admin.ts';
@@ -574,6 +575,7 @@ export class ZillBillEngineStore {
     if (this.platformAuditLog.length > 500) {
       this.platformAuditLog.length = 500;
     }
+    void recordZbAuditEvent({ id: rec.id, actor_email: rec.actor_email, action: rec.action, target_slug: rec.target_id ?? null, details: rec, created_at: rec.created_at });
     return rec;
   }
 
@@ -1445,11 +1447,30 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
   async function ensureControlPlaneHydrated(): Promise<void> {
     if (!hydratedPromise) {
       hydratedPromise = (async () => {
-        const persisted = await loadZillBillControlState<SerializedControlPlaneState>();
-        if (persisted) {
-          store.importSnapshot(persisted);
+        // Phase 4: Prefer normalized O(1) control-plane tables; fall back to legacy JSONB snapshot for zero-downtime migration
+        const normalized = await loadAllZbControlPlaneRecords();
+        if (normalized && (normalized.bundles.length > 0 || normalized.users.length > 0)) {
+          store.importSnapshot({
+            users: normalized.users as unknown as SerializedControlPlaneState['users'],
+            bundles: normalized.bundles as unknown as SerializedControlPlaneState['bundles'],
+            demoRequests: store.demoRequests,
+            reminders: store.reminders,
+          });
         } else {
-          await saveZillBillControlState(store.exportSnapshot());
+          const persisted = await loadZillBillControlState<SerializedControlPlaneState>();
+          if (persisted) {
+            store.importSnapshot(persisted);
+          } else {
+            await saveZillBillControlState(store.exportSnapshot());
+          }
+          // Backfill normalized O(1) tables asynchronously
+          for (const u of store.usersByEmail.values()) {
+            const slug = store.slugByEmail.get(u.email.toLowerCase()) || null;
+            void upsertZbUser({ ...u, slug });
+          }
+          for (const b of store.bundlesBySlug.values()) {
+            void upsertZbTenantBundle(b as unknown as Parameters<typeof upsertZbTenantBundle>[0]);
+          }
         }
         for (const bundle of store.bundlesBySlug.values()) {
           await ensureLiveTenantSynced(bundle);
@@ -1459,8 +1480,25 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     await hydratedPromise;
   }
 
-  function persistControlState(): void {
-    void saveZillBillControlState(store.exportSnapshot());
+  function persistControlState(scope?: { userEmail?: string; tenantSlug?: string }): void {
+    if (scope?.userEmail) {
+      const emailKey = scope.userEmail.trim().toLowerCase();
+      const u = store.usersByEmail.get(emailKey);
+      if (u) {
+        const slug = store.slugByEmail.get(emailKey) || null;
+        void upsertZbUser({ ...u, slug });
+      }
+    }
+    if (scope?.tenantSlug) {
+      const b = store.bundlesBySlug.get(scope.tenantSlug.trim().toLowerCase());
+      if (b) {
+        void upsertZbTenantBundle(b as unknown as Parameters<typeof upsertZbTenantBundle>[0]);
+      }
+    }
+    // Only write legacy snapshot when no O(1) scope was supplied (e.g. bulk admin ops)
+    if (!scope?.userEmail && !scope?.tenantSlug) {
+      void saveZillBillControlState(store.exportSnapshot());
+    }
   }
 
   activePasswordResetHandler = async (email, newPassword) => {
@@ -1470,7 +1508,7 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     user.password_hash = hashSecretScrypt(newPassword);
     if (user.auth_provider === 'google') user.auth_provider = 'both';
     if (isMasterAdminEmail(email)) user.master_admin = true;
-    persistControlState();
+    persistControlState({ userEmail: email });
     return true;
   };
 
@@ -1674,7 +1712,7 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       created_at: new Date().toISOString(),
     };
     store.usersByEmail.set(email, user);
-    persistControlState();
+    persistControlState({ userEmail: email });
 
     const sess = issueSessionCookie(req, res, user);
     const onboarded = store.slugByEmail.has(email);

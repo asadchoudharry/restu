@@ -1,0 +1,306 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { sql } from 'drizzle-orm';
+import { isSqlConfigured, sqlDb } from '../../src/db/index.ts';
+import { DurableTenantStore } from './durable-module-store.ts';
+
+export interface NormalizedZbUser {
+  id: string;
+  email: string;
+  name: string;
+  password_hash: string;
+  auth_provider?: string;
+  master_admin?: boolean;
+  slug?: string | null;
+  restaurant_name?: string;
+  created_at?: string;
+  [key: string]: unknown;
+}
+
+export interface NormalizedZbTenantBundle {
+  tenant: {
+    id?: string;
+    slug: string;
+    status?: string;
+    plan_code?: string;
+    [key: string]: unknown;
+  };
+  account: {
+    email: string;
+    restaurant_name?: string;
+    [key: string]: unknown;
+  };
+  invoices?: Array<{
+    id: string;
+    status?: string;
+    amount_paisa?: number;
+    due_date?: string;
+    paid_at?: string | null;
+    [key: string]: unknown;
+  }>;
+  [key: string]: unknown;
+}
+
+export interface NormalizedZbAuditEvent {
+  id: string;
+  actor_email: string;
+  action: string;
+  target_slug?: string | null;
+  details?: unknown;
+  created_at: string;
+}
+
+// Per-entity O(1) bounded LRU durable stores (keyed individually by email / slug, NEVER a global blob!)
+const zbUsersStore = new DurableTenantStore<NormalizedZbUser>('zb_cp_user', 2000);
+const zbTenantsStore = new DurableTenantStore<NormalizedZbTenantBundle>('zb_cp_tenant', 2000);
+const zbAuditStore = new DurableTenantStore<NormalizedZbAuditEvent[]>('zb_cp_audit', 50);
+
+// Index of known local keys for cold enumeration in non-SQL mode
+function getLocalCpDir(): string {
+  const explicit = process.env.REKTRS_LOCAL_DATA_DIR;
+  const isTest = Boolean(process.env.NODE_ENV === 'test' || process.env.NODE_TEST_CONTEXT || process.env.VITEST);
+  return explicit
+    ? explicit
+    : isTest
+      ? path.join(os.tmpdir(), 'rektrs-durable-modules', `test-${process.pid}`)
+      : path.join(os.tmpdir(), 'rektrs-durable-modules');
+}
+
+export interface ControlPlaneWriteTelemetry {
+  singleUserWrites: number;
+  singleTenantWrites: number;
+  singleInvoiceWrites: number;
+  auditWrites: number;
+  lastWriteOp: string | null;
+}
+
+const telemetry: ControlPlaneWriteTelemetry = {
+  singleUserWrites: 0,
+  singleTenantWrites: 0,
+  singleInvoiceWrites: 0,
+  auditWrites: 0,
+  lastWriteOp: null,
+};
+
+export function getControlPlaneWriteTelemetry(): ControlPlaneWriteTelemetry {
+  return { ...telemetry };
+}
+
+export function resetControlPlaneWriteTelemetry(): void {
+  telemetry.singleUserWrites = 0;
+  telemetry.singleTenantWrites = 0;
+  telemetry.singleInvoiceWrites = 0;
+  telemetry.auditWrites = 0;
+  telemetry.lastWriteOp = null;
+}
+
+/**
+ * O(1) single-user upsert — touches ONLY 1 row in zb_users (never rewrites other users or tenants).
+ */
+export async function upsertZbUser(user: NormalizedZbUser): Promise<void> {
+  const email = user.email.trim().toLowerCase();
+  const normalized: NormalizedZbUser = { ...user, email };
+  telemetry.singleUserWrites++;
+  telemetry.lastWriteOp = `UPSERT_USER:${email}`;
+
+  if (!isSqlConfigured()) {
+    zbUsersStore.set(email, normalized);
+    return;
+  }
+
+  await sqlDb.execute(
+    sql`INSERT INTO zb_users (email, id, name, password_hash, auth_provider, master_admin, slug, restaurant_name, updated_at)
+        VALUES (
+          ${email},
+          ${normalized.id},
+          ${normalized.name || ''},
+          ${normalized.password_hash || ''},
+          ${normalized.auth_provider || 'password'},
+          ${Boolean(normalized.master_admin)},
+          ${normalized.slug ?? null},
+          ${normalized.restaurant_name || ''},
+          NOW()
+        )
+        ON CONFLICT (email) DO UPDATE SET
+          name = EXCLUDED.name,
+          password_hash = EXCLUDED.password_hash,
+          auth_provider = EXCLUDED.auth_provider,
+          master_admin = EXCLUDED.master_admin,
+          slug = EXCLUDED.slug,
+          restaurant_name = EXCLUDED.restaurant_name,
+          version = zb_users.version + 1,
+          updated_at = NOW()`
+  );
+}
+
+/**
+ * O(1) indexed user lookup by email.
+ */
+export async function getZbUserByEmail(emailRaw: string): Promise<NormalizedZbUser | null> {
+  const email = emailRaw.trim().toLowerCase();
+  if (!isSqlConfigured()) {
+    return zbUsersStore.get(email) ?? null;
+  }
+
+  const res = await sqlDb.execute(
+    sql`SELECT id, email, name, password_hash, auth_provider, master_admin, slug, restaurant_name, created_at
+        FROM zb_users WHERE email = ${email} LIMIT 1`
+  );
+  const rows = (res as unknown as { rows?: NormalizedZbUser[] }).rows || [];
+  return rows[0] ?? null;
+}
+
+/**
+ * O(1) single-tenant bundle + invoices upsert — touches ONLY 1 tenant row (never rewrites all tenants).
+ */
+export async function upsertZbTenantBundle(bundle: NormalizedZbTenantBundle): Promise<void> {
+  const slug = bundle.tenant.slug.trim().toLowerCase();
+  telemetry.singleTenantWrites++;
+  telemetry.lastWriteOp = `UPSERT_TENANT:${slug}`;
+
+  if (!isSqlConfigured()) {
+    zbTenantsStore.set(slug, bundle);
+    return;
+  }
+
+  const tenantId = String(bundle.tenant.id || slug);
+  const email = String(bundle.account?.email || '').trim().toLowerCase();
+  const restaurantName = String(bundle.account?.restaurant_name || slug);
+  const planCode = String(bundle.tenant.plan_code || 'STARTER');
+  const status = String(bundle.tenant.status || 'ACTIVE');
+  const bundleJson = JSON.stringify(bundle);
+
+  await sqlDb.transaction(async (tx) => {
+    await tx.execute(
+      sql`INSERT INTO zb_tenants (slug, tenant_id, account_email, restaurant_name, plan_code, status, bundle_json, updated_at)
+          VALUES (${slug}, ${tenantId}, ${email}, ${restaurantName}, ${planCode}, ${status}, ${bundleJson}::jsonb, NOW())
+          ON CONFLICT (slug) DO UPDATE SET
+            account_email = EXCLUDED.account_email,
+            restaurant_name = EXCLUDED.restaurant_name,
+            plan_code = EXCLUDED.plan_code,
+            status = EXCLUDED.status,
+            bundle_json = EXCLUDED.bundle_json,
+            version = zb_tenants.version + 1,
+            updated_at = NOW()`
+    );
+
+    if (Array.isArray(bundle.invoices)) {
+      for (const inv of bundle.invoices) {
+        if (!inv?.id) continue;
+        telemetry.singleInvoiceWrites++;
+        const invJson = JSON.stringify(inv);
+        await tx.execute(
+          sql`INSERT INTO zb_invoices (id, tenant_slug, status, amount_paisa, due_date, paid_at, invoice_json, updated_at)
+              VALUES (
+                ${inv.id},
+                ${slug},
+                ${String(inv.status || 'PENDING')},
+                ${Math.max(0, Math.round(Number(inv.amount_paisa) || 0))},
+                ${inv.due_date ? String(inv.due_date) : null}::timestamptz,
+                ${inv.paid_at ? String(inv.paid_at) : null}::timestamptz,
+                ${invJson}::jsonb,
+                NOW()
+              )
+              ON CONFLICT (id) DO UPDATE SET
+                status = EXCLUDED.status,
+                amount_paisa = EXCLUDED.amount_paisa,
+                paid_at = EXCLUDED.paid_at,
+                invoice_json = EXCLUDED.invoice_json,
+                updated_at = NOW()`
+        );
+      }
+    }
+  });
+}
+
+/**
+ * O(1) indexed tenant bundle lookup by slug.
+ */
+export async function getZbTenantBundleBySlug(slugRaw: string): Promise<NormalizedZbTenantBundle | null> {
+  const slug = slugRaw.trim().toLowerCase();
+  if (!isSqlConfigured()) {
+    return zbTenantsStore.get(slug) ?? null;
+  }
+
+  const res = await sqlDb.execute(
+    sql`SELECT bundle_json FROM zb_tenants WHERE slug = ${slug} LIMIT 1`
+  );
+  const rows = (res as unknown as { rows?: Array<{ bundle_json: NormalizedZbTenantBundle }> }).rows || [];
+  return rows[0]?.bundle_json ?? null;
+}
+
+/**
+ * O(1) append-only platform audit event write.
+ */
+export async function recordZbAuditEvent(event: NormalizedZbAuditEvent): Promise<void> {
+  telemetry.auditWrites++;
+  telemetry.lastWriteOp = `AUDIT:${event.action}`;
+
+  if (!isSqlConfigured()) {
+    let list = zbAuditStore.get('platform');
+    if (!list) {
+      zbAuditStore.set('platform', []);
+      list = zbAuditStore.get('platform')!;
+    }
+    list.unshift(event);
+    if (list.length > 500) list.length = 500;
+    return;
+  }
+
+  const detailsJson = JSON.stringify(event.details ?? {});
+  await sqlDb.execute(
+    sql`INSERT INTO zb_audit_events (id, actor_email, action, target_slug, details_json, created_at)
+        VALUES (${event.id}, ${event.actor_email}, ${event.action}, ${event.target_slug ?? null}, ${detailsJson}::jsonb, ${event.created_at}::timestamptz)
+        ON CONFLICT (id) DO NOTHING`
+  );
+}
+
+/**
+ * Cold hydration helper for startup / admin listing — loads all normalized records cleanly.
+ */
+export async function loadAllZbControlPlaneRecords(): Promise<{
+  users: NormalizedZbUser[];
+  bundles: NormalizedZbTenantBundle[];
+} | null> {
+  if (!isSqlConfigured()) {
+    const dir = getLocalCpDir();
+    if (!fs.existsSync(dir)) return null;
+    const files = fs.readdirSync(dir);
+    const users: NormalizedZbUser[] = [];
+    const bundles: NormalizedZbTenantBundle[] = [];
+    for (const f of files) {
+      if (f.endsWith('__zb_cp_user.json')) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as { data?: NormalizedZbUser };
+          if (parsed.data?.email) users.push(parsed.data);
+        } catch {
+          // skip corrupt
+        }
+      } else if (f.endsWith('__zb_cp_tenant.json')) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as { data?: NormalizedZbTenantBundle };
+          if (parsed.data?.tenant?.slug) bundles.push(parsed.data);
+        } catch {
+          // skip corrupt
+        }
+      }
+    }
+    if (users.length === 0 && bundles.length === 0) return null;
+    return { users, bundles };
+  }
+
+  const [uRes, tRes] = await Promise.all([
+    sqlDb.execute(
+      sql`SELECT id, email, name, password_hash, auth_provider, master_admin, slug, restaurant_name, created_at FROM zb_users`
+    ),
+    sqlDb.execute(sql`SELECT bundle_json FROM zb_tenants`),
+  ]);
+
+  const users = ((uRes as unknown as { rows?: NormalizedZbUser[] }).rows || []);
+  const bundles = ((tRes as unknown as { rows?: Array<{ bundle_json: NormalizedZbTenantBundle }> }).rows || []).map(
+    (r) => r.bundle_json
+  );
+  if (users.length === 0 && bundles.length === 0) return null;
+  return { users, bundles };
+}

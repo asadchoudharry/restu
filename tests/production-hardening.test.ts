@@ -358,7 +358,7 @@ test('Sec 7: Migration discovery loads 001..010 in strict order with SHA-256 che
   const migrations = discoverMigrations(path.resolve(process.cwd(), 'migrations'));
   assert.ok(migrations.length >= 10, `Expected >= 10 migrations, found ${migrations.length}`);
   assert.equal(migrations[0].version, '001');
-  assert.equal(migrations[migrations.length - 1].version, '014');
+  assert.equal(migrations[migrations.length - 1].version, '015');
 
   for (const m of migrations) {
     assert.match(m.checksumSha256, /^[0-9a-f]{64}$/);
