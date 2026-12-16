@@ -797,6 +797,42 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       udhaarOverridePin: udhaarOverridePin.trim() || undefined,
     };
 
+    // Internet/router down: order is queued locally for auto-sync AND the KOT
+    // prints locally (Bluetooth/LAN/OS) so the kitchen never waits for internet.
+    const queueOfflineAndPrintKot = (reason: string) => {
+      onQueueOfflineOrder(payload);
+      if (mode !== 'HOLD' && hardwareHub.shouldAutoPrintKot(kdsActive)) {
+        void hardwareHub.printKitchenKot(
+          {
+            orderNumber: `OFFLINE-${String(payload.idempotencyKey).slice(-6).toUpperCase()}`,
+            channel,
+            tableName:
+              channel === 'DINE_IN'
+                ? ctx.tables.find((t) => t.id === selectedTableId)?.name
+                : undefined,
+            waiterOrCashier: ctx.user?.name || 'Till 01',
+            items: activeCartItems,
+            orderNote: orderNote.trim() || undefined,
+          },
+          ctx.branchName
+        );
+      }
+      setCart([]);
+      setBillDiscountPaisa(0);
+      setServiceChargePct(0);
+      setTaxExempt(false);
+      setOrderNote('');
+      setOrderNoteOpen(false);
+      setTenderLines([]);
+      setUdhaarOverridePin('');
+      setApplyTillCashback(false);
+      setCheckoutTipMode('NONE');
+      setCheckoutOpen(false);
+      setActiveHeldOrder(null);
+      setSubmitting(false);
+      showToast('ok', reason);
+    };
+
     // Offline Edge Bridge execution (Section 6 of PRD + EDGE-01 / CORE-05 buffer cap)
     if (offlineMode) {
       const hasOnlineOnly = (overrideTenders || tenderLines).some(
@@ -817,21 +853,9 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         return;
       }
 
-      onQueueOfflineOrder(payload);
-      setCart([]);
-      setBillDiscountPaisa(0);
-      setServiceChargePct(0);
-      setTaxExempt(false);
-      setOrderNote('');
-      setOrderNoteOpen(false);
-      setTenderLines([]);
-      setUdhaarOverridePin('');
-      setApplyTillCashback(false);
-      setCheckoutTipMode('NONE');
-      setCheckoutOpen(false);
-      setActiveHeldOrder(null);
-      setSubmitting(false);
-      showToast('ok', 'Saved to Local Edge Bridge Outbox (will auto-sync on reconnect)');
+      queueOfflineAndPrintKot(
+        'Offline: order saved locally, KOT printed, will auto-sync when internet returns'
+      );
       return;
     }
 
@@ -916,7 +940,14 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             zatcaActive,
           });
         }
-      } else if (mode === 'FIRE' && hardwareHub.getState().autoPrintKot) {
+      }
+      // No KDS screen (module off or display off) = paper KOT kitchen:
+      // the KOT auto-prints on Fire, and also on direct Pay so a paid
+      // counter order still reaches the kitchen printer.
+      if (
+        (mode === 'FIRE' || (mode === 'PAY' && !activeHeldOrder)) &&
+        hardwareHub.shouldAutoPrintKot(kdsActive)
+      ) {
         void hardwareHub.printKitchenKot(
           {
             orderNumber: data.order.orderNumber,
@@ -938,8 +969,12 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
           : `Paid ${data.order.orderNumber} · ${data.order.fiscalInvoiceNo || 'Receipt Ready'}`
       );
     } catch (err) {
-      const detail = err instanceof Error && err.message ? err.message : 'Server unreachable';
-      showToast('err', `Connection error: ${detail} (check server status or switch to Offline Mode)`);
+      // Internet went down mid-order (router LAN may still be up): do not lose
+      // the order — queue it for auto-sync and print the KOT locally.
+      queueOfflineAndPrintKot(
+        'Internet unreachable: order queued locally, KOT printed, will auto-sync on reconnect'
+      );
+      return;
     } finally {
       setSubmitting(false);
     }
@@ -1051,7 +1086,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       } else if (e.key === 'F2' && cart.length > 0) {
         e.preventDefault();
         void submitOrder('HOLD');
-      } else if (e.key === 'F4' && cart.length > 0 && kdsActive) {
+      } else if (e.key === 'F4' && cart.length > 0) {
         e.preventDefault();
         void submitOrder('FIRE');
       } else if (e.key === 'F8' && cart.length > 0) {
@@ -3395,13 +3430,21 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                     <div className="grid grid-cols-2 gap-2.5">
                       <button
                         type="button"
-                        disabled={cart.length === 0 || !kdsActive}
+                        disabled={cart.length === 0}
                         onClick={() => void submitOrder('FIRE')}
-                        title="Send to Kitchen Display (Shortcut: F4)"
+                        title={
+                          kdsActive && hardwareHub.getState().kdsDisplayEnabled
+                            ? 'Send to Kitchen Display (Shortcut: F4)'
+                            : 'Print KOT on kitchen printer (Shortcut: F4)'
+                        }
                         className="min-h-[54px] px-3 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white font-semibold rounded-lg text-sm flex items-center justify-center gap-2 cursor-pointer"
                       >
                         <ChefHat className="w-4 h-4" />
-                        <span>Send Kitchen</span>
+                        <span>
+                          {kdsActive && hardwareHub.getState().kdsDisplayEnabled
+                            ? 'Send Kitchen'
+                            : 'Print KOT'}
+                        </span>
                       </button>
                       <button
                         type="button"
@@ -3454,7 +3497,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         }}
         onRemoveLine={(lineId) => setCart((prev) => prev.filter((l) => l.lineId !== lineId))}
         onFireToKitchen={
-          cart.length > 0 && kdsActive
+          cart.length > 0
             ? () => {
                 setOrderViewOpen(false);
                 void submitOrder('FIRE');

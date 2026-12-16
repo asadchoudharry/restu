@@ -32,3 +32,11 @@ test('tenant middleware falls back only on portal/auth paths, POS fails closed',
   assert.match(server, /statusCode === 404 && \(isPortalPath/);
   assert.match(server, /workspace does not exist/);
 });
+
+test('session context bootstrap also falls back from a deleted tenant cookie', () => {
+  const server = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
+  // /api/v1/session/context with Cookie rektrs_tenant=rektrs (deleted)
+  // returned 404 TENANT_NOT_FOUND live on 2026-12-16, which is the
+  // workspace banner on /admin/comms. It must be a portal-fallback path.
+  assert.match(server, /req\.path === '\/session\/context'/);
+});

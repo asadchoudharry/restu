@@ -1690,6 +1690,11 @@ async function startServer() {
         req.path.startsWith('/platform/') ||
         req.path.startsWith('/tenant-portal/') ||
         req.path.startsWith('/security-push/') ||
+        // Session context is the shell bootstrap every surface loads first;
+        // a stale/deleted tenant cookie (demo-only clean removed the
+        // 'rektrs' default) must fall back + repair the cookie here too,
+        // otherwise the workspace banner traps even Super Admin pages.
+        req.path === '/session/context' ||
         req.path.startsWith('/auth/');
       if (req.crossTenantBlocked && !isPortalPath && !req.path.startsWith('/onboarding/')) {
         res.status(403).json({

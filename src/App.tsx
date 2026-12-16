@@ -64,6 +64,7 @@ const EnterpriseSuiteHubView = lazy(() => import('./components/EnterpriseSuiteHu
 const WarehouseErpConsole = lazy(() => import('./components/WarehouseErpConsole.tsx').then((m) => ({ default: m.WarehouseErpConsole })));
 import { useRealtimeSync } from './lib/useRealtimeSync.ts';
 import { installAutoOfflineLanSync } from './utils/offlineQueue.ts';
+import { useHardwareHub } from './lib/hardware-hub.ts';
 import {
   logOutFirebase,
   setActiveTenantHeader,
@@ -162,6 +163,7 @@ export default function App(props: LivePosEmbedProps = {}) {
 
   // Offline Edge Bridge Outbox Simulation
   const [offlineMode, setOfflineMode] = useState(false);
+  const hardwareState = useHardwareHub();
   const [offlineOutbox, setOfflineOutbox] = useState<Record<string, unknown>[]>(() => {
     try {
       const saved = localStorage.getItem(OFFLINE_OUTBOX_KEY);
@@ -603,7 +605,7 @@ export default function App(props: LivePosEmbedProps = {}) {
   const role = ctx.user.role;
   const canUsePos = role === 'OWNER' || role === 'MANAGER' || role === 'CASHIER' || role === 'PLATFORM_ADMIN';
   const canUseWaiter = tablesActive && (role === 'OWNER' || role === 'MANAGER' || role === 'WAITER' || role === 'PLATFORM_ADMIN');
-  const canUseKds = kdsActive && (role === 'OWNER' || role === 'MANAGER' || role === 'KITCHEN' || role === 'PLATFORM_ADMIN');
+  const canUseKds = kdsActive && hardwareState.kdsDisplayEnabled && (role === 'OWNER' || role === 'MANAGER' || role === 'KITCHEN' || role === 'PLATFORM_ADMIN');
   const canUseAdmin = role === 'OWNER' || role === 'MANAGER' || role === 'ACCOUNTANT' || role === 'PLATFORM_ADMIN';
   const canUsePlatform = !isEmbedded && (role === 'OWNER' || role === 'PLATFORM_ADMIN');
   const canUseGuest = role !== 'KITCHEN' && role !== 'ACCOUNTANT';

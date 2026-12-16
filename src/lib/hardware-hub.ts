@@ -4,7 +4,8 @@ import type { KdsTicket, Order, OrderItem, TenderLine } from '../types/rektrs.ts
 import { formatPKR, generateZatcaTlvBase64 } from '../utils/money.ts';
 import { playDrawerKickSound } from '../utils/sound.ts';
 
-export type PrinterTransport = 'OS_PRINT' | 'NETWORK_IP' | 'USB' | 'SERIAL';
+export type PrinterTransport = 'OS_PRINT' | 'NETWORK_IP' | 'USB' | 'SERIAL' | 'BLUETOOTH';
+export type KotPrinterTransport = 'BLUETOOTH' | 'LAN' | 'OS_PRINT';
 export type ScaleTransport = 'SERIAL' | 'MANUAL';
 
 export interface EscPosJob {
@@ -18,6 +19,25 @@ export interface EscPosJob {
   byteLength: number;
   statusMessage: string;
   createdAt: string;
+  // Production print recording: every attempt is auditable, never silently lost.
+  printStatus?: 'PRINTED' | 'FAILED' | 'QUEUED_RETRY';
+  orderNumber?: string;
+  attempts?: number;
+}
+
+export interface FailedKotRecord {
+  id: string;
+  orderNumber: string;
+  channel: string;
+  tableName?: string;
+  waiterOrCashier: string;
+  items: OrderItem[];
+  orderNote?: string;
+  branchName: string;
+  lastError: string;
+  attempts: number;
+  firstFailedAt: string;
+  lastAttemptAt: string;
 }
 
 export interface HardwareHubState {
@@ -29,6 +49,12 @@ export interface HardwareHubState {
   kotPrinterIp: string;
   autoPrintReceipt: boolean;
   autoPrintKot: boolean;
+  // Kitchen mode: KDS screen on/off for this terminal. Off = paper KOT mode.
+  kdsDisplayEnabled: boolean;
+  kotPrinterTransport: KotPrinterTransport;
+  bluetoothPrinterName: string;
+  bluetoothPrinterConnected: boolean;
+  failedKotQueue: FailedKotRecord[];
   drawerAutoKickOnCash: boolean;
   drawerKickCount: number;
   lastDrawerKickAt: string | null;
@@ -65,7 +91,33 @@ interface SerialPortLike {
   close(): Promise<void>;
 }
 
+interface BleCharacteristicLike {
+  properties?: { write?: boolean; writeWithoutResponse?: boolean };
+  writeValue(data: Uint8Array): Promise<void>;
+  writeValueWithoutResponse?(data: Uint8Array): Promise<void>;
+}
+interface BleServiceLike {
+  getCharacteristics(): Promise<BleCharacteristicLike[]>;
+}
+interface BleDeviceLike {
+  id: string;
+  name?: string;
+  gatt?: {
+    connected: boolean;
+    connect(): Promise<{ getPrimaryServices(): Promise<BleServiceLike[]> }>;
+    disconnect(): void;
+  };
+  addEventListener?(type: string, fn: () => void): void;
+}
+// Common BLE thermal-printer GATT services (58/80mm ESC/POS BLE printers).
+export const BLE_PRINTER_SERVICES = [
+  0x18f0, 0xffe0, 0xff00, 0xfff0,
+  '49535343-fe7d-4ae5-8fa9-9fafd205e455',
+  'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
+];
+
 const STORAGE_KEY = 'rektrs_hardware_hub_v2';
+const FAILED_KOT_KEY = 'rektrs_failed_kot_queue_v1';
 
 const ESC = 0x1b;
 const GS = 0x1d;
@@ -463,6 +515,17 @@ function loadPersistedSettings(): Partial<HardwareHubState> {
   }
 }
 
+function loadFailedKotQueue(): FailedKotRecord[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(FAILED_KOT_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? (parsed as FailedKotRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 class HardwareHubController {
   private state: HardwareHubState;
   private listeners = new Set<() => void>();
@@ -470,6 +533,8 @@ class HardwareHubController {
   private usbOutEndpoint = 1;
   private serialPrinter: SerialPortLike | null = null;
   private serialScale: SerialPortLike | null = null;
+  private blePrinter: BleDeviceLike | null = null;
+  private bleWriteChar: BleCharacteristicLike | null = null;
   private scaleReaderActive = false;
 
   constructor() {
@@ -487,7 +552,15 @@ class HardwareHubController {
       networkPrinterPort: typeof saved.networkPrinterPort === 'number' ? saved.networkPrinterPort : 9100,
       kotPrinterIp: saved.kotPrinterIp || '',
       autoPrintReceipt: saved.autoPrintReceipt === true,
-      autoPrintKot: saved.autoPrintKot === true,
+      autoPrintKot: saved.autoPrintKot === true || saved.kdsDisplayEnabled === false,
+      kdsDisplayEnabled: saved.kdsDisplayEnabled !== false,
+      kotPrinterTransport:
+        saved.kotPrinterTransport === 'LAN' || saved.kotPrinterTransport === 'OS_PRINT'
+          ? saved.kotPrinterTransport
+          : 'BLUETOOTH',
+      bluetoothPrinterName: saved.bluetoothPrinterName || '',
+      bluetoothPrinterConnected: false,
+      failedKotQueue: loadFailedKotQueue(),
       drawerAutoKickOnCash: saved.drawerAutoKickOnCash !== false,
       drawerKickCount: typeof saved.drawerKickCount === 'number' ? saved.drawerKickCount : 0,
       lastDrawerKickAt: saved.lastDrawerKickAt || null,
@@ -526,11 +599,19 @@ class HardwareHubController {
             kotPrinterIp: this.state.kotPrinterIp,
             autoPrintReceipt: this.state.autoPrintReceipt,
             autoPrintKot: this.state.autoPrintKot,
+            kdsDisplayEnabled: this.state.kdsDisplayEnabled,
+            kotPrinterTransport: this.state.kotPrinterTransport,
+            bluetoothPrinterName: this.state.bluetoothPrinterName,
             drawerAutoKickOnCash: this.state.drawerAutoKickOnCash,
             drawerKickCount: this.state.drawerKickCount,
             lastDrawerKickAt: this.state.lastDrawerKickAt,
           })
         );
+      } catch {
+        // ignore storage quota
+      }
+      try {
+        localStorage.setItem(FAILED_KOT_KEY, JSON.stringify(this.state.failedKotQueue));
       } catch {
         // ignore storage quota
       }
@@ -557,6 +638,126 @@ class HardwareHubController {
 
   public setAutoPrintKot(enabled: boolean) {
     this.patch({ autoPrintKot: enabled });
+  }
+
+  /** KDS screen off = paper-KOT kitchen: auto KOT print is forced on. */
+  public setKdsDisplayEnabled(enabled: boolean) {
+    this.patch({
+      kdsDisplayEnabled: enabled,
+      ...(enabled ? {} : { autoPrintKot: true }),
+    });
+  }
+
+  public setKotPrinterTransport(transport: KotPrinterTransport) {
+    this.patch({ kotPrinterTransport: transport });
+  }
+
+  /**
+   * KOT must auto-print whenever there is no KDS screen to see the order:
+   * KDS module off, KDS display turned off on this terminal, or the
+   * operator explicitly enabled auto-print alongside KDS.
+   */
+  public shouldAutoPrintKot(kdsModuleActive: boolean): boolean {
+    return !kdsModuleActive || !this.state.kdsDisplayEnabled || this.state.autoPrintKot;
+  }
+
+  public isWebBluetoothSupported(): boolean {
+    return typeof navigator !== 'undefined' && 'bluetooth' in navigator;
+  }
+
+  private async attachBlePrinter(device: BleDeviceLike): Promise<void> {
+    if (!device.gatt) throw new Error('Bluetooth printer has no GATT service.');
+    const server = await device.gatt.connect();
+    const services = await server.getPrimaryServices();
+    let writeChar: BleCharacteristicLike | null = null;
+    for (const svc of services) {
+      try {
+        const chars = await svc.getCharacteristics();
+        writeChar =
+          chars.find((c) => c.properties?.writeWithoutResponse) ||
+          chars.find((c) => c.properties?.write) ||
+          null;
+        if (writeChar) break;
+      } catch {
+        // try next service
+      }
+    }
+    if (!writeChar) throw new Error('No writable BLE characteristic found on this printer.');
+    this.blePrinter = device;
+    this.bleWriteChar = writeChar;
+    device.addEventListener?.('gattserverdisconnected', () => {
+      this.bleWriteChar = null;
+      this.patch({ bluetoothPrinterConnected: false });
+    });
+    this.patch({
+      bluetoothPrinterName: device.name || 'Bluetooth Kitchen Printer',
+      bluetoothPrinterConnected: true,
+      kotPrinterTransport: 'BLUETOOTH',
+    });
+  }
+
+  /** Pair the kitchen Bluetooth (BLE) thermal printer. Must run from a user tap. */
+  public async connectBluetoothPrinter(): Promise<{ ok: boolean; message: string }> {
+    const nav = navigator as unknown as {
+      bluetooth?: {
+        requestDevice(opts: Record<string, unknown>): Promise<BleDeviceLike>;
+      };
+    };
+    if (!nav.bluetooth) {
+      return {
+        ok: false,
+        message:
+          'Web Bluetooth is unavailable in this browser. Use Chrome/Edge, or pair the printer in OS Bluetooth settings and choose OS Print for KOT.',
+      };
+    }
+    try {
+      const device = await nav.bluetooth.requestDevice({
+        acceptAllDevices: true,
+        optionalServices: BLE_PRINTER_SERVICES,
+      });
+      await this.attachBlePrinter(device);
+      return { ok: true, message: `Bluetooth kitchen printer connected: ${this.state.bluetoothPrinterName}` };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Bluetooth pairing cancelled.';
+      return { ok: false, message: msg };
+    }
+  }
+
+  /** Reconnect a previously paired BLE printer without a picker, when the browser allows it. */
+  public async reconnectBluetoothPrinter(): Promise<boolean> {
+    if (this.bleWriteChar && this.blePrinter?.gatt?.connected) return true;
+    const nav = navigator as unknown as {
+      bluetooth?: { getDevices?: () => Promise<BleDeviceLike[]> };
+    };
+    if (!nav.bluetooth?.getDevices) return false;
+    try {
+      const devices = await nav.bluetooth.getDevices();
+      const match =
+        devices.find((d) => d.name && d.name === this.state.bluetoothPrinterName) || devices[0];
+      if (!match) return false;
+      await this.attachBlePrinter(match);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async writeBleEscPos(bytes: Uint8Array): Promise<void> {
+    if (!this.bleWriteChar) {
+      const ok = await this.reconnectBluetoothPrinter();
+      if (!ok || !this.bleWriteChar) throw new Error('Bluetooth kitchen printer is not connected.');
+    }
+    const CHUNK = 180;
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      const chunk = bytes.slice(i, i + CHUNK);
+      if (this.bleWriteChar.writeValueWithoutResponse) {
+        await this.bleWriteChar.writeValueWithoutResponse(chunk);
+      } else {
+        await this.bleWriteChar.writeValue(chunk);
+      }
+      // Small pacing delay: BLE thermal printers drop bytes on back-to-back writes.
+      await new Promise((r) => setTimeout(r, 12));
+    }
   }
 
   public setLastPreviewJob(job: EscPosJob | null) {
@@ -720,7 +921,8 @@ class HardwareHubController {
     textPreview: string,
     bytes: Uint8Array,
     statusMessage: string,
-    openPreview = false
+    openPreview = false,
+    recording?: { printStatus?: EscPosJob['printStatus']; orderNumber?: string; attempts?: number }
   ): EscPosJob {
     const job: EscPosJob = {
       id: `job-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
@@ -733,6 +935,9 @@ class HardwareHubController {
       byteLength: bytes.length,
       statusMessage,
       createdAt: new Date().toISOString(),
+      printStatus: recording?.printStatus,
+      orderNumber: recording?.orderNumber,
+      attempts: recording?.attempts,
     };
     const jobs = [job, ...this.state.jobs].slice(0, 25);
     this.patch({
@@ -999,12 +1204,34 @@ class HardwareHubController {
       orderNote?: string;
     },
     branchName: string,
-    opts?: { forceOsDialog?: boolean }
+    opts?: { forceOsDialog?: boolean; isRetry?: boolean }
   ): Promise<EscPosJob> {
     const width = this.state.printerPaperWidth;
     const { bytes, textPreview } = buildEscPosKot(ticket, branchName, width);
-    const tx = await this.transmitRawEscPos(bytes, `KOT ${ticket.orderNumber}`, this.state.kotPrinterIp);
-    if (opts?.forceOsDialog || tx.transport === 'OS_PRINT') {
+    const transport = this.state.kotPrinterTransport;
+    let tx: { transport: PrinterTransport; ok: boolean; statusMessage: string } | null = null;
+
+    if (!opts?.forceOsDialog && transport === 'BLUETOOTH') {
+      try {
+        await this.writeBleEscPos(bytes);
+        tx = {
+          transport: 'BLUETOOTH',
+          ok: true,
+          statusMessage: `KOT printed on Bluetooth kitchen printer (${this.state.bluetoothPrinterName || 'BLE printer'})`,
+        };
+      } catch (err) {
+        tx = {
+          transport: 'BLUETOOTH',
+          ok: false,
+          statusMessage: `Bluetooth KOT failed (${err instanceof Error ? err.message : 'not connected'}) — opened OS Print dialog`,
+        };
+      }
+    } else if (!opts?.forceOsDialog && transport === 'LAN') {
+      tx = await this.transmitRawEscPos(bytes, `KOT ${ticket.orderNumber}`, this.state.kotPrinterIp);
+    }
+
+    const needsOsDialog = Boolean(opts?.forceOsDialog || !tx || !tx.ok || transport === 'OS_PRINT');
+    if (needsOsDialog) {
       const html = wrapThermalDocument({
         width,
         title: `KOT ${ticket.orderNumber}`,
@@ -1034,9 +1261,88 @@ class HardwareHubController {
           ${ticket.orderNote ? `<div class="bold" style="padding:4px;border:1px solid #0f172a;">CHECK NOTE: ${escapeHtml(ticket.orderNote)}</div>` : ''}
         `,
       });
-      await printHtmlViaIframe(html);
+      const osOk = await printHtmlViaIframe(html);
+      if (!tx) {
+        tx = {
+          transport: 'OS_PRINT',
+          ok: osOk,
+          statusMessage: osOk ? 'KOT sent to OS Print Spooler' : 'OS Print dialog could not be opened',
+        };
+      } else if (!tx.ok && osOk) {
+        // Paper still reached a printer via OS dialog: record as printed, keep the failure reason visible.
+        tx = { ...tx, ok: true };
+      }
     }
-    return this.recordJob('KOT', `Kitchen KOT ${ticket.orderNumber}`, width, tx.transport, textPreview, bytes, tx.statusMessage, false);
+
+    const finalTx = tx as { transport: PrinterTransport; ok: boolean; statusMessage: string };
+    // Production recording: a KOT that did not print is queued for retry, never lost.
+    if (!finalTx.ok) {
+      const now = new Date().toISOString();
+      const existing = this.state.failedKotQueue.find((q) => q.orderNumber === ticket.orderNumber);
+      const record: FailedKotRecord = existing
+        ? { ...existing, attempts: existing.attempts + 1, lastAttemptAt: now, lastError: finalTx.statusMessage }
+        : {
+            id: `kot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            orderNumber: ticket.orderNumber,
+            channel: ticket.channel,
+            tableName: ticket.tableName,
+            waiterOrCashier: ticket.waiterOrCashier,
+            items: ticket.items,
+            orderNote: ticket.orderNote,
+            branchName,
+            lastError: finalTx.statusMessage,
+            attempts: 1,
+            firstFailedAt: now,
+            lastAttemptAt: now,
+          };
+      this.patch({
+        failedKotQueue: existing
+          ? this.state.failedKotQueue.map((q) => (q.id === existing.id ? record : q))
+          : [...this.state.failedKotQueue, record],
+      });
+    } else if (opts?.isRetry) {
+      this.patch({
+        failedKotQueue: this.state.failedKotQueue.filter((q) => q.orderNumber !== ticket.orderNumber),
+      });
+    }
+
+    return this.recordJob(
+      'KOT',
+      `Kitchen KOT ${ticket.orderNumber}`,
+      width,
+      finalTx.transport,
+      textPreview,
+      bytes,
+      finalTx.statusMessage,
+      false,
+      {
+        printStatus: finalTx.ok ? 'PRINTED' : 'QUEUED_RETRY',
+        orderNumber: ticket.orderNumber,
+        attempts: (this.state.failedKotQueue.find((q) => q.orderNumber === ticket.orderNumber)?.attempts || 0) + (finalTx.ok ? 1 : 0),
+      }
+    );
+  }
+
+  /** Retry every queued failed KOT (e.g. after reconnecting the Bluetooth/LAN kitchen printer). */
+  public async retryFailedKots(): Promise<{ printed: number; remaining: number }> {
+    const queue = [...this.state.failedKotQueue];
+    let printed = 0;
+    for (const rec of queue) {
+      const job = await this.printKitchenKot(
+        {
+          orderNumber: rec.orderNumber,
+          channel: rec.channel,
+          tableName: rec.tableName,
+          waiterOrCashier: rec.waiterOrCashier,
+          items: rec.items,
+          orderNote: rec.orderNote,
+        },
+        rec.branchName,
+        { isRetry: true }
+      );
+      if (job.printStatus === 'PRINTED') printed += 1;
+    }
+    return { printed, remaining: this.state.failedKotQueue.length };
   }
 
   public async printBagSticker(ticket: KdsTicket, branchName: string): Promise<EscPosJob> {

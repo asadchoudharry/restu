@@ -1439,7 +1439,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <input
-                    placeholder="e.g. http://192.168.1.50:3000"
+                    placeholder="e.g. http://zillbill-hub.local:3000 or http://192.168.1.50:3000"
                     value={lanCfg.lanBaseUrl}
                     onChange={(e) => setLanCfg((prev) => ({ ...prev, lanBaseUrl: e.target.value }))}
                     className="px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg"
@@ -1452,6 +1452,11 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
                   />
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-[11px] text-slate-500">
+                    Dynamic router IP: use the hub hostname (e.g. zillbill-hub.local) instead of a raw IP,
+                    or reserve the hub IP in the router DHCP settings. Orders taken while internet is down
+                    queue locally, print KOT locally, and auto-sync when internet returns.
+                  </p>
                   <button
                     type="button"
                     onClick={() => {

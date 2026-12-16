@@ -266,6 +266,83 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                     <span>Auto-print Kitchen KOT on Fire</span>
                   </label>
                 </div>
+
+                {/* Kitchen mode: KDS screen or paper KOT */}
+                <div className="pt-2 border-t border-slate-200/80 space-y-2">
+                  <label className="inline-flex items-center gap-1.5 font-medium text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={hw.kdsDisplayEnabled}
+                      onChange={(e) => {
+                        hardwareHub.setKdsDisplayEnabled(e.target.checked);
+                        notify(
+                          e.target.checked
+                            ? 'KDS kitchen display ON for this terminal.'
+                            : 'KDS OFF: paper KOT mode — every order auto-prints a KOT on the kitchen printer.'
+                        );
+                      }}
+                      className="accent-emerald-600"
+                    />
+                    <span>Kitchen Display Screen (KDS) — off = auto-print paper KOT</span>
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-bold uppercase text-slate-500">KOT Printer</span>
+                    {(
+                      [
+                        ['BLUETOOTH', 'Bluetooth'],
+                        ['LAN', 'LAN IP'],
+                        ['OS_PRINT', 'OS Print'],
+                      ] as const
+                    ).map(([value, label]) => (
+                      <button
+                        key={value}
+                        type="button"
+                        onClick={() => hardwareHub.setKotPrinterTransport(value)}
+                        className={`h-8 px-2.5 border rounded-lg text-xs font-semibold cursor-pointer ${
+                          hw.kotPrinterTransport === value
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                            : 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await hardwareHub.connectBluetoothPrinter();
+                        notify(res.message);
+                      }}
+                      className="h-8 px-2.5 bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold rounded-lg cursor-pointer"
+                    >
+                      Pair Bluetooth Kitchen Printer
+                    </button>
+                    <span className="text-[11px] text-slate-500">
+                      {hw.bluetoothPrinterName
+                        ? `${hw.bluetoothPrinterName} · ${hw.bluetoothPrinterConnected ? 'Connected' : 'Paired (reconnects on print)'}`
+                        : hardwareHub.isWebBluetoothSupported()
+                          ? 'No Bluetooth printer paired yet'
+                          : 'Web Bluetooth unavailable in this browser — use OS Print'}
+                    </span>
+                  </div>
+                  {hw.failedKotQueue.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 p-2 bg-amber-50 border border-amber-200 rounded-lg">
+                      <span className="text-[11px] font-bold text-amber-900">
+                        {hw.failedKotQueue.length} KOT(s) waiting to print (recorded, not lost)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await hardwareHub.retryFailedKots();
+                          notify(`KOT retry: ${res.printed} printed, ${res.remaining} still waiting.`);
+                        }}
+                        className="h-7 px-2.5 bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold rounded cursor-pointer"
+                      >
+                        Retry KOT Printing
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 

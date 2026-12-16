@@ -24,6 +24,7 @@ import type { FloorTable, MenuItem, OrderItem, SystemContextPayload } from '../t
 import { formatMoney } from '../utils/money.ts';
 import { playClickTone, playOrderBell, playWaiterReadyAlert, speakAnnouncement } from '../utils/sound.ts';
 import { OrderViewModal } from './OrderViewModal.tsx';
+import { hardwareHub } from '../lib/hardware-hub.ts';
 
 interface Props {
   ctx: SystemContextPayload;
@@ -281,6 +282,21 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
       }
       playOrderBell();
       onContextUpdate(data.context);
+      // No KDS screen = paper KOT kitchen: auto-print the KOT for this order.
+      const kdsModuleActive = ctx.modules.some((m) => m.id === 'M-01' && m.active);
+      if (hardwareHub.shouldAutoPrintKot(kdsModuleActive)) {
+        void hardwareHub.printKitchenKot(
+          {
+            orderNumber: data.order.orderNumber,
+            channel: data.order.channel,
+            tableName: data.order.tableName || selectedTable.name,
+            waiterOrCashier: ctx.user?.name || 'Waiter',
+            items: data.order.items,
+            orderNote: data.order.orderNote,
+          },
+          ctx.branchName
+        );
+      }
       const heldCourses = Array.from(new Set(cart.filter((c) => (c.courseNo || 1) > 1).map((c) => c.courseNo)));
       setCart([]);
       setActiveCourse(1);
