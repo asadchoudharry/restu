@@ -121,10 +121,12 @@ test('canonical plan prices and module segments; off modules hidden for tenants'
   assert.match(hub, /Franchise/);
 });
 
-test('ERP and HR are separate sidebar departments', () => {
+test('ERP tabs from inside Franchise hub are on the sidebar, no new departments', () => {
   const app = read('src/App.tsx');
-  assert.match(app, /ERP Department/);
-  assert.match(app, /HR Department/);
+  assert.doesNotMatch(app, /ERP Department|HR Department/);
+  assert.match(app, /ERP: Warehouse & Stock/);
+  assert.match(app, /ERP: HR & Payroll/);
+  assert.match(app, /initialTab=\{enterpriseInitialTab\}/);
 });
 
 test('no fabricated pulse baselines or public status uptimes', () => {

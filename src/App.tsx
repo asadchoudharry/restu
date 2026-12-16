@@ -158,6 +158,7 @@ export default function App(props: LivePosEmbedProps = {}) {
 
   // Admin & Guest navigation
   const [adminRoute, setAdminRoute] = useState<AdminRoute>('PULSE');
+  const [enterpriseInitialTab, setEnterpriseInitialTab] = useState<'FRANCHISE' | 'WAREHOUSE' | 'PROCUREMENT_AP' | 'HR_PAYROLL' | 'TREASURY_RECON'>('FRANCHISE');
   const [guestRoute, setGuestRoute] = useState<GuestRoute>('QR_GUEST');
 
   // Offline Edge Bridge Outbox Simulation
@@ -1154,6 +1155,8 @@ export default function App(props: LivePosEmbedProps = {}) {
                 <div className="space-y-0.5">
                   <SidebarBtn active={adminRoute === 'MENU_STUDIO'} onClick={() => setAdminRoute('MENU_STUDIO')} icon={Utensils} label="Menu & Pricing" />
                   <SidebarBtn active={adminRoute === 'RECIPE_BOM'} onClick={() => setAdminRoute('RECIPE_BOM')} icon={ChefHat} label="Recipes & BOM Tagger" />
+                  <SidebarBtn active={adminRoute === 'WAREHOUSE_ERP'} onClick={() => setAdminRoute('WAREHOUSE_ERP')} icon={Building2} label="Warehouse ERP & Stock" />
+                  <SidebarBtn active={adminRoute === 'DATA_IMPORT'} onClick={() => setAdminRoute('DATA_IMPORT')} icon={BookOpen} label="Excel Import & Export" />
                   <SidebarBtn active={adminRoute === 'MENU_ENGINEERING'} onClick={() => setAdminRoute('MENU_ENGINEERING')} icon={TrendingUp} label="Menu Engineering AI" />
                   {mandiActive && (
                     <SidebarBtn active={adminRoute === 'INVENTORY'} onClick={() => setAdminRoute('INVENTORY')} icon={ShoppingBasket} label="Stock, Mandi & Waste" />
@@ -1168,33 +1171,28 @@ export default function App(props: LivePosEmbedProps = {}) {
                 </div>
               </div>
 
-              {/* ERP Department — separate sidebar tab (owner order) */}
               <div>
                 <p className="px-2.5 text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">
-                  ERP Department
-                </p>
-                <div className="space-y-0.5">
-                  <SidebarBtn active={adminRoute === 'WAREHOUSE_ERP'} onClick={() => setAdminRoute('WAREHOUSE_ERP')} icon={Building2} label="Warehouse ERP & Stock" />
-                  <SidebarBtn active={adminRoute === 'ENTERPRISE_HUB'} onClick={() => setAdminRoute('ENTERPRISE_HUB')} icon={Crown} label="Franchise, Events & ERP" />
-                  <SidebarBtn active={adminRoute === 'DATA_IMPORT'} onClick={() => setAdminRoute('DATA_IMPORT')} icon={BookOpen} label="Excel Import & Export" />
-                  <SidebarBtn active={adminRoute === 'EXPORT_CENTER'} onClick={() => setAdminRoute('EXPORT_CENTER')} icon={BookOpen} label="Data Export Center" />
-                  {enterpriseActive && (
-                    <SidebarBtn active={adminRoute === 'ENTERPRISE'} onClick={() => setAdminRoute('ENTERPRISE')} icon={Crown} label="Enterprise Suite" />
-                  )}
-                </div>
-              </div>
-
-              {/* HR Department — separate sidebar tab (owner order) */}
-              <div>
-                <p className="px-2.5 text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">
-                  HR Department
+                  Team & Enterprise
                 </p>
                 <div className="space-y-0.5">
                   <SidebarBtn active={adminRoute === 'TEAM_PINS'} onClick={() => setAdminRoute('TEAM_PINS')} icon={CreditCard} label="Staff, PINs & Devices" />
-                  {workforceActive && (
-                    <SidebarBtn active={adminRoute === 'WORKFORCE'} onClick={() => setAdminRoute('WORKFORCE')} icon={Users} label="Roster, Attendance & Peshgi" />
-                  )}
                   <SidebarBtn active={adminRoute === 'BUSINESS_PROFILE'} onClick={() => setAdminRoute('BUSINESS_PROFILE')} icon={Building2} label="Business & Receipt Profile" />
+                  <SidebarBtn active={adminRoute === 'ENTERPRISE_HUB' && enterpriseInitialTab === 'FRANCHISE'} onClick={() => { setEnterpriseInitialTab('FRANCHISE'); setAdminRoute('ENTERPRISE_HUB'); }} icon={Crown} label="Franchise, Events & ERP" />
+                  {/* ERP tabs from inside the Franchise hub, surfaced on the sidebar */}
+                  <div className="ml-4 space-y-0.5 border-l border-slate-200 pl-2">
+                    <SidebarBtn active={adminRoute === 'ENTERPRISE_HUB' && enterpriseInitialTab === 'WAREHOUSE'} onClick={() => { setEnterpriseInitialTab('WAREHOUSE'); setAdminRoute('ENTERPRISE_HUB'); }} icon={Building2} label="ERP: Warehouse & Stock" />
+                    <SidebarBtn active={adminRoute === 'ENTERPRISE_HUB' && enterpriseInitialTab === 'PROCUREMENT_AP'} onClick={() => { setEnterpriseInitialTab('PROCUREMENT_AP'); setAdminRoute('ENTERPRISE_HUB'); }} icon={BookOpen} label="ERP: Procurement & AP" />
+                    <SidebarBtn active={adminRoute === 'ENTERPRISE_HUB' && enterpriseInitialTab === 'HR_PAYROLL'} onClick={() => { setEnterpriseInitialTab('HR_PAYROLL'); setAdminRoute('ENTERPRISE_HUB'); }} icon={Users} label="ERP: HR & Payroll" />
+                    <SidebarBtn active={adminRoute === 'ENTERPRISE_HUB' && enterpriseInitialTab === 'TREASURY_RECON'} onClick={() => { setEnterpriseInitialTab('TREASURY_RECON'); setAdminRoute('ENTERPRISE_HUB'); }} icon={CreditCard} label="ERP: Treasury & Recon" />
+                  </div>
+                  <SidebarBtn active={adminRoute === 'EXPORT_CENTER'} onClick={() => setAdminRoute('EXPORT_CENTER')} icon={BookOpen} label="Data Export Center" />
+                  {workforceActive && (
+                    <SidebarBtn active={adminRoute === 'WORKFORCE'} onClick={() => setAdminRoute('WORKFORCE')} icon={Users} label="Roster & Peshgi" />
+                  )}
+                  {enterpriseActive && (
+                    <SidebarBtn active={adminRoute === 'ENTERPRISE'} onClick={() => setAdminRoute('ENTERPRISE')} icon={Crown} label="Enterprise Suite" />
+                  )}
                 </div>
               </div>
 
@@ -1237,18 +1235,18 @@ export default function App(props: LivePosEmbedProps = {}) {
                 { id: 'ACCOUNTING' as const, label: 'COA & Tax PDF', show: true },
                 { id: 'MENU_STUDIO' as const, label: 'Menu Studio', show: true },
                 { id: 'RECIPE_BOM' as const, label: 'Recipes & BOM', show: true },
-                { id: 'WAREHOUSE_ERP' as const, label: 'ERP: Warehouse', show: true },
+                { id: 'WAREHOUSE_ERP' as const, label: 'Warehouse ERP', show: true },
                 { id: 'DATA_IMPORT' as const, label: 'Excel Import/Export', show: true },
                 { id: 'MENU_ENGINEERING' as const, label: 'Menu Engineering', show: true },
                 { id: 'INVENTORY' as const, label: 'Mandi Stock', show: mandiActive },
                 { id: 'DELIVERY' as const, label: 'Riders', show: deliveryActive },
                 { id: 'CUSTOMERS' as const, label: 'Khata', show: true },
                 { id: 'AGGREGATORS' as const, label: 'Aggregators', show: aggActive },
-                { id: 'TEAM_PINS' as const, label: 'HR: Staff & Devices', show: true },
+                { id: 'TEAM_PINS' as const, label: 'Staff & Devices', show: true },
                 { id: 'BUSINESS_PROFILE' as const, label: 'Business Profile', show: true },
-                { id: 'ENTERPRISE_HUB' as const, label: 'ERP: Franchise & Events', show: true },
+                { id: 'ENTERPRISE_HUB' as const, label: 'Franchise, Events & ERP', show: true },
                 { id: 'EXPORT_CENTER' as const, label: 'Export Center', show: true },
-                { id: 'WORKFORCE' as const, label: 'HR: Roster & Payroll', show: workforceActive },
+                { id: 'WORKFORCE' as const, label: 'Payroll', show: workforceActive },
                 { id: 'ENTERPRISE' as const, label: 'Enterprise AI', show: enterpriseActive },
                 { id: 'SENDQON_OUTBOX' as const, label: 'Sendqon WA', show: true },
                 { id: 'PLATFORM_ADMIN' as const, label: 'Platform Tenants', show: canUsePlatform },
@@ -1297,7 +1295,7 @@ export default function App(props: LivePosEmbedProps = {}) {
               ) : adminRoute === 'WAREHOUSE_ERP' ? (
                 <WarehouseErpConsole ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'ENTERPRISE_HUB' ? (
-                <EnterpriseSuiteHubView ctx={ctx} onRefresh={safeSetCtx} />
+                <EnterpriseSuiteHubView key={enterpriseInitialTab} ctx={ctx} onRefresh={safeSetCtx} initialTab={enterpriseInitialTab} />
               ) : adminRoute === 'MENU_ENGINEERING' ? (
                 <MenuEngineeringView ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'HARDWARE_HUB' ? (
