@@ -284,8 +284,8 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
       onContextUpdate(data.context);
       // No KDS screen = paper KOT kitchen: auto-print the KOT for this order.
       const kdsModuleActive = ctx.modules.some((m) => m.id === 'M-01' && m.active);
-      if (hardwareHub.shouldAutoPrintKot(kdsModuleActive)) {
-        void hardwareHub.printKitchenKot(
+      {
+        void hardwareHub.printOrderKots(
           {
             orderNumber: data.order.orderNumber,
             channel: data.order.channel,
@@ -294,7 +294,9 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
             items: data.order.items,
             orderNote: data.order.orderNote,
           },
-          ctx.branchName
+          ctx.branchName,
+          ctx.enterpriseProfile?.kitchens,
+          kdsModuleActive
         );
       }
       const heldCourses = Array.from(new Set(cart.filter((c) => (c.courseNo || 1) > 1).map((c) => c.courseNo)));

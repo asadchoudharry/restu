@@ -14,7 +14,8 @@ import {
   X,
 } from 'lucide-react';
 import type { SystemContextPayload } from '../types/rektrs.ts';
-import { hardwareHub, useHardwareHub, type EscPosJob } from '../lib/hardware-hub.ts';
+import { ALL_KITCHEN_STATIONS, hardwareHub, resolveKitchens, useHardwareHub, type EscPosJob } from '../lib/hardware-hub.ts';
+import type { KitchenProfile } from '../types/rektrs.ts';
 import { BarcodeScannerModal } from './BarcodeScannerModal.tsx';
 import { formatPKR } from '../utils/money.ts';
 
@@ -31,6 +32,33 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
   const [selectedJob, setSelectedJob] = useState<EscPosJob | null>(null);
   const [inspectHex, setInspectHex] = useState(false);
   const [scaleDishId, setScaleDishId] = useState<string>(ctx.catalog[0]?.id || '');
+
+  const [kitchens, setKitchens] = useState<KitchenProfile[]>(() =>
+    resolveKitchens(ctx.enterpriseProfile?.kitchens)
+  );
+  const [savingKitchens, setSavingKitchens] = useState(false);
+  const updateKitchen = (id: string, patch: Partial<KitchenProfile>) =>
+    setKitchens((prev) => prev.map((k) => (k.id === id ? { ...k, ...patch } : k)));
+  const saveKitchens = async (next: KitchenProfile[]) => {
+    setKitchens(next);
+    setSavingKitchens(true);
+    try {
+      const res = await fetch('/api/v1/enterprise/business-profile', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kitchens: next }),
+      });
+      notify(
+        res.ok
+          ? 'Kitchen routing saved — POS, waiter and KDS screens now use these kitchens.'
+          : 'Could not save kitchen routing (admin login required).'
+      );
+    } catch {
+      notify('Could not save kitchen routing — server unreachable.');
+    } finally {
+      setSavingKitchens(false);
+    }
+  };
 
   const [lanIp, setLanIp] = useState(hw.networkPrinterIp || '192.168.1.87');
   const [lanPort, setLanPort] = useState(String(hw.networkPrinterPort || 9100));
@@ -324,6 +352,118 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                           ? 'No Bluetooth printer paired yet'
                           : 'Web Bluetooth unavailable in this browser — use OS Print'}
                     </span>
+                  </div>
+                  {/* Two kitchens: separate stations, output and printer per kitchen */}
+                  <div className="space-y-2 pt-1">
+                    <p className="text-[11px] font-bold uppercase text-slate-500">
+                      Kitchens (separate printer / KDS per kitchen)
+                    </p>
+                    {kitchens.map((kitchen) => (
+                      <div key={kitchen.id} className="p-2.5 bg-white border border-slate-200 rounded-lg space-y-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-800 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={kitchen.enabled}
+                              onChange={(e) => updateKitchen(kitchen.id, { enabled: e.target.checked })}
+                              className="accent-emerald-600"
+                            />
+                            <input
+                              value={kitchen.name}
+                              onChange={(e) => updateKitchen(kitchen.id, { name: e.target.value })}
+                              className="w-28 h-7 px-2 border border-slate-300 rounded text-xs font-bold"
+                              aria-label="Kitchen name"
+                            />
+                          </label>
+                          <select
+                            value={kitchen.output}
+                            onChange={(e) =>
+                              updateKitchen(kitchen.id, { output: e.target.value as KitchenProfile['output'] })
+                            }
+                            className="h-7 px-1.5 border border-slate-300 rounded text-xs font-semibold"
+                            aria-label="Kitchen output"
+                          >
+                            <option value="AUTO">Auto (follow KDS setting)</option>
+                            <option value="KDS">KDS screen only</option>
+                            <option value="KOT">Paper KOT only</option>
+                            <option value="BOTH">KDS + Paper KOT</option>
+                          </select>
+                          <select
+                            value={kitchen.kotTransport}
+                            onChange={(e) =>
+                              updateKitchen(kitchen.id, {
+                                kotTransport: e.target.value as KitchenProfile['kotTransport'],
+                              })
+                            }
+                            className="h-7 px-1.5 border border-slate-300 rounded text-xs font-semibold"
+                            aria-label="KOT printer type"
+                          >
+                            <option value="BLUETOOTH">Bluetooth printer</option>
+                            <option value="LAN">LAN IP printer</option>
+                            <option value="OS_PRINT">OS Print</option>
+                          </select>
+                          {kitchen.kotTransport === 'LAN' && (
+                            <input
+                              value={kitchen.kotPrinterIp || ''}
+                              onChange={(e) => updateKitchen(kitchen.id, { kotPrinterIp: e.target.value })}
+                              placeholder="192.168.1.92"
+                              className="w-32 h-7 px-2 border border-slate-300 rounded text-xs font-mono-tabular"
+                              aria-label="Kitchen LAN printer IP"
+                            />
+                          )}
+                          {kitchen.kotTransport === 'BLUETOOTH' && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await hardwareHub.connectBluetoothPrinter();
+                                if (res.ok) {
+                                  updateKitchen(kitchen.id, {
+                                    bluetoothPrinterName: hardwareHub.getState().bluetoothPrinterName,
+                                  });
+                                }
+                                notify(res.message);
+                              }}
+                              className="h-7 px-2.5 bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold rounded cursor-pointer"
+                            >
+                              Pair {kitchen.name} Printer
+                            </button>
+                          )}
+                          {kitchen.bluetoothPrinterName && (
+                            <span className="text-[11px] text-slate-500">{kitchen.bluetoothPrinterName}</span>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {ALL_KITCHEN_STATIONS.map((st) => (
+                            <label
+                              key={st}
+                              className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={kitchen.stations.includes(st)}
+                                onChange={(e) =>
+                                  updateKitchen(kitchen.id, {
+                                    stations: e.target.checked
+                                      ? [...kitchen.stations, st]
+                                      : kitchen.stations.filter((x) => x !== st),
+                                  })
+                                }
+                                className="accent-emerald-600"
+                              />
+                              {st}
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                    <button
+                      type="button"
+                      disabled={savingKitchens}
+                      onClick={() => void saveKitchens(kitchens)}
+                      className="h-8 px-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold rounded-lg cursor-pointer"
+                    >
+                      {savingKitchens ? 'Saving…' : 'Save Kitchen Routing'}
+                    </button>
                   </div>
                   {hw.failedKotQueue.length > 0 && (
                     <div className="flex flex-wrap items-center gap-2 p-2 bg-amber-50 border border-amber-200 rounded-lg">

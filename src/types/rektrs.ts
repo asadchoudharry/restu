@@ -1271,6 +1271,17 @@ export type ReceiptTemplateId =
   | 'NO_TAX_CLEAN_80MM'
   | 'A4_CATERING_INVOICE';
 
+export interface KitchenProfile {
+  id: string;
+  name: string;
+  stations: string[];
+  output: 'AUTO' | 'KDS' | 'KOT' | 'BOTH';
+  kotTransport: 'BLUETOOTH' | 'LAN' | 'OS_PRINT';
+  kotPrinterIp?: string;
+  bluetoothPrinterName?: string;
+  enabled: boolean;
+}
+
 export interface BusinessProfileConfig {
   legalName: string;
   brandName: string;
@@ -1293,6 +1304,7 @@ export interface BusinessProfileConfig {
   showTaxBreakdown: boolean;
   showWaiterName: boolean;
   showTableName: boolean;
+  kitchens?: KitchenProfile[];
 }
 
 export interface FranchiseBranchConfig {

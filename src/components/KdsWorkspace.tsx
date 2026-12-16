@@ -23,7 +23,7 @@ import {
 } from 'lucide-react';
 import type { KdsTicket, MenuItem, SystemContextPayload } from '../types/rektrs.ts';
 import { getVoicePackPreference, playKdsBumpBeep, playKdsChime, playKdsRecallBeep, setVoicePackPreference, speakAnnouncement, speakLocalizedAnnouncement, VOICE_PACKS, type VoicePackId } from '../utils/sound.ts';
-import { hardwareHub, useHardwareHub } from '../lib/hardware-hub.ts';
+import { hardwareHub, resolveKitchens, useHardwareHub } from '../lib/hardware-hub.ts';
 import {
   formatKeyCodeLabel,
   KdsBluetoothPedalModal,
@@ -43,6 +43,26 @@ const STATIONS = ['All', 'Grill', 'Karahi', 'Tandoor', 'Fryer', 'Drinks'] as con
 
 export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) => {
   const [station, setStation] = useState<(typeof STATIONS)[number]>('All');
+  // Two-kitchen routing: each KDS screen can lock to one kitchen's tickets.
+  const kdsKitchens = resolveKitchens(ctx.enterpriseProfile?.kitchens).filter(
+    (k) => k.enabled && k.output !== 'KOT'
+  );
+  const [kitchenId, setKitchenId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('rektrs_kds_kitchen_id') || 'ALL';
+    } catch {
+      return 'ALL';
+    }
+  });
+  const activeKitchen = kdsKitchens.find((k) => k.id === kitchenId) || null;
+  const selectKitchen = (id: string) => {
+    setKitchenId(id);
+    try {
+      localStorage.setItem('rektrs_kds_kitchen_id', id);
+    } catch {
+      // ignore
+    }
+  };
   const [batchMode, setBatchMode] = useState(false);
   const [tickNow, setTickNow] = useState(0);
   const [pingNotice, setPingNotice] = useState<string | null>(null);
@@ -165,10 +185,19 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   const activeTickets = useMemo(() => {
     return ctx.kdsTickets.filter((t) => {
       if (t.status === 'BUMPED') return false;
+      if (activeKitchen) {
+        // Server-split tickets carry the kitchen name; legacy tickets fall
+        // back to station matching so nothing disappears.
+        const belongs =
+          t.stationFilter === activeKitchen.name ||
+          (t.stationFilter === 'All' &&
+            t.items.some((i) => activeKitchen.stations.includes(i.station)));
+        if (!belongs) return false;
+      }
       if (station === 'All') return true;
       return t.items.some((i) => i.station === station);
     });
-  }, [ctx.kdsTickets, station]);
+  }, [ctx.kdsTickets, station, activeKitchen]);
 
   // All-Day Production Counter
   const allDayCounts = useMemo(() => {
@@ -176,6 +205,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
     for (const t of activeTickets) {
       for (const item of t.items) {
         if (station !== 'All' && item.station !== station) continue;
+        if (activeKitchen && !activeKitchen.stations.includes(item.station)) continue;
         map[item.name] = (map[item.name] || 0) + item.qty;
       }
     }
@@ -614,6 +644,34 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
       {/* Top KDS Control Header */}
       <div className="px-5 py-3.5 border-b border-slate-800 bg-[#111827] flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2 overflow-x-auto">
+          {kdsKitchens.length > 1 && (
+            <>
+              <button
+                type="button"
+                onClick={() => selectKitchen('ALL')}
+                className={`min-h-[44px] px-4 rounded-lg text-sm font-bold whitespace-nowrap cursor-pointer ${
+                  !activeKitchen ? 'bg-white text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                }`}
+              >
+                Expo (All Kitchens)
+              </button>
+              {kdsKitchens.map((k) => (
+                <button
+                  key={k.id}
+                  type="button"
+                  onClick={() => selectKitchen(k.id)}
+                  className={`min-h-[44px] px-4 rounded-lg text-sm font-bold whitespace-nowrap cursor-pointer ${
+                    activeKitchen?.id === k.id
+                      ? 'bg-white text-slate-950'
+                      : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  }`}
+                >
+                  {k.name}
+                </button>
+              ))}
+              <span className="w-px h-8 bg-slate-700 shrink-0" />
+            </>
+          )}
           {STATIONS.map((st) => (
             <button
               key={st}
@@ -1204,7 +1262,11 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
                   {/* Ticket Items */}
                   <div className="flex-1 overflow-y-auto p-4 space-y-3">
                     {ticket.items
-                      .filter((i) => station === 'All' || i.station === station)
+                      .filter(
+                        (i) =>
+                          (station === 'All' || i.station === station) &&
+                          (!activeKitchen || activeKitchen.stations.includes(i.station))
+                      )
                       .map((item, itemIndex) => {
                         const prepSyncDelay = maxPrep - item.prepMinutes;
                         const batchMatch =

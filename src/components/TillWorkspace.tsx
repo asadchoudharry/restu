@@ -801,8 +801,8 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
     // prints locally (Bluetooth/LAN/OS) so the kitchen never waits for internet.
     const queueOfflineAndPrintKot = (reason: string) => {
       onQueueOfflineOrder(payload);
-      if (mode !== 'HOLD' && hardwareHub.shouldAutoPrintKot(kdsActive)) {
-        void hardwareHub.printKitchenKot(
+      if (mode !== 'HOLD') {
+        void hardwareHub.printOrderKots(
           {
             orderNumber: `OFFLINE-${String(payload.idempotencyKey).slice(-6).toUpperCase()}`,
             channel,
@@ -814,7 +814,9 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             items: activeCartItems,
             orderNote: orderNote.trim() || undefined,
           },
-          ctx.branchName
+          ctx.branchName,
+          ctx.enterpriseProfile?.kitchens,
+          kdsActive
         );
       }
       setCart([]);
@@ -944,11 +946,8 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       // No KDS screen (module off or display off) = paper KOT kitchen:
       // the KOT auto-prints on Fire, and also on direct Pay so a paid
       // counter order still reaches the kitchen printer.
-      if (
-        (mode === 'FIRE' || (mode === 'PAY' && !activeHeldOrder)) &&
-        hardwareHub.shouldAutoPrintKot(kdsActive)
-      ) {
-        void hardwareHub.printKitchenKot(
+      if (mode === 'FIRE' || (mode === 'PAY' && !activeHeldOrder)) {
+        void hardwareHub.printOrderKots(
           {
             orderNumber: data.order.orderNumber,
             channel: data.order.channel,
@@ -957,7 +956,9 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             items: data.order.items,
             orderNote: data.order.orderNote,
           },
-          ctx.branchName
+          ctx.branchName,
+          ctx.enterpriseProfile?.kitchens,
+          kdsActive
         );
       }
       showToast(

@@ -775,6 +775,58 @@ function isModuleActive(moduleId: ModuleId): boolean {
   return Boolean(mod?.active);
 }
 
+/**
+ * Two-kitchen routing: split one order's KDS ticket per configured kitchen
+ * (items by station) so each kitchen sees and bumps only its own items.
+ * KOT-only kitchens get no KDS ticket. Unassigned stations go to Expo.
+ * No kitchens configured = previous single-ticket behaviour.
+ */
+function pushKdsTicketsSplitByKitchen(
+  base: {
+    id: string;
+    orderId: string;
+    orderNumber: string;
+    channel: OrderChannel;
+    tableName?: string;
+    waiterOrCashier: string;
+    status: 'ACTIVE' | 'HOLD_FOR_RIDER' | 'HELD_COURSE' | 'BUMPED';
+    courseNo?: 1 | 2 | 3;
+    createdAt: string;
+    virtualBrand?: string;
+  },
+  items: OrderItem[]
+): void {
+  const kitchens = (db.enterpriseProfile?.kitchens || []).filter((k) => k.enabled);
+  if (kitchens.length === 0) {
+    db.kdsTickets.push({ ...base, stationFilter: 'All', elapsedSecondsOffset: 0, items });
+    return;
+  }
+  const assigned = new Set<string>();
+  for (const kitchen of kitchens) {
+    const kitchenItems = items.filter((it) => kitchen.stations.includes(it.station));
+    if (kitchenItems.length === 0) continue;
+    kitchenItems.forEach((it) => assigned.add(it.lineId));
+    if (kitchen.output === 'KOT') continue; // paper-KOT kitchen: no KDS ticket
+    db.kdsTickets.push({
+      ...base,
+      id: `${base.id}-${kitchen.id}`,
+      stationFilter: kitchen.name,
+      elapsedSecondsOffset: 0,
+      items: kitchenItems,
+    });
+  }
+  const unassigned = items.filter((it) => !assigned.has(it.lineId));
+  if (unassigned.length > 0) {
+    db.kdsTickets.push({
+      ...base,
+      id: `${base.id}-expo`,
+      stationFilter: 'All',
+      elapsedSecondsOffset: 0,
+      items: unassigned,
+    });
+  }
+}
+
 function requireModule(moduleId: ModuleId) {
   return (_req: Request, res: Response, next: NextFunction) => {
     if (!isModuleActive(moduleId)) {
@@ -4047,43 +4099,43 @@ async function startServer() {
       const sortedCourses = Array.from(courseGroups.entries()).sort((a, b) => a[0] - b[0]);
       if (sortedCourses.length <= 1) {
         const [courseNo, groupItems] = sortedCourses[0] || [1, sanitizedItems];
-        db.kdsTickets.push({
-          id: `kds-${seq}`,
-          orderId: order.id,
-          orderNumber,
-          channel,
-          tableName: tbl?.name,
-          waiterOrCashier: getCurrentUser()?.name ?? 'Ali Raza',
-          stationFilter: 'All',
-          status: channel === 'DELIVERY' ? 'HOLD_FOR_RIDER' : courseNo > 1 && mode === 'FIRE' ? 'HELD_COURSE' : 'ACTIVE',
-          courseNo: (courseNo as 1 | 2 | 3),
-          createdAt: order.createdAt,
-          elapsedSecondsOffset: 0,
-          items: groupItems,
-          virtualBrand: order.virtualBrand,
-        });
-      } else {
-        for (const [courseNo, groupItems] of sortedCourses) {
-          db.kdsTickets.push({
-            id: `kds-${seq}-c${courseNo}`,
+        pushKdsTicketsSplitByKitchen(
+          {
+            id: `kds-${seq}`,
             orderId: order.id,
-            orderNumber: `${orderNumber} · C${courseNo}`,
+            orderNumber,
             channel,
             tableName: tbl?.name,
             waiterOrCashier: getCurrentUser()?.name ?? 'Ali Raza',
-            stationFilter: 'All',
-            status:
-              channel === 'DELIVERY'
-                ? 'HOLD_FOR_RIDER'
-                : courseNo === 1
-                  ? 'ACTIVE'
-                  : 'HELD_COURSE',
+            status: channel === 'DELIVERY' ? 'HOLD_FOR_RIDER' : courseNo > 1 && mode === 'FIRE' ? 'HELD_COURSE' : 'ACTIVE',
             courseNo: (courseNo as 1 | 2 | 3),
             createdAt: order.createdAt,
-            elapsedSecondsOffset: 0,
-            items: groupItems,
             virtualBrand: order.virtualBrand,
-          });
+          },
+          groupItems
+        );
+      } else {
+        for (const [courseNo, groupItems] of sortedCourses) {
+          pushKdsTicketsSplitByKitchen(
+            {
+              id: `kds-${seq}-c${courseNo}`,
+              orderId: order.id,
+              orderNumber: `${orderNumber} · C${courseNo}`,
+              channel,
+              tableName: tbl?.name,
+              waiterOrCashier: getCurrentUser()?.name ?? 'Ali Raza',
+              status:
+                channel === 'DELIVERY'
+                  ? 'HOLD_FOR_RIDER'
+                  : courseNo === 1
+                    ? 'ACTIVE'
+                    : 'HELD_COURSE',
+              courseNo: (courseNo as 1 | 2 | 3),
+              createdAt: order.createdAt,
+              virtualBrand: order.virtualBrand,
+            },
+            groupItems
+          );
         }
       }
     }

@@ -1,6 +1,34 @@
 import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import type { KdsTicket, Order, OrderItem, TenderLine } from '../types/rektrs.ts';
+import type { KdsTicket, KitchenProfile, Order, OrderItem, TenderLine } from '../types/rektrs.ts';
+
+export const ALL_KITCHEN_STATIONS = ['Grill', 'Tandoor', 'Fryer', 'Drinks', 'Karahi'];
+
+export function defaultKitchens(): KitchenProfile[] {
+  return [
+    {
+      id: 'kitchen-1',
+      name: 'Kitchen 1',
+      stations: [...ALL_KITCHEN_STATIONS],
+      output: 'AUTO',
+      kotTransport: 'BLUETOOTH',
+      enabled: true,
+    },
+    {
+      id: 'kitchen-2',
+      name: 'Kitchen 2',
+      stations: [],
+      output: 'KOT',
+      kotTransport: 'BLUETOOTH',
+      enabled: false,
+    },
+  ];
+}
+
+export function resolveKitchens(kitchens?: KitchenProfile[] | null): KitchenProfile[] {
+  const list = (kitchens || []).filter((k) => k && k.id);
+  return list.length > 0 ? list : defaultKitchens();
+}
 import { formatPKR, generateZatcaTlvBase64 } from '../utils/money.ts';
 import { playDrawerKickSound } from '../utils/sound.ts';
 
@@ -742,7 +770,11 @@ class HardwareHubController {
     }
   }
 
-  private async writeBleEscPos(bytes: Uint8Array): Promise<void> {
+  private async writeBleEscPos(bytes: Uint8Array, printerName?: string): Promise<void> {
+    if (printerName && this.state.bluetoothPrinterName !== printerName) {
+      this.bleWriteChar = null;
+      this.patch({ bluetoothPrinterName: printerName, bluetoothPrinterConnected: false });
+    }
     if (!this.bleWriteChar) {
       const ok = await this.reconnectBluetoothPrinter();
       if (!ok || !this.bleWriteChar) throw new Error('Bluetooth kitchen printer is not connected.');
@@ -1204,16 +1236,16 @@ class HardwareHubController {
       orderNote?: string;
     },
     branchName: string,
-    opts?: { forceOsDialog?: boolean; isRetry?: boolean }
+    opts?: { forceOsDialog?: boolean; isRetry?: boolean; kitchen?: KitchenProfile }
   ): Promise<EscPosJob> {
     const width = this.state.printerPaperWidth;
     const { bytes, textPreview } = buildEscPosKot(ticket, branchName, width);
-    const transport = this.state.kotPrinterTransport;
+    const transport = opts?.kitchen?.kotTransport || this.state.kotPrinterTransport;
     let tx: { transport: PrinterTransport; ok: boolean; statusMessage: string } | null = null;
 
     if (!opts?.forceOsDialog && transport === 'BLUETOOTH') {
       try {
-        await this.writeBleEscPos(bytes);
+        await this.writeBleEscPos(bytes, opts?.kitchen?.bluetoothPrinterName || undefined);
         tx = {
           transport: 'BLUETOOTH',
           ok: true,
@@ -1227,7 +1259,7 @@ class HardwareHubController {
         };
       }
     } else if (!opts?.forceOsDialog && transport === 'LAN') {
-      tx = await this.transmitRawEscPos(bytes, `KOT ${ticket.orderNumber}`, this.state.kotPrinterIp);
+      tx = await this.transmitRawEscPos(bytes, `KOT ${ticket.orderNumber}`, opts?.kitchen?.kotPrinterIp || this.state.kotPrinterIp);
     }
 
     const needsOsDialog = Boolean(opts?.forceOsDialog || !tx || !tx.ok || transport === 'OS_PRINT');
@@ -1321,6 +1353,52 @@ class HardwareHubController {
         attempts: (this.state.failedKotQueue.find((q) => q.orderNumber === ticket.orderNumber)?.attempts || 0) + (finalTx.ok ? 1 : 0),
       }
     );
+  }
+
+  /**
+   * Split an order's KOT per kitchen (items by station) and print each
+   * kitchen's ticket on its own printer. KDS-only kitchens are skipped;
+   * AUTO kitchens follow the terminal KDS/auto-print settings.
+   */
+  public async printOrderKots(
+    ticket: {
+      orderNumber: string;
+      channel: string;
+      tableName?: string;
+      waiterOrCashier: string;
+      items: OrderItem[];
+      orderNote?: string;
+    },
+    branchName: string,
+    kitchens: KitchenProfile[] | undefined,
+    kdsModuleActive: boolean
+  ): Promise<EscPosJob[]> {
+    const profiles = resolveKitchens(kitchens).filter((k) => k.enabled);
+    const jobs: EscPosJob[] = [];
+    const assigned = new Set<string>();
+    for (const kitchen of profiles) {
+      const items = ticket.items.filter((it) => kitchen.stations.includes(it.station));
+      if (items.length === 0) continue;
+      items.forEach((it) => assigned.add(it.lineId));
+      const shouldPrint =
+        kitchen.output === 'KOT' ||
+        kitchen.output === 'BOTH' ||
+        (kitchen.output === 'AUTO' && this.shouldAutoPrintKot(kdsModuleActive));
+      if (!shouldPrint) continue;
+      jobs.push(
+        await this.printKitchenKot(
+          { ...ticket, items },
+          profiles.length > 1 ? `${branchName} · ${kitchen.name}` : branchName,
+          { kitchen }
+        )
+      );
+    }
+    // Items belonging to no configured kitchen still need paper when there is no KDS.
+    const unassigned = ticket.items.filter((it) => !assigned.has(it.lineId));
+    if (unassigned.length > 0 && this.shouldAutoPrintKot(kdsModuleActive)) {
+      jobs.push(await this.printKitchenKot({ ...ticket, items: unassigned }, branchName));
+    }
+    return jobs;
   }
 
   /** Retry every queued failed KOT (e.g. after reconnecting the Bluetooth/LAN kitchen printer). */
