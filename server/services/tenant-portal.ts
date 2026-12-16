@@ -49,22 +49,26 @@ export function normalizeAndValidateDomain(raw: string): { ok: true; domain: str
   if (cleaned === 'localhost' || cleaned.endsWith('.local') || cleaned.endsWith('.internal')) {
     return { ok: false, message: 'Local or internal hostnames cannot be registered as custom domains.' };
   }
+  if (
+    cleaned === 'zillbill.com' ||
+    cleaned.endsWith('.zillbill.com') ||
+    cleaned === 'rektrs.com' ||
+    cleaned.endsWith('.rektrs.com')
+  ) {
+    return { ok: false, message: 'Zill Bill / Rektrs platform domains cannot be registered as a tenant custom domain. Use your own restaurant domain.' };
+  }
   return { ok: true, domain: cleaned };
 }
 
 export function buildDomainRecord(domain: string, tenantSlug: string): TenantCustomDomain {
-  const token = crypto
-    .createHash('sha256')
-    .update(`zillbill-dns:${tenantSlug}:${domain}`)
-    .digest('hex')
-    .slice(0, 20);
+  const token = crypto.randomBytes(16).toString('hex');
 
   return {
     id: `dom-${Date.now().toString(36)}-${Math.floor(Math.random() * 900 + 100)}`,
     domain,
     cnameHost: domain,
     cnameTarget: process.env.CUSTOM_DOMAIN_CNAME_TARGET || `${tenantSlug}.zillbill.com`,
-    aRecordTarget: process.env.CUSTOM_DOMAIN_A_RECORD || '129.146.96.133',
+    aRecordTarget: process.env.CUSTOM_DOMAIN_A_RECORD || '72.61.214.64',
     tenantSlug,
     txtHost: `_zillbill-verify.${domain}`,
     txtValue: `zillbill-site-verification=${token}`,

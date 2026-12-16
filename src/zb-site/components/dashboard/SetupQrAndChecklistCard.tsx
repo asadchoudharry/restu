@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   Building2,
   CheckCircle2,
@@ -22,40 +23,20 @@ interface SetupQrAndChecklistCardProps {
   dashboard: DashboardResponse;
 }
 
-function SimpleQrSvg({ value }: { value: string }) {
-  // Deterministic visual 21x21 finder + hash matrix for terminal quick-scan preview & printable setup sheet
-  const size = 21;
-  let seed = 2166136261;
-  for (let i = 0; i < value.length; i += 1) {
-    seed ^= value.charCodeAt(i);
-    seed = Math.imul(seed, 16777619);
-  }
-  const isFinder = (r: number, c: number) =>
-    (r < 7 && c < 7) || (r < 7 && c >= size - 7) || (r >= size - 7 && c < 7);
-
-  const cells: Array<{ r: number; c: number }> = [];
-  for (let r = 0; r < size; r += 1) {
-    for (let c = 0; c < size; c += 1) {
-      if (isFinder(r, c)) {
-        const lr = r >= size - 7 ? r - (size - 7) : r;
-        const lc = c >= size - 7 ? c - (size - 7) : c;
-        const border = lr === 0 || lr === 6 || lc === 0 || lc === 6;
-        const center = lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4;
-        if (border || center) cells.push({ r, c });
-      } else {
-        const bit = ((seed ^ (r * 31 + c * 17)) >>> ((r + c) % 16)) & 1;
-        if (bit === 1) cells.push({ r, c });
-      }
-    }
-  }
-
-  return (
-    <svg viewBox={`0 0 ${size} ${size}`} className="w-28 h-28 bg-white p-1.5 rounded-lg border border-[#101820]/15">
-      {cells.map((cell) => (
-        <rect key={`${cell.r}-${cell.c}`} x={cell.c} y={cell.r} width={1} height={1} fill="#101820" />
-      ))}
-    </svg>
-  );
+function RealQrCode({ value }: { value: string }) {
+  const [dataUrl, setDataUrl] = useState('');
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    setFailed(false);
+    void QRCode.toDataURL(value, { width: 224, margin: 2, errorCorrectionLevel: 'M' })
+      .then((url) => { if (!cancelled) setDataUrl(url); })
+      .catch(() => { if (!cancelled) setFailed(true); });
+    return () => { cancelled = true; };
+  }, [value]);
+  if (failed) return <p role="alert" className="text-xs text-red-600">QR code could not be generated. Use the address below.</p>;
+  if (!dataUrl) return <div className="w-28 h-28 rounded-lg border border-[#101820]/15 bg-[#F7F8F3] animate-pulse" aria-label="Generating QR code" />;
+  return <img src={dataUrl} alt={`Scannable QR code for ${value}`} className="w-28 h-28 bg-white p-1.5 rounded-lg border border-[#101820]/15" />;
 }
 
 export function SetupQrAndChecklistCard({ dashboard }: SetupQrAndChecklistCardProps) {
@@ -169,7 +150,7 @@ export function SetupQrAndChecklistCard({ dashboard }: SetupQrAndChecklistCardPr
 
         <div className="pt-2 border-t border-[#101820]/10 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap gap-1.5">
-            {(dashboard.surfaces || []).slice(0, 4).map((surf) => (
+            {(dashboard.surfaces || []).map((surf) => (
               <button
                 key={surf.id}
                 type="button"
@@ -265,13 +246,13 @@ export function SetupQrAndChecklistCard({ dashboard }: SetupQrAndChecklistCardPr
               </button>
             </div>
             <div className="flex justify-center py-2">
-              <SimpleQrSvg value={qrSurface.url} />
+              <RealQrCode value={qrSurface.url} />
             </div>
             <div className="font-mono-tabular text-xs bg-[#F7F8F3] border border-[#101820]/10 rounded-lg p-2.5 break-all text-[#101820]">
               {qrSurface.url}
             </div>
             <p className="text-xs text-[#64748B]">
-              Open this address on your {qrSurface.role.toLowerCase()} tablet and sign in with your branch 4–6 digit Staff PIN.
+              Scan this QR code on your {qrSurface.role.toLowerCase()} tablet, then sign in with Staff PIN or Username & Password.
             </p>
           </div>
         </div>

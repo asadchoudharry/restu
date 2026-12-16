@@ -66,10 +66,12 @@ export function getTenantHref(slug: string, surfacePath = ''): string {
 }
 
 export function getAppHref(path = '/dashboard'): string {
-  const ctx = getHostContext();
+  // Unified app: dashboard/login live on zillbill.com itself. Never send
+  // users to the legacy app host (different deployment, root 404).
   const normalized = path.startsWith('/') ? path : `/${path}`;
-  if (ctx.isProductionDomain && ctx.kind !== 'app') {
-    return `https://app.zillbill.com${normalized}`;
+  const ctx = getHostContext();
+  if (ctx.isProductionDomain && ctx.kind === 'tenant') {
+    return `https://zillbill.com${normalized}`;
   }
   return normalized;
 }

@@ -292,7 +292,7 @@ export const SendqonApiSetupPanel: React.FC<Props> = ({ tenantId, onNotify, onSt
 
       {!vaultPersistent && (
         <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900">
-          <strong>Vault Note:</strong> Set <code className="font-mono">REKTRS_VAULT_MASTER_KEY</code> on your VPS environment so encrypted Sendqon API keys persist cleanly across server restarts.
+          <strong>Vault Note:</strong> Set <code className="font-mono">BYOC_ENCRYPTION_KEY</code> on your VPS environment so encrypted Sendqon API keys persist cleanly across server restarts.
         </div>
       )}
 

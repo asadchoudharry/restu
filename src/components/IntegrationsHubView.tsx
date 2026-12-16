@@ -21,6 +21,7 @@ import type { BranchIntegrationConfig, SystemContextPayload, WebhookEventSummary
 import { PaymentGatewaysStudio } from './PaymentGatewaysStudio';
 import { FiscalAndZatcaStudio } from './FiscalAndZatcaStudio';
 import { FoodpandaMiddlewareConsole } from './FoodpandaMiddlewareConsole';
+import { GeminiApiSetupPanel } from './GeminiApiSetupPanel';
 
 interface OutboxJobItem {
   id: string;
@@ -58,7 +59,7 @@ interface PaymentTxnPreview {
 interface ProviderSpec {
   providerId: string;
   label: string;
-  category: 'PAYMENT' | 'FISCAL' | 'WHATSAPP' | 'NVR' | 'AGGREGATOR';
+  category: 'PAYMENT' | 'FISCAL' | 'WHATSAPP' | 'NVR' | 'AGGREGATOR' | 'AI';
   defaultEndpointHint: string;
   webhookPathSegment: string;
   merchantIdLabel?: string;
@@ -66,7 +67,7 @@ interface ProviderSpec {
   secretLabel?: string;
 }
 
-type CategoryFilter = 'ALL' | 'AGGREGATOR' | 'PAYMENT' | 'OPS';
+type CategoryFilter = 'ALL' | 'AGGREGATOR' | 'PAYMENT' | 'OPS' | 'AI';
 
 interface Props {
   ctx: SystemContextPayload;
@@ -362,17 +363,18 @@ export const IntegrationsHubView: React.FC<Props> = ({
 
   const aggregatorProviders = providers.filter((p) => p.category === 'AGGREGATOR');
   const paymentProviders = providers.filter((p) => p.category === 'PAYMENT');
-  const opsProviders = providers.filter((p) => p.category !== 'AGGREGATOR' && p.category !== 'PAYMENT');
+  const opsProviders = providers.filter((p) => p.category !== 'AGGREGATOR' && p.category !== 'PAYMENT' && p.providerId !== 'WHATSAPP_CLOUD');
 
   const aggregatorLiveCount = aggregatorProviders.filter((p) => {
     const cfg = integrations.find((i) => i.providerId === p.providerId);
     return cfg?.status === 'CONFIGURED' && cfg.enabled;
   }).length;
 
-  const visibleProviders = providers.filter((p) => {
+  const visibleProviders = providers.filter((p) => p.providerId !== 'WHATSAPP_CLOUD').filter((p) => {
     if (categoryFilter === 'AGGREGATOR') return p.category === 'AGGREGATOR';
     if (categoryFilter === 'PAYMENT') return p.category === 'PAYMENT';
-    if (categoryFilter === 'OPS') return p.category !== 'AGGREGATOR' && p.category !== 'PAYMENT';
+    if (categoryFilter === 'OPS') return p.category !== 'AGGREGATOR' && p.category !== 'PAYMENT' && p.providerId !== 'WHATSAPP_CLOUD';
+    if (categoryFilter === 'AI') return false;
     return true;
   });
 
@@ -385,7 +387,7 @@ export const IntegrationsHubView: React.FC<Props> = ({
             Live Integrations & Delivery Aggregator Plugins
           </h2>
           <p className="text-xs text-slate-500 mt-0.5">
-            Configure encrypted live credentials for Foodpanda, Yango Food, Krave Mart, payment rails, fiscal APIs, WhatsApp Cloud, and CCTV webhooks.
+            Configure encrypted live credentials for Gemini AI, Foodpanda, Yango Food, Krave Mart, payment rails, fiscal APIs and CCTV webhooks. Sendqon WhatsApp/SMS is configured in Sendqon Automations, API Setup tab.
           </p>
         </div>
         <button
@@ -466,7 +468,8 @@ export const IntegrationsHubView: React.FC<Props> = ({
           { id: 'ALL' as const, label: 'All Integrations', count: providers.length },
           { id: 'AGGREGATOR' as const, label: 'Delivery Aggregators', count: aggregatorProviders.length },
           { id: 'PAYMENT' as const, label: 'Payment Gateways', count: paymentProviders.length },
-          { id: 'OPS' as const, label: 'Fiscal, WhatsApp & NVR', count: opsProviders.length },
+          { id: 'OPS' as const, label: 'Fiscal & NVR', count: opsProviders.length },
+          { id: 'AI' as const, label: 'Gemini AI', count: 1 },
         ].map((tab) => {
           const active = categoryFilter === tab.id;
           return (
@@ -485,6 +488,10 @@ export const IntegrationsHubView: React.FC<Props> = ({
           );
         })}
       </div>
+
+      {(categoryFilter === 'ALL' || categoryFilter === 'AI') && (
+        <GeminiApiSetupPanel apiFetch={apiFetch} onNotify={(msg) => onNotify(msg, 'success')} />
+      )}
 
       {(categoryFilter === 'ALL' || categoryFilter === 'PAYMENT') && (
         <PaymentGatewaysStudio

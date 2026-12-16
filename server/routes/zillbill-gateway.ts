@@ -31,6 +31,19 @@ import {
   type ProvisionPosTenantInput,
 } from '../services/zillbill-control-plane.ts';
 import { getUnifiedSessionSecret } from '../../src/middleware/auth.ts';
+import {
+  DEMO_BRANCH_NAME,
+  DEMO_META_KEY,
+  DEMO_OWNER_EMAIL,
+  DEMO_RESET_INTERVAL_MS,
+  DEMO_RESTAURANT_NAME,
+  DEMO_SLUG,
+  demoTenantEnabled,
+  generateDemoCredentials,
+  isDemoSlug,
+  type DemoCredentials,
+} from '../services/demo-tenant.ts';
+import { decryptByocSecret, encryptByocSecret } from '../../src/lib/crypto-vault.ts';
 import { isValidStaffPin, validateSurfaceRoleAccess } from '../services/rbac-policy.ts';
 import { checkPinLockout, clearPinLockout, recordFailedPinAttempt } from '../services/device-sessions.ts';
 import {
@@ -70,6 +83,7 @@ export interface ZillBillPosBridge {
     }
   ) => Promise<void>;
   syncTenantStatus: (slug: string, status: 'ACTIVE' | 'SUSPENDED' | 'ARCHIVED') => Promise<void>;
+  resetDemoTenant?: (creds: import('../services/demo-tenant.ts').DemoCredentials) => Promise<Record<string, number>>;
   syncTenantPlanModules?: (
     slug: string,
     plan: PlanId,
@@ -124,11 +138,11 @@ const MARKETING_SITEMAP_PATHS = [
   '/hardware',
   '/enterprise',
   '/solutions',
-  '/solutions/dine-in',
-  '/solutions/quick-service',
+  '/solutions/full-service-dining',
+  '/solutions/qsr-fast-casual',
   '/solutions/cafes-bakeries',
   '/solutions/cloud-kitchens',
-  '/solutions/multi-branch',
+  '/solutions/multi-branch-chains',
   '/resources',
   '/product-tours',
   '/live-sandbox',
@@ -455,7 +469,10 @@ function computeTrialDaysLeft(sub: SubscriptionRecord): number {
 
 function buildSurfaces(slug: string, req: Request): DashboardSurface[] {
   const prod = isProductionZillBillHost(req);
-  const base = prod ? `https://${slug}.zillbill.com` : `/t/${slug}`;
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const proto = forwardedProto || req.protocol || 'https';
+  const host = req.get('host') || 'zillbill.com';
+  const base = prod ? `https://${slug}.zillbill.com` : `${proto}://${host}/t/${slug}`;
   return [
     {
       id: 'pos',
@@ -1123,6 +1140,7 @@ export class ZillBillEngineStore {
     const mrrByPlan: Record<PlanId, number> = { starter: 0, growth: 0, pro: 0 };
 
     for (const b of bundles) {
+      if (isDemoSlug(b.tenant.slug)) continue;
       const effectiveMonthly = this.tenantOverridesBySlug[b.tenant.slug]?.custom_monthly_paisa ?? b.subscription.monthly_paisa;
       if (b.subscription.status === 'trial') trial += 1;
       if (b.subscription.status === 'active') active += 1;
@@ -1226,6 +1244,7 @@ export class ZillBillEngineStore {
     const previewTenants: Array<{ slug: string; restaurant_name: string; action: string; amount_paisa: number }> = [];
 
     for (const bundle of this.bundlesBySlug.values()) {
+      if (isDemoSlug(bundle.tenant.slug)) continue;
       const sub = bundle.subscription;
       if (sub.status !== 'trial' && sub.status !== 'active') continue;
       const deadlineIso = sub.status === 'trial' ? sub.trial_ends_at : sub.current_period_end;
@@ -1320,6 +1339,7 @@ export class ZillBillEngineStore {
     let tenantsSuspended = 0;
 
     for (const bundle of this.bundlesBySlug.values()) {
+      if (isDemoSlug(bundle.tenant.slug)) continue;
       const sub = bundle.subscription;
       if (sub.status !== 'trial' && sub.status !== 'active') continue;
 
@@ -1458,6 +1478,156 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     }
   }
 
+  // --- Owner demo restaurant: full access, credentials view, 5h reset ---
+  interface DemoMeta {
+    encryptedCredentials: unknown;
+    counts: Record<string, number> | null;
+    lastResetAt: string | null;
+    nextResetAt: string | null;
+  }
+  let demoMeta: DemoMeta | null = null;
+  let demoResetInFlight: Promise<Record<string, number>> | null = null;
+
+  function readDemoCredentials(): DemoCredentials | null {
+    if (!demoMeta?.encryptedCredentials) return null;
+    try {
+      return JSON.parse(decryptByocSecret(demoMeta.encryptedCredentials as never)) as DemoCredentials;
+    } catch {
+      return null;
+    }
+  }
+
+  async function saveDemoMeta(creds: DemoCredentials, counts: Record<string, number> | null): Promise<void> {
+    demoMeta = {
+      encryptedCredentials: encryptByocSecret(JSON.stringify(creds)),
+      counts,
+      lastResetAt: creds.lastResetAt,
+      nextResetAt: creds.nextResetAt,
+    };
+    await saveKeyedControlState(DEMO_META_KEY, demoMeta).catch(() => false);
+  }
+
+  function repairDemoBundle(creds: DemoCredentials): void {
+    const now = new Date();
+    const farFuture = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000).toISOString();
+    let user = store.usersByEmail.get(DEMO_OWNER_EMAIL);
+    if (!user) {
+      const ownerPassword = creds.ownerPassword || generateDemoCredentials().staffPassword;
+      creds.ownerPassword = ownerPassword;
+      user = {
+        id: 'acc_demo_restaurant',
+        email: DEMO_OWNER_EMAIL,
+        name: 'Zill Bill Demo Owner',
+        auth_provider: 'password',
+        password_hash: hashSecretScrypt(ownerPassword),
+        master_admin: false,
+        created_at: now.toISOString(),
+      };
+      store.usersByEmail.set(DEMO_OWNER_EMAIL, user);
+    } else if (user.master_admin) {
+      user.master_admin = false;
+    }
+    const existing = store.bundlesBySlug.get(DEMO_SLUG);
+    const bundle: StoredTenantBundle = {
+      account: {
+        id: existing?.account.id || user.id,
+        email: DEMO_OWNER_EMAIL,
+        owner_name: existing?.account.owner_name || 'Zill Bill Demo Owner',
+        restaurant_name: DEMO_RESTAURANT_NAME,
+        slug: DEMO_SLUG,
+        created_at: existing?.account.created_at || now.toISOString(),
+      },
+      tenant: {
+        id: existing?.tenant.id || 'ten_demo_restaurant',
+        account_id: existing?.account.id || user.id,
+        slug: DEMO_SLUG,
+        status: 'provisioned',
+        branch_name: DEMO_BRANCH_NAME,
+        tables_count: 8,
+        menu_items: existing?.tenant.menu_items?.length
+          ? existing.tenant.menu_items
+          : [
+              { name: 'Crispy Zinger Burger', price_paisa: 55000 },
+              { name: 'Lahori Chicken Karahi (Full)', price_paisa: 185000 },
+              { name: 'Chicken Malai Boti Platter', price_paisa: 92000 },
+              { name: 'Fresh Mint Margarita', price_paisa: 26000 },
+            ],
+        staff_pin_set: true,
+      },
+      staffPinHash: hashSecretScrypt(creds.staffPin),
+      subscription: {
+        id: existing?.subscription.id || 'sub_demo_restaurant',
+        status: 'active',
+        plan_id: 'pro',
+        sendqon_addon: true,
+        monthly_paisa: 0,
+        trial_ends_at: farFuture,
+        current_period_end: farFuture,
+      },
+      invoices: existing?.invoices?.length
+        ? existing.invoices
+        : [
+            {
+              id: 'inv_demo_001',
+              amount_paisa: 0,
+              status: 'paid',
+              kind: 'initial',
+              period_start: now.toISOString(),
+              period_end: farFuture,
+              created_at: now.toISOString(),
+              paid_at: now.toISOString(),
+            },
+          ],
+    };
+    store.bundlesBySlug.set(DEMO_SLUG, bundle);
+    store.slugByEmail.set(DEMO_OWNER_EMAIL, DEMO_SLUG);
+    store.tenantOverridesBySlug[DEMO_SLUG] = {
+      ...(store.tenantOverridesBySlug[DEMO_SLUG] || {}),
+      custom_monthly_paisa: 0,
+      custom_branches_limit: 10,
+    } as never;
+  }
+
+  async function resetDemoTenant(trigger: 'schedule' | 'manual' | 'boot'): Promise<Record<string, number>> {
+    if (demoResetInFlight) return demoResetInFlight;
+    demoResetInFlight = (async () => {
+      const previous = readDemoCredentials();
+      const creds = generateDemoCredentials(previous);
+      repairDemoBundle(creds);
+      const counts = posBridge?.resetDemoTenant
+        ? await posBridge.resetDemoTenant(creds)
+        : {};
+      await saveDemoMeta(creds, counts);
+      persistControlState({ tenantSlug: DEMO_SLUG, userEmail: DEMO_OWNER_EMAIL });
+      store.recordPlatformAudit({
+        actor_email: 'system@zillbill.com',
+        actor_role: 'MASTER_ADMIN',
+        action: 'DEMO_TENANT_RESET',
+        target_type: 'tenant',
+        target_id: DEMO_SLUG,
+        detail: `Demo restaurant reset (${trigger}); full-access demo data restored. Next reset in 5 hours.`,
+        ip_address: '',
+      });
+      return counts;
+    })().finally(() => {
+      demoResetInFlight = null;
+    });
+    return demoResetInFlight;
+  }
+
+  async function ensureDemoTenantOnBoot(): Promise<void> {
+    if (!demoTenantEnabled()) return;
+    demoMeta = await loadKeyedControlState<DemoMeta>(DEMO_META_KEY).catch(() => null);
+    const creds = readDemoCredentials();
+    const lastResetMs = demoMeta?.lastResetAt ? new Date(demoMeta.lastResetAt).getTime() : 0;
+    const due = !creds || !Number.isFinite(lastResetMs) || Date.now() - lastResetMs >= DEMO_RESET_INTERVAL_MS;
+    if (due) {
+      await resetDemoTenant('boot');
+    } else {
+      repairDemoBundle(creds);
+    }
+  }
+
   let hydrationSucceeded = false;
   async function ensureControlPlaneHydrated(): Promise<void> {
     if (!hydratedPromise) {
@@ -1509,10 +1679,26 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
             }
           }
         }
+        // Backfill normalized tables from the merged legacy+normalized state.
+        // This repairs databases where zb_tenants had bundles but zb_users was
+        // empty (the post-swap admin-login regression), without overwriting a
+        // usable credential with an empty one.
+        await Promise.allSettled([
+          ...Array.from(store.usersByEmail.values())
+            .filter((u) => u.email && u.password_hash)
+            .map((u) => upsertZbUser({ ...u, slug: store.slugByEmail.get(u.email.toLowerCase()) || null })),
+          ...Array.from(store.bundlesBySlug.values()).map((b) =>
+            upsertZbTenantBundle(b as unknown as Parameters<typeof upsertZbTenantBundle>[0])
+          ),
+        ]);
+        hydrationSucceeded = true;
+        await ensureDemoTenantOnBoot().catch((err) => {
+          console.warn('[zillbill-engine] Demo tenant ensure failed:', err instanceof Error ? err.message : String(err));
+        });
         for (const bundle of store.bundlesBySlug.values()) {
+          if (isDemoSlug(bundle.tenant.slug)) continue;
           await ensureLiveTenantSynced(bundle);
         }
-        hydrationSucceeded = true;
       })().catch((err) => {
         // Allow the next request to retry instead of caching the failure,
         // and never persist a degraded/empty store over the real snapshot.
@@ -1542,7 +1728,9 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     // Only write legacy snapshot when no O(1) scope was supplied (e.g. bulk admin ops),
     // and only after a successful hydration — a failed hydration must never
     // overwrite the real snapshot with a degraded in-memory store.
-    if (!scope?.userEmail && !scope?.tenantSlug && hydrationSucceeded) {
+    const degradedProductionStore =
+      process.env.NODE_ENV === 'production' && store.usersByEmail.size === 0;
+    if (!scope?.userEmail && !scope?.tenantSlug && hydrationSucceeded && !degradedProductionStore) {
       void saveZillBillControlState(store.exportSnapshot());
       for (const u of store.usersByEmail.values()) {
         const slug = store.slugByEmail.get(u.email.toLowerCase()) || null;
@@ -1583,12 +1771,40 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
   }, 15 * 60 * 1000);
   if (typeof billingTicker.unref === 'function') billingTicker.unref();
 
-  const hydrateMiddleware = (req: Request, _res: Response, next: NextFunction) => {
+  // Demo restaurant auto-reset: check every 5 minutes, reset when 5h elapsed.
+  const demoResetTicker = setInterval(() => {
+    if (!demoTenantEnabled()) return;
+    void ensureControlPlaneHydrated()
+      .then(async () => {
+        const lastResetMs = demoMeta?.lastResetAt ? new Date(demoMeta.lastResetAt).getTime() : 0;
+        if (!Number.isFinite(lastResetMs) || Date.now() - lastResetMs >= DEMO_RESET_INTERVAL_MS) {
+          await resetDemoTenant('schedule');
+        }
+      })
+      .catch((err) => {
+        console.warn('[zillbill-engine] Demo reset ticker failed:', err instanceof Error ? err.message : String(err));
+      });
+  }, 5 * 60 * 1000);
+  if (typeof demoResetTicker.unref === 'function') demoResetTicker.unref();
+
+  const hydrateMiddleware = (req: Request, res: Response, next: NextFunction) => {
     // Liveness/readiness probes must never wait on control-plane hydration.
     if (req.path === '/health' || req.path === '/ready' || req.path === '/v1/health' || req.path === '/v1/ready') { next(); return; }
     void ensureControlPlaneHydrated()
       .then(() => next())
-      .catch(() => next());
+      .catch(() => {
+        // Auth/admin must fail closed: running them against an empty store
+        // turns a database/hydration outage into a misleading 401 and can
+        // persist degraded state over the real control-plane snapshot.
+        if (req.path.startsWith('/v1/auth/') || req.path.startsWith('/v1/admin/')) {
+          res.status(503).json({
+            error: 'CONTROL_PLANE_UNAVAILABLE',
+            message: 'Account service is temporarily unavailable. Please try again shortly.',
+          });
+          return;
+        }
+        next();
+      });
   };
 
   router.use('/api', hydrateMiddleware);
@@ -3013,6 +3229,83 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       .map((b) => store.toAdminTenantView(b))
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
     res.json({ tenants, count: tenants.length });
+  });
+
+  const requireMasterOnly = (req: Request, res: Response, next: NextFunction) => {
+    const session = getZillBillSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'login required' });
+      return;
+    }
+    if (store.getAdminRole(session.email) !== 'MASTER_ADMIN') {
+      res.status(403).json({ error: 'MASTER_ADMIN_REQUIRED', message: 'Only the Master Admin can view demo credentials.' });
+      return;
+    }
+    (req as Request & { adminActor?: { email: string; name: string; role: AdminPlatformRole } }).adminActor = {
+      email: session.email,
+      name: session.name,
+      role: 'MASTER_ADMIN',
+    };
+    next();
+  };
+
+  // Seeded demo credentials only — never real user passwords or hashes.
+  router.get('/api/v1/admin/demo/credentials', requireMasterOnly, async (req, res) => {
+    if (!demoTenantEnabled()) {
+      res.status(404).json({ error: 'DEMO_DISABLED', message: 'Demo tenant is disabled.' });
+      return;
+    }
+    if (!demoMeta) demoMeta = await loadKeyedControlState<DemoMeta>(DEMO_META_KEY).catch(() => null);
+    const creds = readDemoCredentials();
+    if (!creds) {
+      res.status(404).json({ error: 'DEMO_NOT_SEEDED', message: 'Demo credentials have not been seeded yet. Reset the demo first.' });
+      return;
+    }
+    const owner = store.usersByEmail.get(DEMO_OWNER_EMAIL);
+    const ownerPasswordSeeded = Boolean(
+      creds.ownerPassword && owner?.password_hash && verifySecretScrypt(creds.ownerPassword, owner.password_hash)
+    );
+    auditAdminAction(req, 'DEMO_CREDENTIALS_VIEWED', 'tenant', DEMO_SLUG, 'Master Admin viewed seeded demo credentials.');
+    res.json({
+      ok: true,
+      demo: {
+        slug: DEMO_SLUG,
+        restaurantName: DEMO_RESTAURANT_NAME,
+        branchName: DEMO_BRANCH_NAME,
+        ownerEmail: DEMO_OWNER_EMAIL,
+        ownerPassword: ownerPasswordSeeded ? creds.ownerPassword : null,
+        ownerPasswordNote: ownerPasswordSeeded
+          ? 'Seeded demo owner password.'
+          : 'Owner password was set by the account owner and is not stored here. Use the staff username/password or PIN below, or reset the demo owner password from Super Admin.',
+        staffUsername: creds.staffUsername,
+        staffPassword: creds.staffPassword,
+        staffPin: creds.staffPin,
+        managerPin: creds.managerPin,
+        seededAt: creds.seededAt,
+        lastResetAt: demoMeta?.lastResetAt || creds.lastResetAt,
+        nextResetAt: demoMeta?.nextResetAt || creds.nextResetAt,
+        resetIntervalHours: 5,
+        counts: demoMeta?.counts || null,
+        loginUrl: '/login',
+        tenantUrl: `https://${DEMO_SLUG}.zillbill.com/pos`,
+      },
+    });
+  });
+
+  router.post('/api/v1/admin/demo/reset', requireMasterOnly, async (req, res) => {
+    if (!demoTenantEnabled()) {
+      res.status(404).json({ error: 'DEMO_DISABLED', message: 'Demo tenant is disabled.' });
+      return;
+    }
+    const counts = await resetDemoTenant('manual');
+    auditAdminAction(req, 'DEMO_TENANT_MANUAL_RESET', 'tenant', DEMO_SLUG, 'Master Admin manually reset the demo restaurant.');
+    res.json({
+      ok: true,
+      slug: DEMO_SLUG,
+      counts,
+      lastResetAt: demoMeta?.lastResetAt || null,
+      nextResetAt: demoMeta?.nextResetAt || null,
+    });
   });
 
   router.get('/api/v1/admin/tenants/:slug', requireMasterAdmin, (req, res) => {

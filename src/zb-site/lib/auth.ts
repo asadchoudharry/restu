@@ -17,6 +17,8 @@ async function parseAuthResponse(res: Response): Promise<AuthResult> {
     authenticated?: boolean;
     onboarded?: boolean;
     error?: string;
+    message?: string;
+    twoFactorRequired?: boolean;
     user?: {
       email?: string;
       name?: string;
@@ -26,7 +28,10 @@ async function parseAuthResponse(res: Response): Promise<AuthResult> {
   };
 
   if (!res.ok) {
-    throw new Error(data.error || `Authentication failed (${res.status}).`);
+    const err = new Error(data.message || data.error || `Authentication failed (${res.status}).`) as Error & { code?: string; twoFactorRequired?: boolean };
+    err.code = data.error;
+    err.twoFactorRequired = Boolean(data.twoFactorRequired || data.error === 'TWO_FACTOR_REQUIRED');
+    throw err;
   }
 
   if (!data.authenticated || !data.user?.email) {
@@ -91,6 +96,7 @@ export async function registerWithEmail(payload: {
 
 export async function loginWithEmail(payload: {
   email: string;
+  totpCode?: string;
   password: string;
 }): Promise<AuthResult> {
   const res = await fetch('/api/v1/auth/login', {

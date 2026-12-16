@@ -134,6 +134,12 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
   const [pinValue, setPinValue] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
   const [pinSubmitting, setPinSubmitting] = useState(false);
+  const [staffLoginMode, setStaffLoginMode] = useState<'PIN' | 'PASSWORD'>('PIN');
+  const [staffUsername, setStaffUsername] = useState('');
+  const [staffPassword, setStaffPassword] = useState('');
+  const [authPolicy, setAuthPolicy] = useState({ pinLoginEnabled: true, passwordLoginEnabled: true, requireBranchOnLogin: true });
+  const [authBranches, setAuthBranches] = useState<Array<{ id: string; branchCode: string; branchName: string }>>([]);
+  const [selectedBranchId, setSelectedBranchId] = useState('branch-main');
 
   const [posSessionReady, setPosSessionReady] = useState(false);
   const autoUnlockKeyRef = useRef<string | null>(null);
@@ -173,6 +179,24 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
   useEffect(() => {
     void loadTenant();
   }, [loadTenant]);
+
+  useEffect(() => {
+    void fetch('/api/v1/auth/policy', { headers: { 'X-Rektrs-Tenant': slug } })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!data?.ok) return;
+        if (data.policy) {
+          setAuthPolicy(data.policy);
+          if (!data.policy.pinLoginEnabled && data.policy.passwordLoginEnabled) setStaffLoginMode('PASSWORD');
+          if (data.policy.pinLoginEnabled && !data.policy.passwordLoginEnabled) setStaffLoginMode('PIN');
+        }
+        if (Array.isArray(data.branches) && data.branches.length > 0) {
+          setAuthBranches(data.branches);
+          setSelectedBranchId(data.branches[0].id);
+        }
+      })
+      .catch(() => {});
+  }, [slug]);
 
   // Auto-unlock live POS when logged-in Owner or Master Admin enters a surface
   useEffect(() => {
@@ -268,6 +292,63 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
     }
   };
 
+  const handleStaffPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPinSubmitting(true);
+    setPinError(null);
+    try {
+      const targetSurface = activeSurfaceId || 'pos';
+      const res = await fetch('/api/v1/auth/staff-password-login', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', 'X-Rektrs-Tenant': slug },
+        body: JSON.stringify({
+          username: staffUsername.trim(),
+          password: staffPassword,
+          branchId: authPolicy.requireBranchOnLogin ? selectedBranchId : undefined,
+          surface: targetSurface,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || data.error || 'Invalid username or password.');
+      setActiveTenantHeader(slug);
+      if (data.sessionToken) setMemorySessionToken(data.sessionToken);
+      setPosSessionReady(true);
+      setPinModalOpen(false);
+      setStaffPassword('');
+      toast.success('Username verified — launching live terminal.');
+      if (!activeSurfaceId) goSurface('/pos');
+    } catch (err) {
+      setPinError(err instanceof Error ? err.message : 'Invalid username or password.');
+    } finally {
+      setPinSubmitting(false);
+    }
+  };
+
+  const staffLoginTabs = authPolicy.pinLoginEnabled && authPolicy.passwordLoginEnabled ? (
+    <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl" role="tablist" aria-label="Staff login method">
+      <button type="button" role="tab" aria-selected={staffLoginMode === 'PIN'} onClick={() => { setStaffLoginMode('PIN'); setPinError(null); }} className={`min-h-[38px] rounded-lg text-xs font-bold cursor-pointer ${staffLoginMode === 'PIN' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'}`}>Staff PIN</button>
+      <button type="button" role="tab" aria-selected={staffLoginMode === 'PASSWORD'} onClick={() => { setStaffLoginMode('PASSWORD'); setPinError(null); }} className={`min-h-[38px] rounded-lg text-xs font-bold cursor-pointer ${staffLoginMode === 'PASSWORD' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'}`}>Username &amp; Password</button>
+    </div>
+  ) : null;
+
+  const branchSelect = authPolicy.requireBranchOnLogin && authBranches.length > 0 ? (
+    <label className="block space-y-1">
+      <span className="text-[11px] font-semibold uppercase tracking-wider opacity-65">Select Branch</span>
+      <select value={selectedBranchId} onChange={(e) => setSelectedBranchId(e.target.value)} className="w-full min-h-[42px] px-3 rounded-lg border border-slate-300 bg-white text-sm font-semibold text-slate-900">
+        {authBranches.map((b) => <option key={b.id} value={b.id}>{b.branchName} ({b.branchCode})</option>)}
+      </select>
+    </label>
+  ) : null;
+
+  const staffPasswordFields = (
+    <div className="space-y-3">
+      {branchSelect}
+      <input required autoComplete="username" value={staffUsername} onChange={(e) => { setStaffUsername(e.target.value); setPinError(null); }} placeholder="Staff Username" aria-label="Staff Username" className="w-full min-h-[46px] px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-900" />
+      <input required type="password" autoComplete="current-password" value={staffPassword} onChange={(e) => { setStaffPassword(e.target.value); setPinError(null); }} placeholder="Password" aria-label="Staff Password" className="w-full min-h-[46px] px-4 py-2 rounded-lg border border-slate-300 bg-white text-slate-900" />
+    </div>
+  );
+
   // AUD-POS-003: Render 2nd-screen Customer Pole Display immediately without blocking on owner PIN/auto-unlock
   const isPoleDisplay =
     typeof window !== 'undefined' &&
@@ -313,7 +394,7 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
           onSessionLocked={() => {
             setPosSessionReady(false);
             autoUnlockKeyRef.current = 'LOCKED';
-            toast.info('Terminal locked. Enter Staff PIN to resume.');
+            toast.info('Terminal locked. Sign in with Staff PIN or Username & Password to resume.');
           }}
         />
       </Suspense>
@@ -445,7 +526,7 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
             }`}
           >
             <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>{posSessionReady ? 'Terminal Ready' : 'Staff PIN'}</span>
+            <span>{posSessionReady ? 'Terminal Ready' : 'Staff Login'}</span>
           </button>
           <button
             type="button"
@@ -524,10 +605,18 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
                       Open Customer Dashboard
                     </button>
                   </div>
+                  {authPolicy.passwordLoginEnabled && (
+                    <form onSubmit={handleStaffPasswordSubmit} className="space-y-3 pt-2 border-t border-[#101820]/10">
+                      <h3 className="text-xs font-bold text-[#101820]">Manager / Owner Username &amp; Password</h3>
+                      {staffPasswordFields}
+                      {pinError && <p role="alert" className="text-xs text-red-600 font-medium">{pinError}</p>}
+                      <button type="submit" disabled={pinSubmitting} className="w-full min-h-[44px] px-5 py-2.5 text-sm font-semibold text-[#101820] bg-white hover:bg-[#F7F8F3] rounded-lg border border-[#101820]/20 disabled:opacity-60 cursor-pointer">{pinSubmitting ? 'Verifying…' : 'Sign In with Username'}</button>
+                    </form>
+                  )}
                 </div>
               ) : (
                 <form
-                  onSubmit={handlePinSubmit}
+                  onSubmit={staffLoginMode === 'PASSWORD' ? handleStaffPasswordSubmit : handlePinSubmit}
                   className={`p-5 rounded-xl border space-y-4 ${
                     isKitchenDark ? 'bg-white/5 border-white/12' : 'bg-[#F7F8F3] border-[#101820]/10'
                   }`}
@@ -546,6 +635,8 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
                     </p>
                   </div>
 
+                  {staffLoginTabs}
+                  {staffLoginMode === 'PASSWORD' ? staffPasswordFields : (
                   <div className="flex flex-col sm:flex-row gap-3 max-w-md">
                     <input
                       type="password"
@@ -574,7 +665,11 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
                     </button>
                   </div>
 
-                  {slug === 'rektrs' && (
+                  )}
+                  {staffLoginMode === 'PASSWORD' && (
+                    <button type="submit" disabled={pinSubmitting} className="min-h-[46px] px-5 py-2.5 text-sm font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] rounded-lg border border-[#101820]/15 disabled:opacity-60 cursor-pointer">{pinSubmitting ? 'Verifying…' : `Launch ${activeSurface.product}`}</button>
+                  )}
+                  {staffLoginMode === 'PIN' && slug === 'rektrs' && (
                     <button
                       type="button"
                       onClick={() => setPinValue('1234')}
@@ -671,23 +766,25 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Branch Staff PIN login"
+          aria-label="Branch staff login"
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-[#101820]/65"
           onClick={() => setPinModalOpen(false)}
         >
           <form
-            onSubmit={handlePinSubmit}
+            onSubmit={staffLoginMode === 'PASSWORD' ? handleStaffPasswordSubmit : handlePinSubmit}
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-sm rounded-2xl bg-white text-[#101820] border border-[#101820]/15 p-6 space-y-5 shadow-2xl"
           >
             <div className="space-y-1">
               <p className="text-xs font-mono-tabular text-[#64748B]">{tenant.slug}.zillbill.com</p>
-              <h2 className="text-lg font-bold">Enter Branch Staff PIN</h2>
+              <h2 className="text-lg font-bold">Branch Staff Login</h2>
               <p className="text-xs text-[#475569]">
                 Unlocks a 12-hour tenant-scoped live terminal session on this device.
               </p>
             </div>
 
+            {staffLoginTabs}
+            {staffLoginMode === 'PASSWORD' ? staffPasswordFields : (
             <input
               type="password"
               inputMode="numeric"
@@ -702,6 +799,7 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
               aria-label="Staff PIN"
               className="w-full min-h-[48px] px-4 py-2.5 text-center text-xl font-mono-tabular tracking-[0.4em] bg-[#F7F8F3] border border-[#101820]/18 rounded-lg"
             />
+            )}
 
             {slug === 'rektrs' && (
               <p className="text-[11px] text-[#64748B] text-center">
@@ -728,7 +826,7 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
                 disabled={pinSubmitting}
                 className="flex-1 min-h-[44px] px-4 py-2 text-sm font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] rounded-lg border border-[#101820]/15 disabled:opacity-60 cursor-pointer"
               >
-                {pinSubmitting ? 'Verifying…' : 'Verify PIN'}
+                {pinSubmitting ? 'Verifying…' : staffLoginMode === 'PASSWORD' ? 'Sign In' : 'Verify PIN'}
               </button>
             </div>
           </form>

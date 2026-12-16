@@ -24,8 +24,22 @@ export interface ModuleFeatureItem {
   coreProtected?: boolean;
 }
 
+export type ModuleSegment = 'SINGLE_BRANCH' | 'MULTI_BRANCH_ADDON' | 'FRANCHISE';
+
+export const MODULE_SEGMENT_BY_CODE: Record<FeatureModuleCode, ModuleSegment> = {
+  CORE_BRAND_OPS: 'SINGLE_BRANCH',
+  KITCHEN_GUEST_FLOW: 'SINGLE_BRANCH',
+  CRM_LOYALTY_GROWTH: 'SINGLE_BRANCH',
+  HR_SHIFT_LOSS_PREV: 'SINGLE_BRANCH',
+  COMPLIANCE_AI_COPILOT: 'SINGLE_BRANCH',
+  INVENTORY_SUPPLY_ERP: 'MULTI_BRANCH_ADDON',
+  EVENTS_CATERING_SUITE: 'MULTI_BRANCH_ADDON',
+  TREASURY_FINANCE_PRO: 'FRANCHISE',
+};
+
 export interface CommercialModule {
   moduleCode: FeatureModuleCode;
+  segment?: ModuleSegment;
   name: string;
   tagline: string;
   includedFromPlan: PricingPlanTier | 'ADD_ON_ONLY';
@@ -57,11 +71,14 @@ export const PLAN_RANK: Record<PricingPlanTier, number> = {
   ENTERPRISE: 4,
 };
 
+// Canonical Zill Bill pricing (owner ruling 2026-12-16): 6,000 / 12,000 /
+// 24,000. ENTERPRISE is the internal full-access tier (demo/master), billed
+// at the Pro ceiling so no stale 45,000 price can surface anywhere.
 export const PLAN_BASE_PRICE_PKR: Record<PricingPlanTier, number> = {
-  STARTER: 8_000,
-  GROWTH: 16_000,
-  PRO: 28_000,
-  ENTERPRISE: 45_000,
+  STARTER: 6_000,
+  GROWTH: 12_000,
+  PRO: 24_000,
+  ENTERPRISE: 24_000,
 };
 
 const tenantStates = new DurableTenantStore<TenantFeatureModulesState>('feature_modules');
@@ -476,6 +493,7 @@ export function provisionFeatureModulesForPlan(tenantId: string, plan: string): 
 export function getFeatureModuleCatalog() {
   return createDefaultModules().map((m) => ({
     moduleCode: m.moduleCode,
+    segment: MODULE_SEGMENT_BY_CODE[m.moduleCode],
     name: m.name,
     tagline: m.tagline,
     includedFromPlan: m.includedFromPlan,
@@ -707,6 +725,7 @@ export function buildFeatureModulesOverview(state: TenantFeatureModulesState) {
     const billableAddonPkr = mod.enabled && !includedInCurrentPlan ? mod.addonPricePkr : 0;
     return {
       ...mod,
+      segment: MODULE_SEGMENT_BY_CODE[mod.moduleCode],
       includedInCurrentPlan,
       billableAddonPkr,
       features: mod.features.map((f) => ({

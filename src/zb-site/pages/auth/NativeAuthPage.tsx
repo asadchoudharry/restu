@@ -84,24 +84,18 @@ export function NativeAuthPage({ mode, adminLogin = false }: NativeAuthPageProps
         ? await registerWithEmail(name.trim(), email.trim(), password)
         : await loginWithEmail(email.trim(), password);
 
-      if (!isSignup) {
-        const twoFaRes = await fetch(`/api/v1/security-push/2fa/status?email=${encodeURIComponent(email.trim().toLowerCase())}`, { credentials: 'include' });
-        if (twoFaRes.ok) {
-          const twoFaData = await twoFaRes.json();
-          if (twoFaData.enabled) {
-            setPending2FA({ email: email.trim().toLowerCase(), result });
-            setSubmitting(false);
-            return;
-          }
-        }
-      }
-
       toast.success(
         isSignup ? 'Account created! Let’s set up your restaurant.' : `Welcome back, ${result.name || result.email}.`
       );
       routeAfterAuth(result);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to authenticate right now.');
+      const authErr = err as Error & { code?: string; twoFactorRequired?: boolean };
+      if (!isSignup && (authErr.twoFactorRequired || authErr.code === 'TWO_FACTOR_REQUIRED')) {
+        setPending2FA({ email: email.trim().toLowerCase(), result: { email: email.trim().toLowerCase() } });
+        setError(null);
+      } else {
+        setError(err instanceof Error ? err.message : 'Unable to authenticate right now.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -113,15 +107,9 @@ export function NativeAuthPage({ mode, adminLogin = false }: NativeAuthPageProps
     setError(null);
     setSubmitting(true);
     try {
-      const res = await fetch('/api/v1/security-push/2fa/verify', {
-        credentials: 'include', method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: pending2FA.email, code: totpCode.trim() }),
-      });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.message || 'Invalid 2FA code.');
+      const result = await loginWithEmail(pending2FA.email, password, totpCode.trim());
       toast.success('2FA verified! Welcome back.');
-      routeAfterAuth(pending2FA.result);
+      routeAfterAuth(result);
     } catch (err) {
       setError(err instanceof Error ? err.message : '2FA verification failed.');
     } finally {

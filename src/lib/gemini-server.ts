@@ -2,19 +2,67 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { Ingredient, MenuItem, Order } from '../types/rektrs.ts';
 import type { MenuEngineeringReport } from './menu-engineering.ts';
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env['GEMINI_API_KEY'];
+export const GEMINI_MODELS = [
+  'gemini-4-hydrogen',
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'gemini-2.5-flash-lite',
+] as const;
+export type GeminiModelId = (typeof GEMINI_MODELS)[number];
+export const DEFAULT_GEMINI_MODEL: GeminiModelId = 'gemini-4-hydrogen';
+
+export interface GeminiTenantOptions {
+  apiKey?: string;
+  model?: string;
+}
+
+export function normalizeGeminiModel(model?: string | null): GeminiModelId {
+  return (GEMINI_MODELS as readonly string[]).includes(model || '')
+    ? (model as GeminiModelId)
+    : DEFAULT_GEMINI_MODEL;
+}
+
+function resolveGeminiApiKey(options?: GeminiTenantOptions): string {
+  const apiKey = (options?.apiKey || process.env['GEMINI_API_KEY'] || '').trim();
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error('GEMINI_API_KEY is not configured. Please add a valid key in Settings > Secrets.');
+    throw new Error(
+      'GEMINI_NOT_CONFIGURED: Add your Gemini API key in Admin > Live Integrations > Gemini AI, then enable it.'
+    );
   }
+  return apiKey;
+}
+
+function getGeminiClient(options?: GeminiTenantOptions): GoogleGenAI {
   return new GoogleGenAI({
-    apiKey,
+    apiKey: resolveGeminiApiKey(options),
     httpOptions: {
       headers: {
-        'User-Agent': 'aistudio-build',
+        'User-Agent': 'zillbill-pos',
       },
     },
   });
+}
+
+/** Honest connectivity check: validates the key + model with Google, no fake success. */
+export async function testGeminiConnection(
+  options: GeminiTenantOptions
+): Promise<{ ok: boolean; model: GeminiModelId; message: string }> {
+  const model = normalizeGeminiModel(options.model);
+  try {
+    const ai = getGeminiClient(options);
+    await ai.models.get({ model });
+    return { ok: true, model, message: `Gemini connection verified for model ${model}.` };
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    const message = /api key|permission|unauthenticated|401|403/i.test(raw)
+      ? 'Gemini rejected this API key. Check the key in Google AI Studio and paste it again.'
+      : /not found|404|model/i.test(raw)
+        ? `Gemini model ${model} is not available for this key. Choose another model and test again.`
+        : /quota|429|resource_exhausted/i.test(raw)
+          ? 'Gemini quota is exhausted for this key. Check Google AI Studio billing/quota.'
+          : 'Gemini connection test failed. Check the key and try again.';
+    return { ok: false, model, message };
+  }
 }
 
 export interface ParsedWhatsAppOrderResult {
@@ -36,9 +84,10 @@ export async function parseWhatsAppOrderWithGemini(
   catalog: MenuItem[],
   branchName: string,
   currency: string,
-  audio?: { base64: string; mimeType: string }
+  audio?: { base64: string; mimeType: string },
+  options?: GeminiTenantOptions
 ): Promise<ParsedWhatsAppOrderResult> {
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(options);
   const menuContext = catalog
     .filter((c) => !c.soldOut86)
     .map((c) => ({
@@ -59,7 +108,7 @@ export async function parseWhatsAppOrderWithGemini(
     : textPrompt;
 
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: normalizeGeminiModel(options?.model),
     contents,
     config: {
       systemInstruction:
@@ -129,9 +178,10 @@ export async function generatePrepForecastWithGemini(
   orders: Order[],
   catalog: MenuItem[],
   ingredients: Ingredient[],
-  branchName: string
+  branchName: string,
+  options?: GeminiTenantOptions
 ): Promise<AiPrepForecastResult> {
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(options);
   const itemCounts: Record<string, number> = {};
   for (const ord of orders) {
     if (ord.status === 'VOIDED') continue;
@@ -151,7 +201,7 @@ export async function generatePrepForecastWithGemini(
   };
 
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: normalizeGeminiModel(options?.model),
     contents: `Analyze this live restaurant branch snapshot and generate an actionable kitchen morning prep & KDS throttling forecast:\n${JSON.stringify(snapshot)}`,
     config: {
       systemInstruction:
@@ -230,9 +280,10 @@ export async function generateMenuEngineeringAdviceWithGemini(
   report: MenuEngineeringReport,
   ingredients: Ingredient[],
   branchName: string,
-  currency: string
+  currency: string,
+  options?: GeminiTenantOptions
 ): Promise<MenuEngineeringAdviceResult> {
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(options);
 
   const compactSnapshot = {
     branchName,
@@ -266,7 +317,7 @@ export async function generateMenuEngineeringAdviceWithGemini(
   };
 
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: normalizeGeminiModel(options?.model),
     contents: `Analyze this branch's live Kasavana & Smith BCG Menu Engineering profitability matrix and produce concrete, commercially realistic pricing, recipe cost-down, combo bundling, and repositioning actions:\n${JSON.stringify(compactSnapshot)}`,
     config: {
       systemInstruction:

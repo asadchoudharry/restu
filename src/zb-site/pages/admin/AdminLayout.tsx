@@ -39,6 +39,7 @@ const ADMIN_NAV_ITEMS = [
   { to: '/admin/sla-reports', label: 'SLA & WhatsApp Reports', icon: Activity },
   { to: '/admin/plans', label: 'Live Pricing & Plans', icon: Layers },
   { to: '/admin/modules', label: 'Modules & Switches', icon: Boxes },
+  { to: '/admin/hidden-demo', label: 'Demo Restaurant', icon: ShieldAlert },
   { to: '/admin/profile', label: 'My Profile', icon: UserRound },
 ] as const;
 

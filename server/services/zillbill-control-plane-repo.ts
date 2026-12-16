@@ -294,6 +294,43 @@ async function loadLegacyZbControlPlaneRecords(): Promise<{
   return { users, bundles };
 }
 
+export function mergeZbControlPlaneRecords(
+  normalized: { users: NormalizedZbUser[]; bundles: NormalizedZbTenantBundle[] },
+  legacy: { users: NormalizedZbUser[]; bundles: NormalizedZbTenantBundle[] } | null,
+): { users: NormalizedZbUser[]; bundles: NormalizedZbTenantBundle[] } {
+  const usersByEmail = new Map<string, NormalizedZbUser>();
+  for (const user of legacy?.users || []) {
+    if (user?.email && user.password_hash) usersByEmail.set(user.email.toLowerCase(), { ...user, email: user.email.toLowerCase() });
+  }
+  for (const user of normalized.users || []) {
+    if (!user?.email) continue;
+    const email = user.email.toLowerCase();
+    const legacyUser = usersByEmail.get(email);
+    // A partial normalized row must never shadow a usable legacy credential.
+    if (user.password_hash || !legacyUser) {
+      usersByEmail.set(email, {
+        ...legacyUser,
+        ...user,
+        email,
+        password_hash: user.password_hash || legacyUser?.password_hash || '',
+        master_admin: Boolean(user.master_admin || legacyUser?.master_admin),
+        slug: user.slug ?? legacyUser?.slug ?? null,
+        restaurant_name: user.restaurant_name || legacyUser?.restaurant_name || '',
+      });
+    }
+  }
+
+  const bundlesBySlug = new Map<string, NormalizedZbTenantBundle>();
+  for (const bundle of legacy?.bundles || []) {
+    if (bundle?.tenant?.slug && bundle?.account?.email) bundlesBySlug.set(bundle.tenant.slug.toLowerCase(), bundle);
+  }
+  for (const bundle of normalized.bundles || []) {
+    // Migration defaults can leave bundle_json='{}'; that is not a bundle.
+    if (bundle?.tenant?.slug && bundle?.account?.email) bundlesBySlug.set(bundle.tenant.slug.toLowerCase(), bundle);
+  }
+  return { users: Array.from(usersByEmail.values()), bundles: Array.from(bundlesBySlug.values()) };
+}
+
 /**
  * Cold hydration helper for startup / admin listing — loads all normalized records cleanly.
  */
@@ -338,8 +375,18 @@ export async function loadAllZbControlPlaneRecords(): Promise<{
     const users = ((uRes as unknown as { rows?: NormalizedZbUser[] }).rows || []);
     const bundles = ((tRes as unknown as { rows?: Array<{ bundle_json: NormalizedZbTenantBundle }> }).rows || [])
       .map((r) => r.bundle_json)
-      .filter(Boolean);
-    if (users.length > 0 || bundles.length > 0) return { users, bundles };
+      .filter((bundle) => Boolean(bundle?.tenant?.slug && bundle?.account?.email));
+    // Always merge legacy accounts. A migrated database can legitimately have
+    // tenant bundles in zb_tenants while zb_users is still empty; returning
+    // that partial normalized state used to erase every login, including the
+    // master admin whose credential remained in zb_accounts.
+    const legacy = await loadLegacyZbControlPlaneRecords().catch((err) => {
+      console.warn('[zillbill-control-plane] Legacy account merge unavailable:', err instanceof Error ? err.message : String(err));
+      return null;
+    });
+    const merged = mergeZbControlPlaneRecords({ users, bundles }, legacy);
+    if (merged.users.length > 0 || merged.bundles.length > 0) return merged;
+    return null;
   } catch (err) {
     // Migrations 013+ (zb_users / zb_tenants.bundle_json) may not be applied yet.
     // Never let that abort hydration: fall through to the legacy normalized

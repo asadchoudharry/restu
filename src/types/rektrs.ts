@@ -26,7 +26,7 @@ export interface TenantSummary {
 export interface BranchIntegrationConfig {
   id: string;
   providerId: string;
-  category: 'PAYMENT' | 'FISCAL' | 'WHATSAPP' | 'NVR' | 'AGGREGATOR';
+  category: 'PAYMENT' | 'FISCAL' | 'WHATSAPP' | 'NVR' | 'AGGREGATOR' | 'AI';
   endpointUrl: string;
   merchantId: string;
   secretPreview?: string;

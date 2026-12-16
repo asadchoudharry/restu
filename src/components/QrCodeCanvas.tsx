@@ -18,7 +18,11 @@ export const QrCodeCanvas: React.FC<QrCodeCanvasProps> = ({
 
   useEffect(() => {
     let active = true;
-    const payload = value.trim() || 'REKTRS-POS';
+    const payload = value.trim();
+    if (!payload) {
+      setDataUrl(null);
+      return;
+    }
     QRCode.toDataURL(payload, {
       width: size * 2,
       margin: 1,
@@ -47,7 +51,7 @@ export const QrCodeCanvas: React.FC<QrCodeCanvasProps> = ({
         className={`flex items-center justify-center rounded-lg border border-slate-200 bg-white text-[10px] font-medium text-slate-400 ${className}`}
         aria-label={label}
       >
-        QR
+        {value.trim() ? 'Generating QR…' : 'QR unavailable'}
       </div>
     );
   }

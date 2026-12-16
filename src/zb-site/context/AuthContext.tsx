@@ -13,7 +13,7 @@ interface AuthContextValue {
   session: AuthSession;
   loading: boolean;
   refreshSession: () => Promise<AuthSession>;
-  loginWithEmail: (email: string, password: string) => Promise<AuthResult>;
+  loginWithEmail: (email: string, password: string, totpCode?: string) => Promise<AuthResult>;
   registerWithEmail: (name: string, email: string, password: string) => Promise<AuthResult>;
   loginWithGoogle: () => Promise<AuthResult>;
   logout: () => Promise<void>;
@@ -37,8 +37,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     void refreshSession();
   }, [refreshSession]);
 
-  const loginWithEmail = useCallback(async (email: string, password: string) => {
-    const result = await apiLoginWithEmail({ email, password });
+  const loginWithEmail = useCallback(async (email: string, password: string, totpCode?: string) => {
+    const result = await apiLoginWithEmail({ email, password, totpCode });
     setSession({
       authenticated: result.authenticated,
       email: result.email,

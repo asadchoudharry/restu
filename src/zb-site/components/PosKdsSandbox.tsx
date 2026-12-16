@@ -1,3 +1,4 @@
+import QRCode from 'qrcode';
 import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
@@ -147,54 +148,18 @@ function formatElapsed(elapsedSec: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
-/** Deterministic SVG QR matrix representing the fiscal invoice reference */
+/** Real scannable QR encoding the fiscal invoice reference. */
 function FiscalQrGraphic({ seed }: { seed: string }) {
-  const size = 15;
-  const cells = useMemo(() => {
-    let hash = 2166136261;
-    for (let i = 0; i < seed.length; i += 1) {
-      hash ^= seed.charCodeAt(i);
-      hash = Math.imul(hash, 16777619);
-    }
-    const grid: boolean[][] = [];
-    for (let r = 0; r < size; r += 1) {
-      const row: boolean[] = [];
-      for (let c = 0; c < size; c += 1) {
-        const isFinder =
-          (r < 5 && c < 5) || (r < 5 && c >= size - 5) || (r >= size - 5 && c < 5);
-        if (isFinder) {
-          const lr = r >= size - 5 ? r - (size - 5) : r;
-          const lc = c >= size - 5 ? c - (size - 5) : c;
-          const border = lr === 0 || lr === 4 || lc === 0 || lc === 4;
-          const center = lr === 2 && lc === 2;
-          row.push(border || center);
-        } else {
-          hash ^= (r * 31 + c * 17) & 0xff;
-          hash = Math.imul(hash, 16777619);
-          row.push(((hash >>> 24) & 1) === 1);
-        }
-      }
-      grid.push(row);
-    }
-    return grid;
+  const [dataUrl, setDataUrl] = useState('');
+  useEffect(() => {
+    let cancelled = false;
+    void QRCode.toDataURL(seed, { width: 192, margin: 2, errorCorrectionLevel: 'M' })
+      .then((url) => { if (!cancelled) setDataUrl(url); })
+      .catch(() => { if (!cancelled) setDataUrl(''); });
+    return () => { cancelled = true; };
   }, [seed]);
-
-  return (
-    <svg
-      viewBox={`0 0 ${size} ${size}`}
-      width={96}
-      height={96}
-      role="img"
-      aria-label={`Fiscal QR verification code ${seed}`}
-      className="mx-auto bg-white p-1.5 border border-[#101820]/15 rounded-md"
-    >
-      {cells.map((row, r) =>
-        row.map((filled, c) =>
-          filled ? <rect key={`${r}-${c}`} x={c} y={r} width={1} height={1} fill="#101820" /> : null
-        )
-      )}
-    </svg>
-  );
+  if (!dataUrl) return <div className="mx-auto w-24 h-24 bg-white border border-[#101820]/15 rounded-md animate-pulse" aria-label="Generating fiscal QR code" />;
+  return <img src={dataUrl} width={96} height={96} alt={`Fiscal QR verification code ${seed}`} className="mx-auto bg-white p-1.5 border border-[#101820]/15 rounded-md" />;
 }
 
 export function PosKdsSandbox({ compact = false }: { compact?: boolean }) {

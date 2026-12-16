@@ -183,6 +183,7 @@ export function setStaffPasswordCredential(
     passwordHash: hashStaffPassword(password),
     updatedAt: new Date().toISOString(),
   });
+  persistTenantAuthState(tenantId, state);
 
   return { ok: true, staffId, username };
 }

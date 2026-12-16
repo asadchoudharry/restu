@@ -188,6 +188,21 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    if (enabledFeatureIds === null || activeTab === 'MODULES_CONTROL') return;
+    if (!enabledFeatureIds.includes(activeTab)) {
+      const firstEnabled = tabs.find((t) => enabledFeatureIds.includes(t.id));
+      if (firstEnabled) {
+        setActiveCategory(firstEnabled.category);
+        setActiveTab(firstEnabled.id);
+      } else {
+        setActiveTab('MODULES_CONTROL');
+      }
+    }
+    // tabs is a stable literal rebuilt per render; entitlements drive this.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [enabledFeatureIds, activeTab]);
+
   const handleModulesChanged = (nextIds: string[]) => {
     setEnabledFeatureIds(nextIds);
     if (activeTab !== 'MODULES_CONTROL' && !nextIds.includes(activeTab)) {
@@ -794,15 +809,17 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     id === 'MODULES_CONTROL' || enabledFeatureIds === null || enabledFeatureIds.includes(id);
 
   const visibleCategoryTabs = tabs.filter((t) => t.category === activeCategory && isTabEnabled(t.id));
+  // Owner rule: a department whose modules are all OFF is hidden entirely —
+  // never offer a tab that opens a disabled screen.
+  const visibleCategories = categories.filter((cat) =>
+    tabs.some((t) => t.category === cat.id && isTabEnabled(t.id))
+  );
 
   const handleSelectCategory = (catId: HubCategoryId) => {
+    const firstMatch = tabs.find((t) => t.category === catId && isTabEnabled(t.id));
+    if (!firstMatch) return;
     setActiveCategory(catId);
-    const firstMatch =
-      tabs.find((t) => t.category === catId && isTabEnabled(t.id)) ||
-      tabs.find((t) => t.category === catId);
-    if (firstMatch) {
-      setActiveTab(firstMatch.id);
-    }
+    setActiveTab(firstMatch.id);
   };
 
   return (
@@ -867,7 +884,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         {/* 7-Pillar Category Navigation + Organized Sub-Tabs (AUD-ERP-003: wrap cleanly, no clipped strip) */}
         <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-2.5 space-y-2.5">
           <div className="flex flex-wrap items-center gap-1.5 pb-2 border-b border-slate-100">
-            {categories.map((cat) => {
+            {visibleCategories.map((cat) => {
               const Icon = cat.icon;
               const isCatActive = activeCategory === cat.id && activeTab !== 'MODULES_CONTROL';
               return (

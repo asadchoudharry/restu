@@ -1,5 +1,5 @@
 import { distributedBus } from './server/services/distributed-bus.ts';
-import { getDurableStoreMetrics, hydrateTenantAcrossAllModules } from './server/services/durable-module-store.ts';
+import { deleteTenantAcrossAllModules, getDurableStoreMetrics, hydrateTenantAcrossAllModules } from './server/services/durable-module-store.ts';
 import { getControlPlaneWriteTelemetry } from './server/services/zillbill-control-plane-repo.ts';
 import {
   evaluateFiscalProviderReadiness,
@@ -17,7 +17,7 @@ import { createIdempotencyMiddleware } from './server/services/idempotency-servi
 import { recordNormalizedPosTransaction, UnbalancedJournalError } from './server/services/pos-transaction-ledger.ts';
 import { SnapshotConflictError } from './src/db/repository.ts';
 import { ModuleStateConflictError } from './server/services/durable-module-store.ts';
-import { findStaffByPasswordLogin, getTenantAuthPolicyState, listStaffUsernames, setStaffPasswordCredential, updateTenantAuthPolicy } from './server/services/tenant-auth-policy.ts';
+import { durableAuthPolicyStore, findStaffByPasswordLogin, getTenantAuthPolicyState, listStaffUsernames, setStaffPasswordCredential, updateTenantAuthPolicy } from './server/services/tenant-auth-policy.ts';
 import { createBulkImportRouter } from './server/routes/bulk-import.ts';
 import { createMediaRouter } from './server/routes/media.ts';
 import { createTaxEngineRouter } from './server/routes/tax-engine.ts';
@@ -49,7 +49,8 @@ import { createCrmChurnLoyaltyRouter } from './server/routes/crm-churn-loyalty.t
 import { createKitchenSlaThrottleRouter } from './server/routes/kitchen-sla-throttle.ts';
 import { createWasteSustainabilityRouter } from './server/routes/waste-sustainability.ts';
 import { createFeatureModulesRouter } from './server/routes/feature-modules.ts';
-import { createFeatureGateMiddleware, ensureFeatureModulesProvisioned, provisionFeatureModulesForPlan } from './server/services/feature-modules-engine.ts';
+import { applyPricingPlanPreset, createFeatureGateMiddleware, ensureFeatureModulesProvisioned, getTenantFeatureModulesState, provisionFeatureModulesForPlan } from './server/services/feature-modules-engine.ts';
+import { buildDemoDatabase, DEMO_BRANCH_NAME, DEMO_RESTAURANT_NAME, DEMO_SLUG, demoDataCounts } from './server/services/demo-tenant.ts';
 import { createProductionReadinessRouter } from './server/routes/production-readiness.ts';
 import { createLicenseComplianceRouter } from './server/routes/license-compliance.ts';
 import { createMenuAbUpsellRouter } from './server/routes/menu-ab-upsell.ts';
@@ -1502,6 +1503,56 @@ async function startServer() {
       ];
     },
 
+    async resetDemoTenant(creds) {
+      // Demo-only by construction: slug is hard-coded, never caller-supplied.
+      const slug = DEMO_SLUG;
+      if (!sqlBootstrapped) {
+        try {
+          await ensureTenantsSeeded(createSeedForTenant);
+          tenantsDirectory = await listTenantsFromSql();
+          sqlBootstrapped = true;
+        } catch {
+          sqlBootstrapped = true;
+        }
+      }
+      const fresh = buildDemoDatabase(creds);
+      const summary = await upsertTenantWithExactSlugInSql({
+        slug,
+        name: DEMO_RESTAURANT_NAME,
+        branchName: DEMO_BRANCH_NAME,
+        currency: 'PKR',
+        packageTier: 'ENTERPRISE',
+        status: 'ACTIVE',
+        monthlyMrrPkr: 0,
+        seedState: fresh,
+      });
+      tenantCache.set(slug, fresh);
+      tenantsDirectory = [
+        ...tenantsDirectory.filter((t) => t.id !== slug && t.slug !== slug),
+        { ...summary, status: 'ACTIVE' as const, packageTier: 'ENTERPRISE' as const },
+      ];
+      // Clear per-tenant durable engine states (HR/ERP/franchise/...) so demo
+      // mutations never survive a reset, then re-apply full access + auth.
+      await deleteTenantAcrossAllModules(slug).catch(() => 0);
+      hydratedTenantPromises.delete(slug);
+      applyPricingPlanPreset(getTenantFeatureModulesState(slug), 'ENTERPRISE', true);
+      updateTenantAuthPolicy(slug, {
+        pinLoginEnabled: true,
+        passwordLoginEnabled: true,
+        requireBranchOnLogin: true,
+      });
+      const manager = fresh.staff.find((m) => m.role === 'MANAGER') || fresh.staff[0];
+      if (manager) {
+        setStaffPasswordCredential(slug, fresh, manager.id, {
+          username: creds.staffUsername,
+          password: creds.staffPassword,
+        });
+      }
+      await durableAuthPolicyStore.flush(slug).catch(() => {});
+      await saveTenantSnapshotToSql(slug, fresh);
+      return demoDataCounts(fresh);
+    },
+
     async syncTenantStatus(slug, status) {
       const current = tenantsDirectory.find((t) => t.id === slug || t.slug === slug);
       if (current?.status === 'ARCHIVED' && status !== 'ARCHIVED') return;
@@ -2177,13 +2228,14 @@ async function startServer() {
     });
   });
 
-  app.put('/api/v1/auth/policy', adminOnly, (req, res) => {
+  app.put('/api/v1/auth/policy', adminOnly, async (req, res) => {
     const tid = getActiveTenantId();
     const result = updateTenantAuthPolicy(tid, req.body || {});
     if (!result.ok) {
       res.status(result.status).json({ ok: false, code: result.code, error: result.error });
       return;
     }
+    await durableAuthPolicyStore.flush(tid);
     res.json({ ok: true, policy: result.policy });
   });
 
@@ -2192,13 +2244,14 @@ async function startServer() {
     res.json({ ok: true, usernames: listStaffUsernames(tid) });
   });
 
-  app.put('/api/v1/staff/:id/credentials', adminOnly, (req, res) => {
+  app.put('/api/v1/staff/:id/credentials', adminOnly, async (req, res) => {
     const tid = getActiveTenantId();
     const result = setStaffPasswordCredential(tid, db, req.params.id, req.body || {});
     if (!result.ok) {
       res.status(result.status).json({ ok: false, code: result.code, error: result.error });
       return;
     }
+    await durableAuthPolicyStore.flush(tid);
     addAudit(getCurrentUser()?.name || 'Admin', getCurrentUser()?.role || 'OWNER', 'STAFF_CREDENTIALS_UPDATED', `Updated username (${result.username}) for staff ${result.staffId}.`);
     res.json(result);
   });
@@ -2247,6 +2300,39 @@ async function startServer() {
 
     if (member.status === 'DISABLED') {
       res.status(403).json({ error: 'STAFF_DISABLED', message: 'This employee account has been disabled.' });
+      return;
+    }
+
+    const requestedSurface = String(surface || '').trim().toLowerCase();
+    const surfaceKey = requestedSurface === 'admin' || requestedSurface === 'owner'
+      ? 'owner'
+      : requestedSurface === 'kds' || requestedSurface === 'kitchen'
+        ? 'kitchen'
+        : requestedSurface === 'waiter'
+          ? 'waiter'
+          : requestedSurface === 'pay'
+            ? 'pay'
+            : 'pos';
+    if (surfaceKey === 'owner') {
+      if (member.role !== 'OWNER' && member.role !== 'MANAGER') {
+        res.status(403).json({ error: 'OWNER_LOGIN_REQUIRED', message: 'Owner Console requires an Owner or Manager username.' });
+        return;
+      }
+    } else {
+      const surfaceCheck = validateSurfaceRoleAccess(surfaceKey, member.role);
+      if (!surfaceCheck.allowed) {
+        res.status(surfaceCheck.status).json({ error: surfaceCheck.error, message: surfaceCheck.message });
+        return;
+      }
+    }
+    const knownBranchIds = new Set<string>([
+      'branch-main',
+      db.branchName,
+      ...((db.franchiseBranches || []).flatMap((b) => [b.id, b.branchCode, b.branchName])),
+      ...((member.assignedBranchIds || []) as string[]),
+    ]);
+    if (branchId && !knownBranchIds.has(branchId)) {
+      res.status(400).json({ error: 'INVALID_BRANCH', message: 'Selected branch is not available for this restaurant.' });
       return;
     }
 
@@ -8476,6 +8562,15 @@ async function startServer() {
   });
 
   app.post('/api/v1/aggregators/simulate-order', requireModule('M-10'), (req, res) => {
+    const tenantSlug = String((req as any).tenantSlug || req.headers['x-rektrs-tenant'] || '');
+    const sandboxTenant = tenantSlug === 'rektrs-sandbox' || tenantSlug === 'demo-restaurant';
+    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_SANDBOX_SIMULATORS !== 'true' && !sandboxTenant) {
+      res.status(403).json({
+        error: 'SIMULATOR_DISABLED_IN_PRODUCTION',
+        message: 'Aggregator order simulation is only available in the demo/sandbox restaurant. Real orders arrive through the provider integration.',
+      });
+      return;
+    }
     if (!db.currentShift) {
       res.status(409).json({ error: 'NO_OPEN_SHIFT', message: 'Open a shift first.' });
       return;
@@ -9350,6 +9445,38 @@ async function startServer() {
     res.json(getPublicContext());
   });
 
+  // Tenant Gemini BYOC resolution: tenant key first; a saved-but-disabled
+  // tenant row means OFF (no silent platform fallback); no row = platform env.
+  function resolveTenantGeminiOptions(): { apiKey?: string; model?: string } {
+    const row = (tenantIntegrationsCache.get(getActiveTenantId()) || []).find(
+      (i) => i.providerId === 'GEMINI_AI'
+    );
+    if (row) {
+      const secret = resolveIntegrationSecret(row);
+      if (!row.enabled || !secret) return { apiKey: '', model: row.merchantId };
+      return { apiKey: secret, model: row.merchantId };
+    }
+    return {};
+  }
+  function geminiErrorResponse(res: Response, error: unknown, fallback: string): void {
+    const raw = error instanceof Error ? error.message : fallback;
+    if (raw.includes('GEMINI_NOT_CONFIGURED')) {
+      res.status(400).json({
+        error: 'GEMINI_NOT_CONFIGURED',
+        message: 'Gemini AI is not configured for this restaurant. Add your key in Admin > Live Integrations > Gemini AI.',
+      });
+      return;
+    }
+    const message = /api key|permission|unauthenticated|401|403/i.test(raw)
+      ? 'Gemini rejected the saved API key. Re-check it in Admin > Live Integrations > Gemini AI.'
+      : /quota|429|resource_exhausted/i.test(raw)
+        ? 'Gemini quota is exhausted for the saved key. Check Google AI Studio quota/billing.'
+        : /not found|404/i.test(raw)
+          ? 'The selected Gemini model is not available for the saved key. Choose another model in Gemini AI settings.'
+          : fallback;
+    res.status(502).json({ error: 'GEMINI_AI_ERROR', message });
+  }
+
   // 17. Live Gemini AI Routes (E-01 WhatsApp Urdu/Roman-Urdu Bot + E-06 Prep Forecast)
   app.post('/api/v1/enterprise/ai-whatsapp-parse', requireModule('E-01'), async (req, res) => {
     const { transcript, audioBase64, audioMimeType, phone } = req.body as {
@@ -9379,7 +9506,8 @@ async function startServer() {
         db.currency,
         hasAudio && audioBase64
           ? { base64: audioBase64, mimeType: (audioMimeType || 'audio/webm').split(';')[0].trim() }
-          : undefined
+          : undefined,
+        resolveTenantGeminiOptions()
       );
       let subtotalPaisa = 0;
       const summaryParts: string[] = [];
@@ -9422,8 +9550,7 @@ async function startServer() {
       saveDb();
       res.json({ parsed, context: getPublicContext() });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Gemini AI parsing failed.';
-      res.status(502).json({ error: 'GEMINI_AI_ERROR', message: msg });
+      geminiErrorResponse(res, error, 'Gemini AI parsing failed. Please try again.');
     }
   });
 
@@ -9433,7 +9560,8 @@ async function startServer() {
         db.orders,
         db.catalog,
         db.ingredients,
-        db.branchName
+        db.branchName,
+        resolveTenantGeminiOptions()
       );
 
       db.enterprise.prepForecasts = result.prepItems.map((f, idx) => ({
@@ -9458,8 +9586,7 @@ async function startServer() {
         context: getPublicContext(),
       });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Gemini AI forecasting failed.';
-      res.status(502).json({ error: 'GEMINI_AI_ERROR', message: msg });
+      geminiErrorResponse(res, error, 'Gemini AI forecasting failed. Please try again.');
     }
   });
 
@@ -9471,7 +9598,8 @@ async function startServer() {
         report,
         db.ingredients,
         db.branchName,
-        db.currency
+        db.currency,
+        resolveTenantGeminiOptions()
       );
       addAudit(
         getCurrentUser()?.name ?? 'Owner',
@@ -9482,8 +9610,7 @@ async function startServer() {
       saveDb('MENU_ENGINEERING_AI_ADVISED');
       res.json({ report, advice, context: getPublicContext() });
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Menu Engineering Gemini AI analysis failed.';
-      res.status(502).json({ error: 'GEMINI_AI_ERROR', message: msg });
+      geminiErrorResponse(res, error, 'Menu Engineering Gemini AI analysis failed. Please try again.');
     }
   });
 
