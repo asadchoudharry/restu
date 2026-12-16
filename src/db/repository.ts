@@ -261,6 +261,10 @@ export async function ensureTenantsSeeded(
     const existing = await platformSql((tx) => tx.select({ id: tenants.id }).from(tenants).limit(1)
     );
     if (existing.length > 0) {
+      // Strict production: never (re)create the sandbox tenant. Owner order
+      // 2026-12-16: only demo-restaurant remains; a deleted sandbox must
+      // stay deleted across restarts.
+      if (isStrictProductionMode()) return;
       // Ensure dedicated Sandbox / Training tenant exists alongside production branches
       const sandboxExists = await platformSql((tx) => tx.select({ id: tenants.id }).from(tenants).where(eq(tenants.id, 'rektrs-sandbox')).limit(1)
       );
@@ -360,8 +364,9 @@ export async function ensureTenantsSeeded(
     ];
 
     // Fresh production databases must not be seeded with demo/sample
-    // tenants; only the isolated training sandbox is created.
-    const seedDefaults = isStrictProductionMode() ? defaults.filter((t) => t.isSandbox) : defaults;
+    // tenants at all (owner order 2026-12-16: demo-restaurant only,
+    // provisioned explicitly — never auto-seeded, sandbox included).
+    const seedDefaults = isStrictProductionMode() ? [] : defaults;
     for (const t of seedDefaults) {
       const seedState = createSeedForTenant({
         tenantId: t.id,

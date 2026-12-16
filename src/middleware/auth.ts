@@ -254,6 +254,25 @@ export function shouldFallbackMasterPortalTenant(input: {
   );
 }
 
+/**
+ * Portal/auth routes (Super Admin SMTP save, login, platform) must never
+ * 404 with "workspace does not exist" just because the cookie/default
+ * tenant was deleted (demo-only clean 2026-12-16 removed 'rektrs', the
+ * hardcoded default). Pick an existing tenant to scope the request:
+ * the default when it still exists, else the first ACTIVE tenant, else
+ * the first tenant. Operational POS routes keep failing closed.
+ */
+export function pickPortalFallbackTenantId(
+  directory: Array<{ id: string; slug?: string; status?: string }>,
+  defaultTenantId: string
+): string | null {
+  if (!directory.length) return null;
+  const byDefault = directory.find((t) => t.id === defaultTenantId || t.slug === defaultTenantId);
+  if (byDefault) return byDefault.id;
+  const active = directory.find((t) => !t.status || t.status === 'ACTIVE');
+  return (active || directory[0]).id;
+}
+
 export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
   const out: Record<string, string> = {};
   if (!cookieHeader) return out;

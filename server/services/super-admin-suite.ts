@@ -1,4 +1,5 @@
 import nodemailer from 'nodemailer';
+import dns from 'node:dns';
 import { buildZillBillEmailTemplates } from './zillbill-email-templates.ts';
 import crypto from 'node:crypto';
 
@@ -286,27 +287,65 @@ export function buildDefaultSuperAdminState(): SuperAdminSuiteState {
   };
 }
 
+/**
+ * Google shows app passwords in 4 groups of 4 characters separated by
+ * spaces; pasting that display form must not send the spaces as part of
+ * the credential (that produced Gmail 534-5.7.9 invalid-login failures).
+ */
+export function normalizeSmtpPassword(host: string, raw: string): string {
+  const trimmed = String(raw || '').trim();
+  const googleHost = /(^|\.)(smtp\.gmail\.com|smtp-relay\.gmail\.com)$/i.test(String(host || '').trim());
+  if (googleHost && trimmed.replace(/\s+/g, '').length === 16) {
+    return trimmed.replace(/\s+/g, '');
+  }
+  return trimmed;
+}
+
 export async function sendEmailViaSmtp(
   smtp: PlatformSmtpConfig,
   payload: { to: string; subject: string; html: string }
 ): Promise<{ status: 'SENT_SMTP' | 'DRY_RUN_LOGGED' | 'FAILED'; messageId?: string; error?: string }> {
-  if (!smtp.enabled || !smtp.host || !smtp.username || !smtp.password) {
+  const relayHost = /^smtp-relay\.gmail\.com$/i.test(String(smtp.host || '').trim());
+  const credential = normalizeSmtpPassword(smtp.host, smtp.password);
+  // Google Workspace SMTP relay can authenticate by allowlisted server IP
+  // alone; every other host still requires username + credential.
+  if (!smtp.enabled || !smtp.host || (!relayHost && (!smtp.username || !credential))) {
     return {
       status: 'DRY_RUN_LOGGED',
       messageId: `dryrun-${Date.now().toString(36)}`,
     };
   }
   try {
+    const googleHost = /gmail\.com$/i.test(String(smtp.host || '').trim());
+    // Pin Google hosts to IPv4: nodemailer otherwise races IPv4/IPv6 and
+    // the VPS IPv6 egress is not in the Workspace relay IP allowlist
+    // (421 at EHLO). TLS still verifies against the real hostname.
+    let connectHost = smtp.host;
+    if (googleHost) {
+      const ipv4 = await dns.promises.resolve4(smtp.host).catch(() => [] as string[]);
+      if (ipv4[0]) connectHost = ipv4[0];
+    }
+    const ehloDomain = String(smtp.fromEmail || '').split('@')[1] || 'zillbill.com';
     const transporter = nodemailer.createTransport({
-      host: smtp.host,
+      host: connectHost,
       port: smtp.port,
       secure: smtp.secure,
-      auth: {
-        user: smtp.username,
-        pass: smtp.password,
-      },
-      connectionTimeout: 8000,
-    });
+      // EHLO must present a real domain; the container hostname made
+      // Google relay terminate the session at EHLO (421-4.7.0).
+      name: ehloDomain,
+      ...(connectHost !== smtp.host ? { tls: { servername: smtp.host } } : {}),
+      // Port 587 is STARTTLS: never fall back to a plaintext session.
+      requireTLS: !smtp.secure && smtp.port === 587,
+      // Workspace SMTP relay authenticates by allowlisted server IP +
+      // sender domain + TLS; sending the (broken) app-password auth
+      // first only produced 534-5.7.9. Other hosts still authenticate.
+      ...(!relayHost && smtp.username && credential
+        ? { auth: { user: smtp.username, pass: credential } }
+        : {}),
+      connectionTimeout: 15000,
+      greetingTimeout: 15000,
+      socketTimeout: 20000,
+    } as Parameters<typeof nodemailer.createTransport>[0]);
     const info = await transporter.sendMail({
       from: `"${smtp.fromName}" <${smtp.fromEmail}>`,
       replyTo: smtp.replyTo || smtp.fromEmail,

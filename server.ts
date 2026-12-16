@@ -175,6 +175,7 @@ import {
   issueOfflineReplayToken,
   requireRoles,
   setSessionCookies,
+  pickPortalFallbackTenantId,
   shouldFallbackMasterPortalTenant,
   signSessionToken,
   verifyOfflineReplayToken,
@@ -1699,7 +1700,30 @@ async function startServer() {
       }
 
       const requestedTenant = req.activeTenantId || DEFAULT_TENANT_ID;
-      let loaded = await ensureTenantLoadedForRequest(requestedTenant);
+      let loaded: Awaited<ReturnType<typeof ensureTenantLoadedForRequest>>;
+      try {
+        loaded = await ensureTenantLoadedForRequest(requestedTenant);
+      } catch (loadErr) {
+        // Deleted cookie/default workspace must not trap portal/auth routes
+        // (Super Admin SMTP save, login) behind "workspace does not exist".
+        // Fall back to an existing tenant and repair the cookie; operational
+        // routes keep failing closed on unknown tenants.
+        const statusCode = (loadErr as { statusCode?: number })?.statusCode;
+        const fallbackId =
+          statusCode === 404 && (isPortalPath || req.path.startsWith('/onboarding/'))
+            ? pickPortalFallbackTenantId(tenantsDirectory, DEFAULT_TENANT_ID)
+            : null;
+        if (!fallbackId || fallbackId === requestedTenant) throw loadErr;
+        loaded = await ensureTenantLoadedForRequest(fallbackId);
+        req.activeTenantId = loaded.tenantId;
+        if (req.sessionUser) req.sessionUser.tenantId = loaded.tenantId;
+        const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+        const secureAttr = req.secure || forwardedProto === 'https' ? '; Secure' : '';
+        res.append(
+          'Set-Cookie',
+          `rektrs_tenant=${encodeURIComponent(loaded.tenantId)}; Path=/; Max-Age=${12 * 3600}; SameSite=Lax${secureAttr}`
+        );
+      }
 
       // Enforce live tenant suspension across operational POS / KDS / Waiter / Owner routes
       let tenantMeta = tenantsDirectory.find((t) => t.id === loaded.tenantId || t.slug === loaded.tenantId);
@@ -1721,7 +1745,9 @@ async function startServer() {
           defaultTenantId: DEFAULT_TENANT_ID,
         })
       ) {
-        loaded = await ensureTenantLoadedForRequest(DEFAULT_TENANT_ID);
+        loaded = await ensureTenantLoadedForRequest(
+          pickPortalFallbackTenantId(tenantsDirectory, DEFAULT_TENANT_ID) || DEFAULT_TENANT_ID
+        );
         tenantMeta = tenantsDirectory.find((t) => t.id === loaded.tenantId || t.slug === loaded.tenantId);
         req.activeTenantId = loaded.tenantId;
         if (req.sessionUser) req.sessionUser.tenantId = loaded.tenantId;

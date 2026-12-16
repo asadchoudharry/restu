@@ -1,6 +1,7 @@
 import express, { type Request, type Response } from 'express';
 import {
   buildDefaultSuperAdminState,
+  normalizeSmtpPassword,
   renderHtmlTemplate,
   sendEmailViaSmtp,
   type CrmStage,
@@ -199,7 +200,7 @@ export function createSuperAdminSuiteRouter(deps?: {
     if (typeof body.secure === 'boolean') platformState.smtp.secure = body.secure;
     if (body.username !== undefined) platformState.smtp.username = body.username.trim();
     if (body.password && body.password !== '••••••••••••') {
-      platformState.smtp.password = body.password;
+      platformState.smtp.password = normalizeSmtpPassword(platformState.smtp.host, body.password);
     }
     if (body.fromName !== undefined) platformState.smtp.fromName = body.fromName.trim();
     if (body.fromEmail !== undefined) platformState.smtp.fromEmail = body.fromEmail.trim();

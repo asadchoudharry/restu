@@ -2,6 +2,7 @@ import { DurableTenantStore } from './durable-module-store.ts';
 import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { getRequestScope } from '../context.ts';
+import { isStrictProductionMode } from './runtime-mode.ts';
 
 export type PricingPlanTier = 'STARTER' | 'GROWTH' | 'PRO' | 'ENTERPRISE';
 
@@ -57,11 +58,13 @@ export const PLAN_RANK: Record<PricingPlanTier, number> = {
   ENTERPRISE: 4,
 };
 
+// Canonical owner ruling 2026-12-16: Starter 6,000 / Growth 12,000 /
+// Pro 24,000. ENTERPRISE is the internal top tier = Pro price.
 export const PLAN_BASE_PRICE_PKR: Record<PricingPlanTier, number> = {
-  STARTER: 8_000,
-  GROWTH: 16_000,
-  PRO: 28_000,
-  ENTERPRISE: 45_000,
+  STARTER: 6_000,
+  GROWTH: 12_000,
+  PRO: 24_000,
+  ENTERPRISE: 24_000,
 };
 
 const tenantStates = new DurableTenantStore<TenantFeatureModulesState>('feature_modules');
@@ -389,7 +392,7 @@ export function getTenantFeatureModulesState(tenantId: string): TenantFeatureMod
     // SaaS-001: Fail closed to STARTER in production or when RESTU_FAIL_CLOSED_ENTITLEMENTS=true
     const failClosed =
       process.env.RESTU_FAIL_CLOSED_ENTITLEMENTS === 'true' ||
-      process.env.APP_MODE === 'production';
+      isStrictProductionMode();
     const defaultPlan: PricingPlanTier = failClosed ? 'STARTER' : 'ENTERPRISE';
     const modules = createDefaultModules();
     if (failClosed) {
