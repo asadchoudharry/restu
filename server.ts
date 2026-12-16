@@ -1,5 +1,5 @@
 import { distributedBus } from './server/services/distributed-bus.ts';
-import { getDurableStoreMetrics } from './server/services/durable-module-store.ts';
+import { getDurableStoreMetrics, hydrateTenantAcrossAllModules } from './server/services/durable-module-store.ts';
 import { getControlPlaneWriteTelemetry } from './server/services/zillbill-control-plane-repo.ts';
 import {
   evaluateFiscalProviderReadiness,
@@ -49,7 +49,7 @@ import { createCrmChurnLoyaltyRouter } from './server/routes/crm-churn-loyalty.t
 import { createKitchenSlaThrottleRouter } from './server/routes/kitchen-sla-throttle.ts';
 import { createWasteSustainabilityRouter } from './server/routes/waste-sustainability.ts';
 import { createFeatureModulesRouter } from './server/routes/feature-modules.ts';
-import { createFeatureGateMiddleware } from './server/services/feature-modules-engine.ts';
+import { createFeatureGateMiddleware, ensureFeatureModulesProvisioned, provisionFeatureModulesForPlan } from './server/services/feature-modules-engine.ts';
 import { createProductionReadinessRouter } from './server/routes/production-readiness.ts';
 import { createLicenseComplianceRouter } from './server/routes/license-compliance.ts';
 import { createMenuAbUpsellRouter } from './server/routes/menu-ab-upsell.ts';
@@ -387,6 +387,19 @@ function createSeedForTenant(opts: {
     fresh.currentShift = null;
   }
   return fresh;
+}
+
+const hydratedTenantPromises = new Map<string, Promise<number>>();
+function hydrateTenantModulesOnce(tenantId: string): Promise<number> {
+  let p = hydratedTenantPromises.get(tenantId);
+  if (!p) {
+    p = hydrateTenantAcrossAllModules(tenantId).catch((err) => {
+      hydratedTenantPromises.delete(tenantId);
+      throw err;
+    });
+    hydratedTenantPromises.set(tenantId, p);
+  }
+  return p;
 }
 
 const tenantCache = new Map<string, RektrsDatabase>();
@@ -1494,6 +1507,8 @@ async function startServer() {
         if (input.status && existingMeta.status !== input.status) {
           existingMeta.status = input.status;
         }
+        await hydrateTenantModulesOnce(input.slug).catch(() => 0);
+        ensureFeatureModulesProvisioned(input.slug, mapPlanIdToPackageTier(input.plan));
         return;
       }
 
@@ -1510,6 +1525,7 @@ async function startServer() {
         seedState,
       });
       tenantCache.set(input.slug, seedState);
+      provisionFeatureModulesForPlan(input.slug, input.plan);
       tenantsDirectory = [
         ...tenantsDirectory.filter((t) => t.id !== input.slug && t.slug !== input.slug),
         summary,
@@ -1552,6 +1568,9 @@ async function startServer() {
           ? { ...t, packageTier: mapPlanIdToPackageTier(plan) }
           : t
       );
+      await saveTenantSnapshotToSql(slug, loaded.db);
+      await hydrateTenantModulesOnce(slug).catch(() => 0);
+      provisionFeatureModulesForPlan(slug, plan);
     },
 
     async getFleetHealthSummary() {
@@ -1779,6 +1798,11 @@ async function startServer() {
         action: `${req.method} ${req.path}`,
         isSandbox: loaded.isSandbox,
       };
+
+      // Hydrate durable module stores from PostgreSQL once per tenant per
+      // process BEFORE any handler can create-default-and-overwrite them.
+      await hydrateTenantModulesOnce(loaded.tenantId);
+      ensureFeatureModulesProvisioned(loaded.tenantId, tenantMeta?.packageTier);
 
       requestScopeStorage.run(scope, () => {
         // Require authenticated session on operational endpoints (allow lock screen context, auth, guest QR & webhooks)

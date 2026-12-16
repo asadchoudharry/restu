@@ -18,11 +18,11 @@ const FOOTER_COLUMNS = [
   {
     title: 'Solutions',
     links: [
-      { label: 'Full-Service Restaurants', to: '/solutions/restaurants' },
-      { label: 'Cafés & Coffee Shops', to: '/solutions/cafes' },
-      { label: 'Quick-Service (QSR)', to: '/solutions/quick-service' },
+      { label: 'Full-Service Restaurants', to: '/solutions/full-service-dining' },
+      { label: 'Cafés & Coffee Shops', to: '/solutions/cafes-bakeries' },
+      { label: 'Quick-Service (QSR)', to: '/solutions/qsr-fast-casual' },
       { label: 'Cloud Kitchens', to: '/solutions/cloud-kitchens' },
-      { label: 'Chains & Franchises', to: '/solutions/chains' },
+      { label: 'Chains & Franchises', to: '/solutions/multi-branch-chains' },
       { label: 'Enterprise', to: '/enterprise' },
     ],
   },

@@ -189,7 +189,7 @@ export const DataImportHubView: React.FC<DataImportHubViewProps> = ({ ctx, onRef
         'ok',
         `Imported cleanly: +${data.batch?.rowsInserted ?? 0} inserted, ${data.batch?.rowsUpdated ?? 0} updated across ${(data.batch?.sheetsProcessed || []).length} sheet(s).`
       );
-      const ctxRes = await fetch('/api/v1/context');
+      const ctxRes = await fetch('/api/v1/session/context');
       if (ctxRes.ok) onRefresh((await ctxRes.json()) as SystemContextPayload);
       await loadMetadata();
     } finally {

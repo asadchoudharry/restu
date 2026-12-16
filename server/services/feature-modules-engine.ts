@@ -80,7 +80,7 @@ function createDefaultModules(): CommercialModule[] {
           featureId: 'BRANDING',
           name: 'Tax / Without-Tax & Receipts',
           description: 'Business profile, Non-Filer 0% tax mode, thermal & A4 receipt branding.',
-          apiPrefixes: ['/api/v1/enterprise/profile'],
+          apiPrefixes: ['/api/v1/enterprise/business-profile'],
           enabled: true,
           coreProtected: true,
         },
@@ -88,14 +88,14 @@ function createDefaultModules(): CommercialModule[] {
           featureId: 'LAN_SYNC',
           name: 'Offline LAN Sync',
           description: 'Local-first offline queue deduplication and LAN terminal sync.',
-          apiPrefixes: ['/api/v1/enterprise/lan-sync'],
+          apiPrefixes: ['/api/v1/sync/lan-status'],
           enabled: true,
         },
         {
           featureId: 'OPS_CONTROLS',
           name: 'Ops Controls: Lock, FEFO & Hardware',
           description: 'Accounting period lock, FEFO batch controls, and print spooler diagnostics.',
-          apiPrefixes: ['/api/v1/ops-controls'],
+          apiPrefixes: ['/api/v1/enterprise/ops-controls'],
           enabled: true,
         },
       ],
@@ -112,7 +112,7 @@ function createDefaultModules(): CommercialModule[] {
           featureId: 'WAREHOUSE',
           name: 'Warehouse ERP & Fraud',
           description: 'Main-to-kitchen transfers, central kitchen production & variance radar.',
-          apiPrefixes: ['/api/v1/warehouse'],
+          apiPrefixes: ['/api/v1/warehouse-ops'],
           enabled: true,
         },
         {
@@ -195,14 +195,14 @@ function createDefaultModules(): CommercialModule[] {
           featureId: 'GIFT_CARDS',
           name: 'Gift Cards & Liability',
           description: 'Branded digital gift cards, balance ledger & deferred liability tracking.',
-          apiPrefixes: ['/api/v1/enterprise/gift-cards'],
+          apiPrefixes: ['/api/v1/gift-cards'],
           enabled: true,
         },
         {
           featureId: 'PRICEBOOK_PROMOS',
           name: 'Price-Books, Happy-Hour & Combos',
           description: 'Channel markups, time-windowed happy hours & combo savings guard.',
-          apiPrefixes: ['/api/v1/pricebook-promos'],
+          apiPrefixes: ['/api/v1/pricebook-promo'],
           enabled: true,
         },
         {
@@ -278,7 +278,7 @@ function createDefaultModules(): CommercialModule[] {
           featureId: 'TREASURY_RECON',
           name: 'Bank Recon, CIT Vault & P&L Budgets',
           description: 'Auto bank reconciliation, cash-in-transit slips & monthly P&L alerts.',
-          apiPrefixes: ['/api/v1/treasury'],
+          apiPrefixes: ['/api/v1/treasury-recon'],
           enabled: true,
         },
         {
@@ -410,7 +410,67 @@ export function getTenantFeatureModulesState(tenantId: string): TenantFeatureMod
     tenantStates.set(tenantId, state);
     state = tenantStates.get(tenantId)!;
   }
+  reconcileCatalog(state);
+  if (state.auditLogs.length > 200) state.auditLogs.length = 200;
   return state;
+}
+
+/** Merge newly shipped catalog modules/features into persisted tenant state. */
+function reconcileCatalog(state: TenantFeatureModulesState): void {
+  const catalog = createDefaultModules();
+  for (const catMod of catalog) {
+    let mod = state.modules.find((m) => m.moduleCode === catMod.moduleCode);
+    if (!mod) {
+      const covered = isModuleIncludedInPlan(catMod, state.activePlan);
+      mod = { ...catMod, enabled: covered || catMod.features.some((f) => f.coreProtected) };
+      for (const f of mod.features) f.enabled = mod.enabled || Boolean(f.coreProtected);
+      state.modules.push(mod);
+      continue;
+    }
+    for (const catFeat of catMod.features) {
+      const existing = mod.features.find((f) => f.featureId === catFeat.featureId);
+      if (!existing) {
+        mod.features.push({ ...catFeat, enabled: mod.enabled || Boolean(catFeat.coreProtected) });
+      } else {
+        existing.apiPrefixes = catFeat.apiPrefixes;
+      }
+    }
+  }
+}
+
+export function planTierFromPackageTier(packageTier: string | undefined | null): PricingPlanTier {
+  const t = String(packageTier || '').toUpperCase();
+  if (t.includes('ENTERPRISE') || t.includes('SCALE')) return 'ENTERPRISE';
+  if (t.includes('PRO')) return 'PRO';
+  if (t.includes('GROWTH')) return 'GROWTH';
+  return 'STARTER';
+}
+
+/**
+ * Provision feature-module state from the tenant's real plan.
+ * Only creates state when none exists (post-hydration), so manual
+ * super-admin toggles are never overwritten on restart.
+ */
+export function ensureFeatureModulesProvisioned(tenantId: string, packageTier: string | undefined | null): void {
+  const tier = planTierFromPackageTier(packageTier);
+  if (tenantStates.has(tenantId)) {
+    // Reconcile tenants stuck below their paid plan (old STARTER default):
+    // upgrade-only, manual toggles above plan are never downgraded.
+    const existing = getTenantFeatureModulesState(tenantId);
+    if (PLAN_RANK[existing.activePlan] < PLAN_RANK[tier]) {
+      applyPricingPlanPreset(existing, tier, tier === 'ENTERPRISE');
+    }
+    return;
+  }
+  const state = getTenantFeatureModulesState(tenantId);
+  applyPricingPlanPreset(state, tier, tier === 'ENTERPRISE');
+}
+
+/** Force-apply a plan preset (plan change / new tenant provisioning). */
+export function provisionFeatureModulesForPlan(tenantId: string, plan: string): void {
+  const tier = planTierFromPackageTier(plan);
+  const state = getTenantFeatureModulesState(tenantId);
+  applyPricingPlanPreset(state, tier, tier === 'ENTERPRISE');
 }
 
 export function getFeatureModuleCatalog() {

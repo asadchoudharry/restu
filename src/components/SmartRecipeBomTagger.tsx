@@ -299,7 +299,7 @@ export const SmartRecipeBomTagger: React.FC<SmartRecipeBomTaggerProps> = ({ ctx,
         notify('err', comData.message || 'Could not commit recipe Excel.');
         return;
       }
-      const ctxRes = await fetch('/api/v1/context');
+      const ctxRes = await fetch('/api/v1/session/context');
       if (ctxRes.ok) onRefresh((await ctxRes.json()) as SystemContextPayload);
       notify('ok', `Uploaded & committed ${comData.batch?.rowsInserted ?? 0} new / ${comData.batch?.rowsUpdated ?? 0} updated recipe rows.`);
     } finally {

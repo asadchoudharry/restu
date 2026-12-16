@@ -68,7 +68,7 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
   };
 
   const refreshContext = useCallback(async () => {
-    const r = await fetch('/api/v1/context');
+    const r = await fetch('/api/v1/session/context');
     if (r.ok) onRefresh((await r.json()) as SystemContextPayload);
   }, [onRefresh]);
 

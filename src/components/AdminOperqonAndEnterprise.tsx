@@ -235,6 +235,14 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
     setTimeout(() => setToast(null), 3500);
   };
 
+  if (mode === 'DATA_IMPORT') {
+    return (
+      <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
+        <DataImportHubView ctx={ctx} onRefresh={onRefresh} />
+      </div>
+    );
+  }
+
   // Screen 20: Owner Live Pulse & Anti-Fraud + Menu 86 Control
   if (mode === 'PULSE') {
     const paidOrders = ctx.orders.filter((o) => o.status === 'PAID');

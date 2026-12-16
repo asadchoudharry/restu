@@ -250,6 +250,7 @@ export class DurableTenantStore<T> {
   private readonly cache = new Map<string, T>();
   private readonly pendingSqlWrites = new Map<string, Promise<void>>();
   private readonly dirtySqlKeys = new Set<string>();
+  private readonly hydratedTenants = new Set<string>();
   private readonly maxEntries: number;
   private readonly moduleKey: string;
 
@@ -341,11 +342,21 @@ export class DurableTenantStore<T> {
   /** Clears only the in-process RAM cache (used to simulate process restarts in tests). */
   clearMemoryCacheOnly(): void {
     this.cache.clear();
+    this.hydratedTenants.clear();
+  }
+
+  isHydrated(tenantId: string): boolean {
+    return this.hydratedTenants.has(tenantId);
   }
 
   /** Explicitly hydrates a tenant's module state from PostgreSQL (or local durable store). */
   async hydrate(tenantId: string): Promise<T | undefined> {
+    if (this.cache.has(tenantId)) {
+      this.hydratedTenants.add(tenantId);
+      return this.wrapForTenant(tenantId, this.cache.get(tenantId)!);
+    }
     const loaded = await loadDurableModuleState<T>(tenantId, this.moduleKey);
+    this.hydratedTenants.add(tenantId);
     if (!loaded) return undefined;
     this.putCache(tenantId, loaded.data);
     return this.wrapForTenant(tenantId, loaded.data);
@@ -412,7 +423,7 @@ export class DurableTenantStore<T> {
       this.cache.delete(tenantId);
     } else if (this.cache.size >= this.maxEntries) {
       const oldest = this.cache.keys().next().value;
-      if (oldest !== undefined) this.cache.delete(oldest);
+      if (oldest !== undefined) { this.cache.delete(oldest); this.hydratedTenants.delete(oldest); }
     }
     this.cache.set(tenantId, value);
   }
