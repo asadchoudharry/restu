@@ -230,16 +230,16 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const [cashEventPkr, setCashEventPkr] = useState('');
   const [cashEventReason, setCashEventReason] = useState('');
 
-  // Blind Close-Z & Mid-Shift X-Report state (Screen 07)
+  // Blind Close-Z & Mid-Shift X-Report state (Screen 07 — AUD-POS-002: always start at 0, never prefill fake cash)
   const [denomCounts, setDenomCounts] = useState<Record<number, number>>({
-    500000: 1,
-    100000: 4,
-    50000: 6,
-    10000: 12,
-    5000: 4,
-    2000: 5,
-    1000: 6,
-    100: 15,
+    500000: 0,
+    100000: 0,
+    50000: 0,
+    10000: 0,
+    5000: 0,
+    2000: 0,
+    1000: 0,
+    100: 0,
   });
   const [varianceReason, setVarianceReason] = useState('');
   const [zResult, setZResult] = useState<{ expected: number; counted: number; variance: number; shiftNumber: number } | null>(null);
@@ -4911,7 +4911,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                       )}
                     </div>
                   )}
-                  <p className="text-[10px] text-slate-400">Shukriya! Powered by Rektrs</p>
+                  <p className="text-[10px] text-slate-400">Thank you! Powered by Zill Bill</p>
                 </div>
               </div>
             </div>

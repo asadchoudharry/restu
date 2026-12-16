@@ -1,6 +1,6 @@
 import { loadAllZbControlPlaneRecords, upsertZbTenantBundle, upsertZbUser, recordZbAuditEvent } from '../services/zillbill-control-plane-repo.ts';
-import { isTwoFactorEnabledForEmail, verifyTwoFactorCodeForEmail } from './auth-security-and-push.ts';
 import crypto from 'crypto';
+import { isTwoFactorEnabledForEmail, verifyTwoFactorForLogin } from './auth-security-and-push.ts';
 import express, { type NextFunction, type Request, type Response, type Router } from 'express';
 import { adminAuth } from '../../src/lib/firebase-admin.ts';
 import type {
@@ -558,11 +558,12 @@ export class ZillBillEngineStore {
   getAdminRole(email: string): AdminPlatformRole | null {
     const normalized = email.trim().toLowerCase();
     if (!normalized) return null;
-    if (isMasterAdminEmail(normalized)) return 'MASTER_ADMIN';
+    const user = this.usersByEmail.get(normalized);
+    // SEC-001: Only pre-provisioned / explicitly promoted master_admin accounts get MASTER_ADMIN.
+    // Never elevate an unverified self-registered user solely from an email allowlist string.
+    if (user?.master_admin) return 'MASTER_ADMIN';
     const member = this.adminTeam.find((m) => m.active && m.email.toLowerCase() === normalized);
     if (member) return member.admin_role;
-    const user = this.usersByEmail.get(normalized);
-    if (user?.master_admin) return 'MASTER_ADMIN';
     return null;
   }
 
@@ -1543,6 +1544,13 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     // overwrite the real snapshot with a degraded in-memory store.
     if (!scope?.userEmail && !scope?.tenantSlug && hydrationSucceeded) {
       void saveZillBillControlState(store.exportSnapshot());
+      for (const u of store.usersByEmail.values()) {
+        const slug = store.slugByEmail.get(u.email.toLowerCase()) || null;
+        void upsertZbUser({ ...u, slug });
+      }
+      for (const b of store.bundlesBySlug.values()) {
+        void upsertZbTenantBundle(b as unknown as Parameters<typeof upsertZbTenantBundle>[0]);
+      }
     }
   }
 
@@ -1723,6 +1731,12 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       exp: Date.now() + 8 * 60 * 60 * 1000, // 8-hour TTL
     };
     setZillBillCookie(req, res, 'zillbill_session', signCookiePayload(sessionPayload), 8 * 60 * 60);
+    // AUD-FE-001: Keep rektrs_tenant cookie aligned with signed tenant_slug (or clear if unboarded)
+    if (boundTenantSlug) {
+      setZillBillCookie(req, res, 'rektrs_tenant', boundTenantSlug, 8 * 60 * 60);
+    } else if (!isTrueMasterAdmin) {
+      clearZillBillCookie(req, res, 'rektrs_tenant');
+    }
     return sessionPayload;
   }
 
@@ -1744,15 +1758,15 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       res.status(400).json({ error: 'Please enter your full name.' });
       return;
     }
-    if (store.usersByEmail.has(email)) {
-      res.status(409).json({ error: 'An account with this email already exists. Please log in instead.' });
-      return;
-    }
     if (isMasterAdminEmail(email)) {
       res.status(403).json({
         error: 'RESERVED_ADMIN_EMAIL',
-        message: 'Platform administrator accounts must be pre-provisioned by an authorized operator.',
+        message: 'Platform administrator accounts must be pre-provisioned or invited by an existing administrator.',
       });
+      return;
+    }
+    if (store.usersByEmail.has(email)) {
+      res.status(409).json({ error: 'An account with this email already exists. Please log in instead.' });
       return;
     }
 
@@ -1782,7 +1796,7 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
   });
 
   router.post('/api/v1/auth/login', authLimiter, (req: Request, res: Response) => {
-    const b = (req.body || {}) as { email?: string; password?: string; totpCode?: string };
+    const b = (req.body || {}) as { email?: string; password?: string; totpCode?: string; code?: string };
     const email = String(b.email || '').trim().toLowerCase();
     const password = String(b.password || '');
 
@@ -1797,10 +1811,10 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       return;
     }
 
-    // 2FA-001: Enforce TOTP / recovery code when two-factor authentication is enabled for this account
+    // 2FA-001: Enforce configured TOTP/recovery 2FA during actual login
     if (isTwoFactorEnabledForEmail(email)) {
-      const totpCode = String(b.totpCode || '').trim();
-      if (!totpCode) {
+      const mfaCode = String(b.totpCode || b.code || '').trim();
+      if (!mfaCode) {
         res.status(401).json({
           error: 'TWO_FACTOR_REQUIRED',
           twoFactorRequired: true,
@@ -1808,15 +1822,12 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
         });
         return;
       }
-      const mfaCheck = verifyTwoFactorCodeForEmail(email, totpCode);
+      const mfaCheck = verifyTwoFactorForLogin(email, mfaCode);
       if (!mfaCheck.ok) {
-        res.status(mfaCheck.error === 'TWO_FA_LOCKED' ? 429 : 401).json({
-          error: mfaCheck.error || 'INVALID_2FA_CODE',
+        res.status(mfaCheck.locked ? 429 : 401).json({
+          error: mfaCheck.locked ? 'TWO_FACTOR_LOCKED' : 'INVALID_2FA_CODE',
           twoFactorRequired: true,
-          message:
-            mfaCheck.error === 'TWO_FA_LOCKED'
-              ? 'Too many invalid 2FA attempts. Account 2FA temporarily locked.'
-              : 'Invalid two-factor authentication or recovery code.',
+          message: mfaCheck.message || 'Invalid two-factor authentication code.',
         });
         return;
       }
@@ -2042,6 +2053,7 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     clearZillBillCookie(req, res, 'zillbill_session');
     clearZillBillCookie(req, res, 'zillbill_staff');
     clearZillBillCookie(req, res, 'rektrs_session');
+    clearZillBillCookie(req, res, 'rektrs_tenant');
     res.json({ logged_out: true });
   });
 
@@ -2338,7 +2350,17 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       created_at: now.toISOString(),
     });
     await ensureLiveTenantSynced(bundle, staffPin);
-    persistControlState();
+    persistControlState({ userEmail: session.email, tenantSlug: slug });
+    // Also issue an updated session cookie with the newly provisioned tenant_slug immediately
+    issueSessionCookie(req, res, store.usersByEmail.get(session.email.toLowerCase()) || {
+      id: accountId,
+      email: session.email,
+      name: ownerName,
+      auth_provider: 'password',
+      password_hash: '',
+      master_admin: Boolean(session.master_admin),
+      created_at: now.toISOString(),
+    });
     res.status(201).json(store.buildDashboardForUser(session, req, false));
   });
 

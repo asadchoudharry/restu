@@ -176,10 +176,10 @@ export const FinancialReconciliationPanel: React.FC<Props> = ({ tenantId, isRead
       {/* Honest Provider Readiness Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-3">
         {paymentProviders.map((p) => (
-          <div key={p.providerCode} className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-bold text-white">{p.providerCode}</span>
-              <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${badgeClass(p.verificationStatus)}`}>
+          <div key={p.providerCode} className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-1.5 min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="text-xs font-bold text-white truncate">{p.providerCode}</span>
+              <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border shrink-0 ${badgeClass(p.verificationStatus)}`}>
                 {p.verificationStatus}
               </span>
             </div>
@@ -193,10 +193,10 @@ export const FinancialReconciliationPanel: React.FC<Props> = ({ tenantId, isRead
           </div>
         ))}
         {fiscalProvider && (
-          <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-bold text-white">FISCAL ({fiscalProvider.providerCode})</span>
-              <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${badgeClass(fiscalProvider.verificationStatus)}`}>
+          <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 space-y-1.5 min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <span className="text-xs font-bold text-white truncate">FISCAL ({fiscalProvider.providerCode})</span>
+              <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border shrink-0 ${badgeClass(fiscalProvider.verificationStatus)}`}>
                 {fiscalProvider.verificationStatus}
               </span>
             </div>

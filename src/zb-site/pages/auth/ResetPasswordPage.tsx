@@ -42,7 +42,7 @@ export function ResetPasswordPage() {
   };
 
   return (
-    <div className="mx-auto flex min-h-[60vh] max-w-md flex-col justify-center px-4 py-12">
+    <main className="mx-auto flex min-h-[60vh] max-w-md flex-col justify-center px-4 py-12">
       <h1 className="text-2xl font-bold text-[#101820]">Set a new password</h1>
       <p className="mt-2 text-sm text-slate-600">
         This one-time link lets you set a new password for your Zill Bill account.
@@ -103,6 +103,6 @@ export function ResetPasswordPage() {
           Back to sign in
         </Link>
       </p>
-    </div>
+    </main>
   );
 }

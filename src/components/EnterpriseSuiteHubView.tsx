@@ -797,7 +797,9 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
 
   const handleSelectCategory = (catId: HubCategoryId) => {
     setActiveCategory(catId);
-    const firstMatch = tabs.find((t) => t.category === catId && isTabEnabled(t.id));
+    const firstMatch =
+      tabs.find((t) => t.category === catId && isTabEnabled(t.id)) ||
+      tabs.find((t) => t.category === catId);
     if (firstMatch) {
       setActiveTab(firstMatch.id);
     }
@@ -862,9 +864,9 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
           </div>
         )}
 
-        {/* 7-Pillar Category Navigation + Organized Sub-Tabs */}
+        {/* 7-Pillar Category Navigation + Organized Sub-Tabs (AUD-ERP-003: wrap cleanly, no clipped strip) */}
         <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-2.5 space-y-2.5">
-          <div className="flex items-center gap-1.5 overflow-x-auto pb-1 border-b border-slate-100">
+          <div className="flex flex-wrap items-center gap-1.5 pb-2 border-b border-slate-100">
             {categories.map((cat) => {
               const Icon = cat.icon;
               const isCatActive = activeCategory === cat.id && activeTab !== 'MODULES_CONTROL';

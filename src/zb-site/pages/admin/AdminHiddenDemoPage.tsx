@@ -16,7 +16,7 @@ export function AdminHiddenDemoPage() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.message || `HTTP ${res.status}`);
       setMsg('Hidden demo installed. Opening isolated testing workspace…');
-      window.location.href = data.link || '/t/rektrs-sandbox/pos';
+      window.location.href = data.link && !data.link.includes('rektrs-sandbox') ? data.link : '/t/rektrs/pos';
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Hidden demo install failed.');
     } finally { setBusy(false); }

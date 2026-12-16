@@ -82,8 +82,7 @@ export default defineConfig(() => {
               },
             },
             {
-              // PWA-001: Never cache authenticated tenant session context in the shared SW cache.
-              // Always hit the network so a shared terminal never serves a prior user/tenant's context offline.
+              // PWA-001: Never cache authenticated session/tenant context in shared SW storage
               urlPattern: ({url}) => url.pathname.startsWith('/api/v1/session/context'),
               handler: 'NetworkOnly',
             },

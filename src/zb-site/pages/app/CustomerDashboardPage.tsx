@@ -322,10 +322,10 @@ export function CustomerDashboardPage() {
                   </div>
                 </section>
 
-                <section className="rounded-2xl bg-[#101820] text-white p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
-                  <div className="space-y-1.5 min-w-0">
+                <section className="rounded-2xl bg-[#101820] text-white p-6 flex flex-col gap-4">
+                  <div className="space-y-1.5 min-w-0 w-full">
                     <p className="text-xs font-medium text-[#C8F546]">Your Restaurant Subdomain</p>
-                    <div className="font-mono-tabular text-lg sm:text-xl font-bold break-all">{data.tenant_url}</div>
+                    <div className="font-mono-tabular text-base sm:text-lg font-bold break-words">{data.tenant_url}</div>
                     <p className="text-xs text-slate-300 leading-relaxed max-w-2xl">
                       Bookmark this address on counter terminals, kitchen screens, and waiter tablets — or attach your own custom domain under Domain &amp; DNS.
                     </p>

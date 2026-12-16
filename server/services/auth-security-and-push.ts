@@ -129,25 +129,31 @@ export function generateSixDigitOtp(): string {
   return String(crypto.randomInt(100000, 999999));
 }
 
-// NOTIF-001: Durable, tenant-partitioned push notification store + tenant-scoped SSE subscribers
+// --- NOTIF-001: Tenant-scoped Durable Push Notification Hub + Tenant-partitioned SSE ---
 const notificationStore = new DurableTenantStore<PushNotificationRecord[]>('push_notifications');
 
-function getTenantNotifications(tenantId: string): PushNotificationRecord[] {
-  const tid = (tenantId || 'rektrs').trim().toLowerCase() || 'rektrs';
-  let list = notificationStore.get(tid);
-  if (!list) {
-    list = [];
-    notificationStore.set(tid, list);
-    list = notificationStore.get(tid)!;
-  }
-  return list;
+interface SseClientEntry {
+  res: Response;
+  audience: NotificationAudience;
+  tenantId: string;
 }
 
-const sseClients = new Set<{ res: Response; audience: NotificationAudience; tenantId: string }>();
+const sseClients = new Set<SseClientEntry>();
+
+function normalizeTenantKey(tenantId?: string): string {
+  const clean = String(tenantId || 'default').trim().toLowerCase();
+  return clean || 'default';
+}
+
+function getTenantNotifications(tenantId: string): PushNotificationRecord[] {
+  const key = normalizeTenantKey(tenantId);
+  const existing = notificationStore.get(key);
+  return Array.isArray(existing) ? existing : [];
+}
 
 export function listNotificationsForAudience(
   audience: NotificationAudience,
-  tenantId = 'rektrs'
+  tenantId = 'default'
 ): PushNotificationRecord[] {
   const list = getTenantNotifications(tenantId);
   return list
@@ -164,10 +170,10 @@ export function emitPushNotification(input: {
   body: string;
   actionUrl?: string;
 }): PushNotificationRecord {
-  const tid = (input.tenantId || 'rektrs').trim().toLowerCase() || 'rektrs';
+  const tenantId = normalizeTenantKey(input.tenantId);
   const rec: PushNotificationRecord = {
     id: `notif-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
-    tenantId: tid,
+    tenantId,
     audience: input.audience,
     severity: input.severity || 'INFO',
     category: input.category || 'SYSTEM',
@@ -177,16 +183,15 @@ export function emitPushNotification(input: {
     read: false,
     createdAt: new Date().toISOString(),
   };
-  const list = getTenantNotifications(tid);
-  list.unshift(rec);
-  if (list.length > 250) list.length = 250;
+
+  const list = [rec, ...getTenantNotifications(tenantId)].slice(0, 250);
+  notificationStore.set(tenantId, list);
 
   const payload = `event: notification\ndata: ${JSON.stringify(rec)}\n\n`;
   for (const client of sseClients) {
-    if (
-      client.tenantId === tid &&
-      (client.audience === 'ALL' || rec.audience === 'ALL' || client.audience === rec.audience)
-    ) {
+    // NOTIF-001: Strict tenant isolation on real-time notification fan-out
+    if (client.tenantId !== tenantId) continue;
+    if (client.audience === 'ALL' || rec.audience === 'ALL' || client.audience === rec.audience) {
       try {
         client.res.write(payload);
       } catch {
@@ -197,16 +202,19 @@ export function emitPushNotification(input: {
   return rec;
 }
 
-export function markNotificationRead(id: string, tenantId = 'rektrs'): boolean {
-  const list = getTenantNotifications(tenantId);
+export function markNotificationRead(id: string, tenantId = 'default'): boolean {
+  const key = normalizeTenantKey(tenantId);
+  const list = getTenantNotifications(key);
   const item = list.find((n) => n.id === id);
   if (!item) return false;
   item.read = true;
+  notificationStore.set(key, list);
   return true;
 }
 
-export function markAllNotificationsRead(audience: NotificationAudience, tenantId = 'rektrs'): number {
-  const list = getTenantNotifications(tenantId);
+export function markAllNotificationsRead(audience: NotificationAudience, tenantId = 'default'): number {
+  const key = normalizeTenantKey(tenantId);
+  const list = getTenantNotifications(key);
   let count = 0;
   for (const n of list) {
     if (!n.read && (audience === 'ALL' || n.audience === 'ALL' || n.audience === audience)) {
@@ -214,16 +222,22 @@ export function markAllNotificationsRead(audience: NotificationAudience, tenantI
       count += 1;
     }
   }
+  if (count > 0) {
+    notificationStore.set(key, list);
+  }
   return count;
 }
 
 export function registerNotificationSseClient(
   res: Response,
   audience: NotificationAudience,
-  tenantId = 'rektrs'
+  tenantId = 'default'
 ): () => void {
-  const tid = (tenantId || 'rektrs').trim().toLowerCase() || 'rektrs';
-  const client = { res, audience, tenantId: tid };
+  const client: SseClientEntry = {
+    res,
+    audience,
+    tenantId: normalizeTenantKey(tenantId),
+  };
   sseClients.add(client);
   return () => {
     sseClients.delete(client);

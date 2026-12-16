@@ -386,19 +386,19 @@ function createDefaultModules(): CommercialModule[] {
 export function getTenantFeatureModulesState(tenantId: string): TenantFeatureModulesState {
   let state = tenantStates.get(tenantId);
   if (!state) {
-    // SaaS-001: In production mode, unprovisioned tenants MUST fail closed to STARTER
-    // (only core-protected + STARTER modules enabled) instead of silently defaulting to ENTERPRISE.
-    const isProdFailClosed =
-      process.env.NODE_ENV === 'production' || process.env.APP_MODE === 'production';
-    const defaultPlan: PricingPlanTier = isProdFailClosed ? 'STARTER' : 'ENTERPRISE';
+    // SaaS-001: Fail closed to STARTER in production or when RESTU_FAIL_CLOSED_ENTITLEMENTS=true
+    const failClosed =
+      process.env.RESTU_FAIL_CLOSED_ENTITLEMENTS === 'true' ||
+      process.env.APP_MODE === 'production';
+    const defaultPlan: PricingPlanTier = failClosed ? 'STARTER' : 'ENTERPRISE';
     const modules = createDefaultModules();
-    if (defaultPlan === 'STARTER') {
+    if (failClosed) {
+      const starterRank = PLAN_RANK.STARTER;
       for (const mod of modules) {
-        const isStarterOrCore =
-          mod.includedFromPlan === 'STARTER' || mod.features.some((f) => f.coreProtected);
-        mod.enabled = isStarterOrCore;
-        for (const f of mod.features) {
-          f.enabled = isStarterOrCore || Boolean(f.coreProtected);
+        const included = mod.includedFromPlan !== 'ADD_ON_ONLY' && PLAN_RANK[mod.includedFromPlan] <= starterRank;
+        mod.enabled = included;
+        for (const feat of mod.features) {
+          feat.enabled = Boolean(feat.coreProtected) || included;
         }
       }
     }

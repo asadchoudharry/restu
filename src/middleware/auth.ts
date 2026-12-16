@@ -262,12 +262,12 @@ export function parseCookieHeader(cookieHeader: string | undefined): Record<stri
     if (idx <= 0) continue;
     const k = part.slice(0, idx).trim();
     const v = part.slice(idx + 1).trim();
-    if (!k) continue;
-    try {
-      out[k] = decodeURIComponent(v);
-    } catch {
-      // SEC-004: Ignore malformed percent-encoded cookie values instead of throwing URIError before auth guards
-      continue;
+    if (k) {
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        // SEC-004: Ignore malformed percent-encoding instead of throwing URIError
+      }
     }
   }
   return out;
@@ -311,6 +311,7 @@ export function clearSessionCookies(req: Request, res: Response) {
       : 'SameSite=Lax';
   res.setHeader('Set-Cookie', [
     `rektrs_session=; Path=/; HttpOnly; Max-Age=0; ${sameSite}`,
+    `rektrs_tenant=; Path=/; Max-Age=0; ${sameSite}`,
   ]);
 }
 
@@ -378,9 +379,15 @@ export async function attachSessionUser(req: AuthedRequest, res: Response, next:
   if (cookies['zillbill_session']) {
     const zb = verifyZillBillSessionCookie(cookies['zillbill_session']);
     if (zb) {
-      // SEC-001: Never promote an unprivileged signed session to master_admin
-      // purely from an email string. Platform admin authority must come from the
-      // signed session claim issued only to pre-provisioned/promoted admins.
+      // SEC-001: Trust ONLY the HMAC-signed master_admin claim issued for verified
+      // pre-provisioned platform administrators; never promote by raw email string.
+      // A master-admin portal cookie always wins over a stale tenant-scoped
+      // POS session (otherwise /admin/modules etc. hit CROSS_TENANT_FORBIDDEN
+      // when the tenant cookie differs from the POS session tenant).
+      // Sandbox POS sessions stay isolated on operational routes, but a
+      // master-admin portal cookie must still open Super Admin surfaces
+      // (e.g. /admin/modules -> /feature-modules) even when a stale hidden
+      // demo/sandbox POS session is present in the same browser.
       const masterWins =
         zb.master_admin && (!req.sessionUser?.isSandboxSession || isPortalApi);
       if (!req.sessionUser || isPortalApi || masterWins) {
@@ -485,4 +492,67 @@ export function resolveFirebaseUserRole(email: string | undefined): UserRole {
   if (normalized && admins.has(normalized)) return 'PLATFORM_ADMIN';
   if (normalized && owners.has(normalized)) return 'OWNER';
   return 'MANAGER';
+}
+
+
+export interface OfflineReplayTokenPayload {
+  tenantId: string;
+  userId: string;
+  role: string;
+  iat: number;
+  exp: number;
+}
+
+/**
+ * FIN-001: Issues a server-signed, tenant-bound, expiring offline replay authorization token.
+ * Clients must present this token (X-Offline-Replay-Token or body.offlineReplayToken)
+ * to authorize offlineSyncReplay conflict handling; a raw boolean alone is never trusted.
+ */
+export function issueOfflineReplayToken(
+  tenantId: string,
+  userId: string,
+  role: string,
+  ttlSeconds = 12 * 3600
+): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload: OfflineReplayTokenPayload = {
+    tenantId,
+    userId,
+    role,
+    iat: nowSec,
+    exp: nowSec + ttlSeconds,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getUnifiedSessionSecret())
+    .update(`offline-replay:${encoded}`)
+    .digest('base64url');
+  return `ofr.${encoded}.${sig}`;
+}
+
+export function verifyOfflineReplayToken(
+  token: string | undefined,
+  expectedTenantId: string
+): OfflineReplayTokenPayload | null {
+  if (!token || typeof token !== 'string' || !token.startsWith('ofr.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, encoded, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', getUnifiedSessionSecret())
+    .update(`offline-replay:${encoded}`)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as OfflineReplayTokenPayload;
+    if (!parsed.tenantId || parsed.tenantId !== expectedTenantId) return null;
+    if (typeof parsed.exp !== 'number' || parsed.exp < Math.floor(Date.now() / 1000)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
 }

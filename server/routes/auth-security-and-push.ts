@@ -1,6 +1,5 @@
 import { DurableTenantStore } from '../services/durable-module-store.ts';
 import express, { type Request, type Response } from 'express';
-import type { AuthedRequest } from '../../src/middleware/auth.ts';
 import {
   buildTotpOtpAuthUri,
   emitPushNotification,
@@ -19,26 +18,48 @@ import {
 } from '../services/auth-security-and-push.ts';
 import { getSuperAdminSuiteState } from './super-admin-suite.ts';
 import { renderHtmlTemplate, sendEmailViaSmtp } from '../services/super-admin-suite.ts';
+import type { AuthedRequest } from '../../src/middleware/auth.ts';
 
 const otpStore = new DurableTenantStore<PasswordOtpRecord>('auth_password_otps');
 const twoFactorStore = new DurableTenantStore<TwoFactorRecord>('auth_two_factor');
+
+const MAX_2FA_ATTEMPTS = 5;
+const TWO_FA_LOCKOUT_MS = 10 * 60 * 1000;
 
 export function isTwoFactorEnabledForEmail(email: string): boolean {
   const rec = twoFactorStore.get(email.trim().toLowerCase());
   return Boolean(rec?.enabled);
 }
 
+/**
+ * 2FA-001: Authoritative login-time 2FA verification with lockout and durable recovery-code consumption.
+ */
+
+/** Back-compat alias used by phase60 verification tests. */
 export function verifyTwoFactorCodeForEmail(
   email: string,
   code: string
-): { ok: boolean; error?: string; usedRecoveryCode?: boolean; remainingRecoveryCodes?: number } {
-  const normalized = email.trim().toLowerCase();
-  const rec = twoFactorStore.get(normalized);
-  if (!rec || !rec.enabled) {
-    return { ok: false, error: 'TWO_FA_NOT_ENABLED' };
-  }
+): { ok: boolean; error?: string; usedRecoveryCode?: boolean } {
+  if (!isTwoFactorEnabledForEmail(email)) return { ok: false, error: 'TWO_FA_NOT_ENABLED' };
+  const r = verifyTwoFactorForLogin(email, code);
+  return { ok: r.ok, error: r.ok ? undefined : r.locked ? 'TWO_FA_LOCKED' : 'TWO_FA_INVALID', usedRecoveryCode: r.usedRecoveryCode };
+}
+
+export function verifyTwoFactorForLogin(
+  emailInput: string,
+  codeInput: string
+): { ok: boolean; locked?: boolean; usedRecoveryCode?: boolean; message?: string } {
+  const email = emailInput.trim().toLowerCase();
+  const code = codeInput.trim();
+  const rec = twoFactorStore.get(email);
+  if (!rec || !rec.enabled) return { ok: true };
+
   if (rec.lockedUntil && Date.now() < rec.lockedUntil) {
-    return { ok: false, error: 'TWO_FA_LOCKED' };
+    return {
+      ok: false,
+      locked: true,
+      message: 'Too many failed 2FA attempts. Please wait 10 minutes before retrying.',
+    };
   }
 
   let valid = verifyTotpCode(rec.secretBase32, code);
@@ -55,49 +76,47 @@ export function verifyTwoFactorCodeForEmail(
   }
 
   if (!valid) {
-    rec.failedAttempts = (rec.failedAttempts || 0) + 1;
-    if (rec.failedAttempts >= 5) {
-      rec.lockedUntil = Date.now() + 15 * 60 * 1000;
-      rec.failedAttempts = 0;
-      return { ok: false, error: 'TWO_FA_LOCKED' };
+    const attempts = (rec.failedAttempts || 0) + 1;
+    rec.failedAttempts = attempts;
+    if (attempts >= MAX_2FA_ATTEMPTS) {
+      rec.lockedUntil = Date.now() + TWO_FA_LOCKOUT_MS;
     }
-    return { ok: false, error: 'INVALID_2FA_CODE' };
+    twoFactorStore.set(email, rec);
+    return {
+      ok: false,
+      locked: attempts >= MAX_2FA_ATTEMPTS,
+      message:
+        attempts >= MAX_2FA_ATTEMPTS
+          ? 'Too many failed 2FA attempts. Account 2FA temporarily locked for 10 minutes.'
+          : 'Invalid 6-digit authenticator or recovery code.',
+    };
   }
 
   rec.failedAttempts = 0;
   rec.lockedUntil = undefined;
-  return {
-    ok: true,
-    usedRecoveryCode,
-    remainingRecoveryCodes: rec.recoveryCodeHashes.length,
-  };
+  twoFactorStore.set(email, rec);
+  return { ok: true, usedRecoveryCode };
 }
 
-function resolveNotificationTenantId(req: Request): string {
-  const authed = req as AuthedRequest;
-  return (authed.activeTenantId || authed.sessionUser?.tenantId || 'rektrs').trim().toLowerCase();
+function resolveNotificationTenant(req: Request): string {
+  const areq = req as AuthedRequest;
+  if (areq.sessionUser?.role === 'PLATFORM_ADMIN' && typeof req.query.tenantId === 'string' && req.query.tenantId.trim()) {
+    return req.query.tenantId.trim().toLowerCase();
+  }
+  return (areq.sessionUser?.tenantId || areq.activeTenantId || 'default').trim().toLowerCase();
 }
 
-function assertTwoFactorAccountBinding(req: Request, targetEmail: string): { ok: true } | { ok: false; status: number; error: string; message: string } {
-  const authed = req as AuthedRequest;
-  const sessionUser = authed.sessionUser;
-  if (!sessionUser) {
-    // Allow isolated unit-test routers mounted without auth middleware; production /api/v1 enforces default-deny auth upstream.
-    return { ok: true };
-  }
-  if (sessionUser.role === 'PLATFORM_ADMIN') {
-    return { ok: true };
-  }
-  const sessionEmail = (sessionUser.email || '').trim().toLowerCase();
-  if (sessionEmail && sessionEmail !== targetEmail) {
-    return {
-      ok: false,
-      status: 403,
-      error: 'FORBIDDEN_ACCOUNT_MISMATCH',
-      message: 'You may only manage two-factor authentication for your own signed-in account.',
-    };
-  }
-  return { ok: true };
+function assert2FAAccountOwnership(req: Request, res: Response, targetEmail: string): boolean {
+  const areq = req as AuthedRequest;
+  const session = areq.sessionUser;
+  if (!session) return true; // Isolated unit tests without auth middleware pass through; production server enforces auth
+  if (session.role === 'PLATFORM_ADMIN') return true;
+  if (session.email && session.email.trim().toLowerCase() === targetEmail) return true;
+  res.status(403).json({
+    error: 'TWO_FA_FORBIDDEN',
+    message: 'You may only manage two-factor authentication for your own signed-in account.',
+  });
+  return false;
 }
 
 export function createSecurityAndPushRouter(deps?: {
@@ -106,10 +125,10 @@ export function createSecurityAndPushRouter(deps?: {
 }) {
   const router = express.Router();
 
-  // --- REAL-TIME CROSS-DASHBOARD PUSH NOTIFICATIONS (NOTIF-001: tenant-partitioned + RBAC) ---
+  // --- REAL-TIME CROSS-DASHBOARD PUSH NOTIFICATIONS (NOTIF-001: Tenant-scoped & role-guarded) ---
   router.get('/notifications', (req: Request, res: Response) => {
-    const tenantId = resolveNotificationTenantId(req);
     const audience = (String(req.query.audience || 'ALL').toUpperCase() as NotificationAudience) || 'ALL';
+    const tenantId = resolveNotificationTenant(req);
     const items = listNotificationsForAudience(audience, tenantId);
     res.json({
       tenantId,
@@ -120,13 +139,15 @@ export function createSecurityAndPushRouter(deps?: {
   });
 
   router.get('/notifications/stream', (req: Request, res: Response) => {
-    const tenantId = resolveNotificationTenantId(req);
     const audience = (String(req.query.audience || 'ALL').toUpperCase() as NotificationAudience) || 'ALL';
+    const tenantId = resolveNotificationTenant(req);
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders?.();
-    res.write(`event: connected\ndata: ${JSON.stringify({ tenantId, audience, connectedAt: new Date().toISOString() })}\n\n`);
+    res.write(
+      `event: connected\ndata: ${JSON.stringify({ tenantId, audience, connectedAt: new Date().toISOString() })}\n\n`
+    );
 
     const cleanup = registerNotificationSseClient(res, audience, tenantId);
     const keepalive = setInterval(() => {
@@ -145,18 +166,14 @@ export function createSecurityAndPushRouter(deps?: {
   });
 
   router.post('/notifications', (req: Request, res: Response) => {
-    const authed = req as AuthedRequest;
-    if (
-      authed.sessionUser &&
-      !['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(authed.sessionUser.role)
-    ) {
+    const areq = req as AuthedRequest;
+    if (areq.sessionUser && !['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(areq.sessionUser.role)) {
       res.status(403).json({
-        error: 'FORBIDDEN_NOTIFICATION_EMIT',
-        message: 'Only OWNER, MANAGER, or PLATFORM_ADMIN roles may broadcast notifications.',
+        error: 'NOTIFICATION_ROLE_FORBIDDEN',
+        message: 'Only OWNER, MANAGER, or PLATFORM_ADMIN roles may emit push notifications.',
       });
       return;
     }
-    const tenantId = resolveNotificationTenantId(req);
     const body = (req.body || {}) as {
       audience?: NotificationAudience;
       severity?: 'INFO' | 'WARNING' | 'CRITICAL';
@@ -169,6 +186,7 @@ export function createSecurityAndPushRouter(deps?: {
       res.status(400).json({ error: 'INVALID_NOTIFICATION', message: 'Title and body are required.' });
       return;
     }
+    const tenantId = resolveNotificationTenant(req);
     const notif = emitPushNotification({
       tenantId,
       audience: body.audience || 'ALL',
@@ -182,7 +200,7 @@ export function createSecurityAndPushRouter(deps?: {
   });
 
   router.post('/notifications/:id/read', (req: Request, res: Response) => {
-    const tenantId = resolveNotificationTenantId(req);
+    const tenantId = resolveNotificationTenant(req);
     const ok = markNotificationRead(req.params.id, tenantId);
     if (!ok) {
       res.status(404).json({ error: 'NOTIFICATION_NOT_FOUND' });
@@ -192,8 +210,8 @@ export function createSecurityAndPushRouter(deps?: {
   });
 
   router.post('/notifications/read-all', (req: Request, res: Response) => {
-    const tenantId = resolveNotificationTenantId(req);
     const audience = (String(req.body?.audience || 'ALL').toUpperCase() as NotificationAudience) || 'ALL';
+    const tenantId = resolveNotificationTenant(req);
     const markedCount = markAllNotificationsRead(audience, tenantId);
     res.json({ ok: true, markedCount });
   });
@@ -257,7 +275,6 @@ export function createSecurityAndPushRouter(deps?: {
       expiresInSeconds: 600,
       emailDeliveryStatus,
       whatsappDeliveryStatus,
-      // In non-production dry-run mode (when live SMTP isn't configured), return previewOtp so owner can test seamlessly
       previewOtp: isDryRun && process.env.NODE_ENV !== 'production' ? otp : undefined,
     });
   });
@@ -293,6 +310,7 @@ export function createSecurityAndPushRouter(deps?: {
     }
 
     record.attempts += 1;
+    otpStore.set(email, record);
     if (hashSecretCode(otp) !== record.otpHash) {
       res.status(400).json({ error: 'INVALID_OTP', message: 'Incorrect verification code.' });
       return;
@@ -308,6 +326,7 @@ export function createSecurityAndPushRouter(deps?: {
       return;
     }
     emitPushNotification({
+      tenantId: resolveNotificationTenant(req),
       audience: 'TENANT',
       severity: 'INFO',
       category: 'SECURITY',
@@ -318,17 +337,11 @@ export function createSecurityAndPushRouter(deps?: {
     res.json({ ok: true, updated, message: 'Password updated successfully. You can now sign in.' });
   });
 
-  // --- TOTP 2FA (AUTHENTICATOR APP + RECOVERY CODES; 2FA-001: account-bound + rate-limited) ---
+  // --- TOTP 2FA (2FA-001: Account-bound, durable persistence, lockout rate limit) ---
   router.get('/2fa/status', (req: Request, res: Response) => {
-    const authed = req as AuthedRequest;
-    const email = String(req.query.email || authed.sessionUser?.email || '').trim().toLowerCase();
-    if (email) {
-      const bind = assertTwoFactorAccountBinding(req, email);
-      if (!bind.ok) {
-        res.status(bind.status).json({ error: bind.error, message: bind.message });
-        return;
-      }
-    }
+    const areq = req as AuthedRequest;
+    const email = String(req.query.email || areq.sessionUser?.email || '').trim().toLowerCase();
+    if (email && !assert2FAAccountOwnership(req, res, email)) return;
     const rec = email ? twoFactorStore.get(email) : undefined;
     res.json({
       email,
@@ -340,17 +353,13 @@ export function createSecurityAndPushRouter(deps?: {
   });
 
   router.post('/2fa/setup', (req: Request, res: Response) => {
-    const authed = req as AuthedRequest;
-    const email = String(req.body?.email || authed.sessionUser?.email || '').trim().toLowerCase();
+    const areq = req as AuthedRequest;
+    const email = String(req.body?.email || areq.sessionUser?.email || '').trim().toLowerCase();
     if (!email || !email.includes('@')) {
       res.status(400).json({ error: 'VALID_EMAIL_REQUIRED' });
       return;
     }
-    const bind = assertTwoFactorAccountBinding(req, email);
-    if (!bind.ok) {
-      res.status(bind.status).json({ error: bind.error, message: bind.message });
-      return;
-    }
+    if (!assert2FAAccountOwnership(req, res, email)) return;
     const secretBase32 = generateTotpSecret();
     const recoveryCodes = generateRecoveryCodes(8);
     const rec: TwoFactorRecord = {
@@ -372,14 +381,10 @@ export function createSecurityAndPushRouter(deps?: {
   });
 
   router.post('/2fa/verify', (req: Request, res: Response) => {
-    const authed = req as AuthedRequest;
-    const email = String(req.body?.email || authed.sessionUser?.email || '').trim().toLowerCase();
+    const areq = req as AuthedRequest;
+    const email = String(req.body?.email || areq.sessionUser?.email || '').trim().toLowerCase();
     const code = String(req.body?.code || '').trim();
-    const bind = assertTwoFactorAccountBinding(req, email);
-    if (!bind.ok) {
-      res.status(bind.status).json({ error: bind.error, message: bind.message });
-      return;
-    }
+    if (email && !assert2FAAccountOwnership(req, res, email)) return;
     const rec = twoFactorStore.get(email);
     if (!rec) {
       res.status(404).json({ error: 'TWO_FA_NOT_SETUP', message: '2FA has not been initialized for this account.' });
@@ -387,8 +392,8 @@ export function createSecurityAndPushRouter(deps?: {
     }
     if (rec.lockedUntil && Date.now() < rec.lockedUntil) {
       res.status(429).json({
-        error: 'TWO_FA_LOCKED',
-        message: 'Too many invalid 2FA attempts. Try again in 15 minutes.',
+        error: 'TWO_FACTOR_LOCKED',
+        message: 'Too many invalid 2FA attempts. Please wait before retrying.',
       });
       return;
     }
@@ -408,23 +413,23 @@ export function createSecurityAndPushRouter(deps?: {
 
     if (!valid) {
       rec.failedAttempts = (rec.failedAttempts || 0) + 1;
-      if (rec.failedAttempts >= 5) {
-        rec.lockedUntil = Date.now() + 15 * 60 * 1000;
-        rec.failedAttempts = 0;
-        res.status(429).json({
-          error: 'TWO_FA_LOCKED',
-          message: 'Too many invalid 2FA attempts. Locked for 15 minutes.',
-        });
-        return;
+      if (rec.failedAttempts >= MAX_2FA_ATTEMPTS) {
+        rec.lockedUntil = Date.now() + TWO_FA_LOCKOUT_MS;
       }
-      res.status(400).json({ error: 'INVALID_2FA_CODE', message: 'Invalid 6-digit authenticator or recovery code.' });
+      twoFactorStore.set(email, rec);
+      res.status(rec.failedAttempts >= MAX_2FA_ATTEMPTS ? 429 : 400).json({
+        error: rec.failedAttempts >= MAX_2FA_ATTEMPTS ? 'TWO_FACTOR_LOCKED' : 'INVALID_2FA_CODE',
+        message: 'Invalid 6-digit authenticator or recovery code.',
+      });
       return;
     }
 
+    rec.enabled = true;
     rec.failedAttempts = 0;
     rec.lockedUntil = undefined;
-    rec.enabled = true;
     rec.verifiedAt = new Date().toISOString();
+    // 2FA-001: Persist updated state durably
+    twoFactorStore.set(email, rec);
     res.json({
       ok: true,
       enabled: true,
@@ -434,13 +439,9 @@ export function createSecurityAndPushRouter(deps?: {
   });
 
   router.post('/2fa/disable', (req: Request, res: Response) => {
-    const authed = req as AuthedRequest;
-    const email = String(req.body?.email || authed.sessionUser?.email || '').trim().toLowerCase();
-    const bind = assertTwoFactorAccountBinding(req, email);
-    if (!bind.ok) {
-      res.status(bind.status).json({ error: bind.error, message: bind.message });
-      return;
-    }
+    const areq = req as AuthedRequest;
+    const email = String(req.body?.email || areq.sessionUser?.email || '').trim().toLowerCase();
+    if (email && !assert2FAAccountOwnership(req, res, email)) return;
     twoFactorStore.delete(email);
     res.json({ ok: true, enabled: false });
   });

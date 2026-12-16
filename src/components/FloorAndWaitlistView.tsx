@@ -69,7 +69,15 @@ export const FloorAndWaitlistView: React.FC<FloorAndWaitlistViewProps> = ({
   const visibleTables = ctx.tables.filter((t) => zone === 'All' || t.zone === zone);
   const freeTables = ctx.tables.filter((t) => t.status === 'FREE');
 
-  const hasSavedLayout = visibleTables.some((t) => typeof t.posX === 'number' && typeof t.posY === 'number');
+  // AUD-POS-001: Only use absolute percentage canvas when a single zone is selected AND all saved
+  // coordinates are valid percentages (<= 75% X, <= 85% Y) with no stacked overlaps.
+  const hasValidPctLayout =
+    zone !== 'All' &&
+    visibleTables.length > 0 &&
+    visibleTables.every(
+      (t) => typeof t.posX === 'number' && typeof t.posY === 'number' && t.posX >= 0 && t.posX <= 75 && t.posY >= 0 && t.posY <= 85
+    );
+  const hasSavedLayout = hasValidPctLayout && !editLayout ? true : editLayout;
   const getTableCoords = (tbl: FloorTable, index: number) => {
     if (draftPositions[tbl.id]) return draftPositions[tbl.id];
     if (typeof tbl.posX === 'number' && typeof tbl.posY === 'number') {

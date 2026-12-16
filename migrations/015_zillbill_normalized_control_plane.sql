@@ -104,3 +104,14 @@ CREATE TABLE IF NOT EXISTS zb_audit_events (
 
 CREATE INDEX IF NOT EXISTS idx_zb_audit_events_created ON zb_audit_events (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_zb_audit_events_target ON zb_audit_events (target_slug, created_at DESC) WHERE target_slug IS NOT NULL;
+
+-- rc2 P0-05: relax legacy NOT NULL so normalized upserts never block (guarded).
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'zb_tenants' AND column_name = 'account_id') THEN
+    EXECUTE 'ALTER TABLE zb_tenants ALTER COLUMN account_id DROP NOT NULL';
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'zb_invoices' AND column_name = 'account_id') THEN
+    EXECUTE 'ALTER TABLE zb_invoices ALTER COLUMN account_id DROP NOT NULL';
+  END IF;
+END $$;

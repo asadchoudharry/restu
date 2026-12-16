@@ -1,4 +1,4 @@
-import { logOutFirebase, signInWithGoogle } from '../../lib/firebase';
+import { logOutFirebase, setActiveTenantHeader, signInWithGoogle } from '../../lib/firebase';
 
 export interface AuthSession {
   authenticated: boolean;
@@ -128,25 +128,21 @@ export async function logoutSession(): Promise<void> {
   } catch {
     // ignore firebase signout error if not logged in with Google
   }
-  // PWA-001: Purge any cached authenticated context and terminal session state on logout
+  // PWA-001 & AUD-FE-001: Purge cached API/session responses, volatile session storage & active tenant header on logout
+  setActiveTenantHeader('');
   try {
     if (typeof window !== 'undefined' && 'caches' in window) {
       const keys = await window.caches.keys();
       await Promise.all(
         keys
-          .filter((k) => k.includes('context') || k.includes('rektrs-api') || k.includes('session'))
+          .filter((k) => k.includes('context') || k.includes('api') || k.includes('rektrs'))
           .map((k) => window.caches.delete(k))
       );
     }
-  } catch {
-    // ignore cache purge errors in restricted browser contexts
-  }
-  try {
-    if (typeof window !== 'undefined') {
-      window.sessionStorage.removeItem('rektrs_terminal_client_id');
-      window.sessionStorage.removeItem('rektrs_active_tenant');
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.clear();
     }
   } catch {
-    // ignore storage errors
+    // ignore storage/cache purge errors in restricted contexts
   }
 }

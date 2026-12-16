@@ -270,7 +270,7 @@ export function FeatureModulesHub({
         <div className="min-w-0 rounded-xl border border-[#101820] bg-[#101820] p-4">
           <div className="flex items-center justify-between text-xs font-semibold text-[#C8F546]">
             <span>Active Plan</span>
-            <Sparkles className="h-4 w-4 text-emerald-400" />
+            <Sparkles className="h-4 w-4 text-emerald-300 shrink-0" />
           </div>
           <div className="mt-2 truncate text-xl font-bold tracking-tight text-white" title={data?.activePlan ?? 'ENTERPRISE'}>
             {data?.activePlan ?? 'ENTERPRISE'}
@@ -314,7 +314,7 @@ export function FeatureModulesHub({
         <div className="min-w-0 rounded-xl border border-[#101820] bg-[#101820] p-4">
           <div className="flex items-center justify-between text-xs font-semibold text-[#C8F546]">
             <span>Total Monthly Bill</span>
-            <ShieldCheck className="h-4 w-4 text-indigo-400" />
+            <ShieldCheck className="h-4 w-4 text-indigo-300 shrink-0" />
           </div>
           <div className="mt-2 truncate text-xl font-bold text-white">
             PKR {(data?.billingSummary.totalMonthlyPkr ?? 0).toLocaleString('en-PK')}

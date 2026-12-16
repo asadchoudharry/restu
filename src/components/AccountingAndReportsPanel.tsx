@@ -507,12 +507,16 @@ export const AccountingAndReportsPanel: React.FC<{
   }, [ctx.journals, journalFilter]);
 
   const trialBalance = useMemo<TrialBalanceRow[]>(() => {
+    const coaNameMap = new Map<string, string>();
+    for (const acc of ctx.coaAccounts || []) {
+      coaNameMap.set(acc.accountCode, acc.accountName);
+    }
     const map = new Map<string, TrialBalanceRow>();
     for (const j of ctx.journals) {
       for (const l of j.lines) {
         const cur = map.get(l.accountCode) || {
           accountCode: l.accountCode,
-          accountName: l.accountName,
+          accountName: coaNameMap.get(l.accountCode) || l.accountName,
           category: classifyAccount(l.accountCode),
           debitPaisa: 0,
           creditPaisa: 0,
@@ -523,7 +527,7 @@ export const AccountingAndReportsPanel: React.FC<{
       }
     }
     return Array.from(map.values()).sort((a, b) => a.accountCode.localeCompare(b.accountCode));
-  }, [ctx.journals]);
+  }, [ctx.journals, ctx.coaAccounts]);
 
   const totalDebitPaisa = useMemo(() => trialBalance.reduce((s, r) => s + r.debitPaisa, 0), [trialBalance]);
   const totalCreditPaisa = useMemo(() => trialBalance.reduce((s, r) => s + r.creditPaisa, 0), [trialBalance]);

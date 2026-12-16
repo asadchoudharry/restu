@@ -275,7 +275,7 @@ async function main() {
   // =========================================================================
   const port = 39800 + Math.floor(Math.random() * 500);
   const baseUrl = `http://127.0.0.1:${port}`;
-  const serverProc = spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'server.ts'], {
+  const serverProc = spawn('./node_modules/.bin/tsx', ['server.ts'], {
     cwd: process.cwd(),
     env: {
       ...process.env,

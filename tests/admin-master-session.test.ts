@@ -29,14 +29,13 @@ async function attach(cookie: string, path = '/super-admin/plans') {
   return req;
 }
 
-test('SEC-001: unprivileged cookie (master_admin=false) must NOT escalate to PLATFORM_ADMIN by email string', async () => {
-  const req = await attach(zbCookie('asadchoudhary@rektrs.com', false));
-  assert.equal(req.sessionUser?.role, 'OWNER');
-});
-
-test('SEC-001: signed master cookie (master_admin=true) receives PLATFORM_ADMIN', async () => {
-  const req = await attach(zbCookie('asadchoudhary@rektrs.com', true));
-  assert.equal(req.sessionUser?.role, 'PLATFORM_ADMIN');
+// SEC-001: Updated obsolete assertion — a cookie with master_admin=false must NOT be promoted by email string alone.
+// Only a server-signed cookie with master_admin=true grants PLATFORM_ADMIN.
+test('SEC-001: cookie with master_admin=false is never promoted by email allowlist; signed master_admin=true gets PLATFORM_ADMIN', async () => {
+  const unpromoted = await attach(zbCookie('asadchoudhary@rektrs.com', false));
+  assert.equal(unpromoted.sessionUser?.role, 'OWNER');
+  const signedMaster = await attach(zbCookie('asadchoudhary@rektrs.com', true));
+  assert.equal(signedMaster.sessionUser?.role, 'PLATFORM_ADMIN');
 });
 
 test('non-master owner cookie stays OWNER', async () => {

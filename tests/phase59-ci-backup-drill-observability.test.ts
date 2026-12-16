@@ -29,7 +29,7 @@ test('Phase 9 Gate: package.json pins patched unzipper >= 0.12.5 override and ex
 });
 
 test('Phase 9 Gate: Repeatable HMAC-signed Tenant Backup/Restore Drill executes cleanly and passes all 7 integrity checks', () => {
-  const out = execFileSync(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'scripts/backup-restore-drill.ts'], {
+  const out = execFileSync('./node_modules/.bin/tsx', ['scripts/backup-restore-drill.ts'], {
     cwd: ROOT,
     encoding: 'utf-8',
   });

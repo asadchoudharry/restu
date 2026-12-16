@@ -31,6 +31,9 @@ import { useFeedback } from '@zb/components/ui/FeedbackProvider';
 import { setActiveTenantHeader, setMemorySessionToken } from '@/src/lib/firebase';
 
 const LivePosApp = React.lazy(() => import('@/src/App'));
+const PoleDisplayView = React.lazy(() =>
+  import('@/src/components/CustomerPoleDisplayView').then((m) => ({ default: m.CustomerPoleDisplayView }))
+);
 
 type SurfaceId = 'pos' | 'kitchen' | 'waiter' | 'pay' | 'owner';
 
@@ -264,6 +267,24 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
       setPinSubmitting(false);
     }
   };
+
+  // AUD-POS-003: Render 2nd-screen Customer Pole Display immediately without blocking on owner PIN/auto-unlock
+  const isPoleDisplay =
+    typeof window !== 'undefined' &&
+    new URLSearchParams(window.location.search).get('view') === 'pole-display';
+  if (isPoleDisplay) {
+    return (
+      <Suspense
+        fallback={
+          <div className="min-h-screen bg-[#101820] text-[#F7F8F3] flex items-center justify-center p-6">
+            Loading Customer Display…
+          </div>
+        }
+      >
+        <PoleDisplayView />
+      </Suspense>
+    );
+  }
 
   // Mount our REAL live Restaurant Management System (POS / KDS / Waiter / Pay / Admin ERP)
   if (activeSurface && tenant && access?.allowed && posSessionReady) {

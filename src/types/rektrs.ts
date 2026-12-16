@@ -1058,6 +1058,7 @@ export interface SystemContextPayload {
     role: UserRole;
     email?: string;
   } | null;
+  offlineReplayToken?: string;
   shift: ShiftState | null;
   modules: ModuleManifest[];
   active_modules?: string[];

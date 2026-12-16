@@ -47,7 +47,9 @@ export function getActiveTenantHeader(): string {
 
 export async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
-  if (memoryTenantId) headers.set('X-Rektrs-Tenant', memoryTenantId);
+  if (memoryTenantId && !headers.has('X-Rektrs-Tenant')) {
+    headers.set('X-Rektrs-Tenant', memoryTenantId);
+  }
   try {
     const cid = sessionStorage.getItem('rektrs_terminal_client_id');
     if (cid) headers.set('X-Rektrs-Client-Id', cid);

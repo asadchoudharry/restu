@@ -59,7 +59,7 @@ export function AdminLayout({ title, subtitle, action, children }: AdminLayoutPr
   const handleLogout = async () => {
     await logout();
     toast.info('Signed out of Super Admin.');
-    navigate('/admin', { replace: true });
+    navigate('/admin/login', { replace: true });
   };
 
   if (loading) {

@@ -135,7 +135,15 @@ export function RouteMetaManager() {
   useEffect(() => {
     const cleanPath = pathname.length > 1 ? pathname.replace(/\/+$/, '') : '/';
     const route = ROUTE_MAP[cleanPath];
-    const title = route ? route.title : `Page Not Found | ${SITE_META.brandName}`;
+    const fallbackTitle =
+      cleanPath === '/status'
+        ? `System Status | ${SITE_META.brandName}`
+        : cleanPath.startsWith('/admin')
+          ? `Super Admin | ${SITE_META.brandName}`
+          : cleanPath.startsWith('/t/')
+            ? `Restaurant Workspace | ${SITE_META.brandName}`
+            : `Page Not Found | ${SITE_META.brandName}`;
+    const title = route ? route.title : fallbackTitle;
     const description = route ? route.description : SITE_META.defaultDescription;
     const isIndexable = route ? route.indexable : false;
     const origin = window.location.origin;

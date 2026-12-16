@@ -983,9 +983,10 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
         )}
       </AnimatePresence>
 
-      {/* Station Kanban Ticket Grid */}
+      {/* Station Kanban Ticket Grid (AUD-UX-002: responsive grid prevents right-edge clipping at 1366x768) */}
+      <h1 className="sr-only">Kitchen Display System (KDS)</h1>
       <div className="flex-1 overflow-y-auto overflow-x-hidden p-5">
-        <div className="min-h-full flex flex-wrap gap-4 items-stretch content-start">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-4 items-start">
           <AnimatePresence mode="popLayout" initial={false}>
             {activeTickets.length === 0 ? (
               <motion.div

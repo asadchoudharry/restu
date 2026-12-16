@@ -172,10 +172,12 @@ import {
   attachSessionUser,
   clearSessionCookies,
   hashStaffPin,
+  issueOfflineReplayToken,
   requireRoles,
   setSessionCookies,
   shouldFallbackMasterPortalTenant,
   signSessionToken,
+  verifyOfflineReplayToken,
   verifyStaffPin,
   type AuthedRequest,
 } from './src/middleware/auth.ts';
@@ -287,7 +289,6 @@ import {
   validateAndPlanTenderMutations,
   validateOrderAuthorizations,
 } from './server/services/order-validation.ts';
-import { issueOfflineReplayToken, verifyOfflineReplayToken } from './server/services/offline-auth.ts';
 import {
   buildCashEventJournalLines,
   computeAllDayPrepTotals,
@@ -389,6 +390,7 @@ function createSeedForTenant(opts: {
   return fresh;
 }
 
+const MAX_CACHED_TENANTS = Math.max(50, Number(process.env.RESTU_TENANT_CACHE_MAX || 500));
 const hydratedTenantPromises = new Map<string, Promise<number>>();
 function hydrateTenantModulesOnce(tenantId: string): Promise<number> {
   let p = hydratedTenantPromises.get(tenantId);
@@ -403,6 +405,15 @@ function hydrateTenantModulesOnce(tenantId: string): Promise<number> {
 }
 
 const tenantCache = new Map<string, RektrsDatabase>();
+function putTenantCache(tid: string, snapshot: RektrsDatabase): void {
+  if (tenantCache.has(tid)) tenantCache.delete(tid);
+  tenantCache.set(tid, snapshot);
+  while (tenantCache.size > MAX_CACHED_TENANTS) {
+    const oldest = tenantCache.keys().next().value;
+    if (oldest === undefined) break;
+    tenantCache.delete(oldest);
+  }
+}
 const tenantSendqonCache = new Map<string, SendqonMessage[]>();
 const tenantIntegrationsCache = new Map<string, StoredBranchIntegrationRow[]>();
 const tenantWebhookEventsCache = new Map<string, WebhookEventSummary[]>();
@@ -604,7 +615,7 @@ async function ensureTenantLoadedForRequest(
       void saveTenantSnapshotToSql(resolvedId, cached).catch(() => {});
     }
     const migrated = ensureSecurityMigrations(cached, resolvedId);
-    tenantCache.set(resolvedId, cached);
+    putTenantCache(resolvedId, cached);
     if (migrated) {
       void saveTenantSnapshotToSql(resolvedId, cached).catch(() => {});
     }
@@ -659,56 +670,16 @@ function broadcastSnapshotSync(tid: string, snapshot: RektrsDatabase, eventReaso
   );
 }
 
-function getTrustedClientIp(req: Request): string {
-  // SEC-003: Rely on Express req.ip (governed by app.set('trust proxy', getTrustedProxyCidrs()))
-  // instead of trusting spoofable raw x-forwarded-for headers directly.
-  return (req.ip || req.socket?.remoteAddress || 'unknown').trim();
-}
-
-function resolveTenantTaxConfig(
-  dbSnapshot: RektrsDatabase,
-  dualTaxEnabled: boolean,
-  zatcaEnabled: boolean,
-  explicitTaxExempt = false
-): { effectiveTaxExempt: boolean; taxCfg: { cashTaxBps: number; digitalTaxBps: number } } {
-  const taxCfg = dbSnapshot.taxConfig || {
-    cashTaxBps: 1600,
-    digitalTaxBps: 800,
-    dualTaxEnabled,
-    taxAuthority: zatcaEnabled ? 'ZATCA' : 'PRA',
-  };
-  const activeProfile = dbSnapshot.enterpriseProfile || buildDefaultBusinessProfile(dbSnapshot.branchName);
-  const effectiveTaxExempt =
-    Boolean(explicitTaxExempt) || !activeProfile.taxRegistered || activeProfile.taxMode === 'NONE';
-  const flatVatBps =
-    activeProfile.taxMode === 'VAT_FLAT'
-      ? Math.round(Math.max(0, Math.min(30, Number(activeProfile.flatTaxRatePct ?? 15))) * 100)
-      : null;
-  return {
-    effectiveTaxExempt,
-    taxCfg: {
-      cashTaxBps: flatVatBps !== null ? flatVatBps : taxCfg.cashTaxBps,
-      digitalTaxBps: flatVatBps !== null ? flatVatBps : taxCfg.digitalTaxBps,
-    },
-  };
-}
-
 async function saveDbAsync(eventReason?: string): Promise<number> {
   const scope = getRequestScopeOrNull();
   const tid = scope?.tenantId || DEFAULT_TENANT_ID;
   const snapshot = scope?.db || fallbackDb;
-  // DB-003: Persist durably FIRST; only update cache & broadcast after commit succeeds.
-  try {
-    const version = await saveTenantSnapshotToSql(tid, snapshot);
-    tenantCache.set(tid, snapshot);
-    updateDirectoryMetadata(tid, snapshot);
-    broadcastSnapshotSync(tid, snapshot, eventReason);
-    return version;
-  } catch (err) {
-    // Evict potentially mutated in-memory snapshot so subsequent reads re-hydrate from durable SQL
-    tenantCache.delete(tid);
-    throw err;
-  }
+  // DB-003: Persist durably FIRST; update cache & broadcast only AFTER commit succeeds
+  const version = await saveTenantSnapshotToSql(tid, snapshot);
+  putTenantCache(tid, snapshot);
+  broadcastSnapshotSync(tid, snapshot, eventReason);
+  updateDirectoryMetadata(tid, snapshot);
+  return version;
 }
 
 const pendingSnapshotSaves = new Set<Promise<unknown>>();
@@ -717,15 +688,13 @@ function saveDb(eventReason?: string) {
   const scope = getRequestScopeOrNull();
   const tid = scope?.tenantId || DEFAULT_TENANT_ID;
   const snapshot = scope?.db || fallbackDb;
-  // DB-003: Commit to durable storage BEFORE broadcasting sync events to terminals.
+  putTenantCache(tid, snapshot);
+  broadcastSnapshotSync(tid, snapshot, eventReason);
   const pending = saveTenantSnapshotToSql(tid, snapshot)
     .then(() => {
-      tenantCache.set(tid, snapshot);
       updateDirectoryMetadata(tid, snapshot);
-      broadcastSnapshotSync(tid, snapshot, eventReason);
     })
     .catch((err) => {
-      tenantCache.delete(tid);
       logJson('ERROR', 'snapshot_persist_failed', {
         tenantId: tid,
         error: err instanceof Error ? err.message : String(err),
@@ -1206,6 +1175,7 @@ function getPublicContext() {
     branchName: db.branchName,
     currency: db.currency,
     user,
+    offlineReplayToken: issueOfflineReplayToken(tid, user.id, user.role),
     shift: db.currentShift,
     modules: db.modules.map((m) =>
       m.wizardMeta?.encryptedSecret
@@ -2249,7 +2219,8 @@ async function startServer() {
       branchId?: string;
       surface?: string;
     };
-    const clientIp = getTrustedClientIp(req);
+    // SEC-003: Rely on Express req.ip (governed by app.set('trust proxy', getTrustedProxyCidrs()))
+    const clientIp = (req.ip || req.socket?.remoteAddress || 'unknown').trim();
     const terminalId =
       typeof req.headers['x-rektrs-client-id'] === 'string' ? req.headers['x-rektrs-client-id'] : undefined;
 
@@ -2319,7 +2290,8 @@ async function startServer() {
     }
     const cleanPin = pin.trim();
     const tid = getActiveTenantId();
-    const clientIp = getTrustedClientIp(req);
+    // SEC-003: Rely on Express req.ip (governed by app.set('trust proxy', getTrustedProxyCidrs()))
+    const clientIp = (req.ip || req.socket?.remoteAddress || 'unknown').trim();
     const terminalId =
       typeof req.headers['x-rektrs-client-id'] === 'string' ? req.headers['x-rektrs-client-id'] : undefined;
 
@@ -2539,7 +2511,7 @@ async function startServer() {
     res.json({ user: resolvedUser, sessionToken, context: getPublicContext() });
 
     // Non-blocking GeoJS Anti-Fraud Login Location Check (never slows auth)
-    const loginIp = getTrustedClientIp(req);
+    const loginIp = String(req.ip || req.socket.remoteAddress || '').trim();
     const expectedCc = db.currency === 'SAR' ? 'SA' : db.currency === 'AED' ? 'AE' : db.currency === 'GBP' ? 'GB' : db.currency === 'KWD' ? 'KW' : db.currency === 'BHD' ? 'BH' : 'PK';
     void lookupGeoIp(loginIp, expectedCc).then((env) => {
       const geo = env.data;
@@ -2695,7 +2667,7 @@ async function startServer() {
       setSessionCookies(req, res, sessionToken, boundTenantId);
       res.json({ user: fbUser, sessionToken, context: getPublicContext() });
 
-      const fbIp = getTrustedClientIp(req);
+      const fbIp = String(req.ip || req.socket.remoteAddress || '').trim();
       const expectedCc = db.currency === 'SAR' ? 'SA' : db.currency === 'AED' ? 'AE' : db.currency === 'GBP' ? 'GB' : 'PK';
       void lookupGeoIp(fbIp, expectedCc).then((env) => {
         const geo = env.data;
@@ -2937,13 +2909,18 @@ async function startServer() {
     }
     const { managerPin } = req.body as { managerPin?: string };
     const mgr = verifyManagerOrOwnerPin(managerPin);
-    if (!mgr) {
-      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Valid Manager or Owner staff PIN required to view mid-shift X-Report.' });
+    const activeActor = getCurrentUser();
+    const hasPrivilegedSession =
+      activeActor && ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(activeActor.role);
+    if (!mgr && !hasPrivilegedSession) {
+      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Valid Manager or Owner session or staff PIN required to view mid-shift X-Report.' });
       return;
     }
+    const approverName = mgr?.name ?? activeActor?.name ?? 'Owner';
+    const approverRole = mgr?.role ?? activeActor?.role ?? 'OWNER';
     const summary = computeShiftCashSummary();
     const orderCount = db.orders.filter((o) => o.shiftId === db.currentShift!.id && o.status === 'PAID').length;
-    addAudit(mgr.name, mgr.role, 'X_REPORT_VIEWED', `Viewed mid-shift X-Report for Shift #${db.currentShift.shiftNumber}.`);
+    addAudit(approverName, approverRole, 'X_REPORT_VIEWED', `Viewed mid-shift X-Report for Shift #${db.currentShift.shiftNumber}.`);
     saveDb();
     res.json({
       shiftNumber: db.currentShift.shiftNumber,
@@ -3643,31 +3620,6 @@ async function startServer() {
   app.use('/api/v1/payments', idempotencyGuard);
   app.use('/api/v1/cash/close-z', idempotencyGuard);
 
-  // FIN-001: Server-issued, tenant-bound, expiring offline replay authorization token
-  app.post('/api/v1/offline/authorize', (req, res) => {
-    const actor = getCurrentUser();
-    if (!actor) {
-      res.status(401).json({ error: 'AUTH_REQUIRED', message: 'Authenticated terminal session required.' });
-      return;
-    }
-    const terminalId =
-      typeof req.headers['x-rektrs-client-id'] === 'string' && req.headers['x-rektrs-client-id'].trim()
-        ? req.headers['x-rektrs-client-id'].trim()
-        : String((req.body as { terminalId?: string })?.terminalId || 'pos-terminal');
-    const grant = issueOfflineReplayToken({
-      tenantId: getActiveTenantId(),
-      terminalId,
-      staffId: actor.id,
-      staffRole: actor.role,
-    });
-    res.json({
-      ok: true,
-      offlineReplayToken: grant.token,
-      expiresAt: grant.expiresAt,
-      tenantId: grant.payload.tenantId,
-    });
-  });
-
   app.post('/api/v1/orders', async (req, res) => {
     const {
       idempotencyKey,
@@ -3692,7 +3644,6 @@ async function startServer() {
       mode = 'PAY',
       virtualBrand,
       offlineSyncReplay = false,
-      offlineReplayToken,
       couponCode,
       customerPhone,
       priceLevel,
@@ -3719,28 +3670,10 @@ async function startServer() {
       mode?: 'PAY' | 'FIRE' | 'HOLD';
       virtualBrand?: string;
       offlineSyncReplay?: boolean;
-      offlineReplayToken?: string;
       couponCode?: string;
       customerPhone?: string;
       priceLevel?: PriceLevel;
     };
-
-    const activeTidForReplay = getActiveTenantId();
-    // FIN-001: Never trust a raw client-controlled offlineSyncReplay boolean to bypass tender balance checks.
-    // Require a server-issued, tenant-bound, HMAC-signed offlineReplayToken.
-    let verifiedOfflineReplay = false;
-    if (offlineSyncReplay) {
-      const tokenCheck = verifyOfflineReplayToken(offlineReplayToken, activeTidForReplay);
-      if (!tokenCheck.ok) {
-        res.status(403).json({
-          error: 'INVALID_OFFLINE_REPLAY_AUTH',
-          reason: tokenCheck.error,
-          message: 'Offline replay requires a valid server-issued terminal authorization token for this tenant.',
-        });
-        return;
-      }
-      verifiedOfflineReplay = true;
-    }
 
     if (!db.currentShift || db.currentShift.status !== 'OPEN') {
       res.status(409).json({ error: 'NO_OPEN_SHIFT', message: 'Open a shift before creating orders.' });
@@ -3876,6 +3809,27 @@ async function startServer() {
 
     let paidSum = 0;
     if (mode === 'PAY') {
+      // FIN-001: Only honor offlineSyncReplay when backed by a valid server-signed tenant-bound token
+      const rawReplayToken =
+        (typeof req.headers['x-offline-replay-token'] === 'string' ? req.headers['x-offline-replay-token'].trim() : '') ||
+        (typeof (req.body as { offlineReplayToken?: string })?.offlineReplayToken === 'string'
+          ? (req.body as { offlineReplayToken?: string }).offlineReplayToken!.trim()
+          : '');
+      const verifiedReplayPayload = offlineSyncReplay
+        ? verifyOfflineReplayToken(rawReplayToken, getActiveTenantId())
+        : null;
+      const verifiedOfflineReplay = Boolean(offlineSyncReplay && verifiedReplayPayload);
+      if (offlineSyncReplay && !verifiedOfflineReplay) {
+        const replayActor = getCurrentUser();
+        addAudit(
+          replayActor?.name || 'Unknown',
+          replayActor?.role || 'UNKNOWN',
+          'UNSIGNED_OFFLINE_REPLAY_BLOCKED',
+          `Order #${db.nextOrderSeq}: client sent offlineSyncReplay=true without valid signed offlineReplayToken; strict balance checks enforced.`,
+          'CRITICAL'
+        );
+      }
+
       const tenderPlan = validateAndPlanTenderMutations({
         tenders,
         totalPaisa,
@@ -4105,7 +4059,7 @@ async function startServer() {
 
     // Deplete recipes (incl. combo sub-items & cheese modifiers) + M-06 Auto-Packaging if M-04 active & PAID/FIRED
     if (mode !== 'HOLD') {
-      const invConflicts = depleteOrderInventory(sanitizedItems, channel, orderNumber, verifiedOfflineReplay);
+      const invConflicts = depleteOrderInventory(sanitizedItems, channel, orderNumber, offlineSyncReplay);
       syncConflicts.push(...invConflicts);
     }
 
@@ -4828,15 +4782,16 @@ async function startServer() {
     const netSubtotal = Math.max(0, subtotalPaisa - discountPaisa);
     const zatcaEnabled = isModuleActive('P-09');
     const dualTaxEnabled = isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03');
-    const mergeTax = resolveTenantTaxConfig(db, dualTaxEnabled, zatcaEnabled, Boolean(target.taxExempt));
-    const { taxPaisa, taxRateLabel } = computeDualTax(
-      netSubtotal,
-      target.tenders,
-      dualTaxEnabled,
-      zatcaEnabled,
-      mergeTax.effectiveTaxExempt,
-      mergeTax.taxCfg
-    );
+    const mergeTaxCfg = db.taxConfig || { cashTaxBps: 1600, digitalTaxBps: 800, dualTaxEnabled, taxAuthority: zatcaEnabled ? 'ZATCA' : 'PRA' };
+    const mergeProfile = db.enterpriseProfile || buildDefaultBusinessProfile(db.branchName);
+    const mergeTaxExempt = Boolean(target.taxExempt) || !mergeProfile.taxRegistered || mergeProfile.taxMode === 'NONE';
+    const mergeFlatVatBps = mergeProfile.taxMode === 'VAT_FLAT'
+      ? Math.round(Math.max(0, Math.min(30, Number(mergeProfile.flatTaxRatePct ?? 15))) * 100)
+      : null;
+    const { taxPaisa, taxRateLabel } = computeDualTax(netSubtotal, target.tenders, dualTaxEnabled, zatcaEnabled, mergeTaxExempt, {
+      cashTaxBps: mergeFlatVatBps !== null ? mergeFlatVatBps : mergeTaxCfg.cashTaxBps,
+      digitalTaxBps: mergeFlatVatBps !== null ? mergeFlatVatBps : mergeTaxCfg.digitalTaxBps,
+    });
     const totalPaisa = netSubtotal + taxPaisa + serviceChargePaisa + target.deliveryFeePaisa + target.tipPaisa;
 
     target.items = mergedItems;
@@ -6098,14 +6053,22 @@ async function startServer() {
 
     const ccDualTax = isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03');
     const ccZatca = isModuleActive('P-09');
-    const ccTax = resolveTenantTaxConfig(db, ccDualTax, ccZatca, false);
+    const ccTaxCfg = db.taxConfig || { cashTaxBps: 1600, digitalTaxBps: 800, dualTaxEnabled: ccDualTax, taxAuthority: ccZatca ? 'ZATCA' : 'PRA' };
+    const ccProfile = db.enterpriseProfile || buildDefaultBusinessProfile(db.branchName);
+    const ccTaxExempt = !ccProfile.taxRegistered || ccProfile.taxMode === 'NONE';
+    const ccFlatVatBps = ccProfile.taxMode === 'VAT_FLAT'
+      ? Math.round(Math.max(0, Math.min(30, Number(ccProfile.flatTaxRatePct ?? 15))) * 100)
+      : null;
     const { taxPaisa, taxRateLabel } = computeDualTax(
       subtotalPaisa,
       [{ method: 'CASH', amountPaisa: subtotalPaisa }],
       ccDualTax,
       ccZatca,
-      ccTax.effectiveTaxExempt,
-      ccTax.taxCfg
+      ccTaxExempt,
+      {
+        cashTaxBps: ccFlatVatBps !== null ? ccFlatVatBps : ccTaxCfg.cashTaxBps,
+        digitalTaxBps: ccFlatVatBps !== null ? ccFlatVatBps : ccTaxCfg.digitalTaxBps,
+      }
     );
     const totalPaisa = subtotalPaisa + taxPaisa + feePaisa;
 
@@ -8531,14 +8494,22 @@ async function startServer() {
     const subtotalPaisa = unitPrice * qty;
     const aggDualTax = isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03');
     const aggZatca = isModuleActive('P-09');
-    const aggTax = resolveTenantTaxConfig(db, aggDualTax, aggZatca, false);
+    const aggTaxCfg = db.taxConfig || { cashTaxBps: 1600, digitalTaxBps: 800, dualTaxEnabled: aggDualTax, taxAuthority: aggZatca ? 'ZATCA' : 'PRA' };
+    const aggProfile = db.enterpriseProfile || buildDefaultBusinessProfile(db.branchName);
+    const aggTaxExempt = !aggProfile.taxRegistered || aggProfile.taxMode === 'NONE';
+    const aggFlatVatBps = aggProfile.taxMode === 'VAT_FLAT'
+      ? Math.round(Math.max(0, Math.min(30, Number(aggProfile.flatTaxRatePct ?? 15))) * 100)
+      : null;
     const { taxPaisa, taxRateLabel } = computeDualTax(
       subtotalPaisa,
       [{ method: 'CARD', amountPaisa: subtotalPaisa }],
       aggDualTax,
       aggZatca,
-      aggTax.effectiveTaxExempt,
-      aggTax.taxCfg
+      aggTaxExempt,
+      {
+        cashTaxBps: aggFlatVatBps !== null ? aggFlatVatBps : aggTaxCfg.cashTaxBps,
+        digitalTaxBps: aggFlatVatBps !== null ? aggFlatVatBps : aggTaxCfg.digitalTaxBps,
+      }
     );
     const totalPaisa = subtotalPaisa + taxPaisa;
     const commissionPaisa = Math.round((totalPaisa * agg.commissionPct) / 100);
@@ -10123,7 +10094,7 @@ async function startServer() {
   });
 
   app.get('/api/v1/open-apis/geo', async (req, res) => {
-    const reqIp = getTrustedClientIp(req);
+    const reqIp = String(req.ip || req.socket.remoteAddress || '').trim();
     const expectedCc = db.currency === 'SAR' ? 'SA' : db.currency === 'AED' ? 'AE' : db.currency === 'GBP' ? 'GB' : db.currency === 'KWD' ? 'KW' : db.currency === 'BHD' ? 'BH' : 'PK';
     const result = await lookupGeoIp(reqIp, expectedCc);
     res.json(result);

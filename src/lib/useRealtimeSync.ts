@@ -145,8 +145,7 @@ export function useRealtimeSync({
         };
         if (data.presence) setPresence(data.presence);
         const serverSeq = typeof data.seq === 'number' ? data.seq : 0;
-        // RT-002: On any reconnect (even if routed to a different replica with a lower
-        // process-local sequence), always trigger authoritative catch-up sync.
+        // AUD-RT-002: Always trigger authoritative catch-up on reconnect regardless of replica sequence
         if (hasConnectedOnceRef.current) {
           onRemoteSyncRef.current({
             seq: serverSeq,

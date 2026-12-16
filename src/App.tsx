@@ -160,12 +160,8 @@ export default function App(props: LivePosEmbedProps = {}) {
   const [adminRoute, setAdminRoute] = useState<AdminRoute>('PULSE');
   const [guestRoute, setGuestRoute] = useState<GuestRoute>('QR_GUEST');
 
-  // Offline Edge Bridge Outbox (OFF-003: tenant & user scoped, surface storage quota failures)
+  // Offline Edge Bridge Outbox Simulation
   const [offlineMode, setOfflineMode] = useState(false);
-  const [offlineReplayToken, setOfflineReplayToken] = useState<string | null>(null);
-  const scopedOutboxKey = ctx?.tenantId && ctx?.user?.id
-    ? `${OFFLINE_OUTBOX_KEY}:${ctx.tenantId}:${ctx.user.id}`
-    : OFFLINE_OUTBOX_KEY;
   const [offlineOutbox, setOfflineOutbox] = useState<Record<string, unknown>[]>(() => {
     try {
       const saved = localStorage.getItem(OFFLINE_OUTBOX_KEY);
@@ -284,24 +280,16 @@ export default function App(props: LivePosEmbedProps = {}) {
     }
   }, [ctx?.currency]);
 
-  useEffect(() => {
-    if (!ctx?.tenantId || !ctx?.user?.id) return;
-    try {
-      const saved = localStorage.getItem(scopedOutboxKey);
-      if (saved) {
-        setOfflineOutbox(JSON.parse(saved) as Record<string, unknown>[]);
-      }
-    } catch {
-      setSyncNotice('Warning: Could not read tenant-scoped offline queue from browser storage.');
-    }
-  }, [scopedOutboxKey, ctx?.tenantId, ctx?.user?.id]);
+  const scopedOutboxKey = ctx?.tenantId && ctx?.user?.id
+    ? `${OFFLINE_OUTBOX_KEY}::${ctx.tenantId}::${ctx.user.id}`
+    : OFFLINE_OUTBOX_KEY;
 
   useEffect(() => {
     try {
       localStorage.setItem(scopedOutboxKey, JSON.stringify(offlineOutbox));
     } catch {
-      // OFF-003: Surface durable storage quota error instead of silently swallowing it
-      setSyncNotice('CRITICAL: Browser offline storage quota exceeded — reconnect and sync before taking more offline orders.');
+      // OFF-003: Never silently swallow offline queue persistence errors
+      setSyncNotice('Storage warning: browser offline queue could not be persisted. Reconnect before closing this terminal.');
     }
   }, [offlineOutbox, scopedOutboxKey]);
 
@@ -331,27 +319,11 @@ export default function App(props: LivePosEmbedProps = {}) {
   // Toggle LAN Offline Edge Bridge & deterministically replay outbox on reconnect
   const toggleOfflineBridge = async () => {
     if (!offlineMode) {
-      // FIN-001: Obtain server-issued, tenant-bound signed offline replay authorization before going offline
-      try {
-        const authRes = await fetch('/api/v1/offline/authorize', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ terminalId: ctx?.user?.id || 'pos-terminal' }),
-        });
-        if (authRes.ok) {
-          const authData = (await authRes.json()) as { offlineReplayToken?: string };
-          if (authData.offlineReplayToken) {
-            setOfflineReplayToken(authData.offlineReplayToken);
-          }
-        }
-      } catch {
-        // If already offline, replay will require manager reconciliation upon reconnect
-      }
       setOfflineMode(true);
       return;
     }
 
-    // Reconnect: Replay outbox in causal order, retaining failed AND conflicted entries
+    // Reconnect: Replay outbox in causal order, retaining only failed entries
     setOfflineMode(false);
     await replayOfflineOutbox();
   };
@@ -365,29 +337,29 @@ export default function App(props: LivePosEmbedProps = {}) {
       const allConflicts: string[] = [];
       for (const payload of offlineOutbox) {
         try {
+          const replayToken = ctx?.offlineReplayToken;
           const res = await fetch('/api/v1/orders', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(replayToken ? { 'X-Offline-Replay-Token': replayToken } : {}),
+            },
             body: JSON.stringify({
               ...payload,
               offlineSyncReplay: true,
-              offlineReplayToken: offlineReplayToken || undefined,
+              ...(replayToken ? { offlineReplayToken: replayToken } : {}),
             }),
           });
           if (res.ok) {
             const d = await res.json();
-            if (d.context) setCtx(d.context);
-            // OFF-002: Never drop an offline order that returned syncConflicts — retain as pending reconciliation
             if (Array.isArray(d.syncConflicts) && d.syncConflicts.length > 0) {
+              // OFF-002: Keep conflicted orders pending until explicitly reconciled
               allConflicts.push(...d.syncConflicts);
-              remaining.push({
-                ...payload,
-                _syncStatus: 'CONFLICT_PENDING_RECONCILIATION',
-                _syncConflicts: d.syncConflicts,
-              });
+              remaining.push({ ...payload, _syncConflicts: d.syncConflicts, _needsReconciliation: true });
             } else {
               syncedCount++;
             }
+            if (d.context) setCtx(d.context);
           } else {
             const errData = await res.json().catch(() => ({}));
             allConflicts.push(errData.message || `Order rejected (HTTP ${res.status})`);
@@ -810,7 +782,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Admin & Operqon
+                Admin &amp; ERP
               </button>
             )}
             {canUseGuest && (
@@ -1163,12 +1135,14 @@ export default function App(props: LivePosEmbedProps = {}) {
                     icon={Activity}
                     label={pulseActive ? 'Dashboard & Pulse' : 'Sales Dashboard'}
                   />
-                  <SidebarBtn
-                    active={adminRoute === 'CONSOLIDATED_PNL'}
-                    onClick={() => setAdminRoute('CONSOLIDATED_PNL')}
-                    icon={BarChart3}
-                    label="Consolidated P&L"
-                  />
+                  {canUsePlatform && (
+                    <SidebarBtn
+                      active={adminRoute === 'CONSOLIDATED_PNL'}
+                      onClick={() => setAdminRoute('CONSOLIDATED_PNL')}
+                      icon={BarChart3}
+                      label="Consolidated P&L"
+                    />
+                  )}
                   <SidebarBtn active={adminRoute === 'ACCOUNTING'} onClick={() => setAdminRoute('ACCOUNTING')} icon={BookOpen} label="Journals & Z-Reports" />
                 </div>
               </div>
