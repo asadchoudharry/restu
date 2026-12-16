@@ -189,6 +189,12 @@ const RESERVED_SLUGS = new Set([
   'platform',
   'products',
   'solutions',
+  'restaurant',
+  'demo',
+  'zillbill',
+  'test',
+  'trial',
+  'rektrs-sandbox',
 ]);
 
 const PLANS: PlanDefinition[] = [
@@ -404,7 +410,33 @@ function clearZillBillCookie(req: Request, res: Response, name: string): void {
 
 function isLoopbackRequest(req: Request): boolean {
   const ip = (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
-  return ip === '127.0.0.1' || ip === '::1' || ip === 'localhost';
+  if (ip === '127.0.0.1' || ip === '::1' || ip === 'localhost') return true;
+  // Host loopback reaches the container via the Docker bridge gateway
+  // (172.16-31.x). Caddy-proxied public traffic carries X-Forwarded-For;
+  // the host ask proxy does not, so private-IP + no XFF = internal caller.
+  const isPrivate =
+    /^10\./.test(ip) || /^192\.168\./.test(ip) || /^172\.(1[6-9]|2\d|3[01])\./.test(ip);
+  return isPrivate && !req.headers['x-forwarded-for'];
+}
+
+export function normalizeSlug(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 36)
+    .replace(/-+$/g, '');
+}
+
+export function slugSuggestions(base: string, isTaken: (slug: string) => boolean, count = 5): string[] {
+  const out: string[] = [];
+  const root = normalizeSlug(base) || 'my-restaurant';
+  for (let i = 2; out.length < count && i < 100; i++) {
+    const cand = `${root.slice(0, 32)}-${i}`;
+    if (!RESERVED_SLUGS.has(cand) && !isTaken(cand)) out.push(cand);
+  }
+  return out;
 }
 
 function createWindowLimiter(maxRequests: number, windowMs: number) {
@@ -433,14 +465,11 @@ function createWindowLimiter(maxRequests: number, windowMs: number) {
 }
 
 export function slugifyRestaurant(name: string): string {
-  const base = name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 36);
-  const candidate = base || `restaurant-${crypto.randomBytes(2).toString('hex')}`;
-  if (RESERVED_SLUGS.has(candidate)) {
-    return `${candidate}-${crypto.randomBytes(2).toString('hex')}`;
+  const candidate = normalizeSlug(name);
+  // Generic/reserved names (e.g. a restaurant literally named "Restaurant")
+  // must never auto-claim restaurant.zillbill.com.
+  if (!candidate || RESERVED_SLUGS.has(candidate)) {
+    return `my-restaurant-${crypto.randomBytes(2).toString('hex')}`;
   }
   return candidate;
 }
@@ -2431,6 +2460,25 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     res.json(store.buildDashboardForUser(session, req));
   });
 
+  router.get('/api/v1/onboarding/slug-availability', authLimiter, (req: Request, res: Response) => {
+    const raw = String(req.query.slug || req.query.restaurant_name || '');
+    const slug = normalizeSlug(raw);
+    const taken = (cand: string) => store.bundlesBySlug.has(cand);
+    if (!slug || slug.length < 3) {
+      res.json({ slug, available: false, reason: 'too_short', message: 'Use at least 3 characters.', suggestions: slugSuggestions(raw || 'my-restaurant', taken) });
+      return;
+    }
+    if (RESERVED_SLUGS.has(slug)) {
+      res.json({ slug, available: false, reason: 'reserved', message: `"${slug}" is reserved. Choose another address.`, suggestions: slugSuggestions(slug, taken) });
+      return;
+    }
+    if (taken(slug)) {
+      res.json({ slug, available: false, reason: 'taken', message: `${slug}.zillbill.com is already taken.`, suggestions: slugSuggestions(slug, taken) });
+      return;
+    }
+    res.json({ slug, available: true, reason: null, message: `${slug}.zillbill.com is available.`, suggestions: [] });
+  });
+
   router.post('/api/v1/onboarding', async (req: Request, res: Response) => {
     const session = getZillBillSession(req);
     if (!session) {
@@ -2447,6 +2495,7 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
 
     const b = (req.body || {}) as {
       restaurant_name?: string;
+      slug?: string;
       plan?: string;
       sendqon_addon?: boolean;
       onboarding?: {
@@ -2498,9 +2547,20 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       }))
       .filter((item) => item.name.length > 0);
 
-    let slug = slugifyRestaurant(restaurantName);
+    const requestedSlug = b.slug ? normalizeSlug(b.slug) : '';
+    if (requestedSlug) {
+      if (requestedSlug.length < 3 || RESERVED_SLUGS.has(requestedSlug) || store.bundlesBySlug.has(requestedSlug)) {
+        res.status(409).json({
+          error: 'SLUG_UNAVAILABLE',
+          message: `${requestedSlug}.zillbill.com is not available. Choose one of the available addresses.`,
+          suggestions: slugSuggestions(requestedSlug, (cand) => store.bundlesBySlug.has(cand)),
+        });
+        return;
+      }
+    }
+    let slug = requestedSlug || slugifyRestaurant(restaurantName);
     if (store.bundlesBySlug.has(slug)) {
-      slug = `${slug}-${crypto.randomBytes(2).toString('hex')}`;
+      slug = slugSuggestions(slug, (cand) => store.bundlesBySlug.has(cand), 1)[0] || `${slug}-${crypto.randomBytes(2).toString('hex')}`;
     }
 
     const now = new Date();

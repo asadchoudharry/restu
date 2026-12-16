@@ -121,6 +121,7 @@ export interface DashboardResponse {
 
 export interface OnboardingPayload {
   restaurant_name: string;
+  slug?: string;
   plan: PlanId;
   sendqon_addon: boolean;
   onboarding: {
@@ -446,6 +447,18 @@ export async function submitPublicDemoRequest(payload: {
 
 export async function getDashboard(): Promise<DashboardResponse> {
   return requestJson<DashboardResponse>('/api/v1/dashboard');
+}
+
+export interface SlugAvailability {
+  slug: string;
+  available: boolean;
+  reason: string | null;
+  message: string;
+  suggestions: string[];
+}
+
+export async function checkSlugAvailability(slug: string): Promise<SlugAvailability> {
+  return requestJson<SlugAvailability>(`/api/v1/onboarding/slug-availability?slug=${encodeURIComponent(slug)}`);
 }
 
 export async function submitOnboarding(payload: OnboardingPayload): Promise<DashboardResponse> {

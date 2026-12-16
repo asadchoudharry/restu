@@ -154,3 +154,18 @@ test('demo credentials/reset endpoints are master-only and demo-only', () => {
   assert.match(page, /Demo Restaurant/);
   assert.doesNotMatch(page, /\/t\/rektrs\/pos/, 'sandbox must not redirect to live demo');
 });
+
+test('slug: generic restaurant name never auto-claims restaurant.zillbill.com; suggestions available', async () => {
+  const { slugifyRestaurant, normalizeSlug, slugSuggestions } = await import(
+    '../server/routes/zillbill-gateway.ts'
+  );
+  assert.notEqual(slugifyRestaurant('Restaurant'), 'restaurant');
+  assert.equal(slugifyRestaurant('Spice House Kitchen'), 'spice-house-kitchen');
+  assert.equal(normalizeSlug('  My Brand!! '), 'my-brand');
+  const taken = new Set(['spice-house', 'spice-house-2']);
+  const sug = slugSuggestions('spice-house', (c) => taken.has(c));
+  assert.ok(sug.length >= 3 && !sug.includes('spice-house-2'));
+  const page = read('src/zb-site/pages/app/OnboardingPage.tsx');
+  assert.match(page, /checkSlugAvailability/);
+  assert.match(page, /\.zillbill\.com/);
+});
