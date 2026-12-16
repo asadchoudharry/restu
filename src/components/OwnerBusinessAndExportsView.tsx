@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Building2,
   Image as ImageIcon,
@@ -86,6 +86,43 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [salesTaxRules, setSalesTaxRules] = useState<Array<{ id: string; code: string; name: string; rateBps: number; paymentModes?: string[]; active: boolean }>>([]);
+  const [selectedTaxRule, setSelectedTaxRule] = useState<string>(ctx.taxConfig?.appliedRuleCode || '');
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch('/api/v1/tax-engine/rules');
+        if (!res.ok || cancelled) return;
+        const data = await res.json();
+        const sales = (data.rules || []).filter((r: { scope: string; active: boolean }) => r.scope !== 'PURCHASE' && r.active);
+        if (!cancelled) {
+          setSalesTaxRules(sales);
+          if (data.taxConfig?.appliedRuleCode) setSelectedTaxRule(data.taxConfig.appliedRuleCode);
+        }
+      } catch { /* tax rules optional in profile */ }
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  const handleSelectTaxRule = async (code: string) => {
+    setSelectedTaxRule(code);
+    const rule = salesTaxRules.find((r) => r.code === code);
+    if (!rule || isReadOnly) return;
+    const modes = rule.paymentModes && rule.paymentModes.length > 0 ? rule.paymentModes : ['ALL'];
+    const cash = modes.includes('ALL') || modes.includes('CASH') ? rule.rateBps : profile.cashTaxBps;
+    const digital = modes.includes('ALL') || modes.includes('DIGITAL') ? rule.rateBps : profile.digitalTaxBps;
+    setProfile({ ...profile, cashTaxBps: cash, digitalTaxBps: digital, taxAuthority: cash === 0 && digital === 0 ? 'NONE' : profile.taxAuthority === 'NONE' ? 'PRA Punjab' : profile.taxAuthority });
+    const res = await fetch(`/api/v1/tax-engine/rules/${encodeURIComponent(rule.id)}/apply`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      if (data.context) onRefresh(data.context);
+      notify(`Applied tax rule ${rule.code} (${rule.name}) to Business Settings and POS.`);
+    } else {
+      notify(data.message || data.error || 'Could not apply tax rule.');
+    }
+  };
 
   const isReadOnly = ctx.user?.role === 'ACCOUNTANT' || Boolean(ctx.isSupportReadOnly);
 
@@ -394,6 +431,21 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
                 />
               </div>
               <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Sales Tax Rule (Tax Engine)</label>
+                <select
+                  disabled={isReadOnly}
+                  value={selectedTaxRule}
+                  onChange={(e) => void handleSelectTaxRule(e.target.value)}
+                  className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm bg-white"
+                >
+                  <option value="">Select tax rule…</option>
+                  {salesTaxRules.map((r) => (
+                    <option key={r.id} value={r.code}>{r.name} — {(r.rateBps / 100).toFixed(2)}% ({r.code})</option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-slate-500 mt-1">Rule select karte hi Business Settings aur POS par apply ho jata hai. No Tax = 0%.</p>
+              </div>
+              <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Tax Authority</label>
                 <select
                   disabled={isReadOnly}
@@ -401,6 +453,7 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
                   onChange={(e) => setProfile({ ...profile, taxAuthority: e.target.value })}
                   className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm bg-white"
                 >
+                  <option value="NONE">No Tax (0%)</option>
                   <option value="PRA Punjab">PRA Punjab (16% Cash / 5% Digital)</option>
                   <option value="SRB Sindh">SRB Sindh (13% Cash / 8% Digital)</option>
                   <option value="FBR Federal">FBR Federal (16% Cash / 5% Digital)</option>

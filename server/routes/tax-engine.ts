@@ -3,6 +3,7 @@ import { requireRoles, type AuthedRequest } from '../../src/middleware/auth.ts';
 import type { JournalEntry } from '../../src/types/rektrs.ts';
 import type { RektrsDatabase } from '../seed.ts';
 import {
+  applySalesTaxRuleToConfig,
   computeOdooLineTax,
   computeOdooTaxReturnSummary,
   DEFAULT_ODOO_TAX_RULES,
@@ -39,6 +40,33 @@ function ensureTaxState(rawDb: RektrsDatabase): { rules: OdooTaxRule[]; ledger: 
     db.odooTaxLedger = [];
   }
   return { rules: db.odooTaxRules, ledger: db.odooTaxLedger };
+}
+
+/** Push a Sales rule into taxConfig + business/enterprise profile so Business Settings and POS use it. */
+function syncSalesRuleToSystem(db: RektrsDatabase, rule: OdooTaxRule): void {
+  if (rule.scope === 'PURCHASE' || !rule.active) return;
+  const config = applySalesTaxRuleToConfig(rule, db.taxConfig);
+  db.taxConfig = config;
+  const noTax = config.cashTaxBps === 0 && config.digitalTaxBps === 0;
+  const withProfile = db as RektrsDatabase & { businessProfile?: Record<string, unknown> };
+  if (withProfile.businessProfile) {
+    withProfile.businessProfile = {
+      ...withProfile.businessProfile,
+      cashTaxBps: config.cashTaxBps,
+      digitalTaxBps: config.digitalTaxBps,
+      taxAuthority: config.taxAuthority,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+  if (db.enterpriseProfile) {
+    db.enterpriseProfile = {
+      ...db.enterpriseProfile,
+      taxMode: noTax ? 'NONE' : 'GST_DUAL',
+      taxRegistered: !noTax,
+      taxAuthority: noTax ? 'NONE' : db.enterpriseProfile.taxAuthority === 'NONE' ? 'PRA' : db.enterpriseProfile.taxAuthority,
+      flatTaxRatePct: config.cashTaxBps / 100,
+    };
+  }
 }
 
 export function createTaxEngineRouter(deps: TaxEngineRouterDeps): Router {
@@ -79,6 +107,7 @@ export function createTaxEngineRouter(deps: TaxEngineRouterDeps): Router {
       rules,
       summary,
       recentLedger: combinedLedger.slice(0, 60),
+      taxConfig: db.taxConfig || null,
     });
   });
 
@@ -129,6 +158,7 @@ export function createTaxEngineRouter(deps: TaxEngineRouterDeps): Router {
       rules.push(rule);
     }
 
+    syncSalesRuleToSystem(db, rule);
     deps.addAudit(
       req.sessionUser?.name || 'Owner',
       req.sessionUser?.role || 'OWNER',
@@ -138,7 +168,29 @@ export function createTaxEngineRouter(deps: TaxEngineRouterDeps): Router {
     );
     await deps.saveDbAsync('ODOO_TAX_RULE_SAVED');
 
-    res.json({ ok: true, rule, rules, context: deps.getPublicContext() });
+    res.json({ ok: true, rule, rules, taxConfig: db.taxConfig || null, context: deps.getPublicContext() });
+  });
+
+  router.post('/rules/:id/apply', adminOnly, async (req: AuthedRequest, res: Response) => {
+    const db = deps.getDb();
+    const { rules } = ensureTaxState(db);
+    const id = String(req.params.id || '');
+    const rule = rules.find((r) => r.id === id || r.code === id);
+    if (!rule || rule.scope === 'PURCHASE') {
+      res.status(404).json({ error: 'SALES_TAX_RULE_NOT_FOUND', message: 'Select a Sales tax rule to apply.' });
+      return;
+    }
+    rule.active = true;
+    syncSalesRuleToSystem(db, rule);
+    deps.addAudit(
+      req.sessionUser?.name || 'Owner',
+      req.sessionUser?.role || 'OWNER',
+      'ODOO_TAX_RULE_APPLIED',
+      `Applied sales tax rule ${rule.code} (${rule.name}) to Business Settings and POS.`,
+      'INFO'
+    );
+    await deps.saveDbAsync('ODOO_TAX_RULE_APPLIED');
+    res.json({ ok: true, rule, rules, taxConfig: db.taxConfig || null, context: deps.getPublicContext() });
   });
 
   router.delete('/rules/:id', adminOnly, async (req: AuthedRequest, res: Response) => {

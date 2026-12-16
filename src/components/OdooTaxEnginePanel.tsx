@@ -63,6 +63,7 @@ export const OdooTaxEnginePanel: React.FC<Props> = ({ tenantId, isReadOnly, onRe
   const [summary, setSummary] = useState<OdooTaxSummary | null>(null);
   const [ledger, setLedger] = useState<OdooTaxLedgerRow[]>([]);
   const [loading, setLoading] = useState(true);
+  const [appliedRuleCode, setAppliedRuleCode] = useState<string>('');
 
   // Add / Edit Rule Form
   const [showAddForm, setShowAddForm] = useState(false);
@@ -103,6 +104,7 @@ export const OdooTaxEnginePanel: React.FC<Props> = ({ tenantId, isReadOnly, onRe
         setRules(loadedRules);
         setSummary(data.summary || null);
         setLedger(data.recentLedger || []);
+        setAppliedRuleCode(data.taxConfig?.appliedRuleCode || '');
         if (!simRuleId && loadedRules[0]) setSimRuleId(loadedRules[0].id);
         const firstBuy = loadedRules.find((r) => r.scope === 'PURCHASE' || r.scope === 'BOTH');
         if (!pRuleId && firstBuy) setPRuleId(firstBuy.id);
@@ -146,11 +148,24 @@ export const OdooTaxEnginePanel: React.FC<Props> = ({ tenantId, isReadOnly, onRe
       setDescription('');
       setShowAddForm(false);
       if (data.context) onRefresh(data.context);
-      notify(`Saved ${scope} tax rule (${data.rule?.code}).`);
+      notify(scope === 'PURCHASE' ? `Saved ${scope} tax rule (${data.rule?.code}).` : `Saved & applied ${data.rule?.code} to Business Settings and POS.`);
       await loadTaxEngine();
     } finally {
       setSavingRule(false);
     }
+  };
+
+  const handleApplyRule = async (rule: OdooTaxRule) => {
+    if (isReadOnly) return;
+    const res = await fetch(`/api/v1/tax-engine/rules/${encodeURIComponent(rule.id)}/apply`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      notify(data.message || data.error || 'Could not apply tax rule.');
+      return;
+    }
+    if (data.context) onRefresh(data.context);
+    notify(`Applied ${rule.code} (${rule.name}) to Business Settings and POS.`);
+    await loadTaxEngine();
   };
 
   const handleToggleRule = async (rule: OdooTaxRule) => {

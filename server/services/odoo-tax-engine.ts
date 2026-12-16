@@ -240,3 +240,40 @@ export function computeOdooTaxReturnSummary(entries: OdooTaxLedgerEntry[]): Odoo
     byRule: Array.from(map.values()),
   };
 }
+
+export interface AppliedSalesTaxConfig {
+  cashTaxBps: number;
+  digitalTaxBps: number;
+  dualTaxEnabled: boolean;
+  taxAuthority: string;
+  appliedRuleCode: string;
+  appliedRuleName: string;
+}
+
+/**
+ * Map a Sales tax rule onto the tenant tax config that Business Settings
+ * and the POS actually read. Payment modes decide which tender rate the
+ * rule drives: CASH -> cash rate, DIGITAL -> digital rate, ALL -> both.
+ * A 0% rule (No Tax) zeroes both rates and marks authority NONE so the
+ * POS runs without tax.
+ */
+export function applySalesTaxRuleToConfig(
+  rule: OdooTaxRule,
+  current?: Partial<AppliedSalesTaxConfig> | null
+): AppliedSalesTaxConfig {
+  const rateBps = rule.computation === 'PERCENTAGE' ? Math.max(0, Math.round(rule.rateBps)) : 0;
+  const modes = rule.paymentModes && rule.paymentModes.length > 0 ? rule.paymentModes : ['ALL'];
+  const drivesCash = modes.includes('ALL') || modes.includes('CASH');
+  const drivesDigital = modes.includes('ALL') || modes.includes('DIGITAL');
+  const cashTaxBps = drivesCash ? rateBps : Math.max(0, Math.round(current?.cashTaxBps ?? 1600));
+  const digitalTaxBps = drivesDigital ? rateBps : Math.max(0, Math.round(current?.digitalTaxBps ?? 800));
+  const noTax = cashTaxBps === 0 && digitalTaxBps === 0;
+  return {
+    cashTaxBps,
+    digitalTaxBps,
+    dualTaxEnabled: !noTax && cashTaxBps !== digitalTaxBps,
+    taxAuthority: noTax ? 'NONE' : current?.taxAuthority && current.taxAuthority !== 'NONE' ? current.taxAuthority : 'PRA Punjab',
+    appliedRuleCode: rule.code,
+    appliedRuleName: rule.name,
+  };
+}

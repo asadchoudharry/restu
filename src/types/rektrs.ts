@@ -781,6 +781,8 @@ export interface TenantTaxConfig {
   digitalTaxBps: number;
   dualTaxEnabled: boolean;
   taxAuthority: string;
+  appliedRuleCode?: string;
+  appliedRuleName?: string;
 }
 
 export interface CoaAccountEntry {
