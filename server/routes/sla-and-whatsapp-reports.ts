@@ -1,12 +1,12 @@
 import express, { type Request, type Response } from 'express';
 import {
   computeSlaMetrics,
+  isUsableWhatsappPhone,
   dispatchDailyWhatsappDigest,
   formatDailyWhatsappDigest,
   getSlaConfig,
   listIncidents,
   listWhatsappReportLogs,
-  recordDetectedError,
   resolveIncident,
   updateSlaConfig,
   type DailyReportSnapshot,
@@ -22,13 +22,13 @@ export function createSlaAndWhatsappRouter(deps?: {
     if (deps?.buildLiveSnapshot) return deps.buildLiveSnapshot();
     const metrics = computeSlaMetrics();
     return {
-      restaurantName: 'Zill Bill Flagship Restaurant',
+      restaurantName: 'Zill Bill Restaurant',
       dateLabel: new Date().toISOString().slice(0, 10),
-      totalOrders: 48,
-      grossSalesPaisa: 18450000,
-      cashSalesPaisa: 9600000,
-      digitalSalesPaisa: 8850000,
-      lowStockItems: ['Chicken Boneless', 'Cooking Oil'],
+      totalOrders: 0,
+      grossSalesPaisa: 0,
+      cashSalesPaisa: 0,
+      digitalSalesPaisa: 0,
+      lowStockItems: [],
       closeZVariancePaisa: 0,
       uptimePct: metrics.uptimePct,
       openIncidentsCount: listIncidents().filter((i) => i.status === 'OPEN').length,
@@ -62,11 +62,11 @@ export function createSlaAndWhatsappRouter(deps?: {
       p95LatencyMs: metrics.p95LatencyMs,
       components: [
         { id: 'pos-api', name: 'POS & KDS Core API', region: 'PK / GCC Edge', status: overallStatus, uptimePct: metrics.uptimePct },
-        { id: 'saas-portal', name: 'Zill Bill SaaS Portal & OIDC', region: 'Global', status: 'OPERATIONAL', uptimePct: 99.98 },
-        { id: 'payments', name: 'Payment Gateways (Raast / JazzCash / Easypaisa / PayFast)', region: 'Pakistan', status: 'OPERATIONAL', uptimePct: 99.95 },
-        { id: 'fiscal', name: 'Fiscal Compliance (PRA / FBR / ZATCA 1 & 2)', region: 'PK / KSA', status: 'OPERATIONAL', uptimePct: 99.92 },
-        { id: 'aggregators', name: 'Aggregator Middleware (Foodpanda v2 / Yango)', region: 'PK / GCC', status: 'OPERATIONAL', uptimePct: 99.9 },
-        { id: 'sendqon', name: 'Sendqon WhatsApp & Notification Engine', region: 'Global', status: 'OPERATIONAL', uptimePct: 99.96 },
+        { id: 'saas-portal', name: 'Zill Bill SaaS Portal & OIDC', region: 'Global', status: 'OPERATIONAL', uptimePct: metrics.uptimePct },
+        { id: 'payments', name: 'Payment Gateways (Raast / JazzCash / Easypaisa / PayFast)', region: 'Pakistan', status: 'OPERATIONAL', uptimePct: metrics.uptimePct },
+        { id: 'fiscal', name: 'Fiscal Compliance (PRA / FBR / ZATCA 1 & 2)', region: 'PK / KSA', status: 'OPERATIONAL', uptimePct: metrics.uptimePct },
+        { id: 'aggregators', name: 'Aggregator Middleware (Foodpanda v2 / Yango)', region: 'PK / GCC', status: 'OPERATIONAL', uptimePct: metrics.uptimePct },
+        { id: 'sendqon', name: 'Sendqon WhatsApp & Notification Engine', region: 'Global', status: 'OPERATIONAL', uptimePct: metrics.uptimePct },
       ],
       incidents: recentIncidents,
     });
@@ -101,20 +101,32 @@ export function createSlaAndWhatsappRouter(deps?: {
       message?: string;
     };
     const source = body.source || 'HTTP_5XX';
-    const incident = recordDetectedError({
-      source,
-      severity: 'CRITICAL',
-      code: `${source}_DETECTED`,
-      message:
-        body.message?.trim() ||
-        (source === 'VOID_SPIKE'
-          ? 'Unusual POS void spike detected (4 post-cook voids in 15 mins).'
-          : source === 'CLOSE_Z_VARIANCE'
-            ? 'Blind Close-Z cash drawer variance exceeded Rs 2,500 threshold.'
-            : 'Simulated 500 server exception on /api/v1/orders for auto-alert verification.'),
-      route: '/api/v1/orders',
+    // Dry-run only. A test click must never create a real OPEN incident or
+    // dispatch a WhatsApp alert (that is how a simulated 500 ended up as a
+    // live incident sent to a placeholder number).
+    const previewMessage =
+      body.message?.trim() ||
+      (source === 'VOID_SPIKE'
+        ? 'Unusual POS void spike detected (4 post-cook voids in 15 mins).'
+        : source === 'CLOSE_Z_VARIANCE'
+          ? 'Blind Close-Z cash drawer variance exceeded Rs 2,500 threshold.'
+          : 'Simulated 500 server exception on /api/v1/orders for auto-alert verification.');
+    const config = getSlaConfig();
+    const targetPhone =
+      source === 'HTTP_5XX' ? config.superAdminWhatsappPhone : config.ownerWhatsappPhone;
+    res.json({
+      dryRun: true,
+      incident: null,
+      preview: {
+        source,
+        code: `${source}_DETECTED`,
+        message: previewMessage,
+        wouldAlertWhatsapp: isUsableWhatsappPhone(targetPhone),
+        recipientPhone: isUsableWhatsappPhone(targetPhone) ? targetPhone : '',
+      },
+      incidents: listIncidents(),
+      reportLogs: listWhatsappReportLogs(),
     });
-    res.status(201).json({ incident, incidents: listIncidents(), reportLogs: listWhatsappReportLogs() });
   });
 
   router.post('/incidents/:id/resolve', (req: Request, res: Response) => {
@@ -130,6 +142,15 @@ export function createSlaAndWhatsappRouter(deps?: {
     const { phone } = (req.body || {}) as { phone?: string };
     const snap = getSnapshot();
     const log = dispatchDailyWhatsappDigest(snap, phone);
+    if (log.status === 'NOT_CONFIGURED') {
+      res.status(400).json({
+        error: 'WHATSAPP_NOT_CONFIGURED',
+        message: 'Set a real Owner WhatsApp number first, then send the daily report.',
+        log,
+        reportLogs: listWhatsappReportLogs(),
+      });
+      return;
+    }
     res.status(201).json({ log, reportLogs: listWhatsappReportLogs() });
   });
 

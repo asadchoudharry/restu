@@ -23,8 +23,11 @@ interface SlaMetrics {
   p95LatencyMs: number;
   p99LatencyMs: number;
   slaTargetPct: number;
+  maxP95LatencyMs: number;
+  minSamplesForBreach: number;
+  breachReasons: string[];
   slaBreached: boolean;
-  status: 'HEALTHY' | 'DEGRADED';
+  status: 'HEALTHY' | 'DEGRADED' | 'COLLECTING';
 }
 
 interface SlaConfig {
@@ -125,8 +128,11 @@ export function AdminSlaAndWhatsappPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone: config?.ownerWhatsappPhone }),
       });
-      if (!res.ok) throw new Error('Failed to dispatch WhatsApp report');
-      toast.success('Daily Executive Report dispatched to WhatsApp via Sendqon!');
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d.message || 'Failed to dispatch WhatsApp report');
+      }
+      toast.success('Daily Executive Report queued for WhatsApp via Sendqon.');
       await loadSummary();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Dispatch failed');
@@ -143,8 +149,13 @@ export function AdminSlaAndWhatsappPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ source }),
       });
-      if (!res.ok) throw new Error('Failed to simulate alert');
-      toast.info(`Auto-Error (${source}) detected -> Push Bell & WhatsApp Alert dispatched!`);
+      if (!res.ok) throw new Error('Failed to preview alert');
+      const d = await res.json().catch(() => ({}));
+      toast.info(
+        d.preview?.wouldAlertWhatsapp
+          ? `Dry run only: a real ${source} alert would go to ${d.preview.recipientPhone}. Nothing was sent.`
+          : `Dry run only: no WhatsApp number is configured, so a real ${source} alert would only be logged. Nothing was sent.`
+      );
       await loadSummary();
     } finally {
       setSaving(false);
@@ -209,7 +220,7 @@ export function AdminSlaAndWhatsappPage() {
               <div className="text-2xl font-bold font-mono-tabular text-[#101820] mt-1">
                 {metrics.p95LatencyMs} ms
               </div>
-              <div className="text-[11px] text-[#64748B] mt-0.5">Avg: {metrics.avgLatencyMs} ms</div>
+              <div className="text-[11px] text-[#64748B] mt-0.5">Avg: {metrics.avgLatencyMs} ms · Budget: {metrics.maxP95LatencyMs} ms</div>
             </div>
             <div className="rounded-2xl bg-white border border-[#101820]/12 p-5">
               <div className="text-xs font-semibold text-[#64748B] flex items-center gap-1.5">
@@ -218,7 +229,7 @@ export function AdminSlaAndWhatsappPage() {
               <div className="text-2xl font-bold font-mono-tabular text-[#101820] mt-1">
                 {metrics.error5xxCount}
               </div>
-              <div className="text-[11px] text-[#64748B] mt-0.5">{metrics.totalRequests} sampled calls</div>
+              <div className="text-[11px] text-[#64748B] mt-0.5">{metrics.totalRequests} sampled calls (last hour)</div>
             </div>
             <div
               className={`rounded-2xl p-5 border ${
@@ -231,9 +242,19 @@ export function AdminSlaAndWhatsappPage() {
                 <ShieldAlert className="w-4 h-4 text-[#C8F546]" /> SLA Compliance Status
               </div>
               <div className="text-2xl font-bold mt-1 text-[#C8F546]">
-                {metrics.slaBreached ? 'BREACH ALERT' : 'MEETING SLA'}
+                {metrics.slaBreached
+                  ? 'BREACH ALERT'
+                  : metrics.status === 'COLLECTING'
+                    ? 'COLLECTING DATA'
+                    : 'MEETING SLA'}
               </div>
-              <div className="text-[11px] opacity-80 mt-0.5">Auto-Error Guard Active</div>
+              <div className="text-[11px] opacity-80 mt-0.5">
+                {metrics.slaBreached
+                  ? metrics.breachReasons.join(' · ')
+                  : metrics.status === 'COLLECTING'
+                    ? `${metrics.totalRequests}/${metrics.minSamplesForBreach} sampled calls — breach is judged after ${metrics.minSamplesForBreach} calls`
+                    : 'Auto-Error Guard Active'}
+              </div>
             </div>
           </div>
 
@@ -248,6 +269,7 @@ export function AdminSlaAndWhatsappPage() {
                 <div>
                   <label className="block font-semibold text-[#475569] mb-1">Owner WhatsApp (Daily Reports)</label>
                   <input
+                    placeholder="Real WhatsApp number, e.g. +923xxxxxxxxx"
                     value={config.ownerWhatsappPhone}
                     onChange={(e) => setConfig({ ...config, ownerWhatsappPhone: e.target.value })}
                     className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg font-mono"
@@ -256,8 +278,20 @@ export function AdminSlaAndWhatsappPage() {
                 <div>
                   <label className="block font-semibold text-[#475569] mb-1">Super Admin WhatsApp (5xx & SLA)</label>
                   <input
+                    placeholder="Real WhatsApp number, e.g. +923xxxxxxxxx"
                     value={config.superAdminWhatsappPhone}
                     onChange={(e) => setConfig({ ...config, superAdminWhatsappPhone: e.target.value })}
+                    className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#475569] mb-1">Max P95 Latency Budget (ms)</label>
+                  <input
+                    type="number"
+                    step="100"
+                    min="50"
+                    value={config.maxP95LatencyMs}
+                    onChange={(e) => setConfig({ ...config, maxP95LatencyMs: Number(e.target.value) || 2000 })}
                     className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg font-mono"
                   />
                 </div>
@@ -281,6 +315,13 @@ export function AdminSlaAndWhatsappPage() {
                   />
                 </div>
               </div>
+
+              {(!config.ownerWhatsappPhone || !config.superAdminWhatsappPhone) && (
+                <p className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs text-amber-800">
+                  No real WhatsApp number is configured yet. Alerts and daily reports will not be sent
+                  until you enter the real number(s) above and save.
+                </p>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 text-xs text-[#475569]">
                 {(
@@ -329,7 +370,7 @@ export function AdminSlaAndWhatsappPage() {
                 </pre>
               </div>
               <div className="space-y-2 pt-2 border-t border-white/10">
-                <div className="text-[11px] font-semibold text-slate-300">Test Auto-Error Detection & WhatsApp Alerts:</div>
+                <div className="text-[11px] font-semibold text-slate-300">Preview Auto-Error Alerts (dry run — no incident is created, nothing is sent):</div>
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
@@ -337,7 +378,7 @@ export function AdminSlaAndWhatsappPage() {
                     onClick={() => void handleSimulateError('HTTP_5XX')}
                     className="px-2.5 py-1.5 rounded-lg bg-red-500/20 text-red-200 border border-red-400/30 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                   >
-                    <Zap className="w-3 h-3" /> Test 5xx Alert
+                    <Zap className="w-3 h-3" /> Preview 5xx Alert
                   </button>
                   <button
                     type="button"
@@ -345,7 +386,7 @@ export function AdminSlaAndWhatsappPage() {
                     onClick={() => void handleSimulateError('VOID_SPIKE')}
                     className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 text-amber-200 border border-amber-400/30 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                   >
-                    <Zap className="w-3 h-3" /> Test Void Spike
+                    <Zap className="w-3 h-3" /> Preview Void Spike
                   </button>
                   <button
                     type="button"
@@ -353,7 +394,7 @@ export function AdminSlaAndWhatsappPage() {
                     onClick={() => void handleSimulateError('CLOSE_Z_VARIANCE')}
                     className="px-2.5 py-1.5 rounded-lg bg-blue-500/20 text-blue-200 border border-blue-400/30 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
                   >
-                    <Zap className="w-3 h-3" /> Test Close-Z Variance
+                    <Zap className="w-3 h-3" /> Preview Close-Z Variance
                   </button>
                 </div>
               </div>
@@ -384,7 +425,7 @@ export function AdminSlaAndWhatsappPage() {
                       </div>
                       <p className="text-[#475569]">{inc.message}</p>
                       <div className="flex items-center justify-between pt-1 text-[11px] text-[#64748B]">
-                        <span>{inc.whatsappAlertSent ? '✓ WhatsApp Alert Sent' : 'Logged'}</span>
+                        <span>{inc.whatsappAlertSent ? '✓ WhatsApp Alert Queued' : 'Logged (no WhatsApp number configured)'}</span>
                         {inc.status === 'OPEN' && (
                           <button
                             type="button"
@@ -411,7 +452,7 @@ export function AdminSlaAndWhatsappPage() {
                     <div key={log.id} className="p-3.5 rounded-xl bg-[#F7F8F3] border border-[#101820]/10 text-xs space-y-1">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-bold text-[#101820]">{log.reportType} · {log.recipientPhone}</span>
-                        <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${log.status === 'NOT_CONFIGURED' ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800'}`}>
                           {log.status}
                         </span>
                       </div>
