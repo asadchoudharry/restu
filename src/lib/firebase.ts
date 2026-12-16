@@ -20,10 +20,14 @@ export const auth = getAuth(app);
 export const googleAuthProvider = new GoogleAuthProvider();
 
 export const signInWithGoogle = () => signInWithPopup(auth, googleAuthProvider);
-export const logOutFirebase = () => signOut(auth);
+export const logOutFirebase = async () => {
+  memoryTenantId = '';
+  memorySessionToken = null;
+  await signOut(auth);
+};
 
 let memorySessionToken: string | null = null;
-let memoryTenantId: string = 'rektrs-flagship';
+let memoryTenantId: string = '';
 
 export function setMemorySessionToken(token: string | null) {
   memorySessionToken = token;
@@ -33,8 +37,8 @@ export function getMemorySessionToken(): string | null {
   return memorySessionToken;
 }
 
-export function setActiveTenantHeader(tenantId: string) {
-  memoryTenantId = tenantId;
+export function setActiveTenantHeader(tenantId: string | null) {
+  memoryTenantId = tenantId?.trim() ?? '';
 }
 
 export function getActiveTenantHeader(): string {
@@ -43,7 +47,7 @@ export function getActiveTenantHeader(): string {
 
 export async function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
-  headers.set('X-Rektrs-Tenant', memoryTenantId);
+  if (memoryTenantId) headers.set('X-Rektrs-Tenant', memoryTenantId);
   try {
     const cid = sessionStorage.getItem('rektrs_terminal_client_id');
     if (cid) headers.set('X-Rektrs-Client-Id', cid);
@@ -93,7 +97,7 @@ export function installApiFetchInterceptor() {
       const headers = new Headers(
         init?.headers || (input instanceof Request ? input.headers : undefined)
       );
-      if (!headers.has('X-Rektrs-Tenant')) {
+      if (!headers.has('X-Rektrs-Tenant') && memoryTenantId) {
         headers.set('X-Rektrs-Tenant', memoryTenantId);
       }
       if (!headers.has('X-Rektrs-Client-Id')) {

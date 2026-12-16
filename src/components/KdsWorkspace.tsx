@@ -984,8 +984,8 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
       </AnimatePresence>
 
       {/* Station Kanban Ticket Grid */}
-      <div className="flex-1 overflow-x-auto overflow-y-hidden p-5">
-        <div className="h-full flex gap-4 items-stretch">
+      <div className="flex-1 overflow-y-auto overflow-x-hidden p-5">
+        <div className="min-h-full flex flex-wrap gap-4 items-stretch content-start">
           <AnimatePresence mode="popLayout" initial={false}>
             {activeTickets.length === 0 ? (
               <motion.div
@@ -1001,7 +1001,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
                 <p className="text-sm text-slate-500 mt-1">New orders from POS Till, QR Tables &amp; Foodpanda appear here automatically.</p>
               </motion.div>
             ) : (
-            activeTickets.map((ticket) => {
+            [...new Map(activeTickets.map((t) => [t.id, t])).values()].map((ticket) => {
               const { label, mins } = formatTimer(ticket.createdAt, ticket.elapsedSecondsOffset);
               const isBumping = Boolean(bumpingIds[ticket.id]);
               const isRecalled = recalledId === ticket.id;
@@ -1042,7 +1042,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
                         }
                   }
                   transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-                  className={`relative w-[330px] shrink-0 bg-[#111827] border rounded-xl flex flex-col overflow-hidden transition-colors duration-150 ${
+                  className={`relative w-[min(330px,100%)] min-w-[min(280px,100%)] max-w-[360px] flex-1 bg-[#111827] border rounded-xl flex flex-col overflow-hidden transition-colors duration-150 ${
                     isBumping
                       ? 'border-emerald-400 ring-2 ring-emerald-400/70 shadow-[0_0_28px_rgba(16,185,129,0.35)]'
                       : isRecalled
@@ -1204,7 +1204,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
                   <div className="flex-1 overflow-y-auto p-4 space-y-3">
                     {ticket.items
                       .filter((i) => station === 'All' || i.station === station)
-                      .map((item) => {
+                      .map((item, itemIndex) => {
                         const prepSyncDelay = maxPrep - item.prepMinutes;
                         const batchMatch =
                           batchMode &&
@@ -1212,7 +1212,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
 
                         return (
                           <div
-                            key={item.lineId}
+                            key={`${ticket.id}-${item.lineId}-${itemIndex}`}
                             className={`p-3 rounded-lg border ${
                               item.modifiedDiff && !item.modifiedDiff.acknowledged
                                 ? 'bg-amber-950/50 border-amber-400'
@@ -1279,7 +1279,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
                               <div className="flex flex-wrap gap-1.5 mt-2">
                                 {item.modifiers.map((m, idx) => (
                                   <span
-                                    key={idx}
+                                    key={`${m.label}-${idx}`}
                                     className={`px-2.5 py-1 rounded text-xs font-bold flex items-center gap-1.5 ${
                                       m.badgeColor === 'red'
                                         ? 'bg-red-600 text-white'

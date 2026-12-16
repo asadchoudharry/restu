@@ -267,15 +267,15 @@ export function FeatureModulesHub({
 
       {/* 5-Card KPI Strip */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <div className="rounded-xl border border-emerald-900/50 bg-emerald-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-emerald-300">
+        <div className="min-w-0 rounded-xl border border-[#101820] bg-[#101820] p-4">
+          <div className="flex items-center justify-between text-xs font-semibold text-[#C8F546]">
             <span>Active Plan</span>
             <Sparkles className="h-4 w-4 text-emerald-400" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-emerald-300">
+          <div className="mt-2 truncate text-xl font-bold tracking-tight text-white" title={data?.activePlan ?? 'ENTERPRISE'}>
             {data?.activePlan ?? 'ENTERPRISE'}
           </div>
-          <div className="mt-0.5 text-[11px] text-emerald-300/70">
+          <div className="mt-0.5 text-[11px] text-slate-300">
             Base PKR {(data?.billingSummary.planBasePricePkr ?? 0).toLocaleString('en-PK')}/mo
           </div>
         </div>
@@ -311,15 +311,15 @@ export function FeatureModulesHub({
           </div>
           <div className="mt-0.5 text-[11px] text-slate-400">Outside current plan</div>
         </div>
-        <div className="rounded-xl border border-indigo-900/50 bg-indigo-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-indigo-300">
+        <div className="min-w-0 rounded-xl border border-[#101820] bg-[#101820] p-4">
+          <div className="flex items-center justify-between text-xs font-semibold text-[#C8F546]">
             <span>Total Monthly Bill</span>
             <ShieldCheck className="h-4 w-4 text-indigo-400" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-indigo-200">
+          <div className="mt-2 truncate text-xl font-bold text-white">
             PKR {(data?.billingSummary.totalMonthlyPkr ?? 0).toLocaleString('en-PK')}
           </div>
-          <div className="mt-0.5 text-[11px] text-indigo-300/70">Plan + active add-ons</div>
+          <div className="mt-0.5 text-[11px] text-slate-300">Plan + active add-ons</div>
         </div>
       </div>
 

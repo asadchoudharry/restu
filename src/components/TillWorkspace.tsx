@@ -2242,7 +2242,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   return (
                     <div
                       key={item.id}
-                      className={`group relative bg-white border rounded-xl overflow-hidden flex flex-col transition-all duration-150 min-h-[176px] ${
+                      className={`group relative bg-white border rounded-xl overflow-hidden flex flex-col transition-all duration-150 h-full min-h-[236px] ${
                         item.soldOut86
                           ? 'border-slate-200 opacity-55 grayscale'
                           : inCartQty > 0
@@ -2257,7 +2257,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                         className="text-left flex-1 flex flex-col cursor-pointer disabled:cursor-not-allowed"
                       >
                         {item.imageUrl ? (
-                          <div className="h-28 w-full bg-slate-100 overflow-hidden relative">
+                          <div className="h-24 w-full shrink-0 bg-slate-100 overflow-hidden relative">
                             <img
                               src={item.imageUrl}
                               alt={item.name}
@@ -2283,7 +2283,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                             )}
                           </div>
                         ) : (
-                          <div className="h-28 w-full bg-slate-50 border-b border-slate-100 p-3 flex flex-col justify-between relative">
+                          <div className="h-24 w-full shrink-0 bg-slate-50 border-b border-slate-100 p-3 flex flex-col justify-between relative">
                             <span className="text-xs font-medium text-slate-500">
                               {item.station} · {item.prepMinutes}m
                             </span>
@@ -2327,7 +2327,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                         </div>
                       </button>
 
-                      <div className="px-3 py-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                      <div className="px-3 py-2.5 shrink-0 border-t border-slate-100 flex items-center justify-between gap-2">
                         <div className="flex items-baseline gap-1.5">
                           <span className="text-sm font-bold text-emerald-700 font-mono-tabular">
                             {formatPKR(effPrice)}
