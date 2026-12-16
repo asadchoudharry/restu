@@ -164,7 +164,7 @@ export function buildDefaultSuperAdminState(): SuperAdminSuiteState {
         active: true,
         name: 'Starter POS',
         tagline: 'For cafes, takeaways & single-counter kitchens',
-        monthlyPaisa: 950000, // Rs 9,500
+        monthlyPaisa: 600000, // Rs 6,000 canonical
         annualDiscountPct: 15,
         maxBranches: 1,
         features: [
@@ -182,7 +182,7 @@ export function buildDefaultSuperAdminState(): SuperAdminSuiteState {
         tagline: 'Full restaurant ERP with delivery, warehouse & WhatsApp',
         badge: 'Most Popular',
         highlighted: true,
-        monthlyPaisa: 1950000, // Rs 19,500
+        monthlyPaisa: 1200000, // Rs 12,000 canonical
         annualDiscountPct: 20,
         maxBranches: 5,
         features: [
@@ -200,7 +200,7 @@ export function buildDefaultSuperAdminState(): SuperAdminSuiteState {
         name: 'Enterprise Chain',
         tagline: 'Multi-branch chains, central commissary & franchise royalties',
         badge: 'Unlimited Scale',
-        monthlyPaisa: 4500000, // Rs 45,000
+        monthlyPaisa: 2400000, // Rs 24,000 canonical
         annualDiscountPct: 20,
         maxBranches: 50,
         features: [

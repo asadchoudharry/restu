@@ -1,0 +1,40 @@
+name: restu-zillbill
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: [.env.production]
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-restu_prod}
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:-restu_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?required}
+    volumes: [postgres_data:/var/lib/postgresql/data]
+    networks: [restu_internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_ADMIN_USER:-restu_admin} -d ${POSTGRES_DB:-restu_prod}"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+  app:
+    build: {context: .., dockerfile: Dockerfile}
+    restart: unless-stopped
+    env_file: [.env.production]
+    environment:
+      NODE_ENV: production
+      APP_MODE: production
+      PORT: 3000
+      SQL_HOST: postgres
+      SQL_PORT: 5432
+      SQL_DB_NAME: ${POSTGRES_DB:-restu_prod}
+      SQL_USER: ${RESTU_APP_DB_USER:-restu_app}
+      SQL_PASSWORD: ${RESTU_APP_DB_PASSWORD:?required}
+      SQL_SSL: "false"
+      APP_DOMAIN: zillbill.com
+      APP_URL: https://zillbill.com
+      ENGINE_URL: https://zillbill.com
+      VITE_REKTRS_APP_URL: https://zillbill.com
+    ports: ["127.0.0.1:13010:3000"]
+    depends_on: {postgres: {condition: service_healthy}}
+    networks: [restu_internal]
+networks: {restu_internal: {internal: false}}
+volumes: {postgres_data: {}}

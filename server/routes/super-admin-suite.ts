@@ -56,7 +56,14 @@ function ensureSuiteHydrated(): Promise<void> {
           if (parsed && Array.isArray(parsed.plans)) {
             platformState = { ...buildDefaultSuperAdminState(), ...parsed };
           }
-          if (ensureZillBillEmailTemplates(platformState)) persistSuiteState();
+          // Canonical pricing ruling 2026-12-16: Starter 6,000 / Growth 12,000 / Pro 24,000.
+          const canonical: Record<string, number> = { starter: 600000, growth: 1200000, pro: 2400000, enterprise: 2400000 };
+          let pricingChanged = false;
+          for (const plan of platformState.plans) {
+            const target = canonical[plan.id];
+            if (target && plan.monthlyPaisa !== target) { plan.monthlyPaisa = target; pricingChanged = true; }
+          }
+          if (ensureZillBillEmailTemplates(platformState) || pricingChanged) persistSuiteState();
         }
       } catch (err) {
         console.warn('[super-admin-suite] hydrate failed, using defaults:', err instanceof Error ? err.message : String(err));

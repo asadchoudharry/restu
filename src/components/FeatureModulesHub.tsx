@@ -335,10 +335,9 @@ export function FeatureModulesHub({
           <div className="flex flex-wrap gap-2">
             {(
               [
-                { plan: 'STARTER', price: 'PKR 8,000' },
-                { plan: 'GROWTH', price: 'PKR 16,000' },
-                { plan: 'PRO', price: 'PKR 28,000' },
-                { plan: 'ENTERPRISE', price: 'PKR 45,000' },
+                { plan: 'STARTER', price: 'PKR 6,000' },
+                { plan: 'GROWTH', price: 'PKR 12,000' },
+                { plan: 'PRO', price: 'PKR 24,000' },
               ] as const
             ).map((item) => {
               const active = data?.activePlan === item.plan;
