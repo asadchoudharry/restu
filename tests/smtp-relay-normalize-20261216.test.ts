@@ -25,3 +25,26 @@ test('relay host without credential is not dry-run gated by username check', asy
   );
   assert.equal(result.status, 'DRY_RUN_LOGGED');
 });
+
+import { applyEnvSmtpRelayOverride, buildDefaultSuperAdminState } from '../server/services/super-admin-suite.ts';
+
+test('env relay override migrates stored gmail app-password settings to relay', () => {
+  const prev = { ...process.env };
+  process.env.SMTP_RELAY_NO_AUTH = 'true';
+  process.env.SMTP_HOST = 'smtp-relay.gmail.com';
+  process.env.SMTP_PORT = '587';
+  process.env.SMTP_SECURE = 'false';
+  process.env.SMTP_FROM = 'no-reply@rektrs.com';
+  try {
+    const state = buildDefaultSuperAdminState();
+    state.smtp = { ...state.smtp, host: 'smtp.gmail.com', port: 465, secure: true, enabled: true, username: 'no-reply@rektrs.com', fromEmail: 'no-reply@rektrs.com' };
+    assert.equal(applyEnvSmtpRelayOverride(state), true);
+    assert.equal(state.smtp.host, 'smtp-relay.gmail.com');
+    assert.equal(state.smtp.port, 587);
+    assert.equal(state.smtp.secure, false);
+    assert.equal(state.smtp.enabled, true);
+    assert.equal(applyEnvSmtpRelayOverride(state), false);
+  } finally {
+    process.env = prev;
+  }
+});

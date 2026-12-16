@@ -136,7 +136,7 @@ export function buildDefaultSuperAdminState(): SuperAdminSuiteState {
       fromName: 'Zill Bill Restaurant OS',
       fromEmail: process.env.SMTP_FROM || 'noreply@zillbill.com',
       replyTo: 'support@zillbill.com',
-      enabled: Boolean(process.env.SMTP_HOST && process.env.SMTP_USER),
+      enabled: Boolean(process.env.SMTP_HOST && (process.env.SMTP_USER || process.env.SMTP_RELAY_NO_AUTH === 'true')),
     },
     emailTemplates: buildZillBillEmailTemplates(now),
     emailLogs: [],
@@ -292,6 +292,28 @@ export function buildDefaultSuperAdminState(): SuperAdminSuiteState {
  * spaces; pasting that display form must not send the spaces as part of
  * the credential (that produced Gmail 534-5.7.9 invalid-login failures).
  */
+/**
+ * Owner-ordered Google Workspace SMTP relay route (2026-12-16): when the
+ * deployment env pins the relay (SMTP_RELAY_NO_AUTH=true), stored legacy
+ * smtp.gmail.com app-password settings (534-5.7.9 blocked) are migrated to
+ * smtp-relay.gmail.com:587 STARTTLS on hydrate, so SMTP save/test works
+ * without re-typing credentials. Sender identity is preserved.
+ */
+export function applyEnvSmtpRelayOverride(state: SuperAdminSuiteState): boolean {
+  if (process.env.SMTP_RELAY_NO_AUTH !== 'true') return false;
+  const host = (process.env.SMTP_HOST || 'smtp-relay.gmail.com').trim();
+  const port = Number(process.env.SMTP_PORT || 587);
+  const fromEmail = (process.env.SMTP_FROM || state.smtp.fromEmail || '').trim();
+  const before = JSON.stringify([state.smtp.host, state.smtp.port, state.smtp.secure, state.smtp.enabled, state.smtp.fromEmail]);
+  state.smtp.host = host;
+  state.smtp.port = port;
+  state.smtp.secure = process.env.SMTP_SECURE === 'true';
+  state.smtp.enabled = true;
+  if (fromEmail) state.smtp.fromEmail = fromEmail;
+  if (!state.smtp.username && fromEmail) state.smtp.username = fromEmail;
+  return before !== JSON.stringify([state.smtp.host, state.smtp.port, state.smtp.secure, state.smtp.enabled, state.smtp.fromEmail]);
+}
+
 export function normalizeSmtpPassword(host: string, raw: string): string {
   const trimmed = String(raw || '').trim();
   const googleHost = /(^|\.)(smtp\.gmail\.com|smtp-relay\.gmail\.com)$/i.test(String(host || '').trim());

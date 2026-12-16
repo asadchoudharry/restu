@@ -1,5 +1,6 @@
 import express, { type Request, type Response } from 'express';
 import {
+  applyEnvSmtpRelayOverride,
   buildDefaultSuperAdminState,
   normalizeSmtpPassword,
   renderHtmlTemplate,
@@ -64,7 +65,7 @@ function ensureSuiteHydrated(): Promise<void> {
             const target = canonical[plan.id];
             if (target && plan.monthlyPaisa !== target) { plan.monthlyPaisa = target; pricingChanged = true; }
           }
-          if (ensureZillBillEmailTemplates(platformState) || pricingChanged) persistSuiteState();
+          if (ensureZillBillEmailTemplates(platformState) || pricingChanged || applyEnvSmtpRelayOverride(platformState)) persistSuiteState();
         }
       } catch (err) {
         console.warn('[super-admin-suite] hydrate failed, using defaults:', err instanceof Error ? err.message : String(err));
