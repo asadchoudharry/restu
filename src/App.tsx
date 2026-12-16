@@ -158,7 +158,6 @@ export default function App(props: LivePosEmbedProps = {}) {
 
   // Admin & Guest navigation
   const [adminRoute, setAdminRoute] = useState<AdminRoute>('PULSE');
-  const [enterpriseInitialTab, setEnterpriseInitialTab] = useState<'FRANCHISE' | 'WAREHOUSE' | 'PROCUREMENT_AP' | 'HR_PAYROLL' | 'TREASURY_RECON'>('FRANCHISE');
   const [guestRoute, setGuestRoute] = useState<GuestRoute>('QR_GUEST');
 
   // Offline Edge Bridge Outbox Simulation
@@ -1178,14 +1177,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                 <div className="space-y-0.5">
                   <SidebarBtn active={adminRoute === 'TEAM_PINS'} onClick={() => setAdminRoute('TEAM_PINS')} icon={CreditCard} label="Staff, PINs & Devices" />
                   <SidebarBtn active={adminRoute === 'BUSINESS_PROFILE'} onClick={() => setAdminRoute('BUSINESS_PROFILE')} icon={Building2} label="Business & Receipt Profile" />
-                  <SidebarBtn active={adminRoute === 'ENTERPRISE_HUB' && enterpriseInitialTab === 'FRANCHISE'} onClick={() => { setEnterpriseInitialTab('FRANCHISE'); setAdminRoute('ENTERPRISE_HUB'); }} icon={Crown} label="Franchise, Events & ERP" />
-                  {/* ERP tabs from inside the Franchise hub, surfaced on the sidebar */}
-                  <div className="ml-4 space-y-0.5 border-l border-slate-200 pl-2">
-                    <SidebarBtn active={adminRoute === 'ENTERPRISE_HUB' && enterpriseInitialTab === 'WAREHOUSE'} onClick={() => { setEnterpriseInitialTab('WAREHOUSE'); setAdminRoute('ENTERPRISE_HUB'); }} icon={Building2} label="ERP: Warehouse & Stock" />
-                    <SidebarBtn active={adminRoute === 'ENTERPRISE_HUB' && enterpriseInitialTab === 'PROCUREMENT_AP'} onClick={() => { setEnterpriseInitialTab('PROCUREMENT_AP'); setAdminRoute('ENTERPRISE_HUB'); }} icon={BookOpen} label="ERP: Procurement & AP" />
-                    <SidebarBtn active={adminRoute === 'ENTERPRISE_HUB' && enterpriseInitialTab === 'HR_PAYROLL'} onClick={() => { setEnterpriseInitialTab('HR_PAYROLL'); setAdminRoute('ENTERPRISE_HUB'); }} icon={Users} label="ERP: HR & Payroll" />
-                    <SidebarBtn active={adminRoute === 'ENTERPRISE_HUB' && enterpriseInitialTab === 'TREASURY_RECON'} onClick={() => { setEnterpriseInitialTab('TREASURY_RECON'); setAdminRoute('ENTERPRISE_HUB'); }} icon={CreditCard} label="ERP: Treasury & Recon" />
-                  </div>
+                  <SidebarBtn active={adminRoute === 'ENTERPRISE_HUB'} onClick={() => setAdminRoute('ENTERPRISE_HUB')} icon={Crown} label="Franchise, Events & ERP" />
                   <SidebarBtn active={adminRoute === 'EXPORT_CENTER'} onClick={() => setAdminRoute('EXPORT_CENTER')} icon={BookOpen} label="Data Export Center" />
                   {workforceActive && (
                     <SidebarBtn active={adminRoute === 'WORKFORCE'} onClick={() => setAdminRoute('WORKFORCE')} icon={Users} label="Roster & Peshgi" />
@@ -1295,7 +1287,7 @@ export default function App(props: LivePosEmbedProps = {}) {
               ) : adminRoute === 'WAREHOUSE_ERP' ? (
                 <WarehouseErpConsole ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'ENTERPRISE_HUB' ? (
-                <EnterpriseSuiteHubView key={enterpriseInitialTab} ctx={ctx} onRefresh={safeSetCtx} initialTab={enterpriseInitialTab} />
+                <EnterpriseSuiteHubView ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'MENU_ENGINEERING' ? (
                 <MenuEngineeringView ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'HARDWARE_HUB' ? (
@@ -1350,7 +1342,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                 }`}
               >
                 <QrCode className="w-3.5 h-3.5" />
-                <span>QR Table Order</span>
+                <span>QR Table Order (M-09)</span>
               </button>
             )}
             {webstoreActive && (
@@ -1362,7 +1354,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                 }`}
               >
                 <Globe className="w-3.5 h-3.5" />
-                <span>Direct Webstore</span>
+                <span>Direct Webstore (M-11)</span>
               </button>
             )}
             {menuTvActive && (
@@ -1374,7 +1366,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                 }`}
               >
                 <Tv className="w-3.5 h-3.5" />
-                <span>Digital Menu TV</span>
+                <span>Digital Menu TV (M-13)</span>
               </button>
             )}
             <button
@@ -1407,7 +1399,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                 }`}
               >
                 <MessageSquareHeart className="w-3.5 h-3.5" />
-                <span>Review Interceptor</span>
+                <span>Review Interceptor (M-14)</span>
               </button>
             )}
           </div>

@@ -133,9 +133,9 @@ export function buildDefaultSuperAdminState(): SuperAdminSuiteState {
       username: process.env.SMTP_USER || '',
       password: process.env.SMTP_PASS || '',
       fromName: 'Zill Bill Restaurant OS',
-      fromEmail: process.env.SMTP_FROM || 'no-reply@rektrs.com',
-      replyTo: process.env.SMTP_REPLY_TO || 'support@rektrs.com',
-      enabled: Boolean(process.env.SMTP_HOST && (process.env.SMTP_USER || process.env.SMTP_RELAY_NO_AUTH === 'true')),
+      fromEmail: process.env.SMTP_FROM || 'noreply@zillbill.com',
+      replyTo: 'support@zillbill.com',
+      enabled: Boolean(process.env.SMTP_HOST && process.env.SMTP_USER),
     },
     emailTemplates: buildZillBillEmailTemplates(now),
     emailLogs: [],
@@ -287,34 +287,13 @@ export function buildDefaultSuperAdminState(): SuperAdminSuiteState {
 }
 
 export async function sendEmailViaSmtp(
-  smtpInput: PlatformSmtpConfig,
+  smtp: PlatformSmtpConfig,
   payload: { to: string; subject: string; html: string }
 ): Promise<{ status: 'SENT_SMTP' | 'DRY_RUN_LOGGED' | 'FAILED'; messageId?: string; error?: string }> {
-  // Env wins when set (deploy-time relay config must not be shadowed by a
-  // stale persisted state). Google Workspace SMTP relay supports
-  // passwordless sending from allow-listed IPs (SMTP_RELAY_NO_AUTH=true).
-  const envHost = process.env.SMTP_HOST?.trim();
-  const smtp: PlatformSmtpConfig = envHost
-    ? {
-        ...smtpInput,
-        host: envHost,
-        port: Number(process.env.SMTP_PORT || smtpInput.port || 587),
-        secure: process.env.SMTP_SECURE === 'true',
-        username: process.env.SMTP_USER || smtpInput.username || '',
-        password: process.env.SMTP_PASS || process.env.SMTP_PASSWORD || smtpInput.password || '',
-        fromEmail: process.env.SMTP_FROM || smtpInput.fromEmail,
-        replyTo: process.env.SMTP_REPLY_TO || smtpInput.replyTo,
-        enabled: true,
-      }
-    : smtpInput;
-  const noAuthRelay =
-    process.env.SMTP_RELAY_NO_AUTH === 'true' || smtp.host === 'smtp-relay.gmail.com';
-  const hasAuth = Boolean(smtp.username && smtp.password);
-  if (!smtp.enabled || !smtp.host || !smtp.fromEmail || (!hasAuth && !noAuthRelay)) {
+  if (!smtp.enabled || !smtp.host || !smtp.username || !smtp.password) {
     return {
       status: 'DRY_RUN_LOGGED',
       messageId: `dryrun-${Date.now().toString(36)}`,
-      error: 'SMTP is not configured (host/from/auth or relay allow-list missing).',
     };
   }
   try {
@@ -322,7 +301,10 @@ export async function sendEmailViaSmtp(
       host: smtp.host,
       port: smtp.port,
       secure: smtp.secure,
-      ...(hasAuth ? { auth: { user: smtp.username, pass: smtp.password } } : {}),
+      auth: {
+        user: smtp.username,
+        pass: smtp.password,
+      },
       connectionTimeout: 8000,
     });
     const info = await transporter.sendMail({

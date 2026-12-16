@@ -23,7 +23,7 @@ export interface AdapterDeliveryResult {
 export const SUPPORTED_INTEGRATION_PROVIDERS: Array<{
   providerId: string;
   label: string;
-  category: 'PAYMENT' | 'FISCAL' | 'WHATSAPP' | 'NVR' | 'AGGREGATOR' | 'AI';
+  category: 'PAYMENT' | 'FISCAL' | 'WHATSAPP' | 'NVR' | 'AGGREGATOR';
   defaultEndpointHint: string;
   webhookPathSegment: string;
   merchantIdLabel?: string;

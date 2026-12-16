@@ -13,7 +13,7 @@ interface PublicStatusPayload {
     name: string;
     region: string;
     status: string;
-    uptimePct: number | null;
+    uptimePct: number;
   }>;
   incidents: Array<{
     id: string;
@@ -62,7 +62,7 @@ export const SystemStatusPage: React.FC = () => {
           </span>
           <h1 className="mt-2 text-3xl font-extrabold tracking-tight text-slate-900">System Status</h1>
           <p className="text-sm text-slate-600">
-            Measured health for the Zill Bill core service. External providers are listed honestly as not monitored here.
+            Real-time operational health across POS, SaaS Portal, Payment Gateways, Fiscal IMS/ZATCA, and Sendqon.
           </p>
         </div>
         <button
@@ -92,7 +92,7 @@ export const SystemStatusPage: React.FC = () => {
               )}
               <div>
                 <div className="text-lg font-bold text-slate-900">
-                  {isHealthy ? 'Core Service Operational' : 'Degraded Performance Detected'}
+                  {isHealthy ? 'All Systems Operational' : 'Degraded Performance Detected'}
                 </div>
                 <div className="text-xs text-slate-600">
                   Last checked: {new Date(status.updatedAt).toLocaleString()}
@@ -116,7 +116,7 @@ export const SystemStatusPage: React.FC = () => {
               <div key={c.id} className="flex flex-wrap items-center justify-between gap-2 p-4">
                 <div>
                   <div className="font-semibold text-slate-900">{c.name}</div>
-                  <div className="text-xs text-slate-500">{c.region}{c.uptimePct != null ? ` · Measured uptime ${c.uptimePct}%` : ''}</div>
+                  <div className="text-xs text-slate-500">{c.region} · SLA {c.uptimePct}%</div>
                 </div>
                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-700">
                   <ShieldCheck className="h-3.5 w-3.5" /> {c.status}

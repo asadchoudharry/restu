@@ -150,7 +150,7 @@ export function SetupQrAndChecklistCard({ dashboard }: SetupQrAndChecklistCardPr
 
         <div className="pt-2 border-t border-[#101820]/10 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap gap-1.5">
-            {(dashboard.surfaces || []).map((surf) => (
+            {(dashboard.surfaces || []).slice(0, 4).map((surf) => (
               <button
                 key={surf.id}
                 type="button"
@@ -252,7 +252,7 @@ export function SetupQrAndChecklistCard({ dashboard }: SetupQrAndChecklistCardPr
               {qrSurface.url}
             </div>
             <p className="text-xs text-[#64748B]">
-              Scan this QR code on your {qrSurface.role.toLowerCase()} tablet, then sign in with Staff PIN or Username & Password.
+              Open this address on your {qrSurface.role.toLowerCase()} tablet and sign in with your branch 4–6 digit Staff PIN.
             </p>
           </div>
         </div>

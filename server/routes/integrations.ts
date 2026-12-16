@@ -73,7 +73,6 @@ import {
   type SendqonChannel,
 } from '../services/sendqon-client.ts';
 import type { RektrsDatabase } from '../seed.ts';
-import { GEMINI_MODELS, normalizeGeminiModel, testGeminiConnection } from '../../src/lib/gemini-server.ts';
 
 export interface IntegrationsRouterDeps {
   loadTenantForWebhook: (tenantId: string) => Promise<RektrsDatabase | null>;
@@ -138,15 +137,6 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
       enabled?: boolean;
     };
 
-    if (providerId === 'GEMINI_AI' || providerId === 'WHATSAPP_CLOUD') {
-      res.status(400).json({
-        error: 'DEDICATED_PANEL_REQUIRED',
-        message: providerId === 'GEMINI_AI'
-          ? 'Configure Gemini in Admin > Live Integrations > Gemini AI.'
-          : 'Configure Sendqon in its dedicated API setup panel so channel settings are not overwritten.',
-      });
-      return;
-    }
     const spec = SUPPORTED_INTEGRATION_PROVIDERS.find((p) => p.providerId === providerId);
     if (!spec) {
       res.status(400).json({ error: 'UNKNOWN_PROVIDER', message: 'Unsupported integration provider.' });
@@ -292,10 +282,6 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
   router.post('/integrations/test', adminOnly, async (req: AuthedRequest, res: Response) => {
     const scope = getRequestScope();
     const { providerId } = req.body as { providerId?: string };
-    if (providerId === 'GEMINI_AI' || providerId === 'WHATSAPP_CLOUD') {
-      res.status(400).json({ ok: false, error: 'DEDICATED_PANEL_REQUIRED', message: 'Use the dedicated Gemini AI / Sendqon panel test button.' });
-      return;
-    }
     const existingList = await listBranchIntegrationsFromSql(scope.tenantId);
     const row = existingList.find((r) => r.providerId === providerId);
     if (!row || !row.endpointUrl.trim()) {
@@ -1282,107 +1268,6 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
       delivery,
       context: deps.getPublicContext(),
     });
-  });
-
-  // Gemini AI BYOC: tenant-owned key, encrypted vault, masked read-back.
-  const geminiConfigView = (existing: StoredBranchIntegrationRow | undefined) => {
-    const secret = resolveIntegrationSecret(existing);
-    const platformKey = (process.env['GEMINI_API_KEY'] || '').trim();
-    return {
-      configured: Boolean(secret),
-      apiKeyConfigured: Boolean(secret),
-      apiKeyPreview: secret ? maskSecret(secret) : null,
-      model: normalizeGeminiModel(existing?.merchantId),
-      models: [...GEMINI_MODELS],
-      enabled: Boolean(existing?.enabled && secret),
-      status: existing?.status || 'UNCONFIGURED',
-      source: secret ? 'TENANT' : platformKey && platformKey !== 'MY_GEMINI_API_KEY' ? 'PLATFORM' : 'NONE',
-      lastHttpStatus: existing?.lastHttpStatus ?? null,
-      lastError: existing?.lastError ?? null,
-      lastTestedAt: existing?.lastTestedAt ?? null,
-      vaultPersistentKeyConfigured: isVaultPersistentKeyConfigured(),
-    };
-  };
-
-  router.get('/integrations/gemini/config', adminOnly, async (_req: AuthedRequest, res: Response) => {
-    const scope = getRequestScope();
-    const stored = await listBranchIntegrationsFromSql(scope.tenantId);
-    res.json({ ok: true, config: geminiConfigView(stored.find((r) => r.providerId === 'GEMINI_AI')) });
-  });
-
-  router.post('/integrations/gemini/config', adminOnly, async (req: AuthedRequest, res: Response) => {
-    const scope = getRequestScope();
-    const body = (req.body || {}) as { apiKey?: string; clearApiKey?: boolean; model?: string; enabled?: boolean };
-    if (body.model !== undefined && !(GEMINI_MODELS as readonly string[]).includes(body.model)) {
-      res.status(400).json({ error: 'INVALID_GEMINI_MODEL', message: 'Choose a supported Gemini model.' });
-      return;
-    }
-    const pasted = (body.apiKey || '').trim();
-    if (pasted && (/\s/.test(pasted) || pasted.length < 10 || pasted.length > 300)) {
-      res.status(400).json({ error: 'INVALID_GEMINI_KEY', message: 'Paste a valid Gemini API key without spaces.' });
-      return;
-    }
-    const stored = await listBranchIntegrationsFromSql(scope.tenantId);
-    const existing = stored.find((r) => r.providerId === 'GEMINI_AI');
-    const nextKey = body.clearApiKey ? '' : pasted || resolveIntegrationSecret(existing) || '';
-    const model = normalizeGeminiModel(body.model || existing?.merchantId);
-    const enabled = Boolean(body.enabled ?? existing?.enabled ?? true) && Boolean(nextKey);
-    if (body.enabled && !nextKey) {
-      res.status(400).json({ error: 'GEMINI_API_KEY_REQUIRED', message: 'Paste your Gemini API key before enabling Gemini AI.' });
-      return;
-    }
-    await upsertBranchIntegrationToSql({
-      tenantId: scope.tenantId,
-      providerId: 'GEMINI_AI',
-      category: 'AI',
-      endpointUrl: 'https://generativelanguage.googleapis.com',
-      merchantId: model,
-      encryptedSecretJson: nextKey ? encryptByocSecret(nextKey) : null,
-      enabled,
-      status: nextKey ? 'CONFIGURED' : 'UNCONFIGURED',
-      lastError: null,
-    });
-    await deps.refreshTenantIntegrationsCache(scope.tenantId);
-    scope.db.auditLogs.unshift({
-      id: `aud-gemini-cfg-${Date.now()}`,
-      timestamp: new Date().toISOString(),
-      actor: scope.user?.name || 'Owner',
-      role: scope.user?.role || 'OWNER',
-      action: 'GEMINI_AI_CONFIG_UPDATED',
-      detail: `Gemini AI (${model}) ${enabled ? 'enabled' : 'saved disabled'} for this workspace.`,
-      severity: 'INFO',
-    });
-    const updated = (await listBranchIntegrationsFromSql(scope.tenantId)).find((r) => r.providerId === 'GEMINI_AI');
-    res.json({ ok: true, config: geminiConfigView(updated), context: deps.getPublicContext() });
-  });
-
-  router.post('/integrations/gemini/test', adminOnly, async (req: AuthedRequest, res: Response) => {
-    const scope = getRequestScope();
-    const body = (req.body || {}) as { apiKey?: string; model?: string };
-    const stored = await listBranchIntegrationsFromSql(scope.tenantId);
-    const existing = stored.find((r) => r.providerId === 'GEMINI_AI');
-    const apiKey = (body.apiKey || '').trim() || resolveIntegrationSecret(existing) || '';
-    if (!apiKey) {
-      res.status(400).json({ ok: false, error: 'GEMINI_NOT_CONFIGURED', message: 'Save your Gemini API key first, then test the connection.' });
-      return;
-    }
-    const result = await testGeminiConnection({ apiKey, model: body.model || existing?.merchantId });
-    if (existing) {
-      await upsertBranchIntegrationToSql({
-        tenantId: scope.tenantId,
-        providerId: 'GEMINI_AI',
-        category: 'AI',
-        endpointUrl: existing.endpointUrl,
-        merchantId: result.model,
-        encryptedSecretJson: existing.encryptedSecretJson,
-        enabled: existing.enabled,
-        status: result.ok ? 'CONFIGURED' : 'ERROR',
-        lastError: result.ok ? null : result.message,
-        lastTestedAt: new Date(),
-      });
-      await deps.refreshTenantIntegrationsCache(scope.tenantId);
-    }
-    res.status(result.ok ? 200 : 502).json({ ...result, context: deps.getPublicContext() });
   });
 
   // Sendqon P-07 R-47 Webhook Status Handler (X-Webhook-Signature HMAC-SHA256 + sms/wa/waba canceled & failed compliance)

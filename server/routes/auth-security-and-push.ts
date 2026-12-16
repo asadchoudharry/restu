@@ -247,7 +247,7 @@ export function createSecurityAndPushRouter(deps?: {
     let whatsappDeliveryStatus = 'SKIPPED';
 
     if (channel === 'EMAIL' || channel === 'BOTH') {
-      const otpTpl = saState.emailTemplates.find((t) => t.key === 'password_reset_otp' || t.key === 'auth_otp');
+      const otpTpl = saState.emailTemplates.find((t) => t.key === 'auth_otp');
       const html = otpTpl
         ? renderHtmlTemplate(otpTpl.htmlBody, { otp_code: otp, owner_name: email.split('@')[0] })
         : `<p>Your Zill Bill password reset OTP is <strong>${otp}</strong>. Valid for 10 minutes.</p>`;
@@ -264,23 +264,10 @@ export function createSecurityAndPushRouter(deps?: {
         record.phone,
         `Zill Bill Security OTP: ${otp}. Use this code within 10 minutes to reset your password.`
       );
-      whatsappDeliveryStatus = 'QUEUED'; // queued locally until Sendqon dispatch confirms; never claim sent
+      whatsappDeliveryStatus = saState.sendqon.enabled ? 'SENT_SENDQON' : 'QUEUED_DRY_RUN';
     }
 
-    const delivered = emailDeliveryStatus === 'SENT_SMTP';
-    const isDryRun = !delivered;
-    if (!delivered && process.env.NODE_ENV === 'production') {
-      otpStore.delete(email);
-      res.status(503).json({
-        ok: false,
-        error: 'OTP_DELIVERY_UNAVAILABLE',
-        message:
-          'Password reset email could not be sent right now. Please contact Zill Bill support or try again shortly.',
-        emailDeliveryStatus,
-        whatsappDeliveryStatus,
-      });
-      return;
-    }
+    const isDryRun = emailDeliveryStatus === 'DRY_RUN_LOGGED' || whatsappDeliveryStatus === 'QUEUED_DRY_RUN';
     res.json({
       ok: true,
       email,

@@ -25,18 +25,8 @@ interface ModuleFeatureView {
   coreProtected?: boolean;
 }
 
-type ModuleSegment = 'SINGLE_BRANCH' | 'MULTI_BRANCH_ADDON' | 'FRANCHISE';
-
-const MODULE_SEGMENTS: Array<{ id: ModuleSegment | 'ALL'; label: string; hint: string }> = [
-  { id: 'ALL', label: 'All Modules', hint: 'Every suite in one place' },
-  { id: 'SINGLE_BRANCH', label: 'Single-Branch', hint: 'Core suites for one restaurant branch' },
-  { id: 'MULTI_BRANCH_ADDON', label: 'Multi-Branch Add-Ons', hint: 'Central kitchen, warehouse & events across branches' },
-  { id: 'FRANCHISE', label: 'Franchise', hint: 'Franchise HQ, royalty & boardroom controls' },
-];
-
 interface CommercialModuleView {
   moduleCode: string;
-  segment?: ModuleSegment;
   name: string;
   tagline: string;
   includedFromPlan: PricingPlanTier | 'ADD_ON_ONLY';
@@ -88,18 +78,6 @@ export function FeatureModulesHub({
   const [editingPricing, setEditingPricing] = useState<string | null>(null);
   const [pricingPlanDraft, setPricingPlanDraft] = useState<string>('GROWTH');
   const [pricingPkrDraft, setPricingPkrDraft] = useState<string>('0');
-  const [segmentFilter, setSegmentFilter] = useState<ModuleSegment | 'ALL'>('ALL');
-  // Owner rule: modules that are OFF stay hidden from the tenant-facing
-  // operational view; only Super Admin sees (and can switch) everything.
-  const isSuperAdminMode = mode === 'SUPER_ADMIN';
-  const visibleModules = (data?.modules || []).filter(
-    (m) =>
-      (segmentFilter === 'ALL' || (m.segment || 'SINGLE_BRANCH') === segmentFilter) &&
-      (isSuperAdminMode || m.enabled)
-  );
-  const hiddenOffCount = isSuperAdminMode
-    ? 0
-    : (data?.modules || []).filter((m) => !m.enabled).length;
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -247,7 +225,7 @@ export function FeatureModulesHub({
         <div>
           <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#C8F546]">
             <Boxes className="h-4 w-4" />
-            Modular Feature Control Plane & Pricing Entitlements
+            Phase 39 • Modular Feature Control Plane & Pricing Entitlements
           </div>
           <h2 className="mt-1 text-xl font-bold text-white">
             Modules, ON/OFF Feature Switches & Plan Coverage Manager
@@ -382,46 +360,9 @@ export function FeatureModulesHub({
         </div>
       </div>
 
-      {/* Segment tabs: Single-Branch / Multi-Branch Add-Ons / Franchise */}
-      <div className="flex flex-wrap gap-2" role="tablist" aria-label="Module segments">
-        {MODULE_SEGMENTS.map((seg) => {
-          const count = (data?.modules || []).filter(
-            (m) => (seg.id === 'ALL' || (m.segment || 'SINGLE_BRANCH') === seg.id) && (isSuperAdminMode || m.enabled)
-          ).length;
-          return (
-            <button
-              key={seg.id}
-              type="button"
-              role="tab"
-              aria-selected={segmentFilter === seg.id}
-              title={seg.hint}
-              onClick={() => setSegmentFilter(seg.id)}
-              className={`rounded-xl px-3.5 py-2 text-xs font-bold transition ${
-                segmentFilter === seg.id
-                  ? 'bg-[#C8F546] text-[#101820]'
-                  : 'border border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800'
-              }`}
-            >
-              {seg.label} <span className="opacity-70">({count})</span>
-            </button>
-          );
-        })}
-      </div>
-      {hiddenOffCount > 0 && (
-        <p className="text-[11px] text-slate-400">
-          {hiddenOffCount} module{hiddenOffCount === 1 ? ' is' : 's are'} turned OFF for this workspace and hidden here.
-          Ask Zill Bill support or your Super Admin to enable {hiddenOffCount === 1 ? 'it' : 'them'}.
-        </p>
-      )}
-      {visibleModules.length === 0 && data && (
-        <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-6 text-center text-xs text-slate-400">
-          No active modules in this segment yet.
-        </div>
-      )}
-
-      {/* Modular Feature Suites Grid */}
+      {/* 8 Modular Feature Suites Grid */}
       <div className="grid gap-4 lg:grid-cols-2">
-        {visibleModules.map((mod) => {
+        {(data?.modules || []).map((mod) => {
           const isEditing = editingPricing === mod.moduleCode;
           return (
             <div
@@ -533,7 +474,7 @@ export function FeatureModulesHub({
 
               {/* Child Features with Individual ON/OFF Switches */}
               <div className="space-y-2">
-                {mod.features.filter((feat) => isSuperAdminMode || feat.effectiveEnabled).map((feat) => (
+                {mod.features.map((feat) => (
                   <div
                     key={feat.featureId}
                     className="flex items-center justify-between gap-3 rounded-xl border border-slate-800/90 bg-slate-950/70 px-3 py-2.5 text-xs"

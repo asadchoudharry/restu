@@ -234,16 +234,6 @@ export async function hydrateTenantAcrossAllModules(tenantId: string): Promise<n
   return hydratedCount;
 }
 
-/** Delete every durable module state for ONE tenant (demo reset). Awaited. */
-export async function deleteTenantAcrossAllModules(tenantId: string): Promise<number> {
-  let deleted = 0;
-  for (const store of DURABLE_STORE_REGISTRY.values()) {
-    if (store.delete(tenantId)) deleted += 1;
-    await store.flush(tenantId);
-  }
-  return deleted;
-}
-
 export async function flushAllDurableStores(): Promise<void> {
   await Promise.all(Array.from(DURABLE_STORE_REGISTRY.values()).map((s) => s.flush()));
 }

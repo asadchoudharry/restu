@@ -18,8 +18,6 @@ import {
   getDashboard,
   getPackages,
   submitOnboarding,
-  checkSlugAvailability,
-  type SlugAvailability,
   type PackagePlan,
   type PlanId,
 } from '@zb/lib/api';
@@ -83,10 +81,6 @@ export function OnboardingPage() {
   const [selectedPlan, setSelectedPlan] = useState<PlanId>(initialPlan);
   const [sendqonAddon, setSendqonAddon] = useState(false);
   const [restaurantName, setRestaurantName] = useState('');
-  const [slug, setSlug] = useState('');
-  const [slugEdited, setSlugEdited] = useState(false);
-  const [slugStatus, setSlugStatus] = useState<SlugAvailability | null>(null);
-  const [slugChecking, setSlugChecking] = useState(false);
   const [ownerName, setOwnerName] = useState('');
   const [branchName, setBranchName] = useState('Main Branch');
   const [tablesCount, setTablesCount] = useState('12');
@@ -132,33 +126,6 @@ export function OnboardingPage() {
     };
   }, [navigate]);
 
-  useEffect(() => {
-    if (!slugEdited) {
-      setSlug(
-        restaurantName
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-+|-+$/g, '')
-          .slice(0, 36)
-      );
-    }
-  }, [restaurantName, slugEdited]);
-
-  useEffect(() => {
-    if (!slug || slug.length < 3) {
-      setSlugStatus(null);
-      return;
-    }
-    setSlugChecking(true);
-    const timer = window.setTimeout(() => {
-      checkSlugAvailability(slug)
-        .then((res) => setSlugStatus(res))
-        .catch(() => setSlugStatus(null))
-        .finally(() => setSlugChecking(false));
-    }, 450);
-    return () => window.clearTimeout(timer);
-  }, [slug]);
-
   const addMenuRow = () => {
     setMenuRows((prev) => [...prev, { id: `item-${Date.now()}`, name: '', pricePkr: '' }]);
   };
@@ -175,7 +142,6 @@ export function OnboardingPage() {
     if (targetStep === 1) {
       if (restaurantName.trim().length < 2) return 'Please enter your restaurant name (at least 2 characters).';
       if (branchName.trim().length < 2) return 'Please enter your branch name.';
-      if (slugStatus && !slugStatus.available) return slugStatus.message + ' Pick an available address below.';
       const tables = Number(tablesCount);
       if (!Number.isInteger(tables) || tables < 0 || tables > 500) {
         return 'Enter a valid table count (0 for takeaway-only up to 500).';
@@ -228,7 +194,6 @@ export function OnboardingPage() {
 
       const res = await submitOnboarding({
         restaurant_name: restaurantName.trim(),
-        slug: slug.trim() || undefined,
         plan: selectedPlan,
         sendqon_addon: sendqonAddon,
         onboarding: {
@@ -468,47 +433,6 @@ export function OnboardingPage() {
                     placeholder="e.g. Spice House Kitchen"
                     className="w-full min-h-[44px] px-3.5 py-2.5 text-sm bg-white border border-[#101820]/18 rounded-lg"
                   />
-                </div>
-
-                <div className="sm:col-span-2">
-                  <label htmlFor="ob-slug" className="block text-xs font-semibold text-[#101820] mb-1.5">
-                    Your Zill Bill Address * <span className="font-normal text-[#64748B]">(edit to choose an available one)</span>
-                  </label>
-                  <div className="flex items-stretch overflow-hidden rounded-lg border border-[#101820]/18 bg-white focus-within:ring-2 focus-within:ring-[#C8F546]">
-                    <input
-                      id="ob-slug"
-                      type="text"
-                      value={slug}
-                      onChange={(e) => {
-                        setSlugEdited(true);
-                        setSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''));
-                      }}
-                      placeholder="your-brand"
-                      className="min-h-[44px] flex-1 px-3.5 py-2.5 text-sm font-mono outline-none"
-                    />
-                    <span className="flex items-center bg-[#F7F8F3] px-3 text-sm font-medium text-[#64748B]">.zillbill.com</span>
-                  </div>
-                  {slugChecking && <p className="mt-1.5 text-xs text-[#64748B]">Checking availability…</p>}
-                  {!slugChecking && slugStatus && (
-                    <p className={`mt-1.5 text-xs font-semibold ${slugStatus.available ? 'text-emerald-700' : 'text-red-700'}`}>
-                      {slugStatus.available ? '✓ ' : '✗ '}{slugStatus.message}
-                    </p>
-                  )}
-                  {!slugChecking && slugStatus && !slugStatus.available && slugStatus.suggestions.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1.5">
-                      <span className="text-xs text-[#64748B]">Available:</span>
-                      {slugStatus.suggestions.map((sug) => (
-                        <button
-                          key={sug}
-                          type="button"
-                          onClick={() => { setSlugEdited(true); setSlug(sug); }}
-                          className="min-h-[32px] rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-bold text-emerald-800 cursor-pointer"
-                        >
-                          {sug}.zillbill.com
-                        </button>
-                      ))}
-                    </div>
-                  )}
                 </div>
 
                 <div>
