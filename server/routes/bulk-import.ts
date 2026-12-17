@@ -12,7 +12,9 @@ import type {
   RecipeUsageUnit,
   SubRecipeBatch,
   UserRole,
+  WarehouseTransferOrder,
 } from '../../src/types/rektrs.ts';
+import { buildDefaultWarehouses } from '../services/warehouse-erp.ts';
 import { hashStaffPin, verifyStaffPin } from '../../src/middleware/auth.ts';
 import {
   buildErrorReportBuffer,
@@ -23,6 +25,7 @@ import {
   TEMPLATE_CATALOG,
   type DownloadMode,
 } from '../services/excel-template-builder.ts';
+import { addMenuSectionIfMissing, ensureMenuSections, normalizeSectionName, sectionId } from '../../src/lib/menu-sections.ts';
 
 export interface ValidationIssue {
   sheet: string;
@@ -154,6 +157,7 @@ const STRICT_EXECUTION_ORDER = [
   'branches_tables',
   'ingredients',
   'sub_recipes',
+  'menu_sections',
   'menu_items',
   'modifiers',
   'recipes_bom',
@@ -166,6 +170,7 @@ const STRICT_EXECUTION_ORDER = [
   'aggregator_mappings',
   'coa',
   'delivery_zones_riders',
+  'stock_transfers',
 ];
 
 function findExistingIngredient(db: RektrsDatabase, codeOrId: string) {
@@ -191,6 +196,24 @@ function findExistingSubRecipe(db: RektrsDatabase, codeOrId: string) {
   return (db.subRecipes || []).find(
     (s) => s.id.toUpperCase() === norm || s.code.toUpperCase() === norm
   );
+}
+
+const TRANSFER_KINDS = ['KITCHEN_REQUISITION', 'INTER_BRANCH', 'RETURN_TO_MAIN'] as const;
+const TRANSFER_STATUSES = ['REQUESTED', 'APPROVED', 'ISSUED_IN_TRANSIT', 'RECEIVED', 'CANCELLED'] as const;
+
+/** Warehouses resolve by code (sheet contract); id/name accepted as a forgiving fallback. */
+function resolveWarehouseByCode(db: RektrsDatabase, raw: unknown) {
+  const norm = String(raw ?? '').trim().toUpperCase();
+  if (!norm) return undefined;
+  const list = db.warehouses && db.warehouses.length > 0 ? db.warehouses : buildDefaultWarehouses();
+  return list.find(
+    (w) => w.code.toUpperCase() === norm || w.id.toUpperCase() === norm || w.name.toUpperCase() === norm
+  );
+}
+
+function findExistingTransfer(db: RektrsDatabase, transferRef: string) {
+  const norm = transferRef.trim().toUpperCase();
+  return (db.warehouseTransfers || []).find((t) => t.transferNo.trim().toUpperCase() === norm);
 }
 
 export async function validateWorkbookBuffer(params: {
@@ -240,7 +263,7 @@ export async function validateWorkbookBuffer(params: {
           const val = readCellPrimitive(row.getCell(colIdx));
           // Ignore formula-only blank helper rows
           if (val !== '' && val !== null && val !== undefined && val !== 0) {
-            if (!['dropdown_label', 'menu_dropdown_label', 'base_qty_auto', 'line_cost_pkr', 'batch_unit_cost_pkr', 'item_code_auto', 'ing_or_sub_code_auto', 'source_type_auto', 'eff_qty_with_waste', 'unit_cost_pkr', 'pos_base_price_pkr', 'markup_%_auto'].includes(h)) {
+            if (!['dropdown_label', 'menu_dropdown_label', 'base_qty_auto', 'line_cost_pkr', 'batch_unit_cost_pkr', 'item_code_auto', 'ing_or_sub_code_auto', 'source_type_auto', 'eff_qty_with_waste', 'unit_cost_pkr', 'line_value_pkr', 'pos_base_price_pkr', 'markup_%_auto'].includes(h)) {
               hasData = true;
             }
           }
@@ -355,6 +378,16 @@ export async function validateWorkbookBuffer(params: {
           if (findExistingSubRecipe(db, subCode)) updateCount++;
           else insertCount++;
         }
+      }
+    } else if (key === 'menu_sections') {
+      const seen = new Set<string>();
+      for (const r of rows) {
+        const rn = Number(r.__rowNumber || 0);
+        const name = normalizeSectionName(r.section_name || r.name || r.category);
+        if (!name) { errors.push({ sheet: sheetName, row: rn, column: 'section_name', value: '', message: 'section_name is required.' }); continue; }
+        if (seen.has(name.toLowerCase())) { errors.push({ sheet: sheetName, row: rn, column: 'section_name', value: name, message: `Duplicate menu section "${name}".` }); continue; }
+        seen.add(name.toLowerCase());
+        if ((db.menuSections || []).some((s) => s.name.toLowerCase() === name.toLowerCase())) updateCount++; else insertCount++;
       }
     } else if (key === 'menu_items') {
       for (const r of rows) {
@@ -535,6 +568,118 @@ export async function validateWorkbookBuffer(params: {
         const exists = db.customers.some((c) => c.phone === phone);
         if (exists) updateCount++;
         else insertCount++;
+      }
+    } else if (key === 'stock_transfers') {
+      // Lines grouped by transfer_ref; header fields must agree on every
+      // line of a group, an ingredient may appear once per transfer, and
+      // only REQUESTED transfers are created (existing refs skip on commit).
+      const groups = new Map<string, {
+        kind: string; fromId: string; toId: string; requestedBy: string; status: string;
+        ingredientCodes: Set<string>; lineCount: number;
+      }>();
+      for (const r of rows) {
+        const rn = Number(r.__rowNumber || 0);
+        const transferRef = String(r.transfer_ref || '').trim();
+        const kind = String(r.transfer_kind || 'KITCHEN_REQUISITION').trim().toUpperCase() || 'KITCHEN_REQUISITION';
+        const status = String(r.status || 'REQUESTED').trim().toUpperCase() || 'REQUESTED';
+        const requestedBy = String(r.requested_by || '').trim();
+        const ingCode = extractCodePrefix(r.ingredient_picker || r.ingredient_code);
+        const requestedQty = toNum(r.requested_qty, 0);
+        const issuedQty = toNum(r.issued_qty, 0);
+        const receivedQty = toNum(r.received_qty, 0);
+        const unit = String(r.unit || '').trim().toLowerCase();
+        const fromWh = resolveWarehouseByCode(db, r.from_warehouse_code);
+        const toWh = resolveWarehouseByCode(db, r.to_warehouse_code);
+        const existing = transferRef ? findExistingTransfer(db, transferRef) : undefined;
+        const fail = (column: string, value: string, message: string) =>
+          errors.push({ sheet: sheetName, row: rn, column, value, message });
+
+        if (!transferRef) { fail('transfer_ref', '', 'transfer_ref is required (it becomes the transfer number).'); continue; }
+        if (transferRef.length > 60) { fail('transfer_ref', transferRef, 'transfer_ref must be 60 characters or fewer.'); continue; }
+        if (!(TRANSFER_KINDS as readonly string[]).includes(kind)) {
+          fail('transfer_kind', kind, `transfer_kind must be one of ${TRANSFER_KINDS.join(', ')}.`);
+          continue;
+        }
+        if (!(TRANSFER_STATUSES as readonly string[]).includes(status)) {
+          fail('status', status, `status must be one of ${TRANSFER_STATUSES.join(', ')}.`);
+          continue;
+        }
+        if (!fromWh) {
+          fail('from_warehouse_code', String(r.from_warehouse_code || ''), `Warehouse code "${String(r.from_warehouse_code || '').trim()}" not found. Use a warehouse code from Warehouse ERP (e.g. WH-MAIN).`);
+          continue;
+        }
+        if (!toWh) {
+          fail('to_warehouse_code', String(r.to_warehouse_code || ''), `Warehouse code "${String(r.to_warehouse_code || '').trim()}" not found. Use a warehouse code from Warehouse ERP (e.g. WH-KITCHEN).`);
+          continue;
+        }
+        if (fromWh.id === toWh.id) {
+          fail('to_warehouse_code', toWh.code, 'Source and destination warehouses must be different.');
+          continue;
+        }
+        if (!ingCode || !knownIngredients.has(ingCode)) {
+          fail('ingredient_picker', ingCode, `Ingredient code "${ingCode}" not found in Sheet 02 or database.`);
+          continue;
+        }
+        if (!(requestedQty > 0)) {
+          fail('requested_qty', String(r.requested_qty ?? ''), 'requested_qty must be > 0.');
+          continue;
+        }
+        if (unit && !['kg', 'ltr', 'pcs'].includes(unit)) {
+          fail('unit', unit, 'unit must be kg, ltr, or pcs.');
+          continue;
+        }
+        if (issuedQty < 0 || receivedQty < 0) {
+          fail(issuedQty < 0 ? 'issued_qty' : 'received_qty', String(issuedQty < 0 ? r.issued_qty : r.received_qty), 'issued_qty and received_qty cannot be negative.');
+          continue;
+        }
+        if (r.unit_cost_pkr !== '' && r.unit_cost_pkr !== undefined && toNum(r.unit_cost_pkr, -1) < 0) {
+          fail('unit_cost_pkr', String(r.unit_cost_pkr), 'unit_cost_pkr must be >= 0.');
+          continue;
+        }
+        if (!existing && status !== 'REQUESTED') {
+          fail('status', status, `Only REQUESTED transfers can be imported ("${transferRef}" is ${status}). Issue/receive happens in Warehouse ERP; an already-existing transfer_ref is skipped instead.`);
+          continue;
+        }
+        if (!existing && (issuedQty > 0 || receivedQty > 0)) {
+          fail(issuedQty > 0 ? 'issued_qty' : 'received_qty', String(issuedQty > 0 ? r.issued_qty : r.received_qty), 'New imported transfers start as REQUESTED, so issued_qty and received_qty must be blank or 0.');
+          continue;
+        }
+
+        const groupKey = transferRef.toUpperCase();
+        const group = groups.get(groupKey);
+        if (group) {
+          const mismatch =
+            group.kind !== kind ? 'transfer_kind'
+            : group.fromId !== fromWh.id ? 'from_warehouse_code'
+            : group.toId !== toWh.id ? 'to_warehouse_code'
+            : group.status !== status ? 'status'
+            : group.requestedBy.toLowerCase() !== requestedBy.toLowerCase() ? 'requested_by'
+            : '';
+          if (mismatch) {
+            fail(mismatch, String(r[mismatch] ?? ''), `All lines of transfer "${transferRef}" must share the same ${mismatch}.`);
+            continue;
+          }
+          if (group.ingredientCodes.has(ingCode)) {
+            fail('ingredient_picker', ingCode, `Duplicate line: ingredient "${ingCode}" appears more than once in transfer "${transferRef}". Combine the quantities into one line.`);
+            continue;
+          }
+          group.ingredientCodes.add(ingCode);
+          group.lineCount++;
+        } else {
+          groups.set(groupKey, {
+            kind, fromId: fromWh.id, toId: toWh.id, requestedBy, status,
+            ingredientCodes: new Set([ingCode]), lineCount: 1,
+          });
+        }
+        r.__parsedTransferRef = transferRef;
+        r.__parsedTransferKind = kind;
+        r.__parsedFromWarehouseId = fromWh.id;
+        r.__parsedToWarehouseId = toWh.id;
+        r.__parsedIngredientCode = ingCode;
+      }
+      for (const [groupKey, group] of groups.entries()) {
+        if (findExistingTransfer(db, groupKey)) updateCount += group.lineCount;
+        else insertCount += group.lineCount;
       }
     } else {
       // Other sheets (modifiers, combos, suppliers, corporate_khata, aggregator_mappings, delivery_zones_riders)
@@ -729,14 +874,25 @@ export function commitValidatedImport(params: {
           rowsInserted++;
         }
       }
+    } else if (key === 'menu_sections') {
+      ensureMenuSections(db);
+      for (const r of rows) {
+        const name = normalizeSectionName(r.section_name || r.name || r.category);
+        if (!name) { rowsSkipped++; continue; }
+        const existing = (db.menuSections || []).find((s) => s.name.toLowerCase() === name.toLowerCase());
+        const stationRaw = String(r.default_station || r.station || '').trim();
+        const patch = { urduName: String(r.urdu_name || '').trim() || undefined, sortOrder: Math.round(toNum(r.sort_order, existing?.sortOrder ?? ((db.menuSections!.length + 1) * 10))), active: String(r.active || 'YES').toUpperCase() !== 'NO', station: (['Grill','Tandoor','Fryer','Drinks','Karahi'].includes(stationRaw) ? stationRaw : existing?.station) as never };
+        if (existing) { if (duplicateStrategy === 'SKIP_EXISTING') { rowsSkipped++; continue; } Object.assign(existing, patch); rowsUpdated++; }
+        else { db.menuSections!.push({ id: sectionId(name), name, ...patch }); rowsInserted++; }
+      }
+      ensureMenuSections(db);
     } else if (key === 'menu_items') {
-      const validCats = new Set(['Burgers', 'BBQ', 'Karahi', 'Deals', 'Sides', 'Drinks']);
       const validStations = new Set(['Grill', 'Tandoor', 'Fryer', 'Drinks', 'Karahi']);
       for (const r of rows) {
         const code = String(r.item_code || '').trim().toUpperCase();
         const name = String(r.item_name || '').trim();
         const catRaw = String(r.category || 'Burgers').trim();
-        const category = (validCats.has(catRaw) ? catRaw : 'Burgers') as MenuItem['category'];
+        const category = addMenuSectionIfMissing(db, catRaw || 'Burgers');
         const stRaw = String(r.kds_station || 'Grill').trim();
         const station = (validStations.has(stRaw) ? stRaw : 'Grill') as MenuItem['station'];
         const pricePaisa = pkrToPaisa(r.base_price_pkr);
@@ -1010,6 +1166,70 @@ export function commitValidatedImport(params: {
           openingLines
         );
       }
+    } else if (key === 'stock_transfers') {
+      // Group lines by transfer_ref and create REQUESTED transfers only.
+      // An existing transferNo is skipped untouched (idempotent re-import),
+      // whatever its status and whatever the duplicate strategy is.
+      if (!Array.isArray(db.warehouses) || db.warehouses.length === 0) db.warehouses = buildDefaultWarehouses();
+      if (!Array.isArray(db.warehouseTransfers)) db.warehouseTransfers = [];
+      const grouped = new Map<string, Record<string, unknown>[]>();
+      for (const r of rows) {
+        const ref = String(r.__parsedTransferRef || r.transfer_ref || '').trim();
+        if (!ref) { rowsSkipped++; continue; }
+        const arr = grouped.get(ref.toUpperCase()) || [];
+        arr.push(r);
+        grouped.set(ref.toUpperCase(), arr);
+      }
+      const created: WarehouseTransferOrder[] = [];
+      for (const groupRows of grouped.values()) {
+        const first = groupRows[0];
+        const transferRef = String(first.__parsedTransferRef || first.transfer_ref).trim();
+        if (findExistingTransfer(db, transferRef) || created.some((t) => t.transferNo.toUpperCase() === transferRef.toUpperCase())) {
+          rowsSkipped += groupRows.length;
+          continue;
+        }
+        const lines: WarehouseTransferOrder['lines'] = [];
+        for (const r of groupRows) {
+          const ingCode = String(r.__parsedIngredientCode || extractCodePrefix(r.ingredient_picker || r.ingredient_code));
+          const ing = findExistingIngredient(db, ingCode);
+          if (!ing) { rowsSkipped++; continue; }
+          const requestedQty = Number(toNum(r.requested_qty, 0).toFixed(3));
+          if (!(requestedQty > 0)) { rowsSkipped++; continue; }
+          const sheetCostPaisa = pkrToPaisa(r.unit_cost_pkr);
+          lines.push({
+            ingredientId: ing.id,
+            ingredientName: ing.name,
+            unit: ing.unit,
+            requestedQty,
+            issuedQty: 0,
+            receivedQty: 0,
+            unitCostPaisa: sheetCostPaisa > 0 ? sheetCostPaisa : ing.avgCostPaisa,
+          });
+        }
+        if (lines.length === 0) continue;
+        const fromWarehouseId = String(first.__parsedFromWarehouseId || resolveWarehouseByCode(db, first.from_warehouse_code)?.id || '');
+        const toWarehouseId = String(first.__parsedToWarehouseId || resolveWarehouseByCode(db, first.to_warehouse_code)?.id || '');
+        if (!fromWarehouseId || !toWarehouseId || fromWarehouseId === toWarehouseId) {
+          rowsSkipped += lines.length;
+          continue;
+        }
+        const kindRaw = String(first.__parsedTransferKind || first.transfer_kind || 'KITCHEN_REQUISITION').toUpperCase();
+        created.push({
+          id: `trf-imp-${transferRef.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40)}-${Date.now().toString(36)}${created.length}`,
+          transferNo: transferRef,
+          fromWarehouseId,
+          toWarehouseId,
+          kind: ((TRANSFER_KINDS as readonly string[]).includes(kindRaw) ? kindRaw : 'KITCHEN_REQUISITION') as WarehouseTransferOrder['kind'],
+          status: 'REQUESTED',
+          lines,
+          totalValuePaisa: lines.reduce((s, l) => s + Math.round(l.requestedQty * l.unitCostPaisa), 0),
+          transitVariancePaisa: 0,
+          requestedBy: String(first.requested_by || '').trim() || actorName,
+          createdAt: new Date().toISOString(),
+        });
+        rowsInserted += lines.length;
+      }
+      if (created.length > 0) db.warehouseTransfers = [...created, ...db.warehouseTransfers];
     } else {
       rowsInserted += rows.length;
     }
@@ -1082,11 +1302,12 @@ export function createBulkImportRouter(deps: BulkImportRouterDeps): express.Rout
       branches_tables: db.tables.length,
       ingredients: db.ingredients.length,
       sub_recipes: (db.subRecipes || []).length,
+      menu_sections: (db.menuSections || []).length,
       menu_items: db.catalog.length,
       modifiers: db.catalog.reduce((s, m) => s + (m.modifierGroups?.length || 0), 0),
       recipes_bom: db.catalog.reduce((s, m) => s + (m.recipe?.length || 0), 0),
       dish_costing_qa: db.catalog.length,
-      combos: db.catalog.filter((m) => m.category === 'Deals').length,
+      combos: db.catalog.filter((m) => m.isCombo || m.category === 'Deals').length,
       expenses_mandi: db.journals.length,
       suppliers: (db.vendorContracts || []).length,
       staff_pins: db.staff.length,
@@ -1095,13 +1316,14 @@ export function createBulkImportRouter(deps: BulkImportRouterDeps): express.Rout
       aggregator_mappings: db.aggregators.length,
       coa: (db.chartOfAccounts || []).length,
       delivery_zones_riders: db.riders.length,
+      stock_transfers: (db.warehouseTransfers || []).length,
     };
 
     res.json({
       featured: [
         {
           key: 'master_all',
-          title: 'Complete Restaurant Setup Workbook (All 15 PRD Sheets)',
+          title: 'Complete Restaurant Setup Workbook (All 18 Sheets)',
           description: 'Full multi-sheet workbook in strict dependency order with live dropdowns, formulas, and Dish Costing QA.',
           downloadUrls: {
             sample: '/api/v1/import/templates/master_all/download?mode=sample',

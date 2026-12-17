@@ -8,6 +8,29 @@ import { buildPoolConfig, isSqlConfigured } from '../src/db/index.ts';
 
 const MIGRATION_ADVISORY_LOCK_KEY = 84729104;
 
+/** Default safe migration timeouts (F-03): fail fast on lock contention, allow DDL headroom. */
+export const DEFAULT_MIGRATION_LOCK_TIMEOUT = '5s';
+export const DEFAULT_MIGRATION_STATEMENT_TIMEOUT = '120s';
+
+export interface ConcurrentIndexSpec {
+  indexName: string;
+  tableName: string;
+  ddl: string;
+}
+
+/**
+ * Post-migration indexes that MUST be created with `CREATE INDEX CONCURRENTLY`
+ * outside any transaction block so live production tables never suffer write-blocking
+ * SHARE locks inside `BEGIN ... COMMIT` (F-03).
+ */
+export const POST_MIGRATION_CONCURRENT_INDEXES: ConcurrentIndexSpec[] = [
+  {
+    indexName: 'idx_tenant_module_states_gin',
+    tableName: 'tenant_module_states',
+    ddl: 'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_tenant_module_states_gin ON tenant_module_states USING GIN (state_json)',
+  },
+];
+
 export interface MigrationFileDescriptor {
   version: string;
   filename: string;
@@ -22,6 +45,15 @@ export interface MigrationRunSummary {
   alreadyApplied: number;
   appliedNow: string[];
   pendingInDryRun: string[];
+  concurrentIndexesEnsured?: string[];
+}
+
+export function sanitizePgDuration(raw: string | undefined, fallback: string): string {
+  const val = (raw || '').trim();
+  if (/^\d+(ms|s|min|h)?$/i.test(val)) {
+    return val;
+  }
+  return fallback;
 }
 
 /**
@@ -67,13 +99,57 @@ export function normalizeMigrationSqlForTransaction(rawSql: string): string {
     .replace(/\s*COMMIT\s*;\s*(?:--[^\n]*\n|\s)*$/i, '\n');
 }
 
+/**
+ * Ensures all post-migration CONCURRENTLY indexes exist OUTSIDE any transaction block (F-03).
+ * Checks that the target table exists first so partial/fresh environments never error.
+ */
+export async function ensurePostMigrationConcurrentIndexes(
+  client: { query: (sql: string, params?: unknown[]) => Promise<{ rows: Record<string, unknown>[] }> },
+  lockTimeout: string = DEFAULT_MIGRATION_LOCK_TIMEOUT,
+  specs: ConcurrentIndexSpec[] = POST_MIGRATION_CONCURRENT_INDEXES
+): Promise<string[]> {
+  const ensured: string[] = [];
+  const safeLockTimeout = sanitizePgDuration(lockTimeout, DEFAULT_MIGRATION_LOCK_TIMEOUT);
+
+  await client.query(`SET statement_timeout = '0'`);
+  await client.query(`SET lock_timeout = '${safeLockTimeout}'`);
+  try {
+    for (const spec of specs) {
+      const existsRes = await client.query(
+        `SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = $1`,
+        [spec.tableName]
+      );
+      if (!existsRes.rows || existsRes.rows.length === 0) {
+        continue;
+      }
+      await client.query(spec.ddl);
+      ensured.push(spec.indexName);
+    }
+  } finally {
+    await client.query(`RESET statement_timeout`).catch(() => {});
+    await client.query(`RESET lock_timeout`).catch(() => {});
+  }
+  return ensured;
+}
+
 export async function runMigrations(options: {
   migrationsDir?: string;
   dryRun?: boolean;
   pool?: Pool;
+  lockTimeout?: string;
+  statementTimeout?: string;
+  skipConcurrentIndexes?: boolean;
 }): Promise<MigrationRunSummary> {
   const migrationsDir = options.migrationsDir || path.resolve(process.cwd(), 'migrations');
   const dryRun = Boolean(options.dryRun);
+  const lockTimeout = sanitizePgDuration(
+    options.lockTimeout || process.env['MIGRATION_LOCK_TIMEOUT'],
+    DEFAULT_MIGRATION_LOCK_TIMEOUT
+  );
+  const statementTimeout = sanitizePgDuration(
+    options.statementTimeout || process.env['MIGRATION_STATEMENT_TIMEOUT'],
+    DEFAULT_MIGRATION_STATEMENT_TIMEOUT
+  );
   const files = discoverMigrations(migrationsDir);
 
   if (!options.pool && !isSqlConfigured()) {
@@ -92,7 +168,15 @@ export async function runMigrations(options: {
   }
 
   const ownPool = !options.pool;
-  const pool = options.pool || new Pool(buildPoolConfig());
+  // Override app-level 15s/20s timeouts on the migration pool (F-03)
+  const poolConfig = buildPoolConfig();
+  const pool =
+    options.pool ||
+    new Pool({
+      ...poolConfig,
+      statement_timeout: 0,
+      query_timeout: 0,
+    });
   const client = await pool.connect();
 
   try {
@@ -141,6 +225,8 @@ export async function runMigrations(options: {
       const txSql = normalizeMigrationSqlForTransaction(file.sql);
       try {
         await client.query('BEGIN');
+        await client.query(`SET LOCAL lock_timeout = '${lockTimeout}'`);
+        await client.query(`SET LOCAL statement_timeout = '${statementTimeout}'`);
         await client.query(txSql);
         const durationMs = Date.now() - startedAt;
         await client.query(
@@ -159,12 +245,18 @@ export async function runMigrations(options: {
       }
     }
 
+    let concurrentIndexesEnsured: string[] = [];
+    if (!dryRun && !options.skipConcurrentIndexes) {
+      concurrentIndexesEnsured = await ensurePostMigrationConcurrentIndexes(client, lockTimeout);
+    }
+
     return {
       dryRun,
       totalFiles: files.length,
       alreadyApplied: appliedByVersion.size,
       appliedNow,
       pendingInDryRun,
+      concurrentIndexesEnsured,
     };
   } finally {
     await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_ADVISORY_LOCK_KEY]).catch(() => {});

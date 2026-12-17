@@ -9,6 +9,10 @@ export interface ScopedSessionUser {
   authMode?: 'PIN' | 'OIDC' | 'FIREBASE' | 'FIREBASE_GOOGLE' | 'SUPPORT_VIEW';
   email?: string;
   tenantId?: string;
+  branchId?: string;
+  franchiseId?: string;
+  allowedBranchIds?: string[];
+  branchSessionVersion?: number;
 }
 
 export interface RequestScope {

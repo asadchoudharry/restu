@@ -159,7 +159,7 @@ Every surface renders its navigation items dynamically at runtime from `GET /api
 
 * **Layout:** Split 50/50 card on neutral slate canvas.
 
-* **Left Panel (Cashier / Waiter / Chef):** Device Branch header (`Branch: Gulberg III`) + oversized numeric PIN pad (`0–9`, `Clear`, `Enter`) with 6 dot indicators. Failed attempts show remaining tries (`3 of 5 attempts left — 15m lock after 5`).
+* **Left Panel (Cashier / Waiter / Chef):** Device Branch header (`Branch: Main Branch`) + oversized numeric PIN pad (`0–9`, `Clear`, `Enter`) with 6 dot indicators. Failed attempts show remaining tries (`3 of 5 attempts left — 15m lock after 5`).
 
 * **Right Panel (Owner / Manager):** Single high-contrast button **`Sign in with Rektrs ID`** (redirects to Keycloak OIDC; PIN pad explicitly rejects manager PINs per R-16).
 
@@ -353,7 +353,7 @@ Every surface renders its navigation items dynamically at runtime from `GET /api
 
 * **Weekly Shift Grid:** Drag-and-drop shift blocks (`Morning 10–6`, `Evening 6–2`) per staff member.
 
-* **Staff Clock-In Screen:** Camera selfie capture + GPS radius check (`Within 50m of Gulberg Branch ✓`).
+* **Staff Clock-In Screen:** Camera selfie capture + GPS radius check (`Within 50m of your branch ✓`).
 
 * **Monthly Payroll Ledger Table:** Columns for `Base Salary`, `Overtime (+)`, `Tip Pool Share (+)`, `Late Fines (−)`, `Peshgi / Cash Advances (−)`, and `Net Payable PKR` with 1-click payslip WhatsApp dispatch.
 

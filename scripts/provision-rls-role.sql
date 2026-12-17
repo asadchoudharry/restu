@@ -11,7 +11,12 @@
 --   * NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOINHERIT, NOBYPASSRLS
 --   * Cannot bypass Row-Level Security policies on any tenant-owned table
 --   * Restricted to DML (SELECT, INSERT, UPDATE, DELETE) + sequence usage only
+--   * TRUNCATE privilege is explicitly withheld (protects immutable GL tables)
 --   * Schema migrations MUST run using a separate privileged migration role
+--   * Post-Migration Note (F-08): ALTER DEFAULT PRIVILEGES only applies to
+--     tables created by the exact role that executed this script. Re-run this
+--     script (or the GRANT ALL TABLES statement below) after applying new
+--     migrations (e.g. 019, 020) if the migration role differs.
 -- =============================================================================
 
 SELECT format(
@@ -27,6 +32,7 @@ SELECT format(
 
 SELECT format('REVOKE CREATE ON SCHEMA public FROM PUBLIC;') \gexec
 SELECT format('GRANT USAGE ON SCHEMA public TO %I;', :'app_user') \gexec
+SELECT format('REVOKE TRUNCATE ON ALL TABLES IN SCHEMA public FROM %I;', :'app_user') \gexec
 SELECT format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO %I;', :'app_user') \gexec
 SELECT format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I;', :'app_user') \gexec
 SELECT format('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I;', :'app_user') \gexec

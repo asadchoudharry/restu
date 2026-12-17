@@ -6,6 +6,7 @@ import {
   getTenantFeatureModulesState,
   toggleFeatureSwitch,
   toggleModuleSwitch,
+  updateBranchPricingConfig,
   updateModulePricingConfig,
   type PricingPlanTier,
 } from '../services/feature-modules-engine.ts';
@@ -84,6 +85,17 @@ export function createFeatureModulesRouter(deps: {
       return;
     }
     res.json({ ok: true, module: result.module, overview: buildFeatureModulesOverview(state) });
+  });
+
+  router.put('/branch-pricing', deps.adminOnly, (req: Request, res: Response) => {
+    const scope = getRequestScope();
+    const state = getTenantFeatureModulesState(scope.tenantId);
+    const result = updateBranchPricingConfig(state, req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    res.json({ ok: true, branchPricing: result.branchPricing, overview: buildFeatureModulesOverview(state) });
   });
 
   return router;

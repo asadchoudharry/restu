@@ -264,7 +264,7 @@ export function createSecurityAndPushRouter(deps?: {
         record.phone,
         `Zill Bill Security OTP: ${otp}. Use this code within 10 minutes to reset your password.`
       );
-      whatsappDeliveryStatus = saState.sendqon.enabled ? 'SENT_SENDQON' : 'QUEUED_DRY_RUN';
+      whatsappDeliveryStatus = 'QUEUED_LOCAL'; // honest: callback only queues locally, no provider dispatch proof
     }
 
     const isDryRun = emailDeliveryStatus === 'DRY_RUN_LOGGED' || whatsappDeliveryStatus === 'QUEUED_DRY_RUN';

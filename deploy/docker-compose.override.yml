@@ -1,0 +1,9 @@
+services:
+  app:
+    image: restu-app:local
+    ports:
+      - "127.0.0.1:13010:3000"
+    build:
+      context: ..
+      dockerfile: Dockerfile.restu
+      network: host
