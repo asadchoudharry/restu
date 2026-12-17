@@ -71,7 +71,7 @@ test('Phase 1 P0: 4–6 digit Staff PIN format and strict Surface-to-Role Author
   assert.equal(validateSurfaceRoleAccess('pay', 'CASHIER').allowed, true);
 });
 
-test('Phase 1 P0: Provisioned tenant assigns distinct OWNER override hash so CASHIER PIN is never shadowed', () => {
+test('Phase 1 P0: Provisioned tenant is owner-only; supplied PIN is the owner PIN, no invented staff or override', () => {
   const db = buildProvisionedPosDatabase({
     slug: 'lahore-grill',
     restaurantName: 'Lahore Grill',
@@ -84,12 +84,12 @@ test('Phase 1 P0: Provisioned tenant assigns distinct OWNER override hash so CAS
     menuItems: [{ name: 'Chicken Karahi', price_paisa: 185000 }],
   });
 
-  const owner = db.staff.find((s) => s.role === 'OWNER');
-  const cashier = db.staff.find((s) => s.role === 'CASHIER');
-  assert.ok(owner && cashier);
-  assert.equal(verifyStaffPin('24680', cashier.pinHash), true);
-  assert.equal(verifyStaffPin('24680', owner.pinHash), false, 'OWNER must not share CASHIER bootstrap PIN hash');
-  assert.equal(cashier.status, 'ACTIVE');
+  assert.equal(db.staff.length, 1, 'no invented cashier/kitchen/waiter staff');
+  const owner = db.staff[0];
+  assert.equal(owner.role, 'OWNER');
+  assert.equal(owner.status, 'ACTIVE');
+  assert.equal(verifyStaffPin('24680', owner.pinHash), true, 'supplied PIN belongs to the owner');
+  assert.equal(verifyStaffPin('9999', owner.pinHash), false, 'no invented override PIN');
 });
 
 test('Phase 1 P0: Per-Staff & Per-IP R-35 Lockout + Active Device Session Revocation', () => {

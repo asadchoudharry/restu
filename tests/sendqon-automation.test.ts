@@ -192,6 +192,10 @@ describe('Phase 5 — All 6 Mandatory Profit-Protection Guardrails & Phone-Locke
 
   it('Guardrail #4: enforces 7-Day Per-Customer Promo Cooldown while exempting transactional receipts', () => {
     ensureTenantWorkflowsSeeded('t-cool');
+    // Workflows start disabled; the tenant explicitly turns these on.
+    for (const key of ['ACQ_FIRST_VISIT_WELCOME', 'CHURN_21D_MISS_YOU', 'LIFE_DIGITAL_FISCAL_RECEIPT']) {
+      updateTenantWorkflow('t-cool', key, { enabled: true });
+    }
 
     const promo1 = executeAutomationWorkflow({
       tenantId: 't-cool',
@@ -246,6 +250,10 @@ describe('Phase 5 — All 6 Mandatory Profit-Protection Guardrails & Phone-Locke
     assert.equal(morningEval.isQuietHours, true);
     assert.equal(morningEval.nextAllowedIso, '2026-06-16T05:05:00.000Z');
 
+    ensureTenantWorkflowsSeeded('t-quiet');
+    for (const key of ['ACQ_FIRST_VISIT_WELCOME', 'LIFE_DIGITAL_FISCAL_RECEIPT']) {
+      updateTenantWorkflow('t-quiet', key, { enabled: true });
+    }
     const promoNight = executeAutomationWorkflow({
       tenantId: 't-quiet',
       workflowIdOrKey: 'ACQ_FIRST_VISIT_WELCOME',
@@ -275,6 +283,8 @@ describe('Phase 5 — All 6 Mandatory Profit-Protection Guardrails & Phone-Locke
     });
     assert.equal(stopRes.action, 'OPTED_OUT');
 
+    ensureTenantWorkflowsSeeded('t-opt');
+    updateTenantWorkflow('t-opt', 'ACQ_FIRST_VISIT_WELCOME', { enabled: true });
     const blocked = executeAutomationWorkflow({
       tenantId: 't-opt',
       workflowIdOrKey: 'ACQ_FIRST_VISIT_WELCOME',

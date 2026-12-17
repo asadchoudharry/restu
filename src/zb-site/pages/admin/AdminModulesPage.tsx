@@ -5,7 +5,7 @@ export function AdminModulesPage() {
   return (
     <AdminLayout
       title="Modules & Feature Switches"
-      subtitle="Phase 39 modular control — module selection, ON/OFF switches and module pricing live here, separate from Live Pricing & Plans."
+      subtitle="Module selection, ON/OFF switches and module pricing live here, separate from Live Pricing & Plans."
     >
       <FeatureModulesHub mode="SUPER_ADMIN" />
     </AdminLayout>

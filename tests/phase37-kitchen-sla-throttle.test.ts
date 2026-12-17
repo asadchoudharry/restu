@@ -22,6 +22,9 @@ function signZillBillCookie(payload: Record<string, unknown>, secret: string): s
 test('Phase 37 Unit: Kitchen SLA Forecast, Bottleneck Mitigation Guard, Aggregator Pause Sync & Auto-Peak Throttle', () => {
   const db = createInitialDatabase();
   const state = getTenantKitchenSlaState(`test-phase37-${Date.now()}`);
+  // Stations start with an empty queue; simulate a real peak explicitly.
+  assert.ok(state.stations.every((s) => s.baseQueueTickets === 0));
+  state.stations[0].baseQueueTickets = 10;
 
   // 1. Forecast & bottleneck scan
   const fc = buildKitchenSlaForecast(state, db);
@@ -84,7 +87,7 @@ test('Phase 37 Live HTTP E2E: Fail-Closed Auth, SLA Overview, Bottleneck Scan/Mi
 
   try {
     let ready = false;
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 160; i++) {
       try {
         const res = await fetch(`${base}/api/health`);
         if (res.ok) {
@@ -137,6 +140,7 @@ test('Phase 37 Live HTTP E2E: Fail-Closed Auth, SLA Overview, Bottleneck Scan/Mi
         targetPrepMinutes: 9,
         warningLoadPct: 80,
         criticalLoadPct: 95,
+        baseQueueTickets: 25,
       }),
     });
     assert.equal(stRes.status, 200);

@@ -63,13 +63,18 @@ export default defineConfig(() => {
           // photography are heavy (previously ~20 MB precache) and load
           // on demand via runtime caching instead of blocking install.
           maximumFileSizeToCacheInBytes: 2 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,svg,woff2}'],
+          globPatterns: ['index.html', 'assets/index-*.{js,css}', '*.{ico,svg,woff2}'],
           globIgnores: ['**/mockups/**', 'src/assets/**', '**/*.{jpg,jpeg,webp,png}'],
           // Auth/admin navigations must always hit the network for a fresh
           // index.html: a stale precached shell predates newer routes
           // (e.g. /admin/login) and renders NotFound for them.
           navigateFallbackDenylist: [/^\/api\//, /^\/admin(\/|$)/, /^\/login(\/|$)/, /^\/reset-password(\/|$)/],
           runtimeCaching: [
+            {
+              urlPattern: ({url}) => url.pathname.startsWith('/assets/'),
+              handler: 'CacheFirst',
+              options: {cacheName: 'restu-assets-cache', expiration: {maxEntries: 300, maxAgeSeconds: 30 * 24 * 60 * 60}},
+            },
             {
               urlPattern: ({request}) => request.destination === 'image',
               handler: 'CacheFirst',

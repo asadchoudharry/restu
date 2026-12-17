@@ -311,7 +311,7 @@ export function BillingAndSlipsPanel({ dashboard, onRefresh }: BillingAndSlipsPa
             <div className="rounded-xl bg-[#F7F8F3] border border-[#101820]/10 p-3.5 text-xs text-[#101820] space-y-1">
               <div className="font-semibold">Zill Bill Settlement Account (Pakistan IBFT / Raast)</div>
               <div className="font-mono-tabular text-[#475569]">
-                Meezan Bank · Account Title: Zill Bill Technologies (Pvt.) Ltd · Raast ID: 0300-1234567
+                Bank details are shared by Zill Bill support on request.
               </div>
             </div>
 

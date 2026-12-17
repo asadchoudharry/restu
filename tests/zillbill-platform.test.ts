@@ -69,16 +69,15 @@ test('Provisioned POS database builds custom tables, menu items in integer paisa
   assert.equal(db.catalog[0].pricePaisa, 285000);
   assert.equal(db.catalog[1].station, 'Drinks');
 
-  // Verify scrypt PIN hashing, zero plaintext PIN storage, and R-16 distinct OWNER override PIN
-  assert.ok(db.staff.length >= 4);
+  // Clean provisioning: owner only (no invented staff), scrypt PIN hashing,
+  // zero plaintext PIN storage, supplied PIN belongs to the owner.
+  assert.equal(db.staff.length, 1);
   for (const s of db.staff) {
     assert.equal(s.pin, undefined);
     assert.ok(s.pinHash);
-    if (s.role === 'OWNER') {
-      assert.equal(verifyStaffPin('5678', s.pinHash), false);
-    } else {
-      assert.equal(verifyStaffPin('5678', s.pinHash), true);
-    }
+    assert.equal(s.role, 'OWNER');
+    assert.equal(verifyStaffPin('5678', s.pinHash), true);
+    assert.equal(verifyStaffPin('9999', s.pinHash), false, 'no invented override PIN');
     assert.equal(verifyStaffPin('0000', s.pinHash), false);
   }
 

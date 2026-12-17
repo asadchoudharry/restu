@@ -27,7 +27,7 @@ import {
 
 test('Warehouse ERP: Main Warehouse -> Kitchen Warehouse transfer, transit shrinkage & balanced double-entry journal', () => {
   const warehouses = buildDefaultWarehouses();
-  assert.equal(warehouses.length, 3);
+  assert.equal(warehouses.length, 4); // Main, Kitchen, Barbecue, Bar (owner warehouses)
 
   const balances: WarehouseStockBalance[] = [
     {

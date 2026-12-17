@@ -45,7 +45,7 @@ export const MARKET_PRESETS: Record<MarketCode, MarketPreset> = {
     fiscalAuthority: 'PRA Punjab IMS',
     fiscalPrefix: 'PRA-LHR',
     venueName: 'Zill Bill Flagship Kitchen',
-    venueAddress: 'MM Alam Road, Gulberg III, Lahore',
+    venueAddress: 'Your restaurant address',
     tenders: ['Cash', 'Card / POS', 'Raast QR', 'JazzCash / Easypaisa'],
     defaultAvgTicket: 2400,
     avgTicketMin: 500,

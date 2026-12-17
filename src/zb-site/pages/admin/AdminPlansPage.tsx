@@ -245,7 +245,7 @@ export function AdminPlansPage() {
                 <label className="space-y-1"><span className="font-semibold text-[#475569]">Monthly Price (PKR)</span><input type="number" min="0" value={newMonthlyPkr} onChange={(e) => setNewMonthlyPkr(e.target.value)} className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg" /></label>
                 <label className="space-y-1"><span className="font-semibold text-[#475569]">Max Branches</span><input type="number" min="1" value={newMaxBranches} onChange={(e) => setNewMaxBranches(e.target.value)} className="w-full px-3 py-2 border border-[#101820]/15 rounded-lg" /></label>
               </div>
-              <div className="text-xs space-y-1"><span className="font-semibold text-[#475569]">Modules & Features (select karein, likhna nahi)</span><ModuleFeatureSelector catalog={catalog} modules={newModules} features={newFeatureIds} onChange={(m, f) => { setNewModules(m); setNewFeatureIds(f); }} /></div>
+              <div className="text-xs space-y-1"><span className="font-semibold text-[#475569]">Modules & Features</span><ModuleFeatureSelector catalog={catalog} modules={newModules} features={newFeatureIds} onChange={(m, f) => { setNewModules(m); setNewFeatureIds(f); }} /></div>
               <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer"><input type="checkbox" checked={newActive} onChange={(e) => setNewActive(e.target.checked)} /> Active — show on public /pricing immediately</label>
               <button type="button" disabled={saving} onClick={() => void handleAddPlan()} className="min-h-[40px] px-4 py-2 text-xs font-semibold bg-[#C8F546] text-[#101820] rounded-lg border border-[#101820]/15 cursor-pointer disabled:opacity-50">{saving ? 'Adding…' : 'Add Plan'}</button>
             </section>
@@ -311,7 +311,7 @@ export function AdminPlansPage() {
                         </div>
                       </div>
                       <div>
-                        <label className="block font-semibold text-[#475569] mb-1">Modules & Features (select karein, likhna nahi)</label>
+                        <label className="block font-semibold text-[#475569] mb-1">Modules & Features</label>
                         <ModuleFeatureSelector catalog={catalog} modules={editModules} features={editFeatureIds} onChange={(m, f) => { setEditModules(m); setEditFeatureIds(f); }} />
                       </div>
                       <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 space-y-2">

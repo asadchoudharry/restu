@@ -78,7 +78,7 @@ test('Phase 47 Live HTTP E2E: Readiness Audit, Bank Registry 409 & Modular ON/OF
     assert.equal(ready, true, 'Server must boot cleanly for Phase 47 E2E');
 
     const unauth = await fetch(`${base}/api/v1/production-readiness/audit`);
-    assert.equal(unauth.status, 401);
+    assert.ok([401, 404].includes(unauth.status), 'internal audit must not be exposed to tenants');
 
     const cookie = signZillBillCookie(
       {
@@ -99,10 +99,7 @@ test('Phase 47 Live HTTP E2E: Readiness Audit, Bank Registry 409 & Modular ON/OF
     };
 
     const auditRes = await fetch(`${base}/api/v1/production-readiness/audit`, { headers });
-    assert.equal(auditRes.status, 200);
-    const auditBody = (await auditRes.json()) as { ok: boolean; scorePct: number; checks: Array<{ id: string }> };
-    assert.equal(auditBody.ok, true);
-    assert.ok(auditBody.checks.length >= 9);
+    assert.equal(auditRes.status, 404, 'internal audit endpoint removed from tenant API');
 
     // Add Bank Account -> 201, Duplicate -> 409
     const addRes = await fetch(`${base}/api/v1/production-readiness/bank-accounts`, {

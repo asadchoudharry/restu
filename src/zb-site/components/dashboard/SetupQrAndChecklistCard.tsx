@@ -96,7 +96,7 @@ export function SetupQrAndChecklistCard({ dashboard }: SetupQrAndChecklistCardPr
   const supportText = encodeURIComponent(
     `Assalam-o-Alaikum Zill Bill Support! Restaurant: ${dashboard.account?.restaurant_name || ''} (${dashboard.tenant?.slug || ''}.zillbill.com), Plan: ${dashboard.plan?.name || ''}, Status: ${dashboard.subscription?.status || ''}. Need assistance with:`
   );
-  const whatsappSupportUrl = `https://wa.me/923001234567?text=${supportText}`;
+  const whatsappSupportUrl = `mailto:support@zillbill.com?text=${supportText}`;
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -185,15 +185,19 @@ export function SetupQrAndChecklistCard({ dashboard }: SetupQrAndChecklistCardPr
               {dashboard.plan?.name || dashboard.subscription?.plan_id}.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setAddBranchOpen(true)}
-            disabled={branches.length >= branchQuota}
-            className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] border border-[#101820]/15 rounded-lg disabled:opacity-45 cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-            <span>Add Branch</span>
-          </button>
+          {/* Plan gating: no Add Branch option at all when the plan's
+              included branches are used up (e.g. Growth Rs 12,000 = 1).
+              Branch add appears only on an entitled plan / add-on. */}
+          {branches.length < branchQuota && (
+            <button
+              type="button"
+              onClick={() => setAddBranchOpen(true)}
+              className="min-h-[38px] inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#101820] bg-[#C8F546] hover:bg-[#D4FA63] border border-[#101820]/15 rounded-lg cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Add Branch</span>
+            </button>
+          )}
         </div>
 
         <div className="space-y-2.5">

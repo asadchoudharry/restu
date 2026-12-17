@@ -16,21 +16,23 @@ test('package tier maps to feature plan tier', () => {
   assert.equal(planTierFromPackageTier(undefined), 'STARTER');
 });
 
-test('ensureFeatureModulesProvisioned gives ENTERPRISE tenant all 8 modules incl add-ons', () => {
+test('ensureFeatureModulesProvisioned gives ENTERPRISE tenant all 10 modules incl add-ons', () => {
   const tenantId = `audit-ent-${Date.now()}`;
   ensureFeatureModulesProvisioned(tenantId, 'ENTERPRISE');
   const state = getTenantFeatureModulesState(tenantId);
   assert.equal(state.activePlan, 'ENTERPRISE');
-  assert.equal(state.modules.filter((m) => m.enabled).length, 8);
+  assert.equal(state.modules.filter((m) => m.enabled).length, 10);
 });
 
-test('ensureFeatureModulesProvisioned reconciles stuck tenant up, never downgrades', () => {
+test('ensureFeatureModulesProvisioned paid plan is source of truth both ways (Growth hides New Branch)', () => {
   const tenantId = `audit-manual-${Date.now()}`;
   ensureFeatureModulesProvisioned(tenantId, 'STARTER');
   ensureFeatureModulesProvisioned(tenantId, 'ENTERPRISE');
   assert.equal(getTenantFeatureModulesState(tenantId).activePlan, 'ENTERPRISE');
-  ensureFeatureModulesProvisioned(tenantId, 'STARTER');
-  assert.equal(getTenantFeatureModulesState(tenantId).activePlan, 'ENTERPRISE');
+  ensureFeatureModulesProvisioned(tenantId, 'GROWTH');
+  const st = getTenantFeatureModulesState(tenantId);
+  assert.equal(st.activePlan, 'GROWTH');
+  assert.equal(st.modules.find((m) => m.moduleCode === 'MULTI_BRANCH')?.enabled, false);
 });
 
 test('applyPlanSelection: selecting a module alone keeps all its features on', () => {

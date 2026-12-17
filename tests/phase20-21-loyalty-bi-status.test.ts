@@ -28,6 +28,20 @@ test('Phase 20 Unit: Loyalty earn/redeem caps, Digital Wallet guards, Direct Che
   };
 
   const state = getTenantLoyaltyState(`test-phase20-${Date.now()}`, db);
+  // Loyalty + storefront start disabled with no zones; tenant enables them.
+  assert.equal(state.loyaltyConfig.enabled, false);
+  assert.equal(state.storefront.enabled, false);
+  assert.deepEqual(state.storefront.deliveryZones, []);
+  state.loyaltyConfig.enabled = true;
+  state.storefront.enabled = true;
+  state.storefront.acceptsDelivery = true;
+  state.storefront.deliveryZones = [
+    { id: 'zone-test', name: 'Test Zone', feePaisa: 15000, etaMinutes: 30, active: true },
+  ];
+  state.feedback = [
+    { id: 'fb-t1', customerName: 'A', phone: '', npsScore: 10, starRating: 5, tags: [], comment: '', createdAt: new Date().toISOString() },
+    { id: 'fb-t2', customerName: 'B', phone: '', npsScore: 8, starRating: 4, tags: [], comment: '', createdAt: new Date().toISOString() },
+  ];
 
   // 1. Earn points (Rs. 6,000 => 60 pts at Rs. 100/pt)
   const earned = earnLoyaltyPoints(state, {
@@ -172,6 +186,24 @@ test('Phase 20 & 21 Live HTTP E2E: Public Status, Public Direct Storefront, Fail
     const sfJson = (await sfRes.json()) as { menu: Array<{ id: string }> };
     assert.ok(sfJson.menu.length > 0, 'Public storefront must expose active menu items');
 
+    // Storefront starts disabled; owner explicitly enables pickup first.
+    const ownerCookie = signZillBillCookie(
+      {
+        uid: 'owner-e2e-20',
+        email: 'owner@restaurant.pk',
+        name: 'Restaurant Owner',
+        master_admin: false,
+        exp: Date.now() + 3600_000,
+      },
+      secret
+    );
+    const enableRes = await fetch(`${base}/api/v1/loyalty-ordering/storefront/config`, {
+      method: 'PUT',
+      headers: { Cookie: ownerCookie, 'Content-Type': 'application/json', Origin: base },
+      body: JSON.stringify({ enabled: true, acceptsPickup: true, acceptsDelivery: false }),
+    });
+    assert.equal(enableRes.status, 200, 'Owner must be able to enable the storefront');
+
     // 3. Public Direct Checkout (no auth required)
     const coRes = await fetch(`${base}/api/v1/loyalty-ordering/public/checkout`, {
       method: 'POST',
@@ -193,16 +225,6 @@ test('Phase 20 & 21 Live HTTP E2E: Public Status, Public Direct Storefront, Fail
     }
 
     // 5. Authenticated Owner via zillbill_session cookie accesses Loyalty, Wallet & AI BI
-    const ownerCookie = signZillBillCookie(
-      {
-        uid: 'owner-e2e-20',
-        email: 'owner@restaurant.pk',
-        name: 'Restaurant Owner',
-        master_admin: false,
-        exp: Date.now() + 3600_000,
-      },
-      secret
-    );
 
     const ovRes = await fetch(`${base}/api/v1/loyalty-ordering/overview`, {
       headers: { Cookie: ownerCookie },

@@ -7,8 +7,6 @@ import {
   Check,
   ExternalLink,
   Loader2,
-  Plus,
-  Trash2,
 } from 'lucide-react';
 import { AppShell } from './AppShell';
 import { useAuth } from '@zb/context/AuthContext';
@@ -21,46 +19,9 @@ import {
   type PackagePlan,
   type PlanId,
 } from '@zb/lib/api';
-import { formatMonthlyPaisa, pkrInputToPaisa } from '@zb/lib/money';
+import { formatMonthlyPaisa } from '@zb/lib/money';
 
-interface MenuDraftRow {
-  id: string;
-  name: string;
-  pricePkr: string;
-}
-
-const STEP_LABELS = ['Choose Plan', 'Restaurant & Branch', 'Starter Menu', 'Staff PIN & Launch'] as const;
-
-const SAMPLE_MENU_TEMPLATES: Record<string, Array<{ name: string; pricePkr: string }>> = {
-  'Desi BBQ & Karahi': [
-    { name: 'Charcoal Chicken Karahi (Full)', pricePkr: '2450' },
-    { name: 'Mutton Shinwari Handi', pricePkr: '3200' },
-    { name: 'Malai Boti Platter (8 pcs)', pricePkr: '1350' },
-    { name: 'Garlic Naan', pricePkr: '140' },
-    { name: 'Fresh Mint Margarita', pricePkr: '420' },
-  ],
-  'Fast Food & Burger': [
-    { name: 'Double Smash Beef Burger', pricePkr: '1190' },
-    { name: 'Crispy Zinger Fillet Burger', pricePkr: '790' },
-    { name: 'Loaded Cheese Fries', pricePkr: '550' },
-    { name: 'Crispy Broast (Quarter)', pricePkr: '680' },
-    { name: 'Soft Drink (345ml)', pricePkr: '180' },
-  ],
-  'Cafe & Bakery': [
-    { name: 'Iced Spanish Latte', pricePkr: '720' },
-    { name: 'Flat White (Double Shot)', pricePkr: '590' },
-    { name: 'Butter Croissant', pricePkr: '480' },
-    { name: 'Belgian Chocolate Fudge Cake', pricePkr: '650' },
-    { name: 'Club Sandwich with Fries', pricePkr: '950' },
-  ],
-  'Pizza & Pasta': [
-    { name: 'Wood-Fired Margherita (12")', pricePkr: '1550' },
-    { name: 'Chicken Fajita Supreme (14")', pricePkr: '2150' },
-    { name: 'Fettuccine Alfredo Pasta', pricePkr: '1380' },
-    { name: 'Garlic Bread with Cheese', pricePkr: '520' },
-    { name: 'Peach Iced Tea', pricePkr: '390' },
-  ],
-};
+const STEP_LABELS = ['Choose Plan', 'Business Details'] as const;
 
 export function OnboardingPage() {
   const navigate = useNavigate();
@@ -82,13 +43,6 @@ export function OnboardingPage() {
   const [sendqonAddon, setSendqonAddon] = useState(false);
   const [restaurantName, setRestaurantName] = useState('');
   const [ownerName, setOwnerName] = useState('');
-  const [branchName, setBranchName] = useState('Main Branch');
-  const [tablesCount, setTablesCount] = useState('12');
-  const [menuRows, setMenuRows] = useState<MenuDraftRow[]>([
-    { id: 'item-1', name: 'Chicken Karahi (Full)', pricePkr: '2400' },
-    { id: 'item-2', name: 'Garlic Naan', pricePkr: '140' },
-  ]);
-  const [staffPin, setStaffPin] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -126,35 +80,9 @@ export function OnboardingPage() {
     };
   }, [navigate]);
 
-  const addMenuRow = () => {
-    setMenuRows((prev) => [...prev, { id: `item-${Date.now()}`, name: '', pricePkr: '' }]);
-  };
-
-  const removeMenuRow = (id: string) => {
-    setMenuRows((prev) => prev.filter((row) => row.id !== id));
-  };
-
-  const updateMenuRow = (id: string, field: 'name' | 'pricePkr', value: string) => {
-    setMenuRows((prev) => prev.map((row) => (row.id === id ? { ...row, [field]: value } : row)));
-  };
-
   const validateStep = (targetStep: number): string | null => {
     if (targetStep === 1) {
       if (restaurantName.trim().length < 2) return 'Please enter your restaurant name (at least 2 characters).';
-      if (branchName.trim().length < 2) return 'Please enter your branch name.';
-      const tables = Number(tablesCount);
-      if (!Number.isInteger(tables) || tables < 0 || tables > 500) {
-        return 'Enter a valid table count (0 for takeaway-only up to 500).';
-      }
-    }
-    if (targetStep === 2) {
-      const validItems = menuRows.filter((r) => r.name.trim().length > 0);
-      if (validItems.length === 0) return 'Add at least one starter menu item before continuing.';
-    }
-    if (targetStep === 3) {
-      if (!/^\d{4,6}$/.test(staffPin.trim())) {
-        return 'Staff PIN must be 4 to 6 numeric digits (e.g. 1234).';
-      }
     }
     return null;
   };
@@ -171,7 +99,7 @@ export function OnboardingPage() {
 
   const handleLaunch = async (e: React.FormEvent) => {
     e.preventDefault();
-    for (let s = 1; s <= 3; s += 1) {
+    for (let s = 1; s <= 1; s += 1) {
       const err = validateStep(s);
       if (err) {
         setFormError(err);
@@ -183,25 +111,12 @@ export function OnboardingPage() {
     setFormError(null);
     setSubmitting(true);
     try {
-      const cleanedMenu = menuRows
-        .filter((r) => r.name.trim().length > 0)
-        .map((r) => {
-          const pricePaisa = pkrInputToPaisa(r.pricePkr);
-          return pricePaisa !== undefined
-            ? { name: r.name.trim(), price_paisa: pricePaisa }
-            : { name: r.name.trim() };
-        });
-
       const res = await submitOnboarding({
         restaurant_name: restaurantName.trim(),
         plan: selectedPlan,
         sendqon_addon: sendqonAddon,
         onboarding: {
           owner_name: ownerName.trim() || undefined,
-          branch_name: branchName.trim(),
-          tables_count: Number(tablesCount) || 0,
-          menu_items: cleanedMenu,
-          staff_pin: staffPin.trim(),
         },
       });
 
@@ -288,7 +203,7 @@ export function OnboardingPage() {
     >
       <div className="max-w-4xl mx-auto space-y-8">
         {/* Step Progress Strip */}
-        <ol className="grid grid-cols-2 sm:grid-cols-4 gap-2" aria-label="Onboarding steps">
+        <ol className="grid grid-cols-2 gap-2" aria-label="Onboarding steps">
           {STEP_LABELS.map((label, idx) => {
             const done = idx < step;
             const current = idx === step;
@@ -413,7 +328,7 @@ export function OnboardingPage() {
           {step === 1 && (
             <div className="space-y-6">
               <div className="space-y-1.5">
-                <h2 className="text-xl font-bold text-[#101820]">Restaurant & branch details</h2>
+                <h2 className="text-xl font-bold text-[#101820]">Business details</h2>
                 <p className="text-sm text-[#475569]">
                   We will provision your dedicated subdomain (e.g. <span className="font-mono-tabular">your-brand.zillbill.com</span>) from your restaurant name.
                 </p>
@@ -449,199 +364,24 @@ export function OnboardingPage() {
                   />
                 </div>
 
-                <div>
-                  <label htmlFor="ob-branch" className="block text-xs font-semibold text-[#101820] mb-1.5">
-                    Primary Branch Name *
-                  </label>
-                  <input
-                    id="ob-branch"
-                    type="text"
-                    required
-                    value={branchName}
-                    onChange={(e) => setBranchName(e.target.value)}
-                    placeholder="e.g. Gulberg Main Branch"
-                    className="w-full min-h-[44px] px-3.5 py-2.5 text-sm bg-white border border-[#101820]/18 rounded-lg"
-                  />
-                </div>
 
-                <div>
-                  <label htmlFor="ob-tables" className="block text-xs font-semibold text-[#101820] mb-1.5">
-                    Dining Tables Count *
-                  </label>
-                  <input
-                    id="ob-tables"
-                    type="number"
-                    min={0}
-                    max={500}
-                    required
-                    value={tablesCount}
-                    onChange={(e) => setTablesCount(e.target.value)}
-                    className="w-full min-h-[44px] px-3.5 py-2.5 text-sm font-mono-tabular bg-white border border-[#101820]/18 rounded-lg"
-                  />
-                  <p className="text-[11px] text-[#64748B] mt-1">Use 0 for pure takeaway or cloud kitchen setups.</p>
-                </div>
               </div>
             </div>
           )}
 
-          {/* STEP 3: Starter Menu */}
-          {step === 2 && (
-            <div className="space-y-5">
-              <div className="flex flex-wrap items-end justify-between gap-3">
-                <div className="space-y-1">
-                  <h2 className="text-xl font-bold text-[#101820]">Add starter menu items</h2>
-                  <p className="text-sm text-[#475569]">
-                    Enter prices in Pakistani Rupees (PKR); Zill Bill stores exact integer paisa in your tenant catalog.
-                  </p>
+          {step === 1 && (
+            <div className="p-5 rounded-xl bg-[#F7F8F3] border border-[#101820]/10 grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+              <div>
+                <div className="text-[#64748B]">Selected Plan</div>
+                <div className="font-bold text-[#101820] mt-0.5">
+                  {activePlanObj ? `${activePlanObj.name} · ${formatMonthlyPaisa(activePlanObj.monthly_paisa)}` : selectedPlan}
                 </div>
-                <button
-                  type="button"
-                  onClick={addMenuRow}
-                  className="min-h-[44px] inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#101820] bg-[#F7F8F3] hover:bg-[#EAECE3] border border-[#101820]/15 rounded-lg cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" aria-hidden="true" />
-                  <span>Add Item</span>
-                </button>
+                <div className="text-[#64748B] mt-0.5">3-day free trial</div>
               </div>
-
-              {/* 1-Click Sample Menu Templates */}
-              <div className="p-3.5 rounded-xl bg-[#F7F8F3] border border-[#101820]/10 space-y-2">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-[#64748B]">
-                  Quick-Load 1-Click Sample Menu Template
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {Object.entries(SAMPLE_MENU_TEMPLATES).map(([tplName, items]) => (
-                    <button
-                      key={tplName}
-                      type="button"
-                      onClick={() => {
-                        setMenuRows(
-                          items.map((item, idx) => ({
-                            id: `tpl-${idx}-${Date.now()}`,
-                            name: item.name,
-                            pricePkr: item.pricePkr,
-                          }))
-                        );
-                        toast.success(`Loaded "${tplName}" starter menu (${items.length} items).`);
-                      }}
-                      className="min-h-[36px] px-3 py-1.5 text-xs font-semibold text-[#101820] bg-white hover:bg-[#C8F546]/40 border border-[#101820]/15 rounded-lg cursor-pointer"
-                    >
-                      {tplName}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-2.5">
-                {menuRows.map((row, index) => (
-                  <div
-                    key={row.id}
-                    className="grid grid-cols-12 gap-2.5 items-center p-3 rounded-xl bg-[#F7F8F3] border border-[#101820]/10"
-                  >
-                    <div className="col-span-12 sm:col-span-7">
-                      <label htmlFor={`menu-name-${row.id}`} className="sr-only">
-                        Menu item {index + 1} name
-                      </label>
-                      <input
-                        id={`menu-name-${row.id}`}
-                        type="text"
-                        value={row.name}
-                        onChange={(e) => updateMenuRow(row.id, 'name', e.target.value)}
-                        placeholder="Item name (e.g. Chicken Tikka)"
-                        className="w-full min-h-[44px] px-3 py-2 text-sm bg-white border border-[#101820]/15 rounded-lg"
-                      />
-                    </div>
-                    <div className="col-span-9 sm:col-span-4">
-                      <label htmlFor={`menu-price-${row.id}`} className="sr-only">
-                        Menu item {index + 1} price in Rs
-                      </label>
-                      <div className="relative">
-                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-mono-tabular text-[#64748B]">
-                          Rs
-                        </span>
-                        <input
-                          id={`menu-price-${row.id}`}
-                          type="number"
-                          min={0}
-                          step="1"
-                          value={row.pricePkr}
-                          onChange={(e) => updateMenuRow(row.id, 'pricePkr', e.target.value)}
-                          placeholder="0"
-                          className="w-full min-h-[44px] pl-9 pr-3 py-2 text-sm font-mono-tabular bg-white border border-[#101820]/15 rounded-lg"
-                        />
-                      </div>
-                    </div>
-                    <div className="col-span-3 sm:col-span-1 flex justify-end">
-                      <button
-                        type="button"
-                        onClick={() => removeMenuRow(row.id)}
-                        disabled={menuRows.length <= 1}
-                        aria-label={`Remove item ${index + 1}`}
-                        className="w-11 h-11 inline-flex items-center justify-center rounded-lg text-[#64748B] hover:text-red-600 hover:bg-red-50 disabled:opacity-30 cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" aria-hidden="true" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* STEP 4: Staff PIN & Launch */}
-          {step === 3 && (
-            <div className="space-y-6">
-              <div className="space-y-1.5">
-                <h2 className="text-xl font-bold text-[#101820]">Set your branch Staff PIN & launch</h2>
-                <p className="text-sm text-[#475569]">
-                  No password step needed—your account uses Rektrs ID. Cashiers, kitchen staff, and waiters use this 4 to 6 digit numeric PIN on your restaurant subdomain.
-                </p>
-              </div>
-
-              <div className="max-w-xs space-y-1.5">
-                <label htmlFor="ob-pin" className="block text-xs font-semibold text-[#101820]">
-                  Branch Staff PIN (4–6 digits) *
-                </label>
-                <input
-                  id="ob-pin"
-                  type="password"
-                  inputMode="numeric"
-                  pattern="[0-9]{4,6}"
-                  maxLength={6}
-                  required
-                  value={staffPin}
-                  onChange={(e) => setStaffPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  placeholder="••••"
-                  className="w-full min-h-[48px] px-4 py-2.5 text-lg font-mono-tabular tracking-[0.35em] bg-white border border-[#101820]/20 rounded-lg"
-                />
-                <p className="text-[11px] text-[#64748B]">Numeric digits only (4 to 6 digits).</p>
-              </div>
-
-              {/* Clean Review Summary */}
-              <div className="p-5 rounded-xl bg-[#F7F8F3] border border-[#101820]/10 grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
-                <div>
-                  <div className="text-[#64748B]">Selected Plan</div>
-                  <div className="font-bold text-[#101820] mt-0.5">
-                    {activePlanObj ? `${activePlanObj.name} · ${formatMonthlyPaisa(activePlanObj.monthly_paisa)}` : selectedPlan}
-                  </div>
-                  <div className="text-[#64748B] mt-0.5">3-day free trial</div>
-                </div>
-                <div>
-                  <div className="text-[#64748B]">Restaurant & Branch</div>
-                  <div className="font-bold text-[#101820] mt-0.5">{restaurantName || '—'}</div>
-                  <div className="text-[#64748B] mt-0.5">
-                    {branchName} · {tablesCount} tables
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[#64748B]">Starter Menu</div>
-                  <div className="font-bold text-[#101820] font-mono-tabular mt-0.5">
-                    {menuRows.filter((r) => r.name.trim()).length} items
-                  </div>
-                  <div className="text-[#64748B] mt-0.5">
-                    Sendqon flag: {sendqonAddon ? 'Enabled' : 'Not enabled'}
-                  </div>
-                </div>
+              <div>
+                <div className="text-[#64748B]">Restaurant</div>
+                <div className="font-bold text-[#101820] mt-0.5">{restaurantName || '—'}</div>
+                <div className="text-[#64748B] mt-0.5">Main Branch · tables, menu and staff PINs are set up later</div>
               </div>
             </div>
           )}

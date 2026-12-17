@@ -328,7 +328,7 @@ export function AdminSlaAndWhatsappPage() {
                   [
                     ['dailyReportEnabled', 'Enable Scheduled Daily WhatsApp Digest'],
                     ['includeSalesBreakdown', 'Include Sales & Order Summary'],
-                    ['includeCashVsDigital', 'Include Cash vs Digital/Raast Split'],
+                    ['includeCashVsDigital', 'Include cash vs digital split'],
                     ['includeLowStockAlerts', 'Include Low Stock & 86 Alerts'],
                     ['includeCloseZVariance', 'Include Blind Close-Z Variance'],
                     ['autoAlertOn5xxError', 'Instant WhatsApp Alert on 5xx Errors'],

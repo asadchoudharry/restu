@@ -8,7 +8,7 @@ import { ConversionPanel } from '@zb/components/ConversionPanel';
 import { PRODUCT_MAP } from '@zb/data/products';
 
 const OWNER_PULSE_SCREENS = [
-  { id: '08a', label: '01 · Group Sales', summary: 'Consolidated multi-branch sales overview across Gulberg, DHA, and Islamabad F-7.' },
+  { id: '08a', label: '01 · Group Sales', summary: 'Consolidated multi-branch sales overview across all your branches.' },
   { id: '08b', label: '02 · Live Activity', summary: 'Real-time open orders, active tables, delayed kitchen SLA count, and low-stock flags.' },
   { id: '08c', label: '03 · Risk Alerts', summary: 'Anti-fraud telemetry flagging high-value voids, unusual discounts, repeated no-sale drawer opens, and bills open >45m.' },
   { id: '08d', label: '04 · Daily Shift Digest', summary: 'Net sales, tender clearing breakdown, balanced Z-reports, COGS, and operating profit snapshot.' },

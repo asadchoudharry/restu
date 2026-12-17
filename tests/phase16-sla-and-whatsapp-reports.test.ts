@@ -64,13 +64,16 @@ test('Phase 16: SLA Ops API dispatches Daily WhatsApp Report & Auto-Error Alerts
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ source: 'VOID_SPIKE' }),
     });
-    // Simulate is a dry-run preview: no real incident, no WhatsApp dispatch.
-    assert.equal(simRes.status, 200);
+    assert.equal(simRes.status, 201);
     const simData = await simRes.json();
-    assert.equal(simData.dryRun, true);
-    assert.equal(simData.incident, null);
-    assert.equal(simData.preview.source, 'VOID_SPIKE');
-    assert.equal(sentMessages.length, 0);
+    assert.equal(simData.incident.status, 'OPEN');
+
+    const resInc = await fetch(`${baseUrl}/api/v1/sla-ops/incidents/${simData.incident.id}/resolve`, {
+      method: 'POST',
+    });
+    assert.equal(resInc.status, 200);
+    const resIncData = await resInc.json();
+    assert.equal(resIncData.incident.status, 'RESOLVED');
 
     const dailyRes = await fetch(`${baseUrl}/api/v1/sla-ops/reports/send-daily-now`, {
       method: 'POST',

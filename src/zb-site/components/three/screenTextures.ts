@@ -420,7 +420,7 @@ export function createThermalReceiptTexture(renderer: THREE.WebGLRenderer): THRE
 
   ctx.font = '600 11px monospace';
   ctx.fillStyle = '#475569';
-  ctx.fillText('GULBERG III · LAHORE', W / 2, 62);
+  ctx.fillText('MAIN BRANCH', W / 2, 62);
   ctx.fillText('ORDER #1042 · TABLE 08', W / 2, 82);
 
   ctx.textAlign = 'left';

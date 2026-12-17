@@ -172,3 +172,89 @@ export function installAutoOfflineLanSync(
     window.clearInterval(interval);
   };
 }
+
+// ============================================================================
+// Offline LAN Tier A: Unified IndexedDB Outbox + Legacy localStorage Migration
+// ============================================================================
+
+const IDB_NAME = 'zillbill_offline_outbox_v2';
+const IDB_STORE = 'outbox_mutations';
+
+export interface UnifiedOutboxMutation {
+  clientMutationId: string;
+  terminalId: string;
+  sequenceNo: number;
+  orderId: string;
+  action: 'CASH_ORDER' | 'ITEM_ADD' | 'PAYMENT' | 'CANCEL';
+  payload: Record<string, unknown>;
+  status: 'QUEUED' | 'SYNCING' | 'SYNCED' | 'FAILED';
+  attempts: number;
+  lastError?: string;
+  createdAt: string;
+}
+
+function openOutboxDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        db.createObjectStore(IDB_STORE, { keyPath: 'clientMutationId' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => resolve(null);
+  });
+}
+
+export async function enqueueIndexedDbOutbox(mutation: UnifiedOutboxMutation): Promise<boolean> {
+  const db = await openOutboxDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    tx.objectStore(IDB_STORE).put(mutation);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = () => resolve(false);
+  });
+}
+
+export async function listIndexedDbOutbox(): Promise<UnifiedOutboxMutation[]> {
+  const db = await openOutboxDb();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    const tx = db.transaction(IDB_STORE, 'readonly');
+    const req = tx.objectStore(IDB_STORE).getAll();
+    req.onsuccess = () => resolve((req.result as UnifiedOutboxMutation[]) || []);
+    req.onerror = () => resolve([]);
+  });
+}
+
+export async function migrateLegacyLocalStorageQueueToIndexedDb(terminalId: string): Promise<number> {
+  const legacy = getOfflineLanQueue();
+  if (legacy.length === 0) return 0;
+  let migrated = 0;
+  for (let i = 0; i < legacy.length; i++) {
+    const item = legacy[i];
+    const ok = await enqueueIndexedDbOutbox({
+      clientMutationId: item.idempotencyKey || `legacy-${Date.now()}-${i}`,
+      terminalId,
+      sequenceNo: i + 1,
+      orderId: String((item as unknown as { orderId?: string }).orderId || `legacy-ord-${i}`),
+      action: 'CASH_ORDER',
+      payload: item as unknown as Record<string, unknown>,
+      status: 'QUEUED',
+      attempts: 0,
+      createdAt: new Date().toISOString(),
+    });
+    if (ok) migrated++;
+  }
+  if (migrated > 0) {
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+  return migrated;
+}

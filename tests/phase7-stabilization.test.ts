@@ -40,7 +40,7 @@ test('Phase 7.1 — Zero volatile RAM-only Maps remain for Enterprise, Warehouse
 
 test('Phase 7.2 — Without-Tax Business Mode is enforced in POST /api/v1/orders, getPublicContext, and TillWorkspace.tsx', () => {
   const srv = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf-8');
-  assert.ok(srv.includes("activeProfile.taxMode === 'NONE'"), 'POST /api/v1/orders must enforce Without-Tax Business Mode');
+  assert.ok(srv.includes('isOrderTaxChargeable({') && srv.includes('profile: activeProfile'), 'POST /api/v1/orders must enforce Without-Tax Business Mode via isOrderTaxChargeable');
   assert.ok(srv.includes('enterpriseProfile: db.enterpriseProfile'), 'getPublicContext must expose enterpriseProfile');
 
   const till = fs.readFileSync(path.join(process.cwd(), 'src/components/TillWorkspace.tsx'), 'utf-8');

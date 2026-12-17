@@ -116,7 +116,7 @@ test('Phase 44 Unit: Non-Filer 0% Tax Proposal, Exact Milestone Split, E-Sign 40
   if (!dupPay.ok) assert.equal(dupPay.status, 409);
 
   const overview = buildBanquetProposalsOverview(state, db);
-  assert.ok(overview.kpis.signedProposals >= 2);
+  assert.equal(overview.kpis.signedProposals, 1, 'only the explicitly created proposal; no seeded proposals');
 });
 
 test('Phase 44 Live HTTP E2E: Proposal Lifecycle, E-Sign 409, Milestone GL & Modular ON/OFF Isolation', async () => {

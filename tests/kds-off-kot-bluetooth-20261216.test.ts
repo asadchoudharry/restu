@@ -105,5 +105,5 @@ test('Server splits KDS tickets per kitchen; KDS screen has kitchen tabs', () =>
   assert.match(kds, /activeKitchen/);
   const view = read('src/components/HardwareHubView.tsx');
   assert.match(view, /Save Kitchen Routing/);
-  assert.match(view, /separate printer \/ KDS per kitchen/);
+  assert.match(view, /Har Kitchen: KDS ya Paper KOT/);
 });

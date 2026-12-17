@@ -125,10 +125,10 @@ export interface OnboardingPayload {
   sendqon_addon: boolean;
   onboarding: {
     owner_name?: string;
-    branch_name: string;
-    tables_count: number;
-    menu_items: DashboardMenuItem[];
-    staff_pin: string;
+    branch_name?: string;
+    tables_count?: number;
+    menu_items?: DashboardMenuItem[];
+    staff_pin?: string;
   };
 }
 
@@ -389,9 +389,9 @@ export interface AdminProvisionPayload {
   phone?: string;
   plan?: PlanId;
   plan_id?: PlanId;
-  branch_name: string;
-  tables_count: number;
-  staff_pin: string;
+  branch_name?: string;
+  tables_count?: number;
+  staff_pin?: string;
   activate_immediately?: boolean;
   sendqon_addon?: boolean;
   menu_items?: DashboardMenuItem[];

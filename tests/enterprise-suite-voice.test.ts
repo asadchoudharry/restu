@@ -54,7 +54,16 @@ test('Business Profile & Without-Tax Mode: strictly zeroes tax and suppresses NT
   assert.equal(rendered.plainText.includes('STRN:'), false, 'Without-Tax receipt must not print STRN');
 
   // Verify 58mm & A4 templates render with distinct widths
-  const fiscalProfile = buildDefaultBusinessProfile('Lahore Flagship');
+  // Default profile is NONE/unregistered; a fiscal profile is explicit config.
+  const fiscalProfile = {
+    ...buildDefaultBusinessProfile('Lahore Flagship'),
+    taxMode: 'GST_DUAL' as const,
+    taxRegistered: true,
+    taxAuthority: 'PRA' as const,
+    ntnNumber: '1234567-8',
+    strnNumber: '32-77-1234-567-89',
+    showTaxBreakdown: true,
+  };
   const r58 = renderReceiptTemplate({
     templateId: 'COMPACT_58MM',
     profile: fiscalProfile,

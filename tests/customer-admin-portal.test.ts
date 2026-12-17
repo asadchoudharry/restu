@@ -92,9 +92,10 @@ test('Phase 2 & 3 pure logic: CSV formula neutralization, aging receivables, hea
   assert.equal(Number.isInteger(delta), true);
   assert.equal(delta, 300000);
 
-  // Plan branch quotas
+  // Plan branch quotas (owner ruling: Growth Rs 12,000 = single branch,
+  // branch add only on entitled plan/add-on)
   assert.equal(PLAN_BRANCH_QUOTAS.starter, 1);
-  assert.equal(PLAN_BRANCH_QUOTAS.growth, 2);
+  assert.equal(PLAN_BRANCH_QUOTAS.growth, 1);
   assert.equal(PLAN_BRANCH_QUOTAS.pro, 5);
 
   // Scoped Admin RBAC matrix
@@ -216,16 +217,30 @@ test('Phase 2 & 3 integration: IBFT slip approval, branch quotas, plan upgrade, 
     assert.equal(approveData.slip.status, 'APPROVED');
     assert.equal(approveData.invoice.status, 'paid');
 
-    // 5. Customer upgrades Starter -> Growth -> generates prorated upgrade invoice & raises branch quota to 3
-    const upgradeRes = await fetch(`${baseUrl}/api/v1/account/subscription/upgrade`, {
+    // 5. Growth (Rs 12,000) is single-branch: upgrade to Growth still
+    // blocks branch add; only Pro (entitled plan) raises the quota.
+    const growthUpgradeRes = await fetch(`${baseUrl}/api/v1/account/subscription/upgrade`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: ownerCookie },
       body: JSON.stringify({ target_plan_id: 'growth' }),
     });
+    assert.equal(growthUpgradeRes.status, 200);
+    const growthBlockedBranchRes = await fetch(`${baseUrl}/api/v1/account/branches`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: ownerCookie },
+      body: JSON.stringify({ name: 'DHA Phase 6', city: 'Lahore', tax_authority: 'PRA' }),
+    });
+    assert.equal(growthBlockedBranchRes.status, 403, 'Growth plan must not allow adding a branch');
+
+    const upgradeRes = await fetch(`${baseUrl}/api/v1/account/subscription/upgrade`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: ownerCookie },
+      body: JSON.stringify({ target_plan_id: 'pro' }),
+    });
     assert.equal(upgradeRes.status, 200);
     const upgradeData = (await upgradeRes.json()) as { upgraded: boolean; plan: { id: string }; invoice: { kind: string } | null };
     assert.equal(upgradeData.upgraded, true);
-    assert.equal(upgradeData.plan.id, 'growth');
+    assert.equal(upgradeData.plan.id, 'pro');
 
     const allowedBranchRes = await fetch(`${baseUrl}/api/v1/account/branches`, {
       method: 'POST',

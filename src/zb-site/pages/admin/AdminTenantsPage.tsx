@@ -67,10 +67,7 @@ export function AdminTenantsPage() {
   const [pOwnerEmail, setPOwnerEmail] = useState('');
   const [pOwnerPassword, setPOwnerPassword] = useState('');
   const [pPhone, setPPhone] = useState('');
-  const [pBranch, setPBranch] = useState('Main Branch');
   const [pPlan, setPPlan] = useState<'starter' | 'growth' | 'pro'>('growth');
-  const [pTables, setPTables] = useState('12');
-  const [pPin, setPPin] = useState('1234');
   const [pActivate, setPActivate] = useState(false);
 
   const [packages, setPackages] = useState<PackagePlan[]>([]);
@@ -132,10 +129,6 @@ export function AdminTenantsPage() {
       toast.error('Restaurant name and owner email are required.');
       return;
     }
-    if (!/^\d{4,6}$/.test(pPin.trim())) {
-      toast.error('Staff PIN must be 4 to 6 numeric digits.');
-      return;
-    }
 
     setProvisionBusy(true);
     try {
@@ -146,10 +139,7 @@ export function AdminTenantsPage() {
         owner_email: pOwnerEmail.trim(),
         owner_password: pOwnerPassword.trim() || undefined,
         phone: pPhone.trim() || undefined,
-        branch_name: pBranch.trim() || 'Main Branch',
         plan_id: pPlan,
-        tables_count: Math.max(1, Number(pTables) || 12),
-        staff_pin: pPin.trim(),
         activate_immediately: pActivate,
       });
       toast.success(`Provisioned ${res.tenant.restaurant_name} (${res.tenant.slug}.zillbill.com).`);
@@ -160,9 +150,6 @@ export function AdminTenantsPage() {
       setPOwnerEmail('');
       setPOwnerPassword('');
       setPPhone('');
-      setPBranch('Main Branch');
-      setPTables('12');
-      setPPin('1234');
       setPActivate(false);
       await loadTenants();
       void openDrawer(res.tenant.slug);
@@ -467,7 +454,7 @@ export function AdminTenantsPage() {
               <div>
                 <h2 className="text-lg font-bold text-[#101820]">Provision New Restaurant</h2>
                 <p className="text-xs text-[#64748B]">
-                  Creates the account, subscription, invoice, and live isolated POS workspace immediately.
+                  Creates the account, subscription, invoice, and live isolated POS workspace immediately. Branch defaults to Main Branch; tables, menu and staff PINs are set up later from inside the workspace.
                 </p>
               </div>
               <button
@@ -564,38 +551,6 @@ export function AdminTenantsPage() {
                     </>
                   )}
                 </select>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[#101820] mb-1">Branch Name</label>
-                <input
-                  type="text"
-                  value={pBranch}
-                  onChange={(e) => setPBranch(e.target.value)}
-                  className="w-full min-h-[42px] px-3 py-2 text-sm bg-white border border-[#101820]/18 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[#101820] mb-1">Tables</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={200}
-                  value={pTables}
-                  onChange={(e) => setPTables(e.target.value)}
-                  className="w-full min-h-[42px] px-3 py-2 text-sm font-mono-tabular bg-white border border-[#101820]/18 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[#101820] mb-1">Branch Staff PIN *</label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  required
-                  value={pPin}
-                  onChange={(e) => setPPin(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  className="w-full min-h-[42px] px-3 py-2 text-sm font-mono-tabular bg-white border border-[#101820]/18 rounded-lg"
-                />
               </div>
             </div>
 

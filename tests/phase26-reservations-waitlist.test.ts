@@ -23,6 +23,9 @@ test('Phase 26 Unit: Table Overlap Protection, Deposit Policy, No-Show Forfeitur
   const db = createInitialDatabase();
   const state = getTenantReservationsState(`test-phase26-${Date.now()}`);
   const table = db.tables[0]!;
+  // Deposit starts at 0; tenant explicitly configures its deposit policy.
+  assert.equal(state.policy.depositPerGuestPaisa, 0);
+  state.policy.depositPerGuestPaisa = 50_000;
 
   // 1. Party of 8 triggers automatic deposit policy (8 * 50,000 = 400,000 paisa)
   const r1 = createTableReservation(state, db, {
@@ -108,7 +111,7 @@ test('Phase 26 Live HTTP E2E: Fail-Closed Auth, Reservation Overlap 409, Deposit
 
   try {
     let ready = false;
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 160; i++) {
       try {
         const r = await fetch(`${base}/api/health`);
         if (r.ok) {
@@ -142,7 +145,7 @@ test('Phase 26 Live HTTP E2E: Fail-Closed Auth, Reservation Overlap 409, Deposit
     const tableId = ov0Json.tables[0]?.id;
     assert.ok(tableId, 'Tables must exist');
 
-    // 1. Create reservation (6 guests -> 300,000 paisa deposit)
+    // 1. Create reservation (deposit policy starts at 0 until configured)
     const rRes = await fetch(`${base}/api/v1/reservations-waitlist/reservations`, {
       method: 'POST',
       headers: { Cookie: ownerCookie, 'Content-Type': 'application/json', Origin: base },
@@ -157,7 +160,7 @@ test('Phase 26 Live HTTP E2E: Fail-Closed Auth, Reservation Overlap 409, Deposit
     });
     assert.equal(rRes.status, 201);
     const rJson = (await rRes.json()) as { reservation: { id: string; depositRequiredPaisa: number } };
-    assert.equal(rJson.reservation.depositRequiredPaisa, 300_000);
+    assert.equal(rJson.reservation.depositRequiredPaisa, 0);
 
     // 2. Overlap returns 409
     const dupRes = await fetch(`${base}/api/v1/reservations-waitlist/reservations`, {

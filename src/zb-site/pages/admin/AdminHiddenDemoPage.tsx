@@ -25,7 +25,7 @@ export function AdminHiddenDemoPage() {
   return (
     <AdminLayout title="Hidden Demo" subtitle="Master-admin only isolated testing workspace. Not linked anywhere public.">
       <div className="max-w-2xl rounded-2xl bg-white border border-[#101820]/10 p-6 space-y-4">
-        <p className="text-sm text-[#475569]">Ye demo sirf Super Admin ke andar se khulta hai. Public site, login page aur POS par koi demo/sandbox entry nahi hai. Orders/payments production ledger ko affect nahi karte.</p>
+        <p className="text-sm text-[#475569]">This demo opens only from Super Admin. It is not linked from the public site, login page or POS, and its orders and payments do not affect production records.</p>
         {err && <div className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-sm text-red-700">{err}</div>}
         {msg && <div className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 text-sm text-emerald-800">{msg}</div>}
         <div className="flex flex-wrap gap-2">

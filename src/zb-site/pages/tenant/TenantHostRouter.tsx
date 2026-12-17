@@ -139,6 +139,17 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
   const autoUnlockKeyRef = useRef<string | null>(null);
   const [autoUnlockBusy, setAutoUnlockBusy] = useState(false);
   const [activePlanName, setActivePlanName] = useState<string | undefined>(undefined);
+  // KDS off (Business Settings / Hardware) hides Chef/Kitchen everywhere.
+  const [kdsEnabled, setKdsEnabled] = useState(true);
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/v1/kitchen-mode')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (alive && d && typeof d.kdsDisplayEnabled === 'boolean') setKdsEnabled(d.kdsDisplayEnabled); })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [slug]);
+  const visibleSurfaces = TENANT_SURFACES.filter((surface) => kdsEnabled || surface.id !== 'kitchen');
   const [activeRestaurantName, setActiveRestaurantName] = useState<string | undefined>(undefined);
 
   // Reset POS bridge state whenever switching tenants
@@ -626,12 +637,12 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
                 {tenant.branch_name} — Live Terminal Hub
               </h1>
               <p className="text-sm text-[#475569] max-w-2xl">
-                Select an operating surface below to launch the live POS, Kitchen Display, Waiter Floor, Cash &amp; Payments, or Restaurant Admin ERP workspace.
+                Select an operating surface below to launch the live POS, Waiter Floor, Cash &amp; Payments, or Restaurant Admin ERP workspace.
               </p>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-              {TENANT_SURFACES.map((surface) => {
+              {visibleSurfaces.map((surface) => {
                 const Icon = surface.icon;
                 return (
                   <button
