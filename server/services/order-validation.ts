@@ -9,6 +9,12 @@ import type {
   UserRole,
 } from '../../src/types/rektrs.ts';
 import { resolveMenuItemBasePricePaisa } from './enterprise-ops.ts';
+import { checkGiftCardRedeemable, parseGiftCardReference } from './gift-card-security.ts';
+import {
+  hasUnifiedPricingRules,
+  resolveUnifiedItemPrice,
+  type PricingChannel,
+} from './unified-franchise-pricing-engine.ts';
 
 export interface RecomputedOrderResult {
   ok: true;
@@ -34,8 +40,25 @@ export function recomputeOrderItemsServerSide(params: {
   happyHourActive: boolean;
   priceLevel?: PriceLevel;
   allowLineDiscounts?: boolean;
+  tenantId?: string;
+  branchId?: string;
+  franchiseId?: string;
+  channel?: PricingChannel;
+  atIso?: string;
 }): RecomputedOrderResult | ValidationErrorResult {
-  const { items, catalog, branchName, happyHourActive, priceLevel } = params;
+  const {
+    items,
+    catalog,
+    branchName,
+    happyHourActive,
+    priceLevel,
+    tenantId,
+    branchId,
+    franchiseId,
+    channel,
+    atIso,
+  } = params;
+  const useUnifiedPricing = Boolean(tenantId && hasUnifiedPricingRules(tenantId));
   if (!Array.isArray(items) || items.length === 0) {
     return { ok: false, status: 400, error: 'EMPTY_ORDER', message: 'Add at least one item.' };
   }
@@ -73,29 +96,60 @@ export function recomputeOrderItemsServerSide(params: {
       };
     }
 
-    const basePrice = resolveMenuItemBasePricePaisa({
-      item: cat,
-      branchName,
-      happyHourActive,
-      priceLevel,
-    });
+    let effectiveUnit = 0;
+    let verifiedModifiers: NonNullable<OrderItem['modifiers']> = [];
 
-    // Resolve modifier prices exclusively from catalog modifier groups on the server
-    const catalogModOptions = (cat.modifierGroups || []).flatMap((g) => g.options || []);
-    const verifiedModifiers = (Array.isArray(line.modifiers) ? line.modifiers : []).map((m) => {
-      const matchedOpt = catalogModOptions.find(
-        (opt) =>
-          (m.optionId && opt.id === m.optionId) ||
-          opt.label.trim().toLowerCase() === (m.label || '').trim().toLowerCase()
-      );
-      return {
+    if (useUnifiedPricing && tenantId) {
+      const resolvedChannel: PricingChannel =
+        channel ||
+        (priceLevel === 'TAKEAWAY'
+          ? 'TAKEAWAY'
+          : priceLevel === 'DELIVERY'
+            ? 'DELIVERY'
+            : priceLevel === 'VIP'
+              ? 'VIP_LOUNGE'
+              : 'DINE_IN');
+      const unified = resolveUnifiedItemPrice(tenantId, {
+        item: cat,
+        branchName,
+        branchId,
+        franchiseId,
+        channel: resolvedChannel,
+        happyHourActive,
+        priceLevel,
+        modifiers: Array.isArray(line.modifiers) ? line.modifiers : [],
+        atIso,
+      });
+      verifiedModifiers = (Array.isArray(line.modifiers) ? line.modifiers : []).map((m, idx) => ({
         ...m,
-        pricePaisa: matchedOpt ? Math.max(0, Math.round(matchedOpt.pricePaisa)) : 0,
-      };
-    });
+        pricePaisa: unified.resolvedModifiers[idx]?.resolvedPricePaisa ?? 0,
+      }));
+      effectiveUnit = Math.max(0, Math.round(unified.unitPricePaisa));
+    } else {
+      const basePrice = resolveMenuItemBasePricePaisa({
+        item: cat,
+        branchName,
+        happyHourActive,
+        priceLevel,
+      });
 
-    const modSum = verifiedModifiers.reduce((sum, m) => sum + m.pricePaisa, 0);
-    const effectiveUnit = Math.max(0, Math.round(basePrice + modSum));
+      // Resolve modifier prices exclusively from catalog modifier groups on the server
+      const catalogModOptions = (cat.modifierGroups || []).flatMap((g) => g.options || []);
+      verifiedModifiers = (Array.isArray(line.modifiers) ? line.modifiers : []).map((m) => {
+        const matchedOpt = catalogModOptions.find(
+          (opt) =>
+            (m.optionId && opt.id === m.optionId) ||
+            opt.label.trim().toLowerCase() === (m.label || '').trim().toLowerCase()
+        );
+        return {
+          ...m,
+          pricePaisa: matchedOpt ? Math.max(0, Math.round(matchedOpt.pricePaisa)) : 0,
+        };
+      });
+
+      const modSum = verifiedModifiers.reduce((sum, m) => sum + m.pricePaisa, 0);
+      effectiveUnit = Math.max(0, Math.round(basePrice + modSum));
+    }
     const lineGross = Math.round(effectiveUnit * qty);
     const rawLineDiscount = Math.max(0, Math.round(Number(line.discountPaisa) || 0));
     if (rawLineDiscount > lineGross) {
@@ -127,6 +181,29 @@ export function recomputeOrderItemsServerSide(params: {
 /**
  * Enforces server-side authorization rules for tax-exempt overrides and large manual discounts.
  */
+/**
+ * Whether this tenant actually charges tax on an order. A No-Tax /
+ * unregistered business, or one with no configured fiscal rates, charges
+ * exactly 0 — a stray taxExempt flag there is meaningless and must never
+ * demand Manager/Owner authorization at checkout.
+ */
+export function isOrderTaxChargeable(params: {
+  taxConfig?: { taxAuthority?: string; cashTaxBps?: number; digitalTaxBps?: number } | null;
+  profile?: { taxMode?: string; taxRegistered?: boolean; flatTaxRatePct?: number } | null;
+  dualTaxEnabled: boolean;
+  zatcaEnabled: boolean;
+}): boolean {
+  const { taxConfig, profile, dualTaxEnabled, zatcaEnabled } = params;
+  if (profile && (profile.taxMode === 'NONE' || profile.taxRegistered === false)) return false;
+  if (!dualTaxEnabled && !zatcaEnabled) return false;
+  if (profile?.taxMode === 'VAT_FLAT') {
+    return Math.round(Math.max(0, Number(profile.flatTaxRatePct ?? 15)) * 100) > 0;
+  }
+  const authority = String(taxConfig?.taxAuthority || '').toUpperCase();
+  return authority !== '' && authority !== 'NONE' &&
+    ((taxConfig?.cashTaxBps || 0) > 0 || (taxConfig?.digitalTaxBps || 0) > 0);
+}
+
 export function validateOrderAuthorizations(params: {
   actorRole?: UserRole;
   hasValidManagerPin: boolean;
@@ -134,8 +211,10 @@ export function validateOrderAuthorizations(params: {
   subtotalPaisa: number;
   discountPaisa: number;
   lineDiscountSumPaisa?: number;
+  /** False when the tenant has no configured tax: exempt flag is ignored. */
+  taxConfigured?: boolean;
 }): { ok: true } | ValidationErrorResult {
-  const { actorRole, hasValidManagerPin, taxExempt, subtotalPaisa, discountPaisa, lineDiscountSumPaisa = 0 } = params;
+  const { actorRole, hasValidManagerPin, taxExempt, subtotalPaisa, discountPaisa, lineDiscountSumPaisa = 0, taxConfigured } = params;
   const isPrivileged =
     hasValidManagerPin ||
     actorRole === 'OWNER' ||
@@ -154,7 +233,7 @@ export function validateOrderAuthorizations(params: {
     };
   }
 
-  if (taxExempt && !isPrivileged) {
+  if (taxExempt && taxConfigured !== false && !isPrivileged) {
     return {
       ok: false,
       status: 403,
@@ -272,12 +351,15 @@ export function validateAndPlanTenderMutations(params: {
   }
 
   // 2. Validate Gift Cards (aggregated by card code to prevent same-order double spend)
-  const giftTotalsByCode = new Map<string, number>();
+  const giftTotalsByCode = new Map<string, { requiredPaisa: number; pin?: string }>();
   for (const gcTender of tenders.filter((t) => t.method === 'GIFT_CARD' && t.amountPaisa > 0)) {
-    const code = (gcTender.reference || '').trim().toUpperCase();
-    giftTotalsByCode.set(code, (giftTotalsByCode.get(code) || 0) + Math.round(gcTender.amountPaisa));
+    const { code, pin } = parseGiftCardReference(gcTender.reference);
+    const entry = giftTotalsByCode.get(code) || { requiredPaisa: 0, pin };
+    entry.requiredPaisa += Math.round(gcTender.amountPaisa);
+    if (pin) entry.pin = pin;
+    giftTotalsByCode.set(code, entry);
   }
-  for (const [code, requiredPaisa] of giftTotalsByCode.entries()) {
+  for (const [code, { requiredPaisa, pin }] of giftTotalsByCode.entries()) {
     const gc = giftCards.find((g) => g.code.toUpperCase() === code);
     if (!gc) {
       if (!offlineSyncReplay) {
@@ -285,26 +367,40 @@ export function validateAndPlanTenderMutations(params: {
           ok: false,
           status: 400,
           error: 'INVALID_GIFT_CARD',
-          message: 'Enter a valid Gift Card code (e.g. REK-GC-1000).',
+          message: 'Enter a valid gift card code and PIN exactly as issued.',
         };
       }
-      syncConflicts.push(`Unknown Gift Card ${code} synced offline`);
-    } else if (gc.balancePaisa < requiredPaisa) {
+      syncConflicts.push('Unknown gift card synced offline');
+      continue;
+    }
+    const redeemable = checkGiftCardRedeemable(gc, pin);
+    if (!redeemable.ok) {
+      if (!offlineSyncReplay) {
+        return { ok: false, status: 409, error: redeemable.error, message: redeemable.message };
+      }
+      // A frozen/voided/expired card must never spend, even on offline replay.
+      syncConflicts.push(`Gift card rejected on offline replay: ${redeemable.error}`);
+      continue;
+    }
+    if (gc.balancePaisa < requiredPaisa) {
       if (!offlineSyncReplay) {
         return {
           ok: false,
           status: 409,
           error: 'GIFT_CARD_LOW_BALANCE',
-          message: `Gift Card ${gc.code} balance Rs ${Math.round(gc.balancePaisa / 100)} is less than Rs ${Math.round(requiredPaisa / 100)}.`,
+          message: `Gift card balance Rs ${Math.round(gc.balancePaisa / 100)} is less than Rs ${Math.round(requiredPaisa / 100)}.`,
         };
       }
-      syncConflicts.push(`Gift Card ${gc.code} overdrawn offline`);
+      syncConflicts.push('Gift card overdrawn offline');
       mutations.push(() => {
         gc.balancePaisa = 0;
+        gc.redeemedPaisa = (gc.redeemedPaisa || 0) + requiredPaisa;
       });
     } else {
       mutations.push(() => {
         gc.balancePaisa -= requiredPaisa;
+        gc.redeemedPaisa = (gc.redeemedPaisa || 0) + requiredPaisa;
+        if (gc.balancePaisa === 0) gc.status = 'REDEEMED';
       });
     }
   }

@@ -1,5 +1,7 @@
 import { createInitialDatabase, type RektrsDatabase } from '../seed.ts';
 import { hashStaffPin } from '../../src/middleware/auth.ts';
+import { buildDefaultBusinessProfile } from './enterprise-suite.ts';
+import { buildDefaultWarehouses } from './warehouse-erp.ts';
 import type { CurrencyCode, MenuItem, ModuleId, StaffMember } from '../../src/types/rektrs.ts';
 
 export interface OnboardingStaffInput {
@@ -18,15 +20,15 @@ export interface OnboardingMenuItemInput {
 
 export interface ProvisionCleanBranchInput {
   restaurantName: string;
-  branchName: string;
+  branchName?: string;
   currency: CurrencyCode;
   taxRegime: 'PRA_PK' | 'FBR_PK' | 'ZATCA_SA' | 'VAT_GCC' | 'NONE';
   packageTier: 'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE';
   ownerName: string;
   ownerEmail?: string;
-  ownerPin: string;
-  staff: OnboardingStaffInput[];
-  menuItems: OnboardingMenuItemInput[];
+  ownerPin?: string;
+  staff?: OnboardingStaffInput[];
+  menuItems?: OnboardingMenuItemInput[];
   printerIp?: string;
 }
 
@@ -89,7 +91,7 @@ export function parseMenuCsv(csvText: string): OnboardingMenuItemInput[] {
  */
 export function createCleanProductionDatabase(input: ProvisionCleanBranchInput): RektrsDatabase {
   const base = createInitialDatabase();
-  const branchName = input.branchName.trim();
+  const branchName = (input.branchName || '').trim() || 'Main Branch';
 
   // Configure modules for package tier + chosen tax regime
   const sets: Record<ProvisionCleanBranchInput['packageTier'], ModuleId[]> = {
@@ -127,7 +129,7 @@ export function createCleanProductionDatabase(input: ProvisionCleanBranchInput):
       id: `staff-owner-${Date.now().toString(36)}`,
       name: input.ownerName.trim(),
       role: 'OWNER',
-      pinHash: hashStaffPin(input.ownerPin),
+      pinHash: /^\d{4,6}$/.test((input.ownerPin || '').trim()) ? hashStaffPin(input.ownerPin!.trim()) : undefined,
       pinAttempts: 0,
       lockedUntil: null,
       branch: branchName,
@@ -140,7 +142,7 @@ export function createCleanProductionDatabase(input: ProvisionCleanBranchInput):
     },
   ];
 
-  input.staff.forEach((member, idx) => {
+  (input.staff || []).forEach((member, idx) => {
     if (!member.name.trim() || !/^\d{4,6}$/.test(member.pin.trim())) return;
     staff.push({
       id: `staff-${member.role.toLowerCase()}-${idx + 1}-${Date.now().toString(36).slice(-3)}`,
@@ -150,7 +152,7 @@ export function createCleanProductionDatabase(input: ProvisionCleanBranchInput):
       pinAttempts: 0,
       lockedUntil: null,
       branch: branchName,
-      baseSalaryPaisa: 4500000,
+      baseSalaryPaisa: 0,
       overtimePaisa: 0,
       tipPoolPaisa: 0,
       lateFinesPaisa: 0,
@@ -160,14 +162,14 @@ export function createCleanProductionDatabase(input: ProvisionCleanBranchInput):
   });
 
   // Build clean catalog from wizard entries (or clean empty catalog if user prefers adding later)
-  const catalog: MenuItem[] = input.menuItems.map((item, idx) => ({
+  const catalog: MenuItem[] = (input.menuItems || []).map((item, idx) => ({
     id: `item-${idx + 1}-${Date.now().toString(36).slice(-4)}`,
     name: item.name.trim(),
     category: item.category,
     pricePaisa: Math.max(100, Math.round(item.pricePaisa)),
     prepMinutes: item.prepMinutes ?? 10,
     station: item.station ?? 'Grill',
-    barcode: `89640010${String(idx + 1).padStart(4, '0')}`,
+    barcode: '',
     soldOut86: false,
     isQuickKey: idx < 6,
     modifierGroups: [],
@@ -179,16 +181,29 @@ export function createCleanProductionDatabase(input: ProvisionCleanBranchInput):
     targetFoodCostPct: 32,
   }));
 
-  // Clean floor tables (4 starter tables, all FREE)
-  const tables = base.tables.slice(0, 6).map((t) => ({
-    ...t,
-    status: 'FREE' as const,
-    activeOrderId: undefined,
-    guestsCount: undefined,
-    seatedMinutes: undefined,
-    billPaisa: undefined,
-    qrApprovalPending: false,
-  }));
+  // No starter tables: floors and tables are set up later from inside the workspace.
+  const tables: typeof base.tables = [];
+
+  // Business profile tax follows the chosen regime; NONE stays unregistered.
+  const businessProfile = {
+    ...buildDefaultBusinessProfile(branchName),
+    ...(input.taxRegime === 'NONE'
+      ? {}
+      : {
+          taxMode: (input.taxRegime === 'ZATCA_SA' || input.taxRegime === 'VAT_GCC'
+            ? 'VAT_FLAT'
+            : 'GST_DUAL') as 'VAT_FLAT' | 'GST_DUAL',
+          taxRegistered: true,
+          taxAuthority: (input.taxRegime === 'PRA_PK'
+            ? 'PRA'
+            : input.taxRegime === 'FBR_PK'
+              ? 'FBR'
+              : 'ZATCA') as 'PRA' | 'FBR' | 'ZATCA',
+          ...(input.taxRegime === 'ZATCA_SA' || input.taxRegime === 'VAT_GCC'
+            ? { flatTaxRatePct: 15 }
+            : {}),
+        }),
+  };
 
   return {
     ...base,
@@ -202,12 +217,15 @@ export function createCleanProductionDatabase(input: ProvisionCleanBranchInput):
     tables,
     waitlist: [],
     reservations: [],
-    ingredients: base.ingredients.map((ing) => ({
-      ...ing,
-      stockQty: 0,
-      priceHistory: [],
-    })),
+    // No seed raw items: stock appears only after a purchase/receipt.
+    ingredients: [],
     stockLogs: [],
+    warehouses: buildDefaultWarehouses(),
+    warehouseBalances: [],
+    warehouseTransfers: [],
+    inventoryBatches: [],
+    productionBatches: [],
+    vendorContracts: [],
     riders: [],
     customers: [],
     giftCards: [],
@@ -228,7 +246,7 @@ export function createCleanProductionDatabase(input: ProvisionCleanBranchInput):
         severity: 'INFO',
       },
     ],
-    aggregators: base.aggregators.map((a) => ({ ...a, ordersToday: 0, salesPaisa: 0 })),
+    aggregators: base.aggregators.map((a) => ({ ...a, ordersToday: 0, salesPaisa: 0, paused: true })),
     feedbacks: [],
     happyHourActive: false,
     intercomPings: [],
@@ -240,12 +258,45 @@ export function createCleanProductionDatabase(input: ProvisionCleanBranchInput):
       deliveryLog: [],
     },
     fiscalOutbox: [],
+    // Tax follows the regime chosen at onboarding; NONE means 0% until a
+    // fiscal plugin is configured inside the workspace.
+    taxConfig:
+      input.taxRegime === 'PRA_PK'
+        ? { cashTaxBps: 1600, digitalTaxBps: 800, dualTaxEnabled: true, taxAuthority: 'PRA' }
+        : input.taxRegime === 'FBR_PK'
+          ? { cashTaxBps: 1600, digitalTaxBps: 800, dualTaxEnabled: true, taxAuthority: 'FBR' }
+          : input.taxRegime === 'ZATCA_SA' || input.taxRegime === 'VAT_GCC'
+            ? { cashTaxBps: 1500, digitalTaxBps: 1500, dualTaxEnabled: false, taxAuthority: 'ZATCA' }
+            : { cashTaxBps: 0, digitalTaxBps: 0, dualTaxEnabled: false, taxAuthority: 'NONE' },
+    enterpriseProfile: input.printerIp?.trim()
+      ? {
+          ...businessProfile,
+          kitchens: [
+            {
+              id: 'kitchen-1',
+              name: 'Kitchen 1',
+              stations: [],
+              output: 'AUTO' as const,
+              kotTransport: 'LAN' as const,
+              kotPrinterIp: input.printerIp.trim().slice(0, 80),
+              enabled: true,
+            },
+          ],
+        } as typeof base.enterpriseProfile
+      : businessProfile,
     enterprise: {
       ...base.enterprise,
       whatsappAiOrders: [],
       commissaryTransfers: [],
+      franchises: [],
       cateringEvents: [],
+      prepForecasts: [],
+      lanMeshNodes: [],
       supplierPOs: [],
+      scaleTargetGrams: 0,
+      scaleLiveGrams: 0,
+      activeDarkBrand: '' as typeof base.enterprise.activeDarkBrand,
+      kdsQueueThrottled: false,
     },
   };
 }

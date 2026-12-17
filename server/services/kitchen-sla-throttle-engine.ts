@@ -86,8 +86,8 @@ function createDefaultStations(): KitchenStationSlaProfile[] {
       targetPrepMinutes: 18,
       warningLoadPct: 75,
       criticalLoadPct: 95,
-      baseQueueTickets: 10, // Peak overload sample
-      avgActualPrepMinutes: 23,
+      baseQueueTickets: 0,
+      avgActualPrepMinutes: 18,
       updatedAt: now,
     },
     {
@@ -97,8 +97,8 @@ function createDefaultStations(): KitchenStationSlaProfile[] {
       targetPrepMinutes: 20,
       warningLoadPct: 75,
       criticalLoadPct: 95,
-      baseQueueTickets: 9, // Warning load (75%)
-      avgActualPrepMinutes: 22,
+      baseQueueTickets: 0,
+      avgActualPrepMinutes: 20,
       updatedAt: now,
     },
     {
@@ -108,8 +108,8 @@ function createDefaultStations(): KitchenStationSlaProfile[] {
       targetPrepMinutes: 10,
       warningLoadPct: 80,
       criticalLoadPct: 95,
-      baseQueueTickets: 8,
-      avgActualPrepMinutes: 9,
+      baseQueueTickets: 0,
+      avgActualPrepMinutes: 10,
       updatedAt: now,
     },
     {
@@ -119,8 +119,8 @@ function createDefaultStations(): KitchenStationSlaProfile[] {
       targetPrepMinutes: 12,
       warningLoadPct: 75,
       criticalLoadPct: 95,
-      baseQueueTickets: 6,
-      avgActualPrepMinutes: 11,
+      baseQueueTickets: 0,
+      avgActualPrepMinutes: 12,
       updatedAt: now,
     },
     {
@@ -130,8 +130,8 @@ function createDefaultStations(): KitchenStationSlaProfile[] {
       targetPrepMinutes: 8,
       warningLoadPct: 80,
       criticalLoadPct: 95,
-      baseQueueTickets: 5,
-      avgActualPrepMinutes: 7,
+      baseQueueTickets: 0,
+      avgActualPrepMinutes: 8,
       updatedAt: now,
     },
   ];

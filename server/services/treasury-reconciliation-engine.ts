@@ -351,3 +351,37 @@ export function upsertPnlBudgetRow(
   state.budgets.unshift(row);
   return { ok: true, row };
 }
+
+/** Bulk CSV statement import. Columns: date,description,debit,credit,reference (header optional). Duplicates are skipped. */
+export function importBankStatementCsv(
+  state: TenantTreasuryState,
+  db: RektrsDatabase,
+  payload: { bankName: string; accountLast4?: string; csv: string }
+) {
+  const bankName = String(payload.bankName || '').trim();
+  const csv = String(payload.csv || '').trim();
+  if (!bankName || !csv) return { ok: false as const, error: 'INVALID_CSV', message: 'Select a bank account and paste statement CSV rows.' };
+  const rows = csv.split(/\r?\n/).map((r) => r.trim()).filter(Boolean);
+  let imported = 0, matched = 0, duplicates = 0, invalid = 0;
+  for (const row of rows) {
+    const cells = row.split(',').map((c) => c.trim().replace(/^"|"$/g, ''));
+    if (/^date$/i.test(cells[0] || '')) continue;
+    const [txnDate, description, debitRaw, creditRaw, reference] = cells;
+    const debit = Math.round((Number(String(debitRaw || '').replace(/[^0-9.]/g, '')) || 0) * 100);
+    const credit = Math.round((Number(String(creditRaw || '').replace(/[^0-9.]/g, '')) || 0) * 100);
+    const amountPaisa = debit || credit;
+    if (!description || amountPaisa <= 0) { invalid++; continue; }
+    const direction: BankLineDirection = debit > 0 ? 'DEBIT' : 'CREDIT';
+    const dupe = state.statementLines.some((l) =>
+      l.bankName === bankName && l.txnDate === (txnDate || '').slice(0, 10) &&
+      l.description === description && l.amountPaisa === amountPaisa && l.direction === direction &&
+      (!reference || l.reference === reference));
+    if (dupe) { duplicates++; continue; }
+    const r = importBankStatementLine(state, db, {
+      bankName, accountLast4: payload.accountLast4, txnDate, reference: reference || undefined,
+      description, direction, amountPaisa,
+    });
+    if (r.ok) { imported++; if (r.line.status === 'AUTO_MATCHED') matched++; } else invalid++;
+  }
+  return { ok: true as const, imported, matched, duplicates, invalid };
+}

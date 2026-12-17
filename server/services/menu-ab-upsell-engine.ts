@@ -146,7 +146,7 @@ export function promoteAbWinnerToMenu(
   winnerVariant: 'A' | 'B'
 ):
   | { ok: true; experiment: MenuAbExperiment; newMenuPricePaisa: number }
-  | { ok: false; code: 'NOT_FOUND' | 'ALREADY_APPLIED' | 'INVALID_VARIANT'; error: string } {
+  | { ok: false; code: 'NOT_FOUND' | 'ALREADY_APPLIED' | 'INVALID_VARIANT' | 'INSUFFICIENT_DATA'; error: string } {
   const exp = state.experiments.find((e) => e.id === experimentId);
   if (!exp) {
     return { ok: false, code: 'NOT_FOUND', error: 'Experiment not found.' };
@@ -158,6 +158,14 @@ export function promoteAbWinnerToMenu(
     return { ok: false, code: 'INVALID_VARIANT', error: 'winnerVariant must be A or B.' };
   }
 
+  const winnerOrders = winnerVariant === 'A' ? exp.ordersA : exp.ordersB;
+  if (winnerOrders <= 0) {
+    return {
+      ok: false,
+      code: 'INSUFFICIENT_DATA',
+      error: 'This variant has no recorded orders yet, so it cannot be promoted as a winner.',
+    };
+  }
   const winningPrice = winnerVariant === 'A' ? exp.variantAPricePaisa : exp.variantBPricePaisa;
   const dish = db.catalog.find((m) => m.id === exp.menuItemId);
   if (dish) {

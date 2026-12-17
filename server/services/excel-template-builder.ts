@@ -1,6 +1,8 @@
 import ExcelJS from 'exceljs';
 import type { RektrsDatabase } from '../seed.ts';
 import type { Ingredient, SubRecipeBatch } from '../../src/types/rektrs.ts';
+import { DEFAULT_MENU_SECTIONS, ensureMenuSections } from '../../src/lib/menu-sections.ts';
+import { buildDefaultWarehouses } from './warehouse-erp.ts';
 
 export type DownloadMode = 'sample' | 'blank' | 'export_live';
 
@@ -44,13 +46,22 @@ export const TEMPLATE_CATALOG: TemplateMetadata[] = [
     dependencies: ['ingredients'],
   },
   {
+    key: 'menu_sections',
+    sheetName: '04A_Menu_Sections',
+    title: 'Menu Sections',
+    prdModule: 'CORE-04',
+    upsertKey: 'section_name',
+    description: 'Menu sections (Barbecue, Pakistani, Turkish, Italian, Continental or your own), Urdu name, display order, default kitchen station and active on/off. Import before menu items; a new category on a menu item also creates its section.',
+    dependencies: [],
+  },
+  {
     key: 'menu_items',
     sheetName: '04_Menu_Items_Master',
     title: 'Menu Items Master',
     prdModule: 'CORE-04',
     upsertKey: 'item_code',
-    description: 'Dishes (SKU-001..999), English/Urdu names, PKR prices, Happy Hour, KDS station, prep mins, allergens, 86 flag.',
-    dependencies: ['ingredients'],
+    description: 'Dishes (SKU-001..999), English/Urdu names, menu section (category), PKR prices, Happy Hour, KDS station, prep mins, allergens, 86 flag.',
+    dependencies: ['ingredients', 'menu_sections'],
   },
   {
     key: 'modifiers',
@@ -160,6 +171,15 @@ export const TEMPLATE_CATALOG: TemplateMetadata[] = [
     upsertKey: 'record_type + branch_name + name',
     description: 'Delivery radius fee slabs and in-house rider profiles with default opening cash floats.',
     dependencies: ['branches_tables'],
+  },
+  {
+    key: 'stock_transfers',
+    sheetName: '17_Stock_Transfers',
+    title: 'Stock Transfers (Store Issue Notes)',
+    prdModule: 'M-04',
+    upsertKey: 'transfer_ref + ingredient_code',
+    description: 'Warehouse-to-warehouse stock transfer lines grouped by transfer_ref. Import creates REQUESTED transfers only (issue/receive stay in Warehouse ERP); an existing transfer_ref is skipped, never overwritten.',
+    dependencies: ['ingredients'],
   },
 ];
 
@@ -478,7 +498,7 @@ export async function buildExcelWorkbookBuffer(params: {
   const includeRecipesBundle = key === 'recipes_bundle';
   const want = (k: string) =>
     includeAll ||
-    (includeRecipesBundle && ['ingredients', 'sub_recipes', 'menu_items', 'recipes_bom', 'dish_costing_qa'].includes(k)) ||
+    (includeRecipesBundle && ['ingredients', 'sub_recipes', 'menu_sections', 'menu_items', 'recipes_bom', 'dish_costing_qa'].includes(k)) ||
     key === k;
 
   // Prepare live ingredient & sub-recipe helpers for blank/export_live dropdowns
@@ -654,6 +674,28 @@ export async function buildExcelWorkbookBuffer(params: {
     styleDataRows(ws, cols, 2, endRow);
   }
 
+
+  // 04A_Menu_Sections
+  if (want('menu_sections')) {
+    const ws = wb.addWorksheet('04A_Menu_Sections');
+    const cols: ColDef[] = [
+      { header: 'section_name', key: 'name', width: 24, kind: 'REQUIRED' },
+      { header: 'urdu_name', key: 'urdu', width: 22, kind: 'OPTIONAL' },
+      { header: 'sort_order', key: 'sortOrder', width: 14, kind: 'OPTIONAL' },
+      { header: 'default_station', key: 'station', width: 16, kind: 'DROPDOWN' },
+      { header: 'active', key: 'active', width: 12, kind: 'DROPDOWN' },
+    ];
+    setupSheetHeaders(ws, cols);
+    const rows = mode === 'export_live' ? ensureMenuSections(db) : DEFAULT_MENU_SECTIONS;
+    if (mode !== 'blank') rows.forEach((s) => ws.addRow([s.name, s.urduName || '', s.sortOrder, s.station || '', s.active ? 'YES' : 'NO']));
+    const endRow = Math.max(ws.rowCount + 60, 70);
+    for (let r = 2; r <= endRow; r++) {
+      ws.getCell(`D${r}`).dataValidation = { type: 'list', allowBlank: true, formulae: ['"Grill,Tandoor,Fryer,Drinks,Karahi"'] };
+      ws.getCell(`E${r}`).dataValidation = { type: 'list', allowBlank: true, formulae: ['"YES,NO"'] };
+    }
+    styleDataRows(ws, cols, 2, endRow);
+  }
+
   // 04_Menu_Items_Master
   if (want('menu_items')) {
     const ws = wb.addWorksheet('04_Menu_Items_Master');
@@ -692,7 +734,7 @@ export async function buildExcelWorkbookBuffer(params: {
     const existingRows = ws.rowCount;
     const endRow = Math.max(existingRows + 100, 108);
     for (let r = 2; r <= endRow; r++) {
-      ws.getCell(`D${r}`).dataValidation = { type: 'list', allowBlank: true, formulae: ['"Burgers,BBQ,Karahi,Deals,Sides,Drinks"'] };
+      ws.getCell(`D${r}`).dataValidation = { type: 'list', allowBlank: true, showErrorMessage: false, formulae: [want('menu_sections') ? "='04A_Menu_Sections'!$A$2:$A$70" : `"${ensureMenuSections(db).map((s) => s.name.replace(/,/g, ' ')).join(',')}"`] };
       ws.getCell(`G${r}`).dataValidation = { type: 'list', allowBlank: true, formulae: ['"Grill,Tandoor,Fryer,Drinks,Karahi"'] };
       ws.getCell(`L${r}`).dataValidation = { type: 'list', allowBlank: true, formulae: ['"YES,NO"'] };
       ws.getCell(`M${r}`).dataValidation = { type: 'list', allowBlank: true, formulae: ['"YES,NO"'] };
@@ -1130,6 +1172,82 @@ export async function buildExcelWorkbookBuffer(params: {
     const endRow = Math.max(ws.rowCount + 100, 105);
     for (let r = 2; r <= endRow; r++) {
       ws.getCell(`A${r}`).dataValidation = { type: 'list', allowBlank: true, formulae: ['"ZONE,RIDER"'] };
+    }
+    styleDataRows(ws, cols, 2, endRow);
+  }
+
+  // 17_Stock_Transfers (one row per transfer line, header repeated per line)
+  if (want('stock_transfers')) {
+    const ws = wb.addWorksheet('17_Stock_Transfers');
+    const cols: ColDef[] = [
+      { header: 'transfer_ref', key: 'transferRef', width: 20, kind: 'REQUIRED' },
+      { header: 'transfer_kind', key: 'transferKind', width: 20, kind: 'DROPDOWN' },
+      { header: 'from_warehouse_code', key: 'fromWarehouse', width: 20, kind: 'REQUIRED' },
+      { header: 'to_warehouse_code', key: 'toWarehouse', width: 20, kind: 'REQUIRED' },
+      { header: 'ingredient_picker', key: 'ingPicker', width: 38, kind: 'DROPDOWN' },
+      { header: 'requested_qty', key: 'requestedQty', width: 14, kind: 'REQUIRED', numFmt: '#,##0.###' },
+      { header: 'unit', key: 'unit', width: 10, kind: 'DROPDOWN' },
+      { header: 'issued_qty', key: 'issuedQty', width: 12, kind: 'OPTIONAL', numFmt: '#,##0.###' },
+      { header: 'received_qty', key: 'receivedQty', width: 13, kind: 'OPTIONAL', numFmt: '#,##0.###' },
+      { header: 'unit_cost_pkr', key: 'unitCostPkr', width: 14, kind: 'OPTIONAL', numFmt: '#,##0.00' },
+      { header: 'line_value_pkr', key: 'lineValuePkr', width: 14, kind: 'FORMULA', numFmt: '#,##0.00' },
+      { header: 'status', key: 'status', width: 18, kind: 'DROPDOWN' },
+      { header: 'requested_by', key: 'requestedBy', width: 18, kind: 'OPTIONAL' },
+    ];
+    setupSheetHeaders(ws, cols);
+    const warehouses = db.warehouses && db.warehouses.length > 0 ? db.warehouses : buildDefaultWarehouses();
+    const warehouseCodeById = new Map(warehouses.map((w) => [w.id, w.code]));
+    const addTransferRow = (row: Array<string | number>) => {
+      const r = ws.addRow([...row.slice(0, 10), '', ...row.slice(10)]);
+      r.getCell(11).value = { formula: `IF(F${r.number}="",0,F${r.number}*N(J${r.number}))` };
+      return r;
+    };
+    if (mode === 'sample') {
+      addTransferRow(['TRF-SAMPLE-001', 'KITCHEN_REQUISITION', 'WH-MAIN', 'WH-KITCHEN', 'ING-001 | Chicken Boneless Breast (kg)', 10, 'kg', 0, 0, 780, 'REQUESTED', 'Storekeeper']);
+      addTransferRow(['TRF-SAMPLE-001', 'KITCHEN_REQUISITION', 'WH-MAIN', 'WH-KITCHEN', 'ING-005 | Fresh Tomatoes (Mandi) (kg)', 5, 'kg', 0, 0, 140, 'REQUESTED', 'Storekeeper']);
+      addTransferRow(['TRF-SAMPLE-002', 'INTER_BRANCH', 'WH-MAIN', 'WH-BARBECUE', 'ING-002 | Chicken Karahi Cut (Bone-in) (kg)', 6, 'kg', 0, 0, 620, 'REQUESTED', 'Storekeeper']);
+    } else if (mode === 'export_live') {
+      const ingById = new Map(liveIngredients.map((i) => [i.id, i]));
+      for (const trf of db.warehouseTransfers || []) {
+        for (const line of trf.lines || []) {
+          const ing = ingById.get(line.ingredientId);
+          const picker = ing
+            ? `${ing.code} | ${ing.name} (${ing.unit})`
+            : `${line.ingredientId} | ${line.ingredientName} (${line.unit})`;
+          addTransferRow([
+            trf.transferNo,
+            trf.kind,
+            warehouseCodeById.get(trf.fromWarehouseId) || trf.fromWarehouseId,
+            warehouseCodeById.get(trf.toWarehouseId) || trf.toWarehouseId,
+            picker,
+            line.requestedQty,
+            line.unit,
+            line.issuedQty || 0,
+            line.receivedQty || 0,
+            Number(((line.unitCostPaisa || 0) / 100).toFixed(2)),
+            trf.status,
+            trf.requestedBy || '',
+          ]);
+        }
+      }
+    }
+    const existingRows = ws.rowCount;
+    const endRow = Math.max(existingRows + 100, 105);
+    const warehouseList = warehouses.map((w) => w.code.replace(/[",]/g, ' ').trim()).filter(Boolean).join(',');
+    for (let r = 2; r <= endRow; r++) {
+      ws.getCell(`B${r}`).dataValidation = { type: 'list', allowBlank: true, formulae: ['"KITCHEN_REQUISITION,INTER_BRANCH,RETURN_TO_MAIN"'] };
+      if (warehouseList && warehouseList.length <= 240) {
+        ws.getCell(`C${r}`).dataValidation = { type: 'list', allowBlank: true, showErrorMessage: false, formulae: [`"${warehouseList}"`] };
+        ws.getCell(`D${r}`).dataValidation = { type: 'list', allowBlank: true, showErrorMessage: false, formulae: [`"${warehouseList}"`] };
+      }
+      if (want('ingredients')) {
+        ws.getCell(`E${r}`).dataValidation = { type: 'list', allowBlank: true, formulae: ["='02_Ingredients_Master'!$J$2:$J$120"] };
+      }
+      ws.getCell(`G${r}`).dataValidation = { type: 'list', allowBlank: true, formulae: ['"kg,ltr,pcs"'] };
+      ws.getCell(`L${r}`).dataValidation = { type: 'list', allowBlank: true, formulae: ['"REQUESTED,APPROVED,ISSUED_IN_TRANSIT,RECEIVED,CANCELLED"'] };
+      if (r > existingRows) {
+        ws.getCell(`K${r}`).value = { formula: `IF(F${r}="",0,F${r}*N(J${r}))` };
+      }
     }
     styleDataRows(ws, cols, 2, endRow);
   }

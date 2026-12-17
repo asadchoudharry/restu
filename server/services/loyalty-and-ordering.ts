@@ -149,15 +149,17 @@ export function getTenantLoyaltyState(tenantId: string, db?: RektrsDatabase): Te
   if (!state) {
     const now = new Date().toISOString();
     const extDb = db as (RektrsDatabase & { businessProfile?: { businessName?: string }; enterpriseSuite?: { businessProfile?: { businessName?: string } } }) | undefined;
-    const branchName = extDb?.businessProfile?.businessName || extDb?.enterpriseSuite?.businessProfile?.businessName || db?.branchName || 'Rektrs Restaurant';
+    const branchName = extDb?.businessProfile?.businessName || extDb?.enterpriseSuite?.businessProfile?.businessName || db?.branchName || '';
     const seededAccounts: Record<string, CustomerLoyaltyAccount> = {};
     if (db?.customers?.length) {
-      for (const c of db.customers.slice(0, 5)) {
-        const pts = Math.max(0, Math.round((Math.floor((c.loyaltyCashbackPaisa || 0) / 100) || 120)));
+      // Only customers with a real recorded cashback balance get an account;
+      // no invented points or phone numbers (Phase A trust fix).
+      for (const c of db.customers.filter((x) => (x.loyaltyCashbackPaisa || 0) > 0)) {
+        const pts = Math.max(0, Math.floor((c.loyaltyCashbackPaisa || 0) / 100));
         seededAccounts[c.id] = {
           customerId: c.id,
           customerName: c.name,
-          phone: c.phone || '+923001112233',
+          phone: c.phone || '',
           pointsBalance: pts,
           lifetimePoints: pts,
           tier: computeLoyaltyTier(pts, defaultTiers()),
@@ -169,8 +171,8 @@ export function getTenantLoyaltyState(tenantId: string, db?: RektrsDatabase): Te
     }
     state = {
       loyaltyConfig: {
-        enabled: true,
-        programName: `${branchName} Rewards`,
+        enabled: false,
+        programName: branchName ? `${branchName} Rewards` : '',
         earnUnitPaisa: 10000, // Rs. 100 = 1 pt
         pointValuePaisa: 100, // 1 pt = Rs. 1
         minRedeemPoints: 50,
@@ -181,53 +183,34 @@ export function getTenantLoyaltyState(tenantId: string, db?: RektrsDatabase): Te
       },
       accounts: seededAccounts,
       storefront: {
-        enabled: true,
+        enabled: false,
         storefrontName: branchName,
-        headline: 'Order Direct & Save — Zero Aggregator Markup',
-        bannerText: 'Free delivery on orders above Rs. 2,500',
-        acceptsDelivery: true,
-        acceptsPickup: true,
-        acceptsDineInQr: true,
-        openingTime: '11:00',
-        closingTime: '23:59',
-        minOrderPaisa: 50000, // Rs. 500
-        freeDeliveryThresholdPaisa: 250000, // Rs. 2,500
-        pickupEtaMinutes: 20,
-        deliveryEtaMinutes: 40,
-        acceptedPayments: ['CASH', 'RAAST', 'JAZZCASH', 'EASYPAISA', 'WALLET'],
-        deliveryZones: [
-          { id: 'zone-core', name: 'Zone A — Central (0–4 km)', feePaisa: 15000, etaMinutes: 30, active: true },
-          { id: 'zone-mid', name: 'Zone B — Extended (4–8 km)', feePaisa: 25000, etaMinutes: 45, active: true },
-          { id: 'zone-outer', name: 'Zone C — Suburbs (8–12 km)', feePaisa: 35000, etaMinutes: 60, active: true },
-        ],
+        headline: '',
+        bannerText: '',
+        acceptsDelivery: false,
+        acceptsPickup: false,
+        acceptsDineInQr: false,
+        openingTime: '',
+        closingTime: '',
+        minOrderPaisa: 0,
+        freeDeliveryThresholdPaisa: 0,
+        pickupEtaMinutes: 0,
+        deliveryEtaMinutes: 0,
+        acceptedPayments: [],
+        deliveryZones: [],
         updatedAt: now,
       },
       directOrders: [],
-      feedback: [
-        {
-          id: 'fb-seed-1',
-          customerName: 'Usman Tariq',
-          phone: '+923009876543',
-          npsScore: 10,
-          starRating: 5,
-          tags: ['FOOD_QUALITY', 'SPEED'],
-          comment: 'Karahi aur naan bilkul garma garam aaye, delivery boht fast thi.',
-          createdAt: now,
-        },
-        {
-          id: 'fb-seed-2',
-          customerName: 'Ayesha Khan',
-          phone: '+923214445566',
-          npsScore: 8,
-          starRating: 4,
-          tags: ['PACKAGING', 'VALUE'],
-          comment: 'Packaging neat thi, raita extra mil jata to aur behtar hota.',
-          createdAt: now,
-        },
-      ],
+      feedback: [],
     };
     tenantStores.set(tenantId, state);
     state = tenantStores.get(tenantId)!;
+  } else if (Array.isArray(state.feedback)) {
+    const feedback = state.feedback.filter((f) => f.id !== 'fb-seed-1' && f.id !== 'fb-seed-2');
+    if (feedback.length !== state.feedback.length) {
+      state.feedback = feedback;
+      tenantStores.set(tenantId, state);
+    }
   }
   return state;
 }
@@ -262,8 +245,8 @@ export function ensureLoyaltyAccount(
   const now = new Date().toISOString();
   const created: CustomerLoyaltyAccount = {
     customerId,
-    customerName: customerName.trim() || 'Guest Customer',
-    phone: phone.trim() || '+923000000000',
+    customerName: customerName.trim(),
+    phone: phone.trim(),
     pointsBalance: 0,
     lifetimePoints: 0,
     tier: 'BRONZE',

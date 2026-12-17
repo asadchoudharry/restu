@@ -33,44 +33,20 @@ interface TenantProductionCatalogState {
 
 const tenantCatalogs = new DurableTenantStore<TenantProductionCatalogState>('production_readiness_audit');
 
+const SEEDED_BANK_ACCOUNT_IDS = new Set(['bank-meezan-4401', 'bank-hbl-8820', 'bank-alfalah-1934']);
+
 export function getTenantProductionCatalog(tenantId: string): TenantProductionCatalogState {
   const existing = tenantCatalogs.get(tenantId);
-  if (existing) return existing;
-
-  const fresh: TenantProductionCatalogState = {
-    bankAccounts: [
-      {
-        id: 'bank-meezan-4401',
-        bankName: 'Meezan Bank',
-        accountTitle: 'Main Operating Current A/C',
-        accountLast4: '4401',
-        ibanMasked: 'PK36MEZN0002010104401',
-        branchName: 'Main Boulevard Gulberg',
-        coaAccountCode: '1010',
-        active: true,
-      },
-      {
-        id: 'bank-hbl-8820',
-        bankName: 'HBL Corporate Branch',
-        accountTitle: 'CIT & Merchant Settlement A/C',
-        accountLast4: '8820',
-        ibanMasked: 'PK12HABB0004540008820',
-        branchName: 'Shahrah-e-Quaid Corporate',
-        coaAccountCode: '1010',
-        active: true,
-      },
-      {
-        id: 'bank-alfalah-1934',
-        bankName: 'Bank Alfalah Islamic',
-        accountTitle: 'Vendor IBFT Disbursement A/C',
-        accountLast4: '1934',
-        ibanMasked: 'PK78ALFH0012001001934',
-        branchName: 'DHA Phase 5',
-        coaAccountCode: '1010',
-        active: true,
-      },
-    ],
-  };
+  if (existing) {
+    const bankAccounts = existing.bankAccounts.filter((b) => !SEEDED_BANK_ACCOUNT_IDS.has(b.id));
+    if (bankAccounts.length !== existing.bankAccounts.length) {
+      existing.bankAccounts = bankAccounts;
+      tenantCatalogs.set(tenantId, existing);
+    }
+    return existing;
+  }
+  // Phase A trust fix: no invented bank accounts or IBANs.
+  const fresh: TenantProductionCatalogState = { bankAccounts: [] };
   tenantCatalogs.set(tenantId, fresh);
   return tenantCatalogs.get(tenantId)!;
 }

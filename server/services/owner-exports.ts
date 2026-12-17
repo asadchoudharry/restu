@@ -11,7 +11,16 @@ export type ExportDataset =
 
 export function resolveBusinessProfile(db: RektrsDatabase): BusinessBrandingProfile {
   const existing = (db as RektrsDatabase & { businessProfile?: BusinessBrandingProfile }).businessProfile;
-  if (existing) return existing;
+  if (existing) {
+    return {
+      serviceChargeEnabled: false,
+      serviceChargeBps: 1000,
+      serviceChargeApplyDineIn: true,
+      serviceChargeApplyTakeaway: false,
+      serviceChargeApplyDelivery: false,
+      ...existing,
+    };
+  }
   return {
     businessName: db.branchName,
     logoDataUrl: '',
@@ -24,6 +33,11 @@ export function resolveBusinessProfile(db: RektrsDatabase): BusinessBrandingProf
     cashTaxBps: db.taxConfig?.cashTaxBps ?? 1600,
     digitalTaxBps: db.taxConfig?.digitalTaxBps ?? 500,
     taxAuthority: db.taxConfig?.taxAuthority ?? 'PRA Punjab',
+    serviceChargeEnabled: false,
+    serviceChargeBps: 1000,
+    serviceChargeApplyDineIn: true,
+    serviceChargeApplyTakeaway: false,
+    serviceChargeApplyDelivery: false,
     updatedAt: new Date().toISOString(),
   };
 }

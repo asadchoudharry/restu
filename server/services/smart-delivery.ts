@@ -91,7 +91,7 @@ export interface AssignRiderParams {
 export function assignRiderToOrder(params: AssignRiderParams): {
   riderId: string;
   riderName: string;
-  etaMinutes: number;
+  etaMinutes?: number;
   codAddedPaisa: number;
   customerNotified: boolean;
 } {
@@ -99,7 +99,7 @@ export function assignRiderToOrder(params: AssignRiderParams): {
     order,
     rider,
     autoAssigned = false,
-    etaMinutes = 30,
+    etaMinutes,
     actorName,
     actorRole = 'CASHIER',
     customerPhone,
@@ -129,11 +129,13 @@ export function assignRiderToOrder(params: AssignRiderParams): {
   }
 
   const modeTag = autoAssigned ? 'Auto-Assigned' : 'Assigned';
+  const etaLabel =
+    typeof etaMinutes === 'number' && etaMinutes > 0 ? ` ETA ${etaMinutes} mins.` : '';
   addAudit(
     actorName,
     actorRole,
     autoAssigned ? 'RIDER_AUTO_DISPATCHED' : 'RIDER_DISPATCHED',
-    `${modeTag} ${order.orderNumber} to Rider ${rider.name} (${rider.phone}). ETA ${etaMinutes} mins.`
+    `${modeTag} ${order.orderNumber} to Rider ${rider.name} (${rider.phone}).${etaLabel}`
   );
 
   // 1. WhatsApp dispatch alert to Rider
@@ -145,7 +147,7 @@ export function assignRiderToOrder(params: AssignRiderParams): {
     recipientPhone: rider.phone,
     recipientName: rider.name,
     eventType: 'RIDER_DISPATCH',
-    messageBody: `🛵 ${modeTag} Order ${order.orderNumber}: Deliver to ${order.customerName || 'Guest'} (${order.deliveryZone || 'Local Delivery'}). ${codLabel}. Target ETA: ${etaMinutes} mins.`,
+    messageBody: `🛵 ${modeTag} Order ${order.orderNumber}: Deliver to ${order.customerName || 'Guest'} (${order.deliveryZone || 'Local Delivery'}). ${codLabel}.${etaLabel ? ` Target${etaLabel}` : ''}`,
   });
 
   // 2. WhatsApp live ETA notification to Customer (if phone exists)
@@ -156,7 +158,7 @@ export function assignRiderToOrder(params: AssignRiderParams): {
       recipientPhone: cleanCustPhone,
       recipientName: order.customerName || 'Valued Guest',
       eventType: 'CUSTOMER_DELIVERY_ETA',
-      messageBody: `📦 Your order ${order.orderNumber} has been assigned to rider ${rider.name} (${rider.phone}${rider.bikePlate ? `, Bike ${rider.bikePlate}` : ''}). Estimated arrival: ~${etaMinutes} mins.`,
+      messageBody: `📦 Your order ${order.orderNumber} has been assigned to rider ${rider.name} (${rider.phone}${rider.bikePlate ? `, Bike ${rider.bikePlate}` : ''}).${etaLabel ? ` Estimated arrival: ~${etaMinutes} mins.` : ' Your order is on its way.'}`,
     });
     customerNotified = true;
   }

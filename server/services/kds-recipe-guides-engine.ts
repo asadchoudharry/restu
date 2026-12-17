@@ -101,131 +101,26 @@ const ALLERGEN_LABELS_UR: Record<AllergenCode, string> = {
 
 const tenantStates = new DurableTenantStore<TenantKdsRecipeGuideState>('kds_recipe_guides');
 
+const SEEDED_GUIDE_IDS = new Set(['kds-guide-1', 'kds-guide-2', 'kds-guide-3']);
+const SEEDED_ALERT_IDS = new Set(['kds-alrt-1']);
+
 function buildSeedState(): TenantKdsRecipeGuideState {
-  const nowIso = new Date().toISOString();
-  const guides: KdsRecipeGuide[] = [
-    {
-      id: 'kds-guide-1',
-      dishName: 'Special Mutton Karahi (Full)',
-      station: 'KARAHI_WOK',
-      portionWeightGrams: 950,
-      targetPrepSec: 720,
-      platingSpec: 'Serve sizzling in iron karahi with julienned ginger, green chillies & fresh coriander.',
-      allergens: ['DAIRY'],
-      dietaryFlags: ['HALAL', 'SPICY', 'GLUTEN_FREE'],
-      version: 2,
-      updatedAt: nowIso,
-      steps: [
-        {
-          stepNo: 1,
-          instructionEn: 'Heat 80ml oil in seasoned wok, sear pre-tenderized mutton 90s on high flame.',
-          instructionUr: 'کڑاہی میں 80 ملی لیٹر تیل گرم کریں اور گوشت کو تیز آنچ پر 90 سیکنڈ بھونیں۔',
-          targetSeconds: 120,
-        },
-        {
-          stepNo: 2,
-          instructionEn: 'Add peeled vine tomatoes, crushed black pepper & ginger-garlic; reduce until oil separates.',
-          instructionUr: 'ٹماٹر، کالی مرچ اور ادرک لہسن ڈال کر تیل الگ ہونے تک پکائیں۔',
-          targetSeconds: 420,
-          criticalControlTempC: 75,
-        },
-        {
-          stepNo: 3,
-          instructionEn: 'Finish with 30g desi butter (omit for dairy-free), garnish & pass to Expo.',
-          instructionUr: '30 گرام مکھن شامل کریں (ڈیری فری آرڈر میں مکھن نہ ڈالیں) اور گارنش کر کے ایکسپو پر بھیجیں۔',
-          targetSeconds: 180,
-        },
-      ],
-    },
-    {
-      id: 'kds-guide-2',
-      dishName: 'Malai Chicken Boti Platter',
-      station: 'GRILL',
-      portionWeightGrams: 340,
-      targetPrepSec: 480,
-      platingSpec: '6 skewers on preheated sizzler bed with onion rings & mint raita cup on side.',
-      allergens: ['DAIRY', 'NUTS'],
-      dietaryFlags: ['HALAL', 'GLUTEN_FREE', 'KETO'],
-      version: 1,
-      updatedAt: nowIso,
-      steps: [
-        {
-          stepNo: 1,
-          instructionEn: 'Skewer 8 marinated boneless cubes evenly (check cashew-cream marinade batch date).',
-          instructionUr: '8 میرینیٹڈ بون لیس بوٹیاں سیخ پر لگائیں (کاجو کریم میرینیشن کی تاریخ چیک کریں)۔',
-          targetSeconds: 90,
-        },
-        {
-          stepNo: 2,
-          instructionEn: 'Charcoal grill 6 min turning every 90s until core temperature reaches 74°C.',
-          instructionUr: 'کوئلوں پر 6 منٹ گرل کریں، ہر 90 سیکنڈ بعد پلٹیں یہاں تک کہ اندرونی درجہ حرارت 74°C ہو جائے۔',
-          targetSeconds: 360,
-          criticalControlTempC: 74,
-        },
-        {
-          stepNo: 3,
-          instructionEn: 'Brush light ghee glaze, plate on sizzler with clean tongs.',
-          instructionUr: 'ہلکا گھی لگائیں اور صاف چمٹے سے سزلر پر پیش کریں۔',
-          targetSeconds: 30,
-        },
-      ],
-    },
-    {
-      id: 'kds-guide-3',
-      dishName: 'Garlic Butter Naan',
-      station: 'TANDOOR',
-      portionWeightGrams: 165,
-      targetPrepSec: 180,
-      platingSpec: 'Cut into 4 wedges inside parchment-lined basket.',
-      allergens: ['GLUTEN', 'DAIRY', 'SESAME'],
-      dietaryFlags: ['HALAL', 'VEGETARIAN'],
-      version: 1,
-      updatedAt: nowIso,
-      steps: [
-        {
-          stepNo: 1,
-          instructionEn: 'Stretch 165g proofed dough ball, press minced garlic & sesame evenly.',
-          instructionUr: '165 گرام خمیری پیڑا بیل کر لہسن اور تل برابر لگائیں۔',
-          targetSeconds: 45,
-        },
-        {
-          stepNo: 2,
-          instructionEn: 'Bake on 320°C tandoor wall for 95 seconds until blistered golden.',
-          instructionUr: '320°C تندور میں 95 سیکنڈ تک سنہری ہونے تک پکائیں۔',
-          targetSeconds: 95,
-        },
-        {
-          stepNo: 3,
-          instructionEn: 'Brush melted butter, slice into 4 quarters & serve hot.',
-          instructionUr: 'پگھلا ہوا مکھن لگائیں، 4 ٹکڑوں میں کاٹ کر گرم پیش کریں۔',
-          targetSeconds: 40,
-        },
-      ],
-    },
-  ];
-
-  const stationAlerts: KdsAllergenAlert[] = [
-    {
-      id: 'kds-alrt-1',
-      orderRef: 'ORD-4501',
-      tableLabel: 'Table T-04',
-      station: 'GRILL',
-      dishName: 'Malai Chicken Boti Platter',
-      allergen: 'NUTS',
-      severity: 'CRITICAL',
-      noteEn: 'Severe nut allergy — use dedicated nut-free marinade & sanitized grill grate.',
-      noteUr: 'شدید نٹس الرجی — کاجو کے بغیر الگ میرینیشن اور صاف گرل استعمال کریں۔',
-      status: 'OPEN',
-      createdAt: nowIso,
-    },
-  ];
-
-  return { guides, stationAlerts };
+  // Phase A trust fix: no invented recipe cards and no fake allergen alert.
+  return { guides: [], stationAlerts: [] };
 }
 
 export function getTenantKdsRecipeGuideState(tenantId: string): TenantKdsRecipeGuideState {
   const existing = tenantStates.get(tenantId);
-  if (existing) return existing;
+  if (existing) {
+    const guides = existing.guides.filter((g) => !SEEDED_GUIDE_IDS.has(g.id));
+    const stationAlerts = existing.stationAlerts.filter((a) => !SEEDED_ALERT_IDS.has(a.id));
+    if (guides.length !== existing.guides.length || stationAlerts.length !== existing.stationAlerts.length) {
+      existing.guides = guides;
+      existing.stationAlerts = stationAlerts;
+      tenantStates.set(tenantId, existing);
+    }
+    return existing;
+  }
   const fresh = buildSeedState();
   tenantStates.set(tenantId, fresh);
   return tenantStates.get(tenantId)!;

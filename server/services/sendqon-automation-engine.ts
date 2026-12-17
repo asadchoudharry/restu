@@ -36,6 +36,7 @@ export interface TenantAutomationWorkflow {
 }
 
 export type AutomationRunStatus =
+  | 'QUEUED'
   | 'SENT'
   | 'DEFERRED_QUIET_HOURS'
   | 'SKIPPED_OPT_OUT'
@@ -76,38 +77,47 @@ const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const PKT_OFFSET_MS = 5 * 60 * 60 * 1000; // Asia/Karachi UTC+5
 
 /**
- * Ensures all 50 pre-seeded workflows exist for a tenant (strictly additive seed on first access).
+ * Ensures all 50 workflow templates exist for a tenant. Every workflow
+ * starts DISABLED — the tenant turns each one on explicitly. Merging is
+ * strictly additive: existing rows (enabled state, templates, caps, spend)
+ * are never overwritten; only missing template keys are appended, disabled.
  */
 export function ensureTenantWorkflowsSeeded(tenantId: string): TenantAutomationWorkflow[] {
-  const existing = workflowsByTenant.get(tenantId);
-  if (existing && existing.length === 50) return existing;
+  const existing = workflowsByTenant.get(tenantId) || [];
+  const existingKeys = new Set(existing.map((w) => w.key));
+  const missing = SENDQON_50_WORKFLOW_TEMPLATES.filter((tpl) => !existingKeys.has(tpl.key));
+  if (existing.length > 0 && missing.length === 0) return existing;
 
   const nowIso = new Date().toISOString();
-  const seeded: TenantAutomationWorkflow[] = SENDQON_50_WORKFLOW_TEMPLATES.map((tpl, idx) => ({
-    id: `wf_${tenantId.slice(0, 8)}_${String(idx + 1).padStart(2, '0')}`,
-    tenantId,
-    key: tpl.key,
-    category: tpl.category,
-    name: tpl.name,
-    description: tpl.description,
-    triggerEvent: tpl.triggerEvent,
-    isTransactional: tpl.isTransactional,
-    enabled: tpl.defaultEnabled,
-    languageMode: 'BILINGUAL',
-    templateEn: tpl.templateEn,
-    templateUr: tpl.templateUr,
-    discountType: tpl.discountType,
-    discountValue: tpl.discountValue,
-    maxDiscountPaisa: tpl.maxDiscountPaisa,
-    minOrderPaisa: tpl.minOrderPaisa,
-    validityDays: tpl.validityDays,
-    monthlyBudgetCapPaisa: tpl.monthlyBudgetCapPaisa,
-    spentThisMonthPaisa: 0,
-    updatedAt: nowIso,
-  }));
+  const seeded: TenantAutomationWorkflow[] = missing.map((tpl) => {
+    const idx = SENDQON_50_WORKFLOW_TEMPLATES.indexOf(tpl);
+    return {
+      id: `wf_${tenantId.slice(0, 8)}_${String(idx + 1).padStart(2, '0')}`,
+      tenantId,
+      key: tpl.key,
+      category: tpl.category,
+      name: tpl.name,
+      description: tpl.description,
+      triggerEvent: tpl.triggerEvent,
+      isTransactional: tpl.isTransactional,
+      enabled: false,
+      languageMode: 'BILINGUAL' as const,
+      templateEn: tpl.templateEn,
+      templateUr: tpl.templateUr,
+      discountType: tpl.discountType,
+      discountValue: tpl.discountValue,
+      maxDiscountPaisa: tpl.maxDiscountPaisa,
+      minOrderPaisa: tpl.minOrderPaisa,
+      validityDays: tpl.validityDays,
+      monthlyBudgetCapPaisa: tpl.monthlyBudgetCapPaisa,
+      spentThisMonthPaisa: 0,
+      updatedAt: nowIso,
+    };
+  });
 
-  workflowsByTenant.set(tenantId, seeded);
-  return seeded;
+  const merged = [...existing, ...seeded];
+  workflowsByTenant.set(tenantId, merged);
+  return workflowsByTenant.get(tenantId) || merged;
 }
 
 /**
@@ -337,7 +347,7 @@ export function executeAutomationWorkflow(params: {
     const recentPromo = priorRuns.find(
       (r) =>
         !r.isTransactional &&
-        r.status === 'SENT' &&
+        (r.status === 'SENT' || r.status === 'QUEUED') &&
         r.customerPhone === normalizedPhone &&
         nowMs - new Date(r.createdAt).getTime() < SEVEN_DAYS_MS
     );
@@ -391,7 +401,7 @@ export function executeAutomationWorkflow(params: {
     amount: ((params.amountPaisa || 0) / 100).toFixed(0),
   });
 
-  return recordRun('SENT', {
+  return recordRun('QUEUED', { // honest: dispatch happens in caller, provider accept upgrades elsewhere
     couponCode,
     renderedMessage,
   });

@@ -97,7 +97,7 @@ export const PAKISTAN_AUTHORITY_DEFAULT_ENDPOINTS: Record<'PRA' | 'FBR' | 'SRB' 
 const configByTenant = new DurableTenantStore<TenantFiscalComplianceConfig>('fiscal_zatca_config');
 const zatcaPhase2InvoicesByTenant = new DurableTenantStore<ZatcaPhase2SignedInvoice[]>('fiscal_zatca_invoices');
 
-export function getTenantFiscalConfig(tenantId: string, defaultSellerName = 'Zill Bill Restaurant'): TenantFiscalComplianceConfig {
+export function getTenantFiscalConfig(tenantId: string, defaultSellerName = ''): TenantFiscalComplianceConfig {
   const existing = configByTenant.get(tenantId);
   if (existing) return existing;
   const fresh: TenantFiscalComplianceConfig = {
@@ -111,10 +111,10 @@ export function getTenantFiscalConfig(tenantId: string, defaultSellerName = 'Zil
     endpointMode: 'LOCAL_IMS_8524',
     localImsUrl: 'http://localhost:8524/api/IMSFiscal',
     cloudEndpointUrl: PAKISTAN_AUTHORITY_DEFAULT_ENDPOINTS.PRA,
-    zatcaSellerName: defaultSellerName,
+    zatcaSellerName: (defaultSellerName || '').trim(),
     zatcaVatNumber: '',
     zatcaCrn: '',
-    zatcaCity: 'Riyadh',
+    zatcaCity: '',
     zatcaEnvironment: 'SIMULATION',
     zatcaCsidStage: 'UNONBOARDED',
     zatcaIcvCounter: 0,

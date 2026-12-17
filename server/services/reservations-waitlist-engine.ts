@@ -62,7 +62,7 @@ export function getTenantReservationsState(tenantId: string): TenantReservations
     state = {
       policy: {
         minPartyForDeposit: 6,
-        depositPerGuestPaisa: 50_000, // 500 PKR per guest
+        depositPerGuestPaisa: 0,
         holdWindowMinutes: 15,
       },
       reservations: [],
@@ -136,7 +136,7 @@ export function createTableReservation(
     };
   }
 
-  const requiresDeposit = partySize >= state.policy.minPartyForDeposit;
+  const requiresDeposit = state.policy.depositPerGuestPaisa > 0 && partySize >= state.policy.minPartyForDeposit;
   const depositRequiredPaisa = requiresDeposit ? partySize * state.policy.depositPerGuestPaisa : 0;
 
   const reservation: TableReservationRecord = {

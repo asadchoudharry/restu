@@ -61,96 +61,37 @@ export function classifyLicenseStatus(expiryDate: string): { status: LicenseStat
   return { status: 'ACTIVE', daysRemaining };
 }
 
-function buildSeedState(db: RektrsDatabase): TenantLicenseVaultState {
-  const defaultBranchId = db.franchiseBranches?.[0]?.id || 'branch-main';
-  const defaultBranchName = db.franchiseBranches?.[0]?.branchName || db.branchName || 'Main Branch';
+const SEEDED_LICENSE_IDS = new Set(['lic-pfa-1', 'lic-fire-1', 'lic-trade-1']);
+const SEEDED_LICENSE_NUMBERS = new Set(['PFA-LHR-2026-88412', 'CD-NOC-2026-1094', 'MCL-TRD-2025-4410']);
+
+function buildSeedState(_db: RektrsDatabase): TenantLicenseVaultState {
+  // Phase A trust fix: no invented licence numbers or expiry dates.
+  // The inspection checklist is a blank template, nothing pre-completed.
   const nowIso = new Date().toISOString();
-
-  const licenses: ComplianceLicenseRecord[] = [
-    {
-      id: 'lic-pfa-1',
-      authority: 'PFA',
-      licenseTitle: 'Punjab Food Authority Restaurant License',
-      licenseNumber: 'PFA-LHR-2026-88412',
-      branchId: defaultBranchId,
-      branchName: defaultBranchName,
-      issuedDate: isoOffset(-345),
-      expiryDate: isoOffset(20), // Expiring soon
-      renewalFeePaisa: 2_500_000, // PKR 25,000
-    },
-    {
-      id: 'lic-fire-1',
-      authority: 'CIVIL_DEFENCE_FIRE',
-      licenseTitle: 'Civil Defence Fire Safety NOC',
-      licenseNumber: 'CD-NOC-2026-1094',
-      branchId: defaultBranchId,
-      branchName: defaultBranchName,
-      issuedDate: isoOffset(-200),
-      expiryDate: isoOffset(165),
-      renewalFeePaisa: 1_500_000,
-    },
-    {
-      id: 'lic-trade-1',
-      authority: 'MUNICIPAL_TRADE',
-      licenseTitle: 'Municipal Corporation Trade License',
-      licenseNumber: 'MCL-TRD-2025-4410',
-      branchId: defaultBranchId,
-      branchName: defaultBranchName,
-      issuedDate: isoOffset(-375),
-      expiryDate: isoOffset(-10), // Expired
-      renewalFeePaisa: 1_200_000,
-    },
-  ];
-
   const checklist: InspectionChecklistItem[] = [
-    {
-      id: 'chk-1',
-      authority: 'PFA',
-      title: 'PFA Food License & Hygiene Grade Framed at Main Counter',
-      critical: true,
-      completed: true,
-      updatedAt: nowIso,
-    },
-    {
-      id: 'chk-2',
-      authority: 'PFA',
-      title: 'Monthly Pest Control Certificate & Bait Map Signed',
-      critical: true,
-      completed: true,
-      updatedAt: nowIso,
-    },
-    {
-      id: 'chk-3',
-      authority: 'CIVIL_DEFENCE_FIRE',
-      title: 'CO2 & ABC Fire Extinguishers Pressure-Checked & Tagged',
-      critical: true,
-      completed: true,
-      updatedAt: nowIso,
-    },
-    {
-      id: 'chk-4',
-      authority: 'BOILER_GAS',
-      title: 'Kitchen LPG / Gas Leak Solenoid Valve Tested',
-      critical: true,
-      completed: false,
-      updatedAt: nowIso,
-    },
-    {
-      id: 'chk-5',
-      authority: 'MUNICIPAL_TRADE',
-      title: 'Valid Trade License & Signage Fee Receipt On-Site',
-      critical: false,
-      completed: false,
-      updatedAt: nowIso,
-    },
+    { id: 'chk-1', authority: 'PFA', title: 'PFA Food License & Hygiene Grade Framed at Main Counter', critical: true, completed: false, updatedAt: nowIso },
+    { id: 'chk-2', authority: 'PFA', title: 'Monthly Pest Control Certificate & Bait Map Signed', critical: true, completed: false, updatedAt: nowIso },
+    { id: 'chk-3', authority: 'CIVIL_DEFENCE_FIRE', title: 'CO2 & ABC Fire Extinguishers Pressure-Checked & Tagged', critical: true, completed: false, updatedAt: nowIso },
+    { id: 'chk-4', authority: 'BOILER_GAS', title: 'Kitchen LPG / Gas Leak Solenoid Valve Tested', critical: true, completed: false, updatedAt: nowIso },
+    { id: 'chk-5', authority: 'MUNICIPAL_TRADE', title: 'Valid Trade License & Signage Fee Receipt On-Site', critical: false, completed: false, updatedAt: nowIso },
   ];
-
-  return { licenses, checklist };
+  return { licenses: [], checklist };
 }
 
 export function getTenantLicenseVaultState(tenantId: string, db: RektrsDatabase): TenantLicenseVaultState {
   const existing = tenantVaults.get(tenantId);
-  if (existing) return existing;
+  if (existing) {
+    const licenses = existing.licenses.filter(
+      (l) => !SEEDED_LICENSE_IDS.has(l.id) && !SEEDED_LICENSE_NUMBERS.has(l.licenseNumber)
+    );
+    if (licenses.length !== existing.licenses.length) {
+      existing.licenses = licenses;
+      // Seeded licences came with pre-ticked checklist items; reset them.
+      for (const item of existing.checklist) item.completed = false;
+      tenantVaults.set(tenantId, existing);
+    }
+    return existing;
+  }
   const fresh = buildSeedState(db);
   tenantVaults.set(tenantId, fresh);
   return tenantVaults.get(tenantId)!;

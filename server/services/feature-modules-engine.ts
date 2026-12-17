@@ -14,7 +14,9 @@ export type FeatureModuleCode =
   | 'HR_SHIFT_LOSS_PREV'
   | 'TREASURY_FINANCE_PRO'
   | 'EVENTS_CATERING_SUITE'
-  | 'COMPLIANCE_AI_COPILOT';
+  | 'COMPLIANCE_AI_COPILOT'
+  | 'MULTI_BRANCH'
+  | 'FRANCHISE_HQ';
 
 export interface ModuleFeatureItem {
   featureId: string; // Matches EnterpriseSuiteHubView HubTab ID
@@ -45,11 +47,32 @@ export interface FeatureSwitchAuditLog {
   createdAt: string;
 }
 
+export interface BranchPricingConfig {
+  includedBranches: number;
+  extraBranchPricePkr: number;
+  franchiseOutletPricePkr: number;
+  hardBranchLimit: boolean;
+}
+
 export interface TenantFeatureModulesState {
   activePlan: PricingPlanTier;
   modules: CommercialModule[];
   auditLogs: FeatureSwitchAuditLog[];
+  branchPricing?: BranchPricingConfig;
+  branchUsage?: { activeBranches: number; franchiseOutlets: number };
 }
+
+// Owner rates 2026-12-16: extra branch Rs 10,000/mo, franchise outlet
+// Rs 10,000/mo, Franchise HQ add-on Rs 15,000/mo. All Super-Admin editable.
+export const DEFAULT_BRANCH_PRICING: BranchPricingConfig = {
+  includedBranches: 1,
+  extraBranchPricePkr: 10_000,
+  franchiseOutletPricePkr: 10_000,
+  hardBranchLimit: false,
+};
+export const INCLUDED_BRANCHES_BY_PLAN: Record<PricingPlanTier, number> = {
+  STARTER: 1, GROWTH: 1, PRO: 3, ENTERPRISE: 3,
+};
 
 export const PLAN_RANK: Record<PricingPlanTier, number> = {
   STARTER: 1,
@@ -91,7 +114,7 @@ function createDefaultModules(): CommercialModule[] {
           featureId: 'LAN_SYNC',
           name: 'Offline LAN Sync',
           description: 'Local-first offline queue deduplication and LAN terminal sync.',
-          apiPrefixes: ['/api/v1/sync/lan-status'],
+          apiPrefixes: ['/api/v1/sync/lan-status', '/api/v1/sync/lan-batch', '/api/v1/sync/delta'],
           enabled: true,
         },
         {
@@ -158,8 +181,8 @@ function createDefaultModules(): CommercialModule[] {
       features: [
         {
           featureId: 'TABLE_QR_EXPO',
-          name: 'Table QR, Expo & Multi-Branch',
-          description: 'Contactless QR ordering, waiter calls, expo handover & branch rollup.',
+          name: 'Table QR & Expo',
+          description: 'Contactless QR ordering, waiter calls & expo handover.',
           apiPrefixes: ['/api/v1/table-qr-expo'],
           enabled: true,
         },
@@ -205,7 +228,7 @@ function createDefaultModules(): CommercialModule[] {
           featureId: 'PRICEBOOK_PROMOS',
           name: 'Price-Books, Happy-Hour & Combos',
           description: 'Channel markups, time-windowed happy hours & combo savings guard.',
-          apiPrefixes: ['/api/v1/pricebook-promo'],
+          apiPrefixes: ['/api/v1/pricebook-promo', '/api/v1/catalog/happy-hour', '/api/v1/coupons'],
           enabled: true,
         },
         {
@@ -223,10 +246,59 @@ function createDefaultModules(): CommercialModule[] {
           enabled: true,
         },
         {
+          featureId: 'LOYALTY_ORDERING',
+          name: 'Loyalty Points & Direct Ordering',
+          description: 'Customer loyalty accounts, direct web storefront and guest feedback inbox.',
+          apiPrefixes: ['/api/v1/loyalty-ordering'],
+          enabled: true,
+        },
+        {
+          featureId: 'SENDQON_AUTOMATIONS',
+          name: 'WhatsApp & SMS Automations',
+          description: 'Sendqon automation workflows, message outbox and campaign triggers.',
+          apiPrefixes: ['/api/v1/automations', '/api/v1/sendqon', '/api/v1/comms/sendqon'],
+          enabled: true,
+        },
+        {
           featureId: 'MENU_AB_UPSELL',
-          name: 'Menu A/B Testing & Dynamic Upsell',
-          description: 'Live menu price/copy A/B experiments, 1-click winner promotion & POS upsell lift.',
-          apiPrefixes: ['/api/v1/menu-ab-upsell'],
+          name: 'Menu A/B Testing',
+          description: 'Live menu A/B experiments with real assignment, contribution PKR & z-test significance.',
+          apiPrefixes: ['/api/v1/menu-ab-upsell', '/api/v1/growth/ab'],
+          enabled: true,
+        },
+        {
+          featureId: 'UPSELL_RULES',
+          name: 'Dynamic Upsell Rules',
+          description: 'POS, Waiter, QR, Web & Kiosk upsell prompts with attach-rate reporting.',
+          apiPrefixes: ['/api/v1/growth/upsell'],
+          enabled: true,
+        },
+        {
+          featureId: 'ONLINE_ORDERING_PUBLIC',
+          name: 'Public Web Store & QR Guest App',
+          description: 'Tenant-branded storefront, phone-OTP account & unified order pipeline.',
+          apiPrefixes: ['/api/v1/pipeline/storefront', '/api/v1/pipeline/public/orders'],
+          enabled: true,
+        },
+        {
+          featureId: 'SENDQON_INBOX',
+          name: 'Sendqon Messages Inbox',
+          description: 'Two-pane webhook-fed WhatsApp inbox with opt-out & WABA 24h window.',
+          apiPrefixes: ['/api/v1/pipeline/inbox'],
+          enabled: true,
+        },
+        {
+          featureId: 'REVIEW_CENTRE_GBP',
+          name: 'Review Centre & Google Business Profile',
+          description: 'Unified WhatsApp/QR/Google reviews, Mystery Shopper & manager-approved replies.',
+          apiPrefixes: ['/api/v1/consolidation/reviews', '/api/v1/intelligence/gbp'],
+          enabled: true,
+        },
+        {
+          featureId: 'TV_DIGITAL_MENU',
+          name: 'Digital TV Menu & Media Library',
+          description: 'Paired kiosk TV screens, video/GIF heroes & daypart playlists.',
+          apiPrefixes: ['/api/v1/growth/tv'],
           enabled: true,
         },
       ],
@@ -271,8 +343,8 @@ function createDefaultModules(): CommercialModule[] {
     },
     {
       moduleCode: 'TREASURY_FINANCE_PRO',
-      name: 'Treasury, Bank Recon & Franchise HQ',
-      tagline: 'Bank statement matching, CIT vault slips, P&L variance & franchise boardroom.',
+      name: 'Treasury & Bank Recon',
+      tagline: 'Bank statement matching, CIT vault slips & P&L variance.',
       includedFromPlan: 'ENTERPRISE',
       addonPricePkr: 6_000,
       enabled: true,
@@ -282,20 +354,6 @@ function createDefaultModules(): CommercialModule[] {
           name: 'Bank Recon, CIT Vault & P&L Budgets',
           description: 'Auto bank reconciliation, cash-in-transit slips & monthly P&L alerts.',
           apiPrefixes: ['/api/v1/treasury-recon'],
-          enabled: true,
-        },
-        {
-          featureId: 'FRANCHISE',
-          name: 'Franchise & Branches',
-          description: 'Multi-branch registry, royalty rules & centralized branch oversight.',
-          apiPrefixes: ['/api/v1/enterprise/franchise'],
-          enabled: true,
-        },
-        {
-          featureId: 'FRANCHISE_BOARDROOM',
-          name: 'Franchise Billing & Boardroom Pack',
-          description: 'Non-Filer 0% royalty billing, inter-branch stock rebalance & boardroom pack.',
-          apiPrefixes: ['/api/v1/franchise-boardroom'],
           enabled: true,
         },
         {
@@ -369,8 +427,8 @@ function createDefaultModules(): CommercialModule[] {
         },
         {
           featureId: 'PRODUCTION_READINESS_AUDIT',
-          name: 'Production DB, Security & Bank Registry',
-          description: 'Live PostgreSQL/TLS, HMAC/AES key, Trial Balance & traceable bank dropdown audit.',
+          name: 'Bank Accounts & Registry',
+          description: 'Registered bank accounts for reconciliation, cash deposits and IBFT payouts.',
           apiPrefixes: ['/api/v1/production-readiness'],
           enabled: true,
         },
@@ -379,6 +437,61 @@ function createDefaultModules(): CommercialModule[] {
           name: 'License & Compliance Renewal Vault',
           description: 'Multi-authority (PFA, PRA/FBR, Fire NOC, Municipal, Gas) renewal tracking & inspection readiness score.',
           apiPrefixes: ['/api/v1/license-compliance'],
+          enabled: true,
+        },
+      ],
+    },
+    {
+      moduleCode: 'MULTI_BRANCH',
+      name: 'Multi-Branch Operations',
+      tagline: 'Branch registry, consolidated rollup & inter-branch transfers.',
+      includedFromPlan: 'PRO',
+      addonPricePkr: 4_000,
+      enabled: true,
+      features: [
+        {
+          featureId: 'BRANCH_REGISTRY',
+          name: 'Branch Registry & Switcher',
+          description: 'Add and manage company branches with per-branch oversight.',
+          apiPrefixes: ['/api/v1/enterprise/branches', '/api/v1/branch-subscriptions'],
+          enabled: true,
+        },
+        {
+          featureId: 'BRANCH_ROLLUP',
+          name: 'Consolidated Branch Rollup',
+          description: 'Consolidated sales and P&L across all branches.',
+          apiPrefixes: ['/api/v1/table-qr-expo/franchise'],
+          enabled: true,
+        },
+        {
+          featureId: 'INTER_BRANCH',
+          name: 'Inter-Branch Transfers',
+          description: 'Stock transfers and rebalance between branches.',
+          apiPrefixes: ['/api/v1/warehouses/transfers'],
+          enabled: true,
+        },
+      ],
+    },
+    {
+      moduleCode: 'FRANCHISE_HQ',
+      name: 'Franchise HQ',
+      tagline: 'Franchisee registry, royalty rules, royalty billing & boardroom pack.',
+      includedFromPlan: 'ADD_ON_ONLY',
+      addonPricePkr: 15_000,
+      enabled: true,
+      features: [
+        {
+          featureId: 'FRANCHISE',
+          name: 'Franchise & Branches',
+          description: 'Franchisee registry, royalty rules & centralized oversight.',
+          apiPrefixes: ['/api/v1/enterprise/franchise', '/api/v1/franchise-hierarchy'],
+          enabled: true,
+        },
+        {
+          featureId: 'FRANCHISE_BOARDROOM',
+          name: 'Franchise Billing & Boardroom Pack',
+          description: 'Royalty billing, marketing fund & boardroom pack.',
+          apiPrefixes: ['/api/v1/franchise-boardroom'],
           enabled: true,
         },
       ],
@@ -420,6 +533,22 @@ export function getTenantFeatureModulesState(tenantId: string): TenantFeatureMod
 
 /** Merge newly shipped catalog modules/features into persisted tenant state. */
 function reconcileCatalog(state: TenantFeatureModulesState): void {
+  // Migration 2026-12-17: FRANCHISE/FRANCHISE_BOARDROOM moved from
+  // TREASURY_FINANCE_PRO to FRANCHISE_HQ. Preserve prior enablement so no
+  // running tenant loses a feature it had.
+  const legacyTreasury = state.modules.find((m) => m.moduleCode === 'TREASURY_FINANCE_PRO');
+  let legacyFranchiseEnabled: boolean | undefined;
+  if (legacyTreasury) {
+    const legacy = legacyTreasury.features.filter((f) => f.featureId === 'FRANCHISE' || f.featureId === 'FRANCHISE_BOARDROOM');
+    if (legacy.length) {
+      legacyFranchiseEnabled = legacyTreasury.enabled && legacy.some((f) => f.enabled);
+      legacyTreasury.features = legacyTreasury.features.filter((f) => f.featureId !== 'FRANCHISE' && f.featureId !== 'FRANCHISE_BOARDROOM');
+      legacyTreasury.name = 'Treasury & Bank Recon';
+    }
+  }
+  if (!state.branchPricing) {
+    state.branchPricing = { ...DEFAULT_BRANCH_PRICING, includedBranches: INCLUDED_BRANCHES_BY_PLAN[state.activePlan] ?? 1 };
+  }
   const catalog = createDefaultModules();
   for (const catMod of catalog) {
     let mod = state.modules.find((m) => m.moduleCode === catMod.moduleCode);
@@ -438,6 +567,28 @@ function reconcileCatalog(state: TenantFeatureModulesState): void {
         existing.apiPrefixes = catFeat.apiPrefixes;
       }
     }
+  }
+  const franchiseHq = state.modules.find((m) => m.moduleCode === 'FRANCHISE_HQ');
+  if (franchiseHq && legacyFranchiseEnabled !== undefined && !state.auditLogs.some((a) => a.targetId === 'FRANCHISE_HQ_MIGRATION')) {
+    franchiseHq.enabled = legacyFranchiseEnabled;
+    for (const f of franchiseHq.features) f.enabled = legacyFranchiseEnabled;
+    state.auditLogs.unshift({
+      id: `fsw-${crypto.randomUUID().slice(0, 8)}`, scope: 'MODULE', targetId: 'FRANCHISE_HQ_MIGRATION',
+      previousValue: 'TREASURY_FINANCE_PRO', newValue: String(legacyFranchiseEnabled),
+      reason: 'Franchise features moved to Franchise HQ module; prior enablement preserved',
+      createdAt: new Date().toISOString(),
+    });
+  }
+  enforceModuleDependency(state);
+}
+
+/** Franchise HQ needs Multi-Branch: turning Franchise on auto-enables it. */
+export function enforceModuleDependency(state: TenantFeatureModulesState): void {
+  const franchise = state.modules.find((m) => m.moduleCode === 'FRANCHISE_HQ');
+  const multi = state.modules.find((m) => m.moduleCode === 'MULTI_BRANCH');
+  if (franchise?.enabled && multi && !multi.enabled) {
+    multi.enabled = true;
+    for (const f of multi.features) f.enabled = true;
   }
 }
 
@@ -460,7 +611,11 @@ export function ensureFeatureModulesProvisioned(tenantId: string, packageTier: s
     // Reconcile tenants stuck below their paid plan (old STARTER default):
     // upgrade-only, manual toggles above plan are never downgraded.
     const existing = getTenantFeatureModulesState(tenantId);
-    if (PLAN_RANK[existing.activePlan] < PLAN_RANK[tier]) {
+    // Paid plan is source of truth both ways: a tenant grandfathered to
+    // ENTERPRISE defaults must not keep Pro-only options (e.g. New Branch
+    // Setup) on a Growth Rs 12,000 plan. Downgrade preset re-applies plan
+    // entitlements; add-ons are re-enabled only via Super Admin purchase.
+    if (PLAN_RANK[existing.activePlan] !== PLAN_RANK[tier]) {
       applyPricingPlanPreset(existing, tier, tier === 'ENTERPRISE');
     }
     return;
@@ -550,6 +705,45 @@ export function isModuleIncludedInPlan(
   return PLAN_RANK[plan] >= PLAN_RANK[module.includedFromPlan];
 }
 
+/**
+ * Legacy tenant module ids (db.modules M-/P-/E-) -> canonical
+ * feature_modules module. feature_modules is the Super Admin canonical
+ * switchboard: a legacy module is effectively active on the tenant side
+ * only when its canonical module is enabled here AND the tenant toggle
+ * is on. Unmapped legacy ids are not gated by feature_modules.
+ * (Mirrors LEGACY_CONTROL_PLANE_MODULE_MAP in unified-billing-entitlements.)
+ */
+export const LEGACY_MODULE_CANONICAL_MAP: Record<string, FeatureModuleCode> = {
+  'P-01': 'CORE_BRAND_OPS', 'P-04': 'CORE_BRAND_OPS', 'P-05': 'CORE_BRAND_OPS',
+  'P-06': 'CORE_BRAND_OPS', 'P-07': 'CORE_BRAND_OPS', 'P-08': 'CORE_BRAND_OPS',
+  'M-01': 'KITCHEN_GUEST_FLOW', 'M-02': 'KITCHEN_GUEST_FLOW',
+  'M-03': 'KITCHEN_GUEST_FLOW', 'M-04': 'KITCHEN_GUEST_FLOW',
+  'M-05': 'INVENTORY_SUPPLY_ERP', 'M-06': 'INVENTORY_SUPPLY_ERP',
+  'M-07': 'INVENTORY_SUPPLY_ERP', 'M-08': 'INVENTORY_SUPPLY_ERP',
+  'M-09': 'CRM_LOYALTY_GROWTH', 'M-10': 'CRM_LOYALTY_GROWTH',
+  'M-11': 'HR_SHIFT_LOSS_PREV', 'M-12': 'TREASURY_FINANCE_PRO',
+  'M-13': 'COMPLIANCE_AI_COPILOT', 'M-14': 'CORE_BRAND_OPS',
+  'E-01': 'MULTI_BRANCH', 'E-02': 'MULTI_BRANCH',
+  'E-03': 'CRM_LOYALTY_GROWTH', 'E-04': 'CRM_LOYALTY_GROWTH',
+  'E-05': 'HR_SHIFT_LOSS_PREV', 'E-06': 'CRM_LOYALTY_GROWTH',
+  'E-07': 'CRM_LOYALTY_GROWTH', 'E-08': 'TREASURY_FINANCE_PRO',
+};
+
+export function isLegacyModuleCanonicallyEnabled(
+  state: TenantFeatureModulesState,
+  legacyModuleId: string
+): boolean {
+  const code = LEGACY_MODULE_CANONICAL_MAP[legacyModuleId];
+  if (!code) return true;
+  const mod = state.modules.find((m) => m.moduleCode === code);
+  return Boolean(mod?.enabled);
+}
+
+/** Branch add entitlement: Multi-Branch module on (entitled plan/add-on). */
+export function canAddBranch(state: TenantFeatureModulesState): boolean {
+  return isFeatureEffectivelyEnabled(state, 'BRANCH_REGISTRY');
+}
+
 export function isFeatureEffectivelyEnabled(
   state: TenantFeatureModulesState,
   featureId: string
@@ -582,6 +776,12 @@ export function toggleModuleSwitch(
 
   const prev = mod.enabled;
   mod.enabled = Boolean(enabled);
+  if (mod.enabled) for (const f of mod.features) f.enabled = true;
+  if (mod.moduleCode === 'FRANCHISE_HQ' && mod.enabled) enforceModuleDependency(state);
+  if (mod.moduleCode === 'MULTI_BRANCH' && !mod.enabled) {
+    const franchise = state.modules.find((m) => m.moduleCode === 'FRANCHISE_HQ');
+    if (franchise?.enabled) franchise.enabled = false;
+  }
   state.auditLogs.unshift({
     id: `fsw-${crypto.randomUUID().slice(0, 8)}`,
     scope: 'MODULE',
@@ -704,6 +904,48 @@ export function updateModulePricingConfig(
   return { ok: true, module: mod };
 }
 
+export function updateBranchPricingConfig(
+  state: TenantFeatureModulesState,
+  input: Partial<BranchPricingConfig>
+): { ok: true; branchPricing: BranchPricingConfig } | { ok: false; error: string } {
+  const current = state.branchPricing ?? { ...DEFAULT_BRANCH_PRICING };
+  const next = { ...current };
+  for (const key of ['includedBranches', 'extraBranchPricePkr', 'franchiseOutletPricePkr'] as const) {
+    if (input[key] !== undefined) {
+      const v = Math.round(Number(input[key]));
+      if (!Number.isFinite(v) || v < 0) return { ok: false, error: `${key} must be a non-negative integer.` };
+      next[key] = v;
+    }
+  }
+  if (input.hardBranchLimit !== undefined) next.hardBranchLimit = Boolean(input.hardBranchLimit);
+  state.branchPricing = next;
+  state.auditLogs.unshift({
+    id: `fsw-${crypto.randomUUID().slice(0, 8)}`, scope: 'PRICING', targetId: 'BRANCH_PRICING',
+    previousValue: JSON.stringify(current), newValue: JSON.stringify(next),
+    reason: 'Updated branch / franchise outlet pricing', createdAt: new Date().toISOString(),
+  });
+  return { ok: true, branchPricing: next };
+}
+
+export function computeBranchBilling(state: TenantFeatureModulesState) {
+  const pricing = state.branchPricing ?? { ...DEFAULT_BRANCH_PRICING, includedBranches: INCLUDED_BRANCHES_BY_PLAN[state.activePlan] ?? 1 };
+  const usage = state.branchUsage ?? { activeBranches: 1, franchiseOutlets: 0 };
+  const multiOn = isFeatureEffectivelyEnabled(state, 'BRANCH_REGISTRY');
+  const franchiseOn = isFeatureEffectivelyEnabled(state, 'FRANCHISE');
+  const extraBranches = multiOn ? Math.max(0, usage.activeBranches - pricing.includedBranches) : 0;
+  const extraBranchChargePkr = extraBranches * pricing.extraBranchPricePkr;
+  const franchiseOutletChargePkr = franchiseOn ? usage.franchiseOutlets * pricing.franchiseOutletPricePkr : 0;
+  return {
+    ...pricing,
+    activeBranches: usage.activeBranches,
+    franchiseOutlets: usage.franchiseOutlets,
+    extraBranches,
+    extraBranchChargePkr,
+    franchiseOutletChargePkr,
+    branchChargesPkr: extraBranchChargePkr + franchiseOutletChargePkr,
+  };
+}
+
 export function buildFeatureModulesOverview(state: TenantFeatureModulesState) {
   const modules = state.modules.map((mod) => {
     const includedInCurrentPlan = isModuleIncludedInPlan(mod, state.activePlan);
@@ -725,19 +967,22 @@ export function buildFeatureModulesOverview(state: TenantFeatureModulesState) {
   const totalFeatures = modules.reduce((s, m) => s + m.features.length, 0);
   const planBasePricePkr = PLAN_BASE_PRICE_PKR[state.activePlan];
   const activeAddonsPkr = modules.reduce((s, m) => s + m.billableAddonPkr, 0);
+  const branchBilling = computeBranchBilling(state);
 
   return {
     activePlan: state.activePlan,
     billingSummary: {
       planBasePricePkr,
       activeAddonsPkr,
-      totalMonthlyPkr: planBasePricePkr + activeAddonsPkr,
+      branchChargesPkr: branchBilling.branchChargesPkr,
+      totalMonthlyPkr: planBasePricePkr + activeAddonsPkr + branchBilling.branchChargesPkr,
       enabledModulesCount: modules.filter((m) => m.enabled).length,
       totalModulesCount: modules.length,
       enabledFeaturesCount: enabledFeatureIds.length,
       totalFeaturesCount: totalFeatures,
     },
     enabledFeatureIds,
+    branchPricing: branchBilling,
     modules,
     auditLogs: state.auditLogs.slice(0, 25),
   };
@@ -748,30 +993,67 @@ export function buildFeatureModulesOverview(state: TenantFeatureModulesState) {
  * Checks if an incoming API request targets a feature that has been switched OFF for the tenant.
  * Returns clean 403 FEATURE_MODULE_DISABLED without affecting any other module or core POS routes.
  */
+export type CanonicalEntitlementChecker = (
+  tenantId: string,
+  moduleCode: FeatureModuleCode,
+  options?: { branchId?: string | null; franchiseId?: string | null }
+) => { entitled: boolean; reason: string };
+
+let canonicalEntitlementChecker: CanonicalEntitlementChecker | null = null;
+
+export function registerCanonicalEntitlementChecker(checker: CanonicalEntitlementChecker | null): void {
+  canonicalEntitlementChecker = checker;
+}
+
 export function createFeatureGateMiddleware() {
   return (req: Request, res: Response, next: NextFunction): void => {
     const path = req.path || '';
-    if (!path.startsWith('/api/v1/') || path.startsWith('/api/v1/feature-modules')) {
+    if (
+      !path.startsWith('/api/v1/') ||
+      path.startsWith('/api/v1/feature-modules') ||
+      path.startsWith('/api/v1/billing-entitlements') ||
+      path.startsWith('/api/v1/billing-operations') ||
+      path.startsWith('/api/v1/platform-ops') ||
+      path.startsWith('/api/v1/workspaces') ||
+      path.startsWith('/api/v1/ops-intel') ||
+      path.startsWith('/api/v1/gated-features')
+    ) {
       next();
       return;
     }
 
     let tenantId = 'rektrs-flagship';
+    let branchId: string | null = null;
+    let franchiseId: string | null = null;
     try {
-      tenantId = getRequestScope().tenantId;
+      const scope = getRequestScope();
+      tenantId = scope.tenantId;
+      branchId = scope.user?.branchId ?? null;
+      franchiseId = scope.user?.franchiseId ?? null;
     } catch {
       next();
       return;
     }
 
     const state = getTenantFeatureModulesState(tenantId);
+    // Longest matching prefix wins, so a specific feature gate
+    // (e.g. branch rollup) is not shadowed by a broader module prefix.
+    let best: { mod: CommercialModule; feat: ModuleFeatureItem; len: number } | null = null;
     for (const mod of state.modules) {
       for (const feat of mod.features) {
-        const matched = feat.apiPrefixes.some(
-          (prefix) => path === prefix || path.startsWith(`${prefix}/`)
-        );
-        if (!matched) continue;
-        if (!mod.enabled || !feat.enabled) {
+        for (const prefix of feat.apiPrefixes) {
+          if (path === prefix || path.startsWith(`${prefix}/`)) {
+            if (!best || prefix.length > best.len) best = { mod, feat, len: prefix.length };
+          }
+        }
+      }
+    }
+    if (best) {
+      const { mod, feat } = best;
+      const canonicalMode = process.env.RESTU_CANONICAL_ENTITLEMENTS_MODE === 'canonical';
+      if (canonicalMode && canonicalEntitlementChecker && !feat.coreProtected) {
+        const verdict = canonicalEntitlementChecker(tenantId, mod.moduleCode, { branchId, franchiseId });
+        if (!verdict.entitled) {
           res.status(403).json({
             ok: false,
             code: 'FEATURE_MODULE_DISABLED',
@@ -779,12 +1061,26 @@ export function createFeatureGateMiddleware() {
             moduleName: mod.name,
             featureId: feat.featureId,
             featureName: feat.name,
+            entitlementReason: verdict.reason,
             includedFromPlan: mod.includedFromPlan,
             addonPricePkr: mod.addonPricePkr,
-            message: `${feat.name} (${mod.name}) is currently turned OFF for this tenant. Enable it in Modules & Pricing Controls to use this feature.`,
+            message: `${feat.name} (${mod.name}) is not enabled on your current subscription. Upgrade your plan or activate the add-on from Subscription & Modules.`,
           });
           return;
         }
+      } else if (!mod.enabled || !feat.enabled) {
+        res.status(403).json({
+          ok: false,
+          code: 'FEATURE_MODULE_DISABLED',
+          moduleCode: mod.moduleCode,
+          moduleName: mod.name,
+          featureId: feat.featureId,
+          featureName: feat.name,
+          includedFromPlan: mod.includedFromPlan,
+          addonPricePkr: mod.addonPricePkr,
+          message: `${feat.name} (${mod.name}) is currently turned OFF for this tenant. Enable it from your tenant dashboard Modules tab to use this feature.`,
+        });
+        return;
       }
     }
 

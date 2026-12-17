@@ -15,6 +15,10 @@ export interface TableQrOrderItem {
 export interface TableQrOrderRecord {
   id: string;
   orderCode: string;
+  /** Real POS order (db.orders) + KDS ticket created for this QR order. */
+  posOrderId?: string;
+  posOrderNumber?: string;
+  kdsTicketId?: string;
   tableId: string;
   tableName: string;
   guestName: string;
@@ -88,8 +92,12 @@ export function createPublicTableQrOrder(
   }
 ): { ok: true; order: TableQrOrderRecord } | { ok: false; error: string; message: string } {
   const table = (db.tables || []).find((t) => t.id === params.tableId || t.name === params.tableId);
-  const resolvedTableId = table?.id || params.tableId;
-  const resolvedTableName = table?.name || `Table ${params.tableId}`;
+  if (!table) {
+    // No fake tables: a QR order must land on a real tenant table.
+    return { ok: false, error: 'TABLE_NOT_FOUND', message: 'This table QR is not linked to a table in this restaurant. Please ask the staff for help.' };
+  }
+  const resolvedTableId = table.id;
+  const resolvedTableName = table.name;
 
   if (!Array.isArray(params.items) || params.items.length === 0) {
     return { ok: false, error: 'EMPTY_ORDER', message: 'Select at least one menu item to place a table order.' };
@@ -127,24 +135,95 @@ export function createPublicTableQrOrder(
   const taxPaisa = isTaxFree ? 0 : Math.round((subtotalPaisa * taxBps) / 10000);
   const totalPaisa = subtotalPaisa + taxPaisa;
 
-  const order: TableQrOrderRecord = {
-    id: `tqr-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
-    orderCode: `QR-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+  const nowIso = new Date().toISOString();
+  const guestName = (params.guestName || 'Table Guest').trim().slice(0, 60);
+
+  // Connected to the real tenant DB: the QR order becomes a normal POS
+  // order (db.orders, channel QR_GUEST, FIRED) with an ACTIVE KDS ticket,
+  // so POS floor, KDS and reports all see it — not a side-store record.
+  const seq = (db.nextOrderSeq = (db.nextOrderSeq || 1000) + 1);
+  const posOrderId = `ord-qr-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
+  const posOrderNumber = `QR-${seq}`;
+  const orderItems = resolvedItems.map((line, idx) => {
+    const menuItem = (db.catalog || []).find((m) => m.id === line.menuItemId);
+    return {
+      lineId: `${posOrderId}-l${idx + 1}`,
+      itemId: line.menuItemId,
+      name: line.name,
+      urduName: menuItem?.urduName,
+      station: menuItem?.station || ('Grill' as const),
+      prepMinutes: menuItem?.prepMinutes || 10,
+      qty: line.qty,
+      unitPricePaisa: line.unitPricePaisa,
+      discountPaisa: 0,
+      note: line.note,
+      modifiers: [],
+      allergens: menuItem?.allergens,
+    };
+  });
+  db.orders.unshift({
+    id: posOrderId,
+    orderNumber: posOrderNumber,
+    idempotencyKey: `table-qr:${posOrderId}`,
+    shiftId: db.currentShift?.id || 'NO_SHIFT',
+    channel: 'QR_GUEST',
     tableId: resolvedTableId,
     tableName: resolvedTableName,
-    guestName: (params.guestName || 'Table Guest').trim().slice(0, 60),
+    customerName: guestName,
+    deliveryFeePaisa: 0,
+    status: 'FIRED',
+    items: orderItems,
+    subtotalPaisa,
+    discountPaisa: 0,
+    taxPaisa,
+    taxRateLabel: isTaxFree ? 'No Tax' : `${((taxBps || 0) / 100).toFixed(0)}%`,
+    tipPaisa: 0,
+    taxExempt: isTaxFree,
+    orderNote: `Table QR self-order · ${resolvedTableName}`,
+    totalPaisa,
+    tenders: [],
+    changeDuePaisa: 0,
+    createdAt: nowIso,
+  });
+  const kdsTicketId = `kds-qr-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
+  db.kdsTickets.unshift({
+    id: kdsTicketId,
+    orderId: posOrderId,
+    orderNumber: posOrderNumber,
+    channel: 'QR_GUEST',
+    tableName: resolvedTableName,
+    waiterOrCashier: guestName,
+    stationFilter: 'All',
+    status: 'ACTIVE',
+    createdAt: nowIso,
+    elapsedSecondsOffset: 0,
+    items: orderItems,
+  });
+  table.status = 'OCCUPIED';
+  table.activeOrderId = posOrderId;
+  table.billPaisa = (table.billPaisa || 0) + totalPaisa;
+
+  const order: TableQrOrderRecord = {
+    id: `tqr-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`,
+    orderCode: posOrderNumber,
+    posOrderId,
+    posOrderNumber,
+    kdsTicketId,
+    tableId: resolvedTableId,
+    tableName: resolvedTableName,
+    guestName,
     guestPhone: params.guestPhone ? String(params.guestPhone).trim().slice(0, 24) : undefined,
     items: resolvedItems,
     subtotalPaisa,
     taxPaisa,
     totalPaisa,
-    status: 'READY_FOR_EXPO',
+    status: 'PENDING_KITCHEN',
     expoChecklist: {
       itemsVerified: false,
       condimentsPacked: false,
       tamperSealApplied: false,
     },
-    createdAt: new Date().toISOString(),
+    createdAt: nowIso,
   };
 
   state.qrOrders.unshift(order);

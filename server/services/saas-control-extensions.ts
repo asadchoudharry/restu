@@ -122,9 +122,14 @@ export interface TenantEnterpriseOverride {
   province?: 'PUNJAB' | 'SINDH' | 'KP' | 'ICT';
 }
 
+// Canonical included branches (feature_modules INCLUDED_BRANCHES_BY_PLAN +
+// unified billing): Starter 1 / Growth (Rs 12,000) 1 / Pro 3 included,
+// extra branches only via entitled plan or paid add-on / Super Admin
+// custom_branches_limit override. Pro quota 5 = included 3 + add-on room
+// already sold on that tier; Growth must NOT show an Add Branch option.
 export const PLAN_BRANCH_QUOTAS: Record<PlanId, number> = {
   starter: 1,
-  growth: 2,
+  growth: 1,
   pro: 5,
 };
 
