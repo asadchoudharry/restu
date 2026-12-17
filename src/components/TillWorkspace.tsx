@@ -190,7 +190,11 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
 
   // Open Shift Modal state
-  const [openFloatPaisa, setOpenFloatPaisa] = useState<number>(1000000);
+  const [openFloatPaisa, setOpenFloatPaisa] = useState<number>(0);
+  const [openDenomCounts, setOpenDenomCounts] = useState<Record<number, number>>({});
+  const [retainedFloatPkr, setRetainedFloatPkr] = useState<string>('');
+  const [handoverDestination, setHandoverDestination] = useState<'OWNER' | 'BANK' | 'SAFE' | 'COUNTER'>('OWNER');
+  const [handoverRecipient, setHandoverRecipient] = useState<string>('');
 
   // Modifier / Combo Drawer state (Screen 04)
   const [drawerItem, setDrawerItem] = useState<MenuItem | null>(null);
@@ -297,6 +301,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
 
   // Thermal Receipt, Daily Z-Report Quick Preview & Customer Pole Display Modals
   const [receiptOrder, setReceiptOrder] = useState<Order | null>(null);
+  const [billViewOrder, setBillViewOrder] = useState<Order | null>(null);
   const [receiptPrintState, setReceiptPrintState] = useState<'idle' | 'printing' | 'printed' | 'failed'>('idle');
   const [receiptWidth, setReceiptWidth] = useState<'80mm' | '58mm'>('80mm');
   const [zPreviewOpen, setZPreviewOpen] = useState(false);
@@ -792,10 +797,13 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
 
   // Open Shift handler
   const handleOpenShift = async () => {
+    const denominations: Record<string, number> = {};
+    for (const d of DENOMINATIONS) { const c = openDenomCounts[d.valuePaisa] || 0; if (c > 0) denominations[String(Math.round(d.valuePaisa / 100))] = c; }
+    const denomTotal = DENOMINATIONS.reduce((s, d) => s + (openDenomCounts[d.valuePaisa] || 0) * d.valuePaisa, 0);
     const res = await fetch('/api/v1/shifts/open', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ openingFloatPaisa: openFloatPaisa }),
+      body: JSON.stringify({ openingFloatPaisa: denomTotal > 0 ? denomTotal : openFloatPaisa, denominations: Object.keys(denominations).length ? denominations : undefined }),
     });
     const data = await res.json();
     if (res.ok) {
@@ -1210,6 +1218,9 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         countedCashPaisa,
         varianceReason,
         denominations: Object.keys(denominations).length > 0 ? denominations : undefined,
+        retainedFloatPaisa: retainedFloatPkr.trim() === '' ? (ctx.shift?.openingFloatPaisa || 0) : Math.max(0, Math.round(Number(retainedFloatPkr) * 100)),
+        handoverDestination,
+        handoverRecipient: handoverRecipient.trim(),
         idempotencyKey: ctx.shift ? `close-z-${ctx.shift.id}` : undefined,
       }),
     });
@@ -1252,14 +1263,14 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   if (!ctx.shift || ctx.shift.status !== 'OPEN') {
     return (
       <div className="h-full flex items-center justify-center p-6 bg-[#F8FAFC]">
-        <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6">
+        <div className="w-full max-w-xl bg-white border border-slate-200 rounded-xl p-6 max-h-full overflow-y-auto">
           <div className="flex items-center justify-between mb-4">
             <div>
               <p className="text-xs font-medium text-slate-500">{ctx.branchName}</p>
               <h2 className="text-xl font-bold text-slate-900">Open Sequential Shift</h2>
             </div>
             <span className="px-2.5 py-1 bg-emerald-50 text-emerald-700 font-mono-tabular text-xs font-semibold rounded-md">
-              Shift #{zResult ? zResult.shiftNumber + 1 : 16}
+              Shift #{(ctx.zReports[0]?.shiftNumber || 0) + 1}
             </span>
           </div>
 
@@ -1291,8 +1302,25 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             </div>
           )}
 
+          {ctx.zReports[0] && (
+            <div className="mb-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-sm">
+              <div className="flex justify-between"><span className="text-slate-600">Previous Close-Z #{ctx.zReports[0].shiftNumber} counted</span><strong>{formatPKR(ctx.zReports[0].countedCashPaisa)}</strong></div>
+              <div className="flex justify-between"><span className="text-slate-600">Safe drop</span><strong>{formatPKR(ctx.zReports[0].cashDropPaisa || 0)}</strong></div>
+              <div className="flex justify-between text-emerald-800"><span>Till mein bakaya (opening hona chahiye)</span><strong>{formatPKR(ctx.zReports[0].retainedFloatPaisa ?? ctx.zReports[0].nextOpeningFloatPaisa ?? 0)}</strong></div>
+            </div>
+          )}
+          <p className="text-sm font-semibold text-slate-800 mb-2">Opening Cash Count — notes gin kar dalen</p>
+          <div className="grid grid-cols-2 gap-2 mb-3">
+            {DENOMINATIONS.map((d) => (
+              <label key={d.valuePaisa} className="flex items-center justify-between gap-2 border border-slate-200 rounded-lg px-2 py-1.5 text-xs">
+                <span className="font-semibold">{d.label}</span>
+                <input type="number" min={0} value={openDenomCounts[d.valuePaisa] || 0} onChange={(e) => setOpenDenomCounts((prev) => ({ ...prev, [d.valuePaisa]: Math.max(0, Number(e.target.value)) }))} className="w-16 h-9 text-center border border-slate-200 rounded-md font-bold" />
+              </label>
+            ))}
+          </div>
+          <div className="flex justify-between mb-4 text-sm font-bold"><span>Counted Opening Float</span><span>{formatPKR(DENOMINATIONS.reduce((s, d) => s + (openDenomCounts[d.valuePaisa] || 0) * d.valuePaisa, 0) || openFloatPaisa)}</span></div>
           <p className="text-sm text-slate-600 mb-3">
-            Select opening till cash float for Counter Till 01:
+            Ya quick opening float select karein:
           </p>
 
           <div className="grid grid-cols-4 gap-2 mb-4">
@@ -1344,6 +1372,20 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   }
 
   const heldOrFiredOrders = ctx.orders.filter((o) => o.status === 'HELD' || o.status === 'FIRED');
+  // Bill before payment: totals + direct pre-bill print for any held/open order.
+  const preBillTotals = (ord: Order) => {
+    const sub = ord.items.reduce((sum, it) => sum + Math.max(0, it.unitPricePaisa * it.qty - (it.discountPaisa || 0)), 0);
+    const net = Math.max(0, sub - (ord.discountPaisa || 0));
+    const svc = ord.serviceChargePaisa || 0;
+    const cashTax = taxConfigured ? computeDualTax(net, [{ method: 'CASH', amountPaisa: net }], dualTaxActive, zatcaActive, Boolean(ord.taxExempt), ctx.taxConfig).taxPaisa : 0;
+    const digitalTax = taxConfigured ? computeDualTax(net, [{ method: 'RAAST', amountPaisa: net }], dualTaxActive, zatcaActive, Boolean(ord.taxExempt), ctx.taxConfig).taxPaisa : 0;
+    return { sub, net, svc, cashTax, digitalTax, cashTotal: net + cashTax + svc, digitalTotal: net + digitalTax + svc };
+  };
+  const printPreBill = async (ord: Order) => {
+    const x = preBillTotals(ord);
+    const job = await hardwareHub.printGuestPreBill({ branchName: ctx.branchName, tableName: ord.tableName || ord.orderNumber, items: ord.items, subtotalPaisa: x.sub, discountPaisa: ord.discountPaisa || 0, serviceChargePaisa: x.svc, cashTaxPaisa: x.cashTax, digitalTaxPaisa: x.digitalTax, cashTotalPaisa: x.cashTotal, digitalTotalPaisa: x.digitalTotal, customerName: ord.customerName, dualTaxActive: dualTaxActive && x.cashTax !== x.digitalTax, logoUrl: ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl || '', businessName: ctx.businessProfile?.businessName || ctx.enterpriseProfile?.legalName || ctx.branchName, receiptFooter: ctx.businessProfile?.receiptFooter || ctx.enterpriseProfile?.receiptFooter || '' });
+    showToast(job.printStatus === 'PRINTED' ? 'ok' : 'err', `Pre-Bill ${ord.orderNumber}: ${job.statusMessage}`);
+  };
   const settledOrRefundedOrders = ctx.orders.filter((o) => o.status === 'PAID' || o.status === 'REFUNDED');
 
   return (
@@ -1479,6 +1521,20 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                       <div className="flex flex-wrap gap-1.5">
                         <button
                           type="button"
+                          onClick={() => setBillViewOrder(ord)}
+                          className="px-3 py-2 text-sm font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-md cursor-pointer"
+                        >
+                          Bill View
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void printPreBill(ord)}
+                          className="px-3 py-2 text-sm font-bold text-emerald-900 bg-emerald-100 hover:bg-emerald-200 border border-emerald-300 rounded-md cursor-pointer"
+                        >
+                          Print Pre-Bill
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => {
                             setAmendTargetOrder(ord);
                             setAmendNote('TEZ MIRCH + EXTRA GARLIC');
@@ -1527,21 +1583,6 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                           className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
                         >
                           Edit in Till
-                        </button>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const sub = ord.items.reduce((sum,it)=>sum+Math.max(0,it.unitPricePaisa*it.qty-(it.discountPaisa||0)),0);
-                            const net = Math.max(0, sub-(ord.discountPaisa||0));
-                            const cTax = taxConfigured ? computeDualTax(net,[{method:'CASH',amountPaisa:net}],dualTaxActive,zatcaActive,Boolean(ord.taxExempt),ctx.taxConfig).taxPaisa : 0;
-                            const dTax = taxConfigured ? computeDualTax(net,[{method:'RAAST',amountPaisa:net}],dualTaxActive,zatcaActive,Boolean(ord.taxExempt),ctx.taxConfig).taxPaisa : 0;
-                            const svc = ord.serviceChargePaisa||0;
-                            const job = await hardwareHub.printGuestPreBill({branchName:ctx.branchName,tableName:ord.tableName||ord.orderNumber,items:ord.items,subtotalPaisa:sub,discountPaisa:ord.discountPaisa||0,serviceChargePaisa:svc,cashTaxPaisa:cTax,digitalTaxPaisa:dTax,cashTotalPaisa:net+cTax+svc,digitalTotalPaisa:net+dTax+svc,customerName:ord.customerName,dualTaxActive:dualTaxActive&&cTax!==dTax,logoUrl:ctx.businessProfile?.logoDataUrl||ctx.enterpriseProfile?.logoUrl||'',businessName:ctx.businessProfile?.businessName||ctx.enterpriseProfile?.legalName||ctx.branchName,receiptFooter:ctx.businessProfile?.receiptFooter||ctx.enterpriseProfile?.receiptFooter||''});
-                            showToast('ok', `Pre-Bill ${ord.orderNumber}: ${job.statusMessage}`);
-                          }}
-                          className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
-                        >
-                          Print Pre-Bill
                         </button>
                         <button
                           type="button"
@@ -1838,9 +1879,9 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
               <div className="flex items-center justify-between border-b border-slate-100 pb-4">
                 <div>
                   <p className="text-xs font-semibold text-slate-500">Step 1 — Blind PKR Denomination Grid · Step 2 — Variance & Pre-Close Checks</p>
-                  <h2 className="text-xl font-bold text-slate-900">Blind Close-Z &amp; Denomination Count</h2>
+                  <h2 className="text-xl font-bold text-slate-900">Day Close (Z) &amp; Denomination Count</h2>
                   <p className="text-sm text-slate-500">
-                    Shift #{ctx.shift.shiftNumber} · Expected cash is strictly hidden until sealed (R-19/R-27)
+                    Shift #{ctx.shift.shiftNumber} · Sale, cash in/out aur expected bakaya neeche detail mein hai
                   </p>
                 </div>
                 <button
@@ -1894,6 +1935,34 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 </div>
               )}
 
+              {(() => {
+                const shift = ctx.shift!;
+                const paid = ctx.orders.filter((o) => o.shiftId === shift.id && o.status === 'PAID');
+                const totalSale = paid.reduce((sum, o) => sum + (o.totalPaisa || 0), 0);
+                const cashSale = paid.reduce((sum, o) => sum + o.tenders.filter((t) => t.method === 'CASH').reduce((a, t) => a + Math.max(0, t.amountPaisa - (o.changeDuePaisa || 0)), 0), 0);
+                const digitalSale = paid.reduce((sum, o) => sum + o.tenders.filter((t) => t.method !== 'CASH' && t.method !== 'UDHAAR' && t.method !== 'CORPORATE_KHATA').reduce((a, t) => a + t.amountPaisa, 0), 0);
+                const cashIn = shift.cashEvents.filter((e) => e.type === 'PAY_IN').reduce((a, e) => a + e.amountPaisa, 0);
+                const cashOut = shift.cashEvents.filter((e) => e.type !== 'PAY_IN' && e.type !== 'NO_SALE').reduce((a, e) => a + e.amountPaisa, 0);
+                const expected = shift.openingFloatPaisa + cashSale + cashIn - cashOut;
+                const rows: Array<[string, number]> = [['Opening Float', shift.openingFloatPaisa], [`Total Sale (${paid.length} bills)`, totalSale], ['Cash Sale', cashSale], ['Digital / Card Sale', digitalSale], ['Cash In', cashIn], ['Cash Out', -cashOut], ['Expected Bakaya Cash in Till', expected]];
+                return (
+                  <div className="border border-slate-200 rounded-xl p-4 space-y-1.5 text-sm">
+                    <h3 className="font-bold text-slate-900 pb-2 border-b border-slate-100">Day Close Detail — Session Summary</h3>
+                    {rows.map(([label, val]) => (
+                      <div key={label} className={`flex justify-between ${label.startsWith('Expected') ? 'font-bold text-base pt-2 border-t border-slate-100' : ''}`}><span className="text-slate-600">{label}</span><span className="font-mono-tabular font-semibold">{formatPKR(val)}</span></div>
+                    ))}
+                    {shift.cashEvents.length > 0 && (
+                      <div className="pt-2 border-t border-slate-100 space-y-1">
+                        <p className="text-xs font-bold text-slate-700">Cash In / Out Detail</p>
+                        {shift.cashEvents.map((e) => (
+                          <div key={e.id} className="flex justify-between text-xs"><span className="text-slate-600">{e.type === 'PAY_IN' ? 'IN' : 'OUT'} · {e.reason} · {e.createdBy}</span><span className="font-mono-tabular">{formatPKR(e.amountPaisa)}</span></div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {DENOMINATIONS.map((d) => {
                   const count = denomCounts[d.valuePaisa] || 0;
@@ -1938,6 +2007,31 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 <span className="text-2xl font-bold text-slate-900 font-mono-tabular">
                   {formatPKR(DENOMINATIONS.reduce((s, d) => s + (denomCounts[d.valuePaisa] || 0) * d.valuePaisa, 0))}
                 </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block border border-slate-200 rounded-lg p-3">
+                  <span className="text-xs font-semibold text-slate-700 block mb-1">Till mein bakaya rakhen (kal opening float) PKR</span>
+                  <input type="number" min={0} placeholder={String(Math.round((ctx.shift.openingFloatPaisa || 0) / 100))} value={retainedFloatPkr} onChange={(e) => setRetainedFloatPkr(e.target.value)} className="w-full h-11 px-3 border border-slate-300 rounded-lg font-mono-tabular" />
+                </label>
+                <div className="border border-emerald-200 bg-emerald-50 rounded-lg p-3">
+                  <span className="text-xs font-semibold text-emerald-800 block mb-1">Cash Handover Amount</span>
+                  <span className="text-xl font-bold font-mono-tabular">{formatPKR(Math.max(0, DENOMINATIONS.reduce((sum, d) => sum + (denomCounts[d.valuePaisa] || 0) * d.valuePaisa, 0) - (retainedFloatPkr.trim() === '' ? (ctx.shift.openingFloatPaisa || 0) : Math.max(0, Math.round(Number(retainedFloatPkr) * 100)))))}</span>
+                </div>
+              </div>
+
+              <div className="border border-slate-200 rounded-xl p-4 space-y-3">
+                <p className="text-sm font-bold text-slate-900">Cash Handover — cash kahan ja raha hai?</p>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {([['OWNER','Owner ko'],['BANK','Bank'],['SAFE','Safe'],['COUNTER','Counter mein']] as const).map(([val,label]) => (
+                    <button key={val} type="button" onClick={() => setHandoverDestination(val)} className={`min-h-[44px] rounded-lg border text-sm font-semibold cursor-pointer ${handoverDestination === val ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-700 border-slate-200'}`}>{label}</button>
+                  ))}
+                </div>
+                <label className="block">
+                  <span className="text-xs font-semibold text-slate-700 block mb-1">Kis ke handover kiya (naam)</span>
+                  <input type="text" value={handoverRecipient} onChange={(e) => setHandoverRecipient(e.target.value)} placeholder="Maslan: Owner / Manager ka naam" className="w-full h-11 px-3 border border-slate-300 rounded-lg" />
+                </label>
+                <p className="text-xs text-slate-500">Ledger posting har surat hogi: Owner = Owner Drawings, Bank = Cash in Bank, Safe = Safe Deposit, Counter bakaya = kal opening float.</p>
               </div>
 
               <div>
@@ -2244,7 +2338,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
               </div>
 
               <div className="flex items-center gap-1 overflow-x-auto max-w-full">
-                {(['All', 'Grill', 'Fryer', 'Karahi', 'Tandoor', 'Drinks'] as const).map((st) => (
+                {(['All', 'Grill', 'BBQ', 'Fryer', 'Karahi', 'Tandoor', 'Chinese', 'Rice & Biryani', 'Fast Food', 'Continental', 'Soup', 'Salad & Raita', 'Drinks', 'Dessert', 'Tea & Juice'] as const).map((st) => (
                   <button
                     key={st}
                     type="button"
@@ -4899,6 +4993,44 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
           </div>
         </div>
       )}
+
+      {/* Bill View (pre-bill) — customer bill before payment, from Held/Open */}
+      {billViewOrder && (() => {
+        const x = preBillTotals(billViewOrder);
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+            <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col max-h-[92vh]">
+              <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+                <span className="text-sm font-bold text-slate-900">Bill View — {billViewOrder.orderNumber}{billViewOrder.tableName ? ` · ${billViewOrder.tableName}` : ''}</span>
+                <button type="button" onClick={() => setBillViewOrder(null)} className="p-1.5 hover:bg-slate-200 rounded-lg cursor-pointer"><X className="w-4 h-4" /></button>
+              </div>
+              <div className="flex-1 overflow-y-auto p-5 space-y-3 text-sm">
+                <p className="text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-3 py-2">Guest Check / Pre-Bill — payment abhi baqi hai</p>
+                <ul className="space-y-1.5">
+                  {billViewOrder.items.map((it) => (
+                    <li key={it.lineId} className="flex justify-between gap-3">
+                      <span>{it.qty}x {it.name} <span className="text-xs text-slate-400">[{it.station}]</span></span>
+                      <span className="tabular-nums">{formatPKR(it.unitPricePaisa * it.qty)}</span>
+                    </li>
+                  ))}
+                </ul>
+                <div className="border-t border-dashed border-slate-300 pt-2 space-y-1 tabular-nums">
+                  <div className="flex justify-between"><span>Subtotal</span><span>{formatPKR(x.sub)}</span></div>
+                  {(billViewOrder.discountPaisa || 0) > 0 && <div className="flex justify-between"><span>Discount</span><span>-{formatPKR(billViewOrder.discountPaisa || 0)}</span></div>}
+                  {x.svc > 0 && <div className="flex justify-between"><span>Service Charge</span><span>{formatPKR(x.svc)}</span></div>}
+                  {x.cashTax > 0 && <div className="flex justify-between"><span>Tax</span><span>{formatPKR(x.cashTax)}</span></div>}
+                  <div className="flex justify-between text-base font-extrabold text-slate-900 border-t border-slate-200 pt-2"><span>Total Payable</span><span>{formatPKR(x.cashTotal)}</span></div>
+                  {dualTaxActive && x.cashTax !== x.digitalTax && <div className="flex justify-between text-slate-600"><span>Digital Total</span><span>{formatPKR(x.digitalTotal)}</span></div>}
+                </div>
+              </div>
+              <div className="px-5 py-3.5 border-t border-slate-200 flex gap-2">
+                <button type="button" onClick={() => void printPreBill(billViewOrder)} className="flex-1 px-4 py-2.5 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg cursor-pointer">Print Pre-Bill</button>
+                <button type="button" onClick={() => { setActiveHeldOrder(billViewOrder); setBillViewOrder(null); setTenderLines([]); setCheckoutOpen(true); }} className="flex-1 px-4 py-2.5 text-sm font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer">Recall &amp; Pay</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 58/80mm Thermal Receipt Preview & Fiscal QR Modal */}
       {receiptOrder && (

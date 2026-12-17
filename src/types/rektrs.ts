@@ -876,6 +876,9 @@ export interface ShiftState {
   openingFloatPaisa: number;
   status: 'OPEN' | 'CLOSED';
   cashEvents: CashEvent[];
+  openingDenominations?: Record<string, number>;
+  expectedOpeningPaisa?: number | null;
+  openingVariancePaisa?: number | null;
   hygieneChecklistDone: boolean;
   hygieneSignedBy?: string;
 }
@@ -903,6 +906,12 @@ export interface ZReportSnapshot {
   variancePaisa: number;
   varianceReason?: string;
   denominations?: Record<string, number>;
+  orderCount?: number;
+  cashDropPaisa?: number;
+  retainedFloatPaisa?: number;
+  nextOpeningFloatPaisa?: number;
+  cashEvents?: CashEvent[];
+  cashHandover?: { destination: 'OWNER' | 'BANK' | 'SAFE' | 'COUNTER'; recipientName: string; amountPaisa: number; retainedPaisa: number };
   approvedBy?: string;
   idempotencyKey?: string;
   journalId: string;

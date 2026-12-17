@@ -45,11 +45,8 @@ export function parseMenuCsv(csvText: string): OnboardingMenuItemInput[] {
     'Drinks',
   ]);
   const validStations = new Set<MenuItem['station']>([
-    'Grill',
-    'Tandoor',
-    'Fryer',
-    'Drinks',
-    'Karahi',
+    'Grill', 'BBQ', 'Tandoor', 'Fryer', 'Karahi', 'Chinese', 'Rice & Biryani',
+    'Fast Food', 'Continental', 'Soup', 'Salad & Raita', 'Drinks', 'Dessert', 'Tea & Juice',
   ]);
 
   const lines = csvText

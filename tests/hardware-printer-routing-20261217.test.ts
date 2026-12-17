@@ -58,7 +58,7 @@ test('station routing rows: Grill/Tandoor/Fryer/Drinks/Karahi map kitchen->print
     { id: 'p-main', name: 'Main Printer', kind: 'KOT' as const, transport: 'BLUETOOTH' as const, enabled: true },
   ];
   const rows = stationRoutingRows(kitchens, printers, { defaultKotPrinterId: 'p-main' });
-  assert.deepEqual(rows.map((r) => r.station), ['Grill', 'Tandoor', 'Fryer', 'Drinks', 'Karahi']);
+  assert.deepEqual(rows.map((r) => r.station), ['Grill', 'BBQ', 'Tandoor', 'Fryer', 'Karahi', 'Chinese', 'Rice & Biryani', 'Fast Food', 'Continental', 'Soup', 'Salad & Raita', 'Drinks', 'Dessert', 'Tea & Juice']);
   assert.equal(rows.find((r) => r.station === 'Grill')?.printerName, 'BBQ Printer');
   assert.equal(rows.find((r) => r.station === 'Karahi')?.kitchenName, 'Main Kitchen');
   assert.equal(rows.find((r) => r.station === 'Drinks')?.kitchenName, 'Not assigned');

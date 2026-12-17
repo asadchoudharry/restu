@@ -384,6 +384,9 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
         countedCashPaisa: activeSealed.countedCashPaisa,
         variancePaisa: activeSealed.variancePaisa,
         varianceReason: activeSealed.varianceReason,
+        cashDropPaisa: activeSealed.cashDropPaisa || 0,
+        retainedFloatPaisa: activeSealed.retainedFloatPaisa ?? activeSealed.nextOpeningFloatPaisa ?? 0,
+        denominations: activeSealed.denominations,
         journalId: activeSealed.journalId,
         taxBreakdown: sealedTaxBreakdown!,
       }
@@ -393,6 +396,9 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
         countedCashPaisa: null as number | null,
         variancePaisa: null as number | null,
         varianceReason: undefined as string | undefined,
+        cashDropPaisa: 0,
+        retainedFloatPaisa: 0,
+        denominations: undefined as Record<string, number> | undefined,
         journalId: null as string | null,
       };
 
@@ -780,6 +786,11 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
                   {display.varianceReason && (
                     <p className="text-[11px] text-slate-500">Note: {display.varianceReason}</p>
                   )}
+                  <div className="flex justify-between"><span className="text-slate-600">Safe / Bank Drop</span><span className="font-mono-tabular font-semibold">{formatPKR(display.cashDropPaisa)}</span></div>
+                  <div className="flex justify-between font-bold text-emerald-800"><span>Till Bakaya (Next Opening)</span><span className="font-mono-tabular">{formatPKR(display.retainedFloatPaisa)}</span></div>
+                  {display.denominations && Object.keys(display.denominations).length > 0 && (
+                    <p className="text-[11px] text-slate-500">Notes: {Object.entries(display.denominations).sort((a,b)=>Number(b[0])-Number(a[0])).map(([v,c])=>`Rs ${Number(v).toLocaleString()} x ${c}`).join(' · ')}</p>
+                  )}
                 </div>
               ) : (
                 <p className="text-[11px] text-slate-500 pt-1">
@@ -818,6 +829,9 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
                 expectedCashPaisa: display.expectedCashPaisa,
                 countedCashPaisa: display.countedCashPaisa,
                 variancePaisa: display.variancePaisa,
+                cashDropPaisa: display.cashDropPaisa,
+                retainedFloatPaisa: display.retainedFloatPaisa,
+                denominations: display.denominations,
                 taxSlabs: display.taxBreakdown.slabs,
               });
               onNotify('ok', `Z-Report Shift #${display.shiftNumber}: ${job.statusMessage}`);

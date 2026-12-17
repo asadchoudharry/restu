@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import type { KdsTicket, KitchenProfile, Order, OrderItem, PrintRoutingConfig, PrinterProfile, TenderLine } from '../types/rektrs.ts';
 
-export const ALL_KITCHEN_STATIONS = ['Grill', 'Tandoor', 'Fryer', 'Drinks', 'Karahi'];
+export const ALL_KITCHEN_STATIONS = ['Grill', 'BBQ', 'Tandoor', 'Fryer', 'Karahi', 'Chinese', 'Rice & Biryani', 'Fast Food', 'Continental', 'Soup', 'Salad & Raita', 'Drinks', 'Dessert', 'Tea & Juice'];
 
 export function defaultKitchens(): KitchenProfile[] {
   return [
@@ -27,7 +27,16 @@ export function defaultKitchens(): KitchenProfile[] {
 
 export function resolveKitchens(kitchens?: KitchenProfile[] | null): KitchenProfile[] {
   const list = (kitchens || []).filter((k) => k && k.id);
-  return list.length > 0 ? list : defaultKitchens();
+  if (list.length === 0) return defaultKitchens();
+  // Stations added later (BBQ, Chinese, ...) must not be unassigned on
+  // tenants saved with the old 5-station list: park them on the first
+  // enabled kitchen until the owner reassigns them in Station Routing.
+  const assigned = new Set(list.flatMap((k) => k.stations));
+  const missing = ALL_KITCHEN_STATIONS.filter((s) => !assigned.has(s));
+  if (missing.length === 0) return list;
+  const firstEnabled = list.findIndex((k) => k.enabled);
+  if (firstEnabled < 0) return list;
+  return list.map((k, i) => (i === firstEnabled ? { ...k, stations: [...k.stations, ...missing] } : k));
 }
 
 export function newKitchen(existing: KitchenProfile[]): KitchenProfile {
@@ -1353,6 +1362,20 @@ class HardwareHubController {
     return !kdsModuleActive || !this.state.kdsDisplayEnabled || this.state.autoPrintKot;
   }
 
+  private registeredBluetoothPrinterNames = new Set<string>();
+
+  /** Register saved Bluetooth printers so they auto-reconnect without re-pairing. */
+  public registerBluetoothPrinters(names: string[]): void {
+    for (const n of names) if (n?.trim()) this.registeredBluetoothPrinterNames.add(n.trim());
+    if (this.registeredBluetoothPrinterNames.size > 0 && typeof window !== 'undefined') {
+      setTimeout(() => void this.reconnectBluetoothPrinter(), 600);
+    }
+  }
+
+  public bluetoothPrinterStatus(name: string): boolean {
+    return Boolean(name && this.state.bluetoothPrinterName === name && this.state.bluetoothPrinterConnected);
+  }
+
   public isWebBluetoothSupported(): boolean {
     return typeof navigator !== 'undefined' && 'bluetooth' in navigator;
   }
@@ -2333,6 +2356,9 @@ class HardwareHubController {
     expectedCashPaisa: number;
     countedCashPaisa: number | null;
     variancePaisa: number | null;
+    cashDropPaisa?: number;
+    retainedFloatPaisa?: number;
+    denominations?: Record<string, number>;
     taxSlabs: Array<{ label: string; rateLabel: string; billCount: number; taxableBasePaisa: number; taxPaisa: number }>;
   }): Promise<EscPosJob> {
     const width: '80mm' | 'A4' = params.layout === 'THERMAL' ? '80mm' : 'A4';
@@ -2354,9 +2380,15 @@ class HardwareHubController {
       padRow('Cash Sales', formatPKR(params.cashSalesPaisa), cols),
       padRow('Digital Sales', formatPKR(params.digitalSalesPaisa), cols),
       padRow('Udhaar/Corp', formatPKR(params.udhaarSalesPaisa), cols),
+      padRow('Opening Float', formatPKR(params.openingFloatPaisa), cols),
+      padRow('Cash In', formatPKR(params.payInPaisa), cols),
+      padRow('Cash Out', `-${formatPKR(params.payOutPaisa)}`, cols),
       padRow('Expected Drawer', formatPKR(params.expectedCashPaisa), cols),
       ...(params.countedCashPaisa !== null ? [padRow('Counted Cash', formatPKR(params.countedCashPaisa || 0), cols)] : []),
       ...(params.variancePaisa !== null ? [padRow('Variance', formatPKR(params.variancePaisa || 0), cols)] : []),
+      ...(params.cashDropPaisa ? [padRow('Safe/Bank Drop', formatPKR(params.cashDropPaisa), cols)] : []),
+      ...(params.retainedFloatPaisa ? [padRow('Till Bakaya Next Open', formatPKR(params.retainedFloatPaisa), cols)] : []),
+      ...(params.denominations ? Object.entries(params.denominations).sort((a,b)=>Number(b[0])-Number(a[0])).map(([v,c])=>padRow(`Rs ${Number(v).toLocaleString()} x ${c}`, formatPKR(Number(v)*c*100), cols)) : []),
       rule,
     ].join('\n');
 

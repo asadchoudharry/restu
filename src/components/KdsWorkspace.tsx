@@ -39,7 +39,7 @@ interface KdsWorkspaceProps {
   onRefresh: (next: SystemContextPayload) => void;
 }
 
-const STATIONS = ['All', 'Grill', 'Karahi', 'Tandoor', 'Fryer', 'Drinks'] as const;
+const STATIONS = ['All', 'Grill', 'BBQ', 'Karahi', 'Tandoor', 'Fryer', 'Chinese', 'Rice & Biryani', 'Fast Food', 'Continental', 'Soup', 'Salad & Raita', 'Drinks', 'Dessert', 'Tea & Juice'] as const;
 
 export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) => {
   const [station, setStation] = useState<(typeof STATIONS)[number]>('All');

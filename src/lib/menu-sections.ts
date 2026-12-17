@@ -1,18 +1,36 @@
 import type { MenuItem, MenuSection } from '../types/rektrs.ts';
 
 export const DEFAULT_MENU_SECTIONS: Array<Omit<MenuSection,'id'>> = [
-  { name: 'Barbecue', sortOrder: 10, active: true, station: 'Grill' },
+  { name: 'Barbecue', sortOrder: 10, active: true, station: 'BBQ' },
   { name: 'Pakistani', sortOrder: 20, active: true, station: 'Karahi' },
-  { name: 'Turkish', sortOrder: 30, active: true, station: 'Grill' },
-  { name: 'Italian', sortOrder: 40, active: true, station: 'Fryer' },
-  { name: 'Continental', sortOrder: 50, active: true, station: 'Grill' },
-  { name: 'Burgers', sortOrder: 60, active: true, station: 'Fryer' },
-  { name: 'BBQ', sortOrder: 70, active: true, station: 'Grill' },
+  { name: 'Turkish', sortOrder: 30, active: true, station: 'BBQ' },
+  { name: 'Italian', sortOrder: 40, active: true, station: 'Continental' },
+  { name: 'Continental', sortOrder: 50, active: true, station: 'Continental' },
+  { name: 'Burgers', sortOrder: 60, active: true, station: 'Fast Food' },
+  { name: 'BBQ', sortOrder: 70, active: true, station: 'BBQ' },
   { name: 'Karahi', sortOrder: 80, active: true, station: 'Karahi' },
-  { name: 'Deals', sortOrder: 90, active: true, station: 'Fryer' },
-  { name: 'Sides', sortOrder: 100, active: true, station: 'Fryer' },
-  { name: 'Drinks', sortOrder: 110, active: true, station: 'Drinks' },
+  { name: 'Chinese', sortOrder: 90, active: true, station: 'Chinese' },
+  { name: 'Rice & Biryani', sortOrder: 100, active: true, station: 'Rice & Biryani' },
+  { name: 'Soups', sortOrder: 110, active: true, station: 'Soup' },
+  { name: 'Salads & Raita', sortOrder: 120, active: true, station: 'Salad & Raita' },
+  { name: 'Deals', sortOrder: 130, active: true, station: 'Fast Food' },
+  { name: 'Sides', sortOrder: 140, active: true, station: 'Fryer' },
+  { name: 'Drinks', sortOrder: 150, active: true, station: 'Drinks' },
+  { name: 'Desserts', sortOrder: 160, active: true, station: 'Dessert' },
 ];
+/** Category -> kitchen station, from the real menu structure. */
+export const CATEGORY_STATION: Record<string, MenuItem['station']> = {
+  'Appetizers': 'Fryer', 'BBQ & Grilled Items': 'BBQ', 'Beverages': 'Drinks',
+  'Burgers & Sandwiches': 'Fast Food', "Chef's Specials": 'Karahi',
+  'Chicken Karahi': 'Karahi', 'Chinese Cuisine': 'Chinese',
+  'Chinese Rice & Biryani': 'Rice & Biryani', 'Dry & Fry': 'Fryer',
+  'Mutton Handi': 'Karahi', 'Mutton Karahi': 'Karahi', 'Noodles': 'Chinese',
+  'Pakistani Handi': 'Karahi', 'Pasta': 'Continental', 'Salads & Raita': 'Salad & Raita',
+  'Soups': 'Soup', 'Steaks': 'Grill', 'Tandoor & Breads': 'Tandoor', 'Turkish BBQ': 'BBQ',
+};
+export function stationForCategory(category: string): MenuItem['station'] | undefined {
+  return CATEGORY_STATION[normalizeSectionName(category)];
+}
 export const sectionId = (name:string)=>'sec-'+name.trim().toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
 export function normalizeSectionName(v:unknown):string{return String(v??'').trim().replace(/\s+/g,' ').slice(0,60);}
 export function ensureMenuSections(db:{catalog:MenuItem[];menuSections?:MenuSection[]}):MenuSection[]{

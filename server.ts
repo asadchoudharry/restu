@@ -1386,6 +1386,7 @@ function computeShiftCashSummary() {
       taxPaisa: 0,
       netSalesPaisa: 0,
       cogsPaisa: 0,
+      orderCount: 0,
     };
   }
 
@@ -1477,6 +1478,7 @@ function computeShiftCashSummary() {
     taxPaisa,
     netSalesPaisa: grossSalesPaisa - discountsPaisa - taxPaisa,
     cogsPaisa,
+    orderCount: shiftOrders.length,
   };
 }
 
@@ -3313,7 +3315,17 @@ async function startServer() {
 
   // 3. Shifts, Pay-In/Out & Blind Close-Z (R-19 / R-27 / R-28 / R-34)
   app.post('/api/v1/shifts/open', async (req, res) => {
-    const { openingFloatPaisa } = req.body as { openingFloatPaisa: number };
+    const { openingFloatPaisa, denominations } = req.body as { openingFloatPaisa: number; denominations?: Record<string, number> };
+    let openingDenominations: Record<string, number> | undefined;
+    let countedOpening: number | null = null;
+    if (denominations && typeof denominations === 'object' && Object.keys(denominations).length > 0) {
+      const denomRes = computeDenominationTotalPaisa(denominations);
+      if (!denomRes.ok) { res.status(400).json({ error: denomRes.error, message: denomRes.message }); return; }
+      countedOpening = denomRes.totalPaisa;
+      openingDenominations = denomRes.normalized;
+    }
+    const lastZ = db.zReports[0];
+    const expectedOpeningPaisa = lastZ ? (lastZ.retainedFloatPaisa ?? lastZ.nextOpeningFloatPaisa ?? null) : null;
     if (db.currentShift && db.currentShift.status === 'OPEN') {
       res.status(409).json({ error: 'SHIFT_ALREADY_OPEN', message: 'A shift is already open.' });
       return;
@@ -3325,7 +3337,10 @@ async function startServer() {
       tillName: 'Counter Till 01',
       cashierName: getCurrentUser()?.name ?? 'System',
       openedAt: new Date().toISOString(),
-      openingFloatPaisa: Math.max(0, Math.round(openingFloatPaisa || 0)),
+      openingFloatPaisa: countedOpening ?? Math.max(0, Math.round(openingFloatPaisa || 0)),
+      openingDenominations,
+      expectedOpeningPaisa,
+      openingVariancePaisa: expectedOpeningPaisa === null ? null : (countedOpening ?? Math.max(0, Math.round(openingFloatPaisa || 0))) - expectedOpeningPaisa,
       status: 'OPEN',
       cashEvents: [],
       hygieneChecklistDone: false,
@@ -3558,8 +3573,8 @@ async function startServer() {
     res.json({
       shiftNumber: db.currentShift.shiftNumber,
       cashierName: db.currentShift.cashierName,
-      orderCount,
       ...summary,
+      orderCount,
     });
   });
 
@@ -3585,12 +3600,15 @@ async function startServer() {
       return;
     }
 
-    const { countedCashPaisa, varianceReason, denominations, managerPin, idempotencyKey } = req.body as {
+    const { countedCashPaisa, varianceReason, denominations, managerPin, idempotencyKey, retainedFloatPaisa, handoverDestination, handoverRecipient } = req.body as {
       countedCashPaisa?: number;
       varianceReason?: string;
       denominations?: Record<string, number>;
       managerPin?: string;
       idempotencyKey?: string;
+      retainedFloatPaisa?: number;
+      handoverDestination?: 'OWNER' | 'BANK' | 'SAFE' | 'COUNTER';
+      handoverRecipient?: string;
     };
 
     if (idempotencyKey) {
@@ -3615,6 +3633,14 @@ async function startServer() {
 
     const summary = computeShiftCashSummary();
     const variancePaisa = counted - summary.expectedCashPaisa;
+    const retainedFloat = Math.min(counted, Math.max(0, Math.round(retainedFloatPaisa ?? summary.openingFloatPaisa)));
+    const cashDropPaisa = counted - retainedFloat;
+    const handoverDest = handoverDestination && ['OWNER','BANK','SAFE','COUNTER'].includes(handoverDestination) ? handoverDestination : 'SAFE';
+    if (cashDropPaisa > 0 && handoverDest !== 'COUNTER' && !handoverRecipient?.trim()) {
+      res.status(400).json({ error: 'HANDOVER_RECIPIENT_REQUIRED', message: 'Cash kis ke handover kar rahe hain, naam likhen.' });
+      return;
+    }
+    const dropAccount = handoverDest === 'BANK' ? { code: '1010', name: 'Cash in Bank' } : handoverDest === 'OWNER' ? { code: '3101', name: 'Owner Drawings' } : { code: '1005', name: 'Shift Sealed Safe Deposit' };
 
     if (variancePaisa !== 0 && !varianceReason?.trim()) {
       res.status(400).json({
@@ -3637,17 +3663,19 @@ async function startServer() {
 
     // Post balanced Close-Z double-entry journal (R-28 supports empty shift too)
     const jrnLines: JournalEntry['lines'] = [];
-    if (variancePaisa !== 0) {
-      if (variancePaisa < 0) {
-        jrnLines.push({ accountCode: '5401', accountName: 'Cash Till Shortage Expense', debitPaisa: Math.abs(variancePaisa), creditPaisa: 0 });
-        jrnLines.push({ accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: 0, creditPaisa: Math.abs(variancePaisa) });
-      } else {
-        jrnLines.push({ accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: variancePaisa, creditPaisa: 0 });
-        jrnLines.push({ accountCode: '4901', accountName: 'Cash Overage Income', debitPaisa: 0, creditPaisa: variancePaisa });
-      }
-    } else {
-      jrnLines.push({ accountCode: '1005', accountName: 'Shift Sealed Safe Deposit', debitPaisa: counted, creditPaisa: 0 });
-      jrnLines.push({ accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: 0, creditPaisa: counted });
+    if (cashDropPaisa > 0) {
+      jrnLines.push({ accountCode: dropAccount.code, accountName: dropAccount.name, debitPaisa: cashDropPaisa, creditPaisa: 0 });
+      jrnLines.push({ accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: 0, creditPaisa: cashDropPaisa });
+    }
+    if (variancePaisa < 0) {
+      jrnLines.push({ accountCode: '5401', accountName: 'Cash Till Shortage Expense', debitPaisa: Math.abs(variancePaisa), creditPaisa: 0 });
+      jrnLines.push({ accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: 0, creditPaisa: Math.abs(variancePaisa) });
+    } else if (variancePaisa > 0) {
+      jrnLines.push({ accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: variancePaisa, creditPaisa: 0 });
+      jrnLines.push({ accountCode: '4901', accountName: 'Cash Overage Income', debitPaisa: 0, creditPaisa: variancePaisa });
+    }
+    if (jrnLines.length === 0) {
+      jrnLines.push({ accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: 0, creditPaisa: 0 });
     }
 
     const jrn = addBalancedJournal(
@@ -3680,6 +3708,12 @@ async function startServer() {
       variancePaisa,
       varianceReason: varianceReason?.trim(),
       denominations: normalizedDenominations,
+      orderCount: summary.orderCount,
+      cashDropPaisa,
+      retainedFloatPaisa: retainedFloat,
+      nextOpeningFloatPaisa: retainedFloat,
+      cashEvents: [...db.currentShift.cashEvents],
+      cashHandover: { destination: handoverDest, recipientName: handoverRecipient?.trim() || (handoverDest === 'COUNTER' ? 'Counter Till' : ''), amountPaisa: cashDropPaisa, retainedPaisa: retainedFloat },
       approvedBy: closeMgr ? closeMgr.name : getCurrentUser()?.name ?? db.currentShift.cashierName,
       idempotencyKey,
       journalId: jrn.id,

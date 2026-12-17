@@ -1268,7 +1268,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                   onChange={(e) => setMenuStation(e.target.value as MenuItem['station'])}
                   className="h-10 px-2.5 border border-slate-300 rounded-lg text-xs font-semibold"
                 >
-                  {(['Grill', 'Karahi', 'Tandoor', 'Fryer', 'Drinks'] as const).map((s) => (
+                  {(['Grill', 'BBQ', 'Karahi', 'Tandoor', 'Fryer', 'Chinese', 'Rice & Biryani', 'Fast Food', 'Continental', 'Soup', 'Salad & Raita', 'Drinks', 'Dessert', 'Tea & Juice'] as const).map((s) => (
                     <option key={s} value={s}>{s}</option>
                   ))}
                 </select>

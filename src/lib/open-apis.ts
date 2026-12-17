@@ -656,7 +656,7 @@ export interface DemoMenuDish {
   id: string;
   name: string;
   category: string;
-  station: 'Grill' | 'Tandoor' | 'Fryer' | 'Drinks' | 'Karahi';
+  station: 'Grill' | 'BBQ' | 'Tandoor' | 'Fryer' | 'Karahi' | 'Chinese' | 'Rice & Biryani' | 'Fast Food' | 'Continental' | 'Soup' | 'Salad & Raita' | 'Drinks' | 'Dessert' | 'Tea & Juice';
   pricePaisa: number;
   prepMinutes: number;
   allergens: string[];

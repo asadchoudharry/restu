@@ -881,13 +881,13 @@ export function commitValidatedImport(params: {
         if (!name) { rowsSkipped++; continue; }
         const existing = (db.menuSections || []).find((s) => s.name.toLowerCase() === name.toLowerCase());
         const stationRaw = String(r.default_station || r.station || '').trim();
-        const patch = { urduName: String(r.urdu_name || '').trim() || undefined, sortOrder: Math.round(toNum(r.sort_order, existing?.sortOrder ?? ((db.menuSections!.length + 1) * 10))), active: String(r.active || 'YES').toUpperCase() !== 'NO', station: (['Grill','Tandoor','Fryer','Drinks','Karahi'].includes(stationRaw) ? stationRaw : existing?.station) as never };
+        const patch = { urduName: String(r.urdu_name || '').trim() || undefined, sortOrder: Math.round(toNum(r.sort_order, existing?.sortOrder ?? ((db.menuSections!.length + 1) * 10))), active: String(r.active || 'YES').toUpperCase() !== 'NO', station: (['Grill','BBQ','Tandoor','Fryer','Karahi','Chinese','Rice & Biryani','Fast Food','Continental','Soup','Salad & Raita','Drinks','Dessert','Tea & Juice'].includes(stationRaw) ? stationRaw : existing?.station) as never };
         if (existing) { if (duplicateStrategy === 'SKIP_EXISTING') { rowsSkipped++; continue; } Object.assign(existing, patch); rowsUpdated++; }
         else { db.menuSections!.push({ id: sectionId(name), name, ...patch }); rowsInserted++; }
       }
       ensureMenuSections(db);
     } else if (key === 'menu_items') {
-      const validStations = new Set(['Grill', 'Tandoor', 'Fryer', 'Drinks', 'Karahi']);
+      const validStations = new Set(['Grill', 'BBQ', 'Tandoor', 'Fryer', 'Karahi', 'Chinese', 'Rice & Biryani', 'Fast Food', 'Continental', 'Soup', 'Salad & Raita', 'Drinks', 'Dessert', 'Tea & Juice']);
       for (const r of rows) {
         const code = String(r.item_code || '').trim().toUpperCase();
         const name = String(r.item_name || '').trim();
