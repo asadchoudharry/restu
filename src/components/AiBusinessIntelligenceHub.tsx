@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, BrainCircuit, RefreshCw, Send, Sparkles, TrendingUp } from 'lucide-react';
 import { formatPKR } from '../utils/money.ts';
+import { PAKISTAN_FORECAST_CITIES, matchTenantCity } from '../lib/pakistan-cities.ts';
 
 interface BiReport {
   generatedAt: string;
@@ -48,6 +49,19 @@ interface BiReport {
 
 export const AiBusinessIntelligenceHub: React.FC = () => {
   const [report, setReport] = useState<BiReport | null>(null);
+  // Forecast city: tenant's own city when it matches the saved branch
+  // address/name, otherwise blank until the owner picks one.
+  const [forecastCity, setForecastCity] = useState('');
+  const [weatherSignal, setWeatherSignal] = useState<{
+    city: string;
+    tempC: number;
+    condition: string;
+    rainChancePct: number;
+    surgeLevel: string;
+    deliveryBufferMinutes: number;
+    prepSuggestions: string[];
+  } | null>(null);
+  const [weatherError, setWeatherError] = useState<string | null>(null);
   const [targetFoodCostPct, setTargetFoodCostPct] = useState(35);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -78,7 +92,49 @@ export const AiBusinessIntelligenceHub: React.FC = () => {
 
   useEffect(() => {
     void loadInsights(targetFoodCostPct);
+    // Default the forecast city from the tenant's saved branch details.
+    fetch('/api/v1/session/context', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((ctx) => {
+        if (!ctx) return;
+        const city = matchTenantCity(
+          ctx.businessProfile?.address,
+          ctx.enterpriseProfile?.branchAddress,
+          ctx.branchName
+        );
+        if (city) setForecastCity((prev) => prev || city);
+      })
+      .catch(() => undefined);
   }, []);
+
+  useEffect(() => {
+    if (!forecastCity) {
+      setWeatherSignal(null);
+      setWeatherError(null);
+      return;
+    }
+    let active = true;
+    fetch(`/api/v1/open-apis/weather?city=${encodeURIComponent(forecastCity)}`, {
+      credentials: 'include',
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((env) => {
+        if (!active) return;
+        if (env?.data) {
+          setWeatherSignal(env.data);
+          setWeatherError(null);
+        } else {
+          setWeatherSignal(null);
+          setWeatherError('Weather signal unavailable for the selected city right now.');
+        }
+      })
+      .catch(() => {
+        if (active) setWeatherError('Weather signal unavailable for the selected city right now.');
+      });
+    return () => {
+      active = false;
+    };
+  }, [forecastCity]);
 
   async function askCopilot(promptText?: string) {
     const q = (promptText ?? question).trim();
@@ -232,9 +288,50 @@ export const AiBusinessIntelligenceHub: React.FC = () => {
 
           {/* 7-Day Demand Forecast */}
           <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
-            <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-              <TrendingUp className="h-4 w-4 text-emerald-600" /> 7-Day Demand & Staffing Forecast
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                <TrendingUp className="h-4 w-4 text-emerald-600" /> 7-Day Demand & Staffing Forecast
+              </div>
+              <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-600">
+                Forecast city
+                <select
+                  aria-label="Forecast city"
+                  value={forecastCity}
+                  onChange={(e) => setForecastCity(e.target.value)}
+                  className="h-8 rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold"
+                >
+                  <option value="">Select city</option>
+                  {PAKISTAN_FORECAST_CITIES.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </label>
             </div>
+            {forecastCity && weatherSignal && (
+              <p className="rounded-lg bg-sky-50 px-3 py-2 text-xs text-sky-900">
+                Weather prep signal ({weatherSignal.city}): {weatherSignal.tempC}°C ·{' '}
+                {weatherSignal.condition} · Rain {weatherSignal.rainChancePct}% · ETA buffer +
+                {weatherSignal.deliveryBufferMinutes}m
+                {weatherSignal.prepSuggestions.length > 0 &&
+                  ` — ${weatherSignal.prepSuggestions.join(' · ')}`}
+              </p>
+            )}
+            {forecastCity && weatherError && (
+              <p className="rounded-lg bg-slate-50 px-3 py-2 text-xs text-slate-500">{weatherError}</p>
+            )}
+            {!forecastCity && (
+              <p className="text-xs text-slate-500">
+                Select your branch city to add the local weather prep signal to this forecast.
+              </p>
+            )}
+            {report.kpis.totalOrders === 0 ? (
+              <p className="rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-xs text-slate-500">
+                No orders recorded yet, so there is no sales history to forecast from. The 7-day
+                demand and staffing forecast appears once real orders come in.
+              </p>
+            ) : (
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-7">
               {report.forecast7Days.map((d) => (
                 <div key={d.dateIso} className="rounded-xl border border-slate-200 p-2.5 text-xs space-y-1">
@@ -257,6 +354,29 @@ export const AiBusinessIntelligenceHub: React.FC = () => {
                 </div>
               ))}
             </div>
+            )}
+          </div>
+
+          {/* Top selling items (actual order lines) */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2.5">
+            <h3 className="text-sm font-bold text-slate-900">Top Selling Items</h3>
+            {report.topItems.length === 0 ? (
+              <p className="text-xs text-slate-500">
+                No item sales recorded yet. Add your menu in Menu Studio and take orders — best
+                sellers will rank here from actual sales.
+              </p>
+            ) : (
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+                {report.topItems.slice(0, 5).map((item) => (
+                  <div key={item.menuItemId} className="rounded-xl border border-slate-200 p-3 text-xs">
+                    <div className="font-bold text-slate-900">{item.name}</div>
+                    <div className="mt-0.5 text-slate-500">
+                      {item.qtySold} sold · {formatPKR(item.revenuePaisa)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Anomalies + Margin Leaks */}
@@ -281,6 +401,12 @@ export const AiBusinessIntelligenceHub: React.FC = () => {
 
             <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2.5">
               <h3 className="text-sm font-bold text-slate-900">Recipe Food-Cost & Margin Leak Detector</h3>
+              {report.marginLeaks.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No costed menu items yet. Add menu items with recipes in Menu Studio so food-cost
+                  and margin leaks can be measured from real recipe costs.
+                </p>
+              ) : (
               <div className="max-h-64 overflow-y-auto">
                 <table className="w-full text-left text-xs">
                   <thead className="border-b border-slate-200 text-slate-500">
@@ -315,6 +441,7 @@ export const AiBusinessIntelligenceHub: React.FC = () => {
                   </tbody>
                 </table>
               </div>
+              )}
             </div>
           </div>
         </>

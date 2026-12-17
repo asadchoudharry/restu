@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   CheckCircle2,
@@ -19,6 +19,7 @@ import type {
 } from '../types/rektrs.ts';
 import { formatMoney } from '../utils/money.ts';
 import { printElementInIsolation } from '../utils/printDocument.ts';
+import { AccountingEngineHub } from './AccountingEngineHub.tsx';
 
 export type A4ReportSpec =
   | { kind: 'TAX_FILING' }
@@ -459,13 +460,21 @@ export const AccountingAndReportsPanel: React.FC<{
     { id: 'ml-2', accountCode: '1101', debitPkr: '', creditPkr: '' },
   ]);
 
+  const [coaList, setCoaList] = useState<Array<{ code: string; name: string; accountType: string; normalBalance: string; isActive?: boolean }>>([]);
+  const [coaSearch, setCoaSearch] = useState('');
+  const [acctMapping, setAcctMapping] = useState<Record<string,string>>({});
+  const [mapMsg, setMapMsg] = useState('');
+  useEffect(() => {
+    let alive = true;
+    fetch('/api/v1/accounting-gl/state')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (alive && d?.coa) { setCoaList(d.coa); if (d.policy?.accountMapping) setAcctMapping(d.policy.accountMapping); } })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, []);
   const coaOptions = useMemo(() => {
     const base = [
-      { code: '1101', name: 'Cash on Hand — Till' },
-      { code: '1102', name: 'Bank / Digital Settlement Clearing' },
-      { code: '1105', name: 'Accounts Receivable — Udhaar Khata' },
-      { code: '1108', name: 'WHT Tax Recoverable' },
-      { code: '4101', name: 'Food & Beverage Sales Revenue' },
+      ...coaList.map((a) => ({ code: a.code, name: a.name })),
       ...(ctx.coaAccounts || []).map((a) => ({ code: a.accountCode, name: a.accountName })),
     ];
     const seen = new Map<string, string>();
@@ -475,7 +484,7 @@ export const AccountingAndReportsPanel: React.FC<{
     return Array.from(seen.entries())
       .map(([code, name]) => ({ code, name }))
       .sort((a, b) => a.code.localeCompare(b.code));
-  }, [ctx.coaAccounts]);
+  }, [ctx.coaAccounts, coaList]);
 
   const manualTotals = useMemo(() => {
     let debitPaisa = 0;
@@ -512,6 +521,9 @@ export const AccountingAndReportsPanel: React.FC<{
       coaNameMap.set(acc.accountCode, acc.accountName);
     }
     const map = new Map<string, TrialBalanceRow>();
+    for (const acc of coaList) {
+      map.set(acc.code, { accountCode: acc.code, accountName: acc.name, category: classifyAccount(acc.code), debitPaisa: 0, creditPaisa: 0 });
+    }
     for (const j of ctx.journals) {
       for (const l of j.lines) {
         const cur = map.get(l.accountCode) || {
@@ -527,7 +539,7 @@ export const AccountingAndReportsPanel: React.FC<{
       }
     }
     return Array.from(map.values()).sort((a, b) => a.accountCode.localeCompare(b.accountCode));
-  }, [ctx.journals, ctx.coaAccounts]);
+  }, [ctx.journals, ctx.coaAccounts, coaList]);
 
   const totalDebitPaisa = useMemo(() => trialBalance.reduce((s, r) => s + r.debitPaisa, 0), [trialBalance]);
   const totalCreditPaisa = useMemo(() => trialBalance.reduce((s, r) => s + r.creditPaisa, 0), [trialBalance]);
@@ -755,6 +767,36 @@ export const AccountingAndReportsPanel: React.FC<{
             </div>
           </div>
 
+          <div className="rounded-2xl border border-slate-200 bg-white p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-sm font-bold text-slate-900">Chart of Accounts ({coaList.length} accounts)</h3>
+              <div className="flex gap-2">
+                <input value={coaSearch} onChange={(e) => setCoaSearch(e.target.value)} placeholder="Search code or title" className="rounded-lg border border-slate-200 px-3 py-1.5 text-xs" />
+                <button onClick={() => downloadCsvWithBom('chart-of-accounts.csv', ['Account Code','Account Title','Type','Normal Balance'], coaList.map((a) => [a.code, a.name, a.accountType, a.normalBalance]))} className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white">Export Excel (CSV)</button>
+              </div>
+            </div>
+            <div className="mt-3 grid grid-cols-1 gap-x-6 gap-y-1 sm:grid-cols-2 lg:grid-cols-3">
+              {coaList.filter((a) => !coaSearch || a.code.includes(coaSearch) || a.name.toLowerCase().includes(coaSearch.toLowerCase())).map((a) => (
+                <div key={a.code} className="flex items-baseline gap-2 text-xs"><span className="font-mono font-bold text-slate-900">{a.code}</span><span className="text-slate-700">{a.name}</span><span className="ml-auto text-[10px] uppercase text-slate-400">{a.accountType}</span></div>
+              ))}
+            </div>
+
+            <h4 className="mt-4 text-xs font-bold text-slate-900">Automatic Account Mapping</h4>
+            <p className="text-[11px] text-slate-500">Every transaction is posted to these accounts automatically. Change only if needed.</p>
+            <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {([['cash','Cash Sales'],['bank','Bank'],['card','Card / Digital'],['gateway','Raast / Gateway'],['khata','Khata Receivable'],['aggregatorReceivable','Foodpanda / Aggregator Receivable'],['aggregatorCommission','Aggregator Commission'],['inventory','Inventory Purchase'],['supplierPayable','Supplier Payable'],['salaryExpense','Salaries'],['salaryPayable','Salaries Payable'],['rent','Rent'],['utilities','Utilities'],['marketing','Marketing'],['foodSales','Food Sales'],['beverageSales','Beverage Sales'],['deliveryIncome','Delivery Income'],['serviceChargePayable','Service Charge (Staff Pool)'],['taxPra','Sales Tax PRA'],['taxFbr','Sales Tax FBR'],['discount','Discounts'],['foodCogs','Food COGS'],['wastage','Wastage'],['pettyCash','Petty Cash']] as const).map(([key,label]) => (
+                <label key={key} className="flex items-center justify-between gap-2 text-xs text-slate-700">{label}
+                  <select value={acctMapping[key] || ''} onChange={(e) => setAcctMapping((m) => ({ ...m, [key]: e.target.value }))} className="max-w-[180px] rounded-lg border border-slate-200 px-2 py-1 font-mono text-xs">
+                    {coaList.map((a) => <option key={a.code} value={a.code}>{a.code} {a.name}</option>)}
+                  </select>
+                </label>
+              ))}
+            </div>
+            <button onClick={async () => { const r = await fetch('/api/v1/accounting-gl/policy', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ accountMapping: acctMapping }) }); setMapMsg(r.ok ? 'Mapping saved' : 'Save failed'); }} className="mt-3 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-bold text-white">Save Mapping</button>
+            {mapMsg && <span className="ml-2 text-xs text-slate-600">{mapMsg}</span>}
+            {coaList.length === 0 && <p className="mt-2 text-xs text-slate-500">Loading chart of accounts...</p>}
+          </div>
+
           <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white">
             <table className="w-full text-left text-xs">
               <thead className="border-b border-slate-200 bg-slate-50 text-[11px] uppercase text-slate-500">
@@ -825,7 +867,7 @@ export const AccountingAndReportsPanel: React.FC<{
               </div>
             </div>
             <div className="rounded-2xl border border-sky-200 bg-sky-50/70 p-4">
-              <div className="text-[11px] font-bold text-sky-700">WHT Recoverable (M-07)</div>
+              <div className="text-[11px] font-bold text-sky-700">WHT Recoverable</div>
               <div className="mt-1 font-mono text-xl font-extrabold tabular-nums text-sky-900">
                 {formatMoney(taxMetrics.whtRecoverablePaisa)}
               </div>
@@ -1329,6 +1371,11 @@ export const AccountingAndReportsPanel: React.FC<{
           </div>
         </div>
       )}
+
+      {/* Normalized GL, P&L, Balance Sheet, Cash Flow & Petty Cash Imprest (F1-F5) */}
+      <div className="mt-6">
+        <AccountingEngineHub />
+      </div>
 
       {/* Printable A4 Modal */}
       {printReport && (

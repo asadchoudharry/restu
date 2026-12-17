@@ -136,7 +136,7 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
       const res = await fetch('/api/v1/crm-churn/overview', { credentials: 'include' });
       const json = await res.json();
       if (!res.ok || !json.ok) {
-        setBanner({ kind: 'err', msg: json.error || 'Failed to load CRM churn overview.' });
+        setBanner({ kind: 'err', msg: json.error || 'Failed to load guest retention data.' });
       } else {
         setData(json);
         const drafts: Record<string, LoyaltyTierRule> = {};
@@ -276,27 +276,27 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900/80 p-5">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div>
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-amber-400">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-700">
             <Crown className="h-4 w-4" />
-            Phase 36 • CRM Retention & Loyalty Intelligence
+            Guest Retention & Loyalty
           </div>
-          <h2 className="mt-1 text-xl font-bold text-white">
-            Customer Churn Prediction, VIP Win-Back & Dynamic Loyalty Tiers
+          <h2 className="mt-1 text-xl font-bold text-slate-900">
+            Guest Retention, Win-Back Campaigns & Loyalty Tiers
           </h2>
-          <p className="mt-0.5 text-xs text-slate-400">
-            Branch: <span className="text-slate-200">{ctx.branchName}</span> • Automated RFM churn scoring, WhatsApp/SMS win-back vouchers with GL accrual, and live tier rules.
+          <p className="mt-0.5 text-xs text-slate-500">
+            Branch: <span className="text-slate-700">{ctx.branchName}</span> • See which guests are drifting away, send win-back offers on WhatsApp or SMS, and set loyalty tier rewards.
           </p>
         </div>
         <button
           type="button"
           onClick={() => void loadOverview()}
           disabled={loading}
-          className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+          className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Refresh Radar
+          Refresh
         </button>
       </div>
 
@@ -304,8 +304,8 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
         <div
           className={`flex items-center gap-2 rounded-xl border px-4 py-3 text-xs font-medium ${
             banner.kind === 'ok'
-              ? 'border-emerald-700/60 bg-emerald-950/60 text-emerald-200'
-              : 'border-rose-700/60 bg-rose-950/60 text-rose-200'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : 'border-rose-200 bg-rose-50 text-rose-800'
           }`}
         >
           {banner.kind === 'ok' ? <CheckCircle2 className="h-4 w-4" /> : <ShieldAlert className="h-4 w-4" />}
@@ -315,65 +315,65 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
 
       {/* 5-Card KPI Strip */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
+        <div className="rounded-xl border border-slate-200 bg-white shadow-sm p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
             <span>Tracked Guests</span>
-            <Users className="h-4 w-4 text-sky-400" />
+            <Users className="h-4 w-4 text-sky-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-white">{data?.kpis.totalCustomers ?? 0}</div>
-          <div className="mt-0.5 text-[11px] text-slate-400">
+          <div className="mt-2 text-2xl font-bold text-slate-900">{data?.kpis.totalCustomers ?? 0}</div>
+          <div className="mt-0.5 text-[11px] text-slate-500">
             {data?.kpis.vipCount ?? 0} Gold / VIP Platinum
           </div>
         </div>
-        <div className="rounded-xl border border-rose-900/50 bg-rose-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-rose-300">
+        <div className="rounded-xl border border-rose-200 bg-rose-50 p-4">
+          <div className="flex items-center justify-between text-xs text-rose-700">
             <span>Critical Churn Risk</span>
-            <ShieldAlert className="h-4 w-4 text-rose-400" />
+            <ShieldAlert className="h-4 w-4 text-rose-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-rose-300">
+          <div className="mt-2 text-2xl font-bold text-rose-700">
             {data?.kpis.criticalChurnCount ?? 0}
           </div>
-          <div className="mt-0.5 text-[11px] text-rose-300/70">Score ≥ 72 or 45+ days idle</div>
+          <div className="mt-0.5 text-[11px] text-rose-600">Score ≥ 72 or 45+ days idle</div>
         </div>
-        <div className="rounded-xl border border-amber-900/50 bg-amber-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-amber-300">
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
+          <div className="flex items-center justify-between text-xs text-amber-800">
             <span>At-Risk Guests</span>
-            <Sparkles className="h-4 w-4 text-amber-400" />
+            <Sparkles className="h-4 w-4 text-amber-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-amber-300">{data?.kpis.atRiskCount ?? 0}</div>
-          <div className="mt-0.5 text-[11px] text-amber-300/70">Needs timely win-back nudge</div>
+          <div className="mt-2 text-2xl font-bold text-amber-800">{data?.kpis.atRiskCount ?? 0}</div>
+          <div className="mt-0.5 text-[11px] text-amber-700">Needs timely win-back nudge</div>
         </div>
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
+        <div className="rounded-xl border border-slate-200 bg-white shadow-sm p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
             <span>Win-Back Campaigns</span>
-            <MessageSquare className="h-4 w-4 text-indigo-400" />
+            <MessageSquare className="h-4 w-4 text-indigo-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-white">
+          <div className="mt-2 text-2xl font-bold text-slate-900">
             {data?.kpis.campaignsLaunched ?? 0}
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-400">
+          <div className="mt-0.5 text-[11px] text-slate-500">
             Liability: {formatPKR(data?.kpis.totalLoyaltyLiabilityPaisa ?? 0)}
           </div>
         </div>
-        <div className="rounded-xl border border-emerald-900/50 bg-emerald-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-emerald-300">
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
+          <div className="flex items-center justify-between text-xs text-emerald-800">
             <span>Recovered Revenue</span>
-            <TrendingUp className="h-4 w-4 text-emerald-400" />
+            <TrendingUp className="h-4 w-4 text-emerald-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-emerald-300">
+          <div className="mt-2 text-2xl font-bold text-emerald-800">
             {formatPKR(data?.kpis.recoveredRevenuePaisa ?? 0)}
           </div>
-          <div className="mt-0.5 text-[11px] text-emerald-300/70">From redeemed vouchers</div>
+          <div className="mt-0.5 text-[11px] text-emerald-700">From redeemed vouchers</div>
         </div>
       </div>
 
       {/* Sub-Tabs */}
-      <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3">
+      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
         {(
           [
-            { id: 'CHURN_RADAR', label: 'Churn Risk Radar & VIP Retention', icon: ShieldAlert },
+            { id: 'CHURN_RADAR', label: 'At-Risk Guests', icon: ShieldAlert },
             { id: 'WINBACK_CAMPAIGNS', label: 'WhatsApp / SMS Win-Back Campaigns', icon: Send },
-            { id: 'LOYALTY_TIERS', label: 'Dynamic Loyalty Tier Rules', icon: Award },
+            { id: 'LOYALTY_TIERS', label: 'Loyalty Tier Rules', icon: Award },
           ] as const
         ).map((tab) => {
           const Icon = tab.icon;
@@ -385,8 +385,8 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
               onClick={() => setSubTab(tab.id)}
               className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition ${
                 active
-                  ? 'bg-amber-500 text-slate-950 shadow-sm'
-                  : 'border border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
               }`}
             >
               <Icon className="h-4 w-4" />
@@ -407,8 +407,8 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
                 onClick={() => setRiskFilter(f)}
                 className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${
                   riskFilter === f
-                    ? 'bg-slate-200 text-slate-950'
-                    : 'border border-slate-800 bg-slate-900 text-slate-400 hover:text-white'
+                    ? 'bg-slate-900 text-white'
+                    : 'border border-slate-200 bg-white text-slate-500 hover:text-slate-900'
                 }`}
               >
                 {f.replace(/_/g, ' ')}
@@ -416,30 +416,30 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
             ))}
           </div>
 
-          <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900/70">
+          <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 bg-slate-950/60 text-[11px] uppercase tracking-wider text-slate-400">
+              <thead className="border-b border-slate-200 bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
                 <tr>
                   <th className="px-4 py-3">Customer</th>
-                  <th className="px-4 py-3">Dynamic Tier</th>
-                  <th className="px-4 py-3">RFM / Spend</th>
+                  <th className="px-4 py-3">Loyalty Tier</th>
+                  <th className="px-4 py-3">Visits & Spend</th>
                   <th className="px-4 py-3">Inactive</th>
-                  <th className="px-4 py-3">Churn Score</th>
+                  <th className="px-4 py-3">Risk Score</th>
                   <th className="px-4 py-3">Wallet</th>
-                  <th className="px-4 py-3 text-right">1-Click Action</th>
+                  <th className="px-4 py-3 text-right">Action</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/80">
+              <tbody className="divide-y divide-slate-100">
                 {filteredRadar.map((row) => (
-                  <tr key={row.customerId} className="hover:bg-slate-800/40">
+                  <tr key={row.customerId} className="hover:bg-slate-50">
                     <td className="px-4 py-3">
-                      <div className="font-semibold text-white">{row.customerName}</div>
-                      <div className="text-[11px] text-slate-400">
+                      <div className="font-semibold text-slate-900">{row.customerName}</div>
+                      <div className="text-[11px] text-slate-500">
                         {row.phone} • {row.favoriteCategory}
                       </div>
                     </td>
                     <td className="px-4 py-3">
-                      <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-amber-300">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
                         {row.tierName} ({row.cashbackPct}%)
                       </span>
                       {row.nextTierName && (
@@ -449,15 +449,15 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
                       )}
                     </td>
                     <td className="px-4 py-3">
-                      <div className="font-semibold text-slate-200">
+                      <div className="font-semibold text-slate-800">
                         {formatPKR(row.lifetimeSpendPaisa)}
                       </div>
-                      <div className="text-[11px] text-slate-400">
+                      <div className="text-[11px] text-slate-500">
                         {row.totalVisits} visits • Avg {formatPKR(row.avgBasketPaisa)}
                       </div>
                     </td>
                     <td className="px-4 py-3">
-                      <span className="font-mono font-semibold text-slate-200">
+                      <span className="font-mono font-semibold text-slate-800">
                         {row.daysSinceLastVisit}d
                       </span>
                       <div className="text-[10px] text-slate-500">
@@ -468,16 +468,16 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
                       <span
                         className={`inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-bold ${
                           row.riskLevel === 'CRITICAL_CHURN'
-                            ? 'bg-rose-500/20 text-rose-300'
+                            ? 'bg-rose-100 text-rose-700'
                             : row.riskLevel === 'AT_RISK'
-                              ? 'bg-amber-500/20 text-amber-300'
-                              : 'bg-emerald-500/20 text-emerald-300'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-emerald-100 text-emerald-800'
                         }`}
                       >
                         {row.churnScore}/100 • {row.riskLevel.replace(/_/g, ' ')}
                       </span>
                     </td>
-                    <td className="px-4 py-3 font-mono text-emerald-300">
+                    <td className="px-4 py-3 font-mono text-emerald-700">
                       {formatPKR(row.loyaltyCashbackPaisa)}
                     </td>
                     <td className="px-4 py-3 text-right">
@@ -510,28 +510,28 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
         <div className="grid gap-6 lg:grid-cols-12">
           <form
             onSubmit={handleLaunchCampaign}
-            className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-5 lg:col-span-5"
+            className="space-y-4 rounded-2xl border border-slate-200 bg-white shadow-sm p-5 lg:col-span-5"
           >
-            <h3 className="flex items-center gap-2 text-sm font-bold text-white">
-              <Send className="h-4 w-4 text-amber-400" />
+            <h3 className="flex items-center gap-2 text-sm font-bold text-slate-900">
+              <Send className="h-4 w-4 text-amber-600" />
               Launch VIP Win-Back Campaign
             </h3>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-400">Campaign Name</label>
+              <label className="block text-[11px] font-semibold text-slate-500">Campaign Name</label>
               <input
                 value={campaignName}
                 onChange={(e) => setCampaignName(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                 required
               />
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-[11px] font-semibold text-slate-400">Target Segment</label>
+                <label className="block text-[11px] font-semibold text-slate-500">Target Segment</label>
                 <select
                   value={targetSegment}
                   onChange={(e) => setTargetSegment(e.target.value as typeof targetSegment)}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                 >
                   <option value="ALL_AT_RISK">All At-Risk + Critical</option>
                   <option value="CRITICAL_CHURN">Critical Churn Only</option>
@@ -540,11 +540,11 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
                 </select>
               </div>
               <div>
-                <label className="block text-[11px] font-semibold text-slate-400">Channel</label>
+                <label className="block text-[11px] font-semibold text-slate-500">Channel</label>
                 <select
                   value={channel}
                   onChange={(e) => setChannel(e.target.value as typeof channel)}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                 >
                   <option value="WHATSAPP">WhatsApp Business</option>
                   <option value="SMS">Branded SMS</option>
@@ -554,93 +554,93 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-[11px] font-semibold text-slate-400">Incentive (PKR)</label>
+                <label className="block text-[11px] font-semibold text-slate-500">Incentive (PKR)</label>
                 <input
                   type="number"
                   min={50}
                   step={50}
                   value={incentivePkr}
                   onChange={(e) => setIncentivePkr(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                   required
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-semibold text-slate-400">Validity (Days)</label>
+                <label className="block text-[11px] font-semibold text-slate-500">Validity (Days)</label>
                 <input
                   type="number"
                   min={1}
                   max={90}
                   value={expiryDays}
                   onChange={(e) => setExpiryDays(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                   required
                 />
               </div>
             </div>
             <div>
-              <label className="block text-[11px] font-semibold text-slate-400">
+              <label className="block text-[11px] font-semibold text-slate-500">
                 Message Template ({'{{name}}'}, {'{{offer}}'}, {'{{voucher}}'}, {'{{expiry}}'})
               </label>
               <textarea
                 rows={3}
                 value={messageTemplate}
                 onChange={(e) => setMessageTemplate(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
               />
             </div>
-            <label className="flex items-center gap-2 text-xs text-slate-300">
+            <label className="flex items-center gap-2 text-xs text-slate-600">
               <input
                 type="checkbox"
                 checked={creditCashbackNow}
                 onChange={(e) => setCreditCashbackNow(e.target.checked)}
-                className="rounded border-slate-600"
+                className="rounded border-slate-300"
               />
-              Credit loyalty cashback immediately & post GL accrual (Dr 6300 / Cr 2150)
+              Credit loyalty cashback immediately
             </label>
             <button
               type="submit"
-              className="w-full rounded-xl bg-amber-500 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-amber-400"
+              className="w-full rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-700"
             >
               Dispatch Win-Back Campaign
             </button>
           </form>
 
           <div className="space-y-4 lg:col-span-7">
-            <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-900/70 px-4 py-3">
-              <span className="text-xs font-semibold text-slate-300">
-                Simulated / POS Redemption Order Value (PKR):
+            <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-white shadow-sm px-4 py-3">
+              <span className="text-xs font-semibold text-slate-600">
+                Redemption Order Value (PKR):
               </span>
               <input
                 type="number"
                 min={100}
                 value={redeemOrderPkr}
                 onChange={(e) => setRedeemOrderPkr(e.target.value)}
-                className="w-28 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-right text-xs text-white"
+                className="w-28 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-right text-xs text-slate-900"
               />
             </div>
 
             {(data?.campaigns || []).length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">
+              <div className="rounded-2xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500">
                 No win-back campaigns dispatched yet. Launch one from the left panel to generate personalized vouchers.
               </div>
             ) : (
               (data?.campaigns || []).map((cmp) => (
                 <div
                   key={cmp.id}
-                  className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-4"
+                  className="space-y-3 rounded-2xl border border-slate-200 bg-white shadow-sm p-4"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <span className="rounded bg-indigo-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-300">
+                      <span className="rounded bg-indigo-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-700">
                         {cmp.campaignCode}
                       </span>
-                      <span className="ml-2 text-sm font-bold text-white">{cmp.campaignName}</span>
+                      <span className="ml-2 text-sm font-bold text-slate-900">{cmp.campaignName}</span>
                     </div>
-                    <div className="text-xs text-slate-300">
-                      <span className="font-semibold text-emerald-400">ROI {cmp.roiPct}%</span> •{' '}
+                    <div className="text-xs text-slate-600">
+                      <span className="font-semibold text-emerald-600">ROI {cmp.roiPct}%</span> •{' '}
                       {cmp.redeemedCount}/{cmp.recipientsCount} redeemed • Recovered{' '}
-                      <span className="font-semibold text-white">
+                      <span className="font-semibold text-slate-900">
                         {formatPKR(cmp.recoveredRevenuePaisa)}
                       </span>
                     </div>
@@ -649,21 +649,21 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
                     {cmp.recipients.map((rec) => (
                       <div
                         key={rec.voucherCode}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs"
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs"
                       >
                         <div className="max-w-md">
-                          <div className="font-semibold text-slate-200">
+                          <div className="font-semibold text-slate-800">
                             {rec.customerName}{' '}
-                            <span className="font-mono text-[11px] text-amber-300">
+                            <span className="font-mono text-[11px] text-amber-700">
                               [{rec.voucherCode}]
                             </span>
                           </div>
-                          <div className="mt-0.5 text-[11px] text-slate-400">
+                          <div className="mt-0.5 text-[11px] text-slate-500">
                             {rec.messagePreview}
                           </div>
                         </div>
                         {rec.status === 'REDEEMED' ? (
-                          <span className="rounded-full bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
+                          <span className="rounded-full bg-emerald-100 px-2.5 py-1 text-[11px] font-semibold text-emerald-800">
                             Redeemed ({formatPKR(rec.recoveredOrderPaisa || 0)})
                           </span>
                         ) : (
@@ -698,28 +698,28 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
             return (
               <div
                 key={rule.tierCode}
-                className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5"
+                className="space-y-3 rounded-2xl border border-slate-200 bg-white shadow-sm p-5"
               >
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <Crown className="h-4 w-4 text-amber-400" />
-                    <span className="text-sm font-bold text-white">{rule.tierCode}</span>
+                    <Crown className="h-4 w-4 text-amber-600" />
+                    <span className="text-sm font-bold text-slate-900">{rule.tierCode}</span>
                   </div>
-                  <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-300">
+                  <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
                     {draft.cashbackPct}% Cashback
                   </span>
                 </div>
                 <div className="grid grid-cols-2 gap-3 text-xs">
                   <div>
-                    <label className="text-[11px] text-slate-400">Display Name</label>
+                    <label className="text-[11px] text-slate-500">Display Name</label>
                     <input
                       value={draft.displayName}
                       onChange={(e) => updateDraft({ displayName: e.target.value })}
-                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-slate-900"
                     />
                   </div>
                   <div>
-                    <label className="text-[11px] text-slate-400">Cashback % (0–25)</label>
+                    <label className="text-[11px] text-slate-500">Cashback % (0–25)</label>
                     <input
                       type="number"
                       min={0}
@@ -727,11 +727,11 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
                       step={0.5}
                       value={draft.cashbackPct}
                       onChange={(e) => updateDraft({ cashbackPct: Number(e.target.value) })}
-                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-slate-900"
                     />
                   </div>
                   <div>
-                    <label className="text-[11px] text-slate-400">Min Lifetime Spend (PKR)</label>
+                    <label className="text-[11px] text-slate-500">Min Lifetime Spend (PKR)</label>
                     <input
                       type="number"
                       min={0}
@@ -740,21 +740,21 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
                       onChange={(e) =>
                         updateDraft({ minLifetimeSpendPaisa: Math.round(Number(e.target.value) * 100) })
                       }
-                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-slate-900"
                     />
                   </div>
                   <div>
-                    <label className="text-[11px] text-slate-400">Min Visits</label>
+                    <label className="text-[11px] text-slate-500">Min Visits</label>
                     <input
                       type="number"
                       min={0}
                       value={draft.minVisits}
                       onChange={(e) => updateDraft({ minVisits: Number(e.target.value) })}
-                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-slate-900"
                     />
                   </div>
                   <div>
-                    <label className="text-[11px] text-slate-400">Birthday Bonus (PKR)</label>
+                    <label className="text-[11px] text-slate-500">Birthday Bonus (PKR)</label>
                     <input
                       type="number"
                       min={0}
@@ -763,11 +763,11 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
                       onChange={(e) =>
                         updateDraft({ birthdayBonusPaisa: Math.round(Number(e.target.value) * 100) })
                       }
-                      className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white"
+                      className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-slate-900"
                     />
                   </div>
                   <div className="flex items-end pb-1">
-                    <label className="flex items-center gap-2 text-xs text-slate-300">
+                    <label className="flex items-center gap-2 text-xs text-slate-600">
                       <input
                         type="checkbox"
                         checked={draft.priorityWaitlist}
@@ -780,7 +780,7 @@ export function CrmChurnLoyaltyHub({ ctx }: { ctx: SystemContextPayload }) {
                 <button
                   type="button"
                   onClick={() => void handleSaveTier(rule.tierCode)}
-                  className="w-full rounded-xl border border-amber-500/40 bg-amber-500/15 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
+                  className="w-full rounded-xl border border-emerald-200 bg-emerald-50 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
                 >
                   Save {rule.tierCode} Rule & Recalculate Tiers
                 </button>

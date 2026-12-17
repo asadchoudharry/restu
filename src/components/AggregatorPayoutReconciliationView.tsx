@@ -68,6 +68,8 @@ export const AggregatorPayoutReconciliationView: React.FC<AggregatorPayoutReconc
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [bulkTarget, setBulkTarget] = useState<'FOODPANDA' | 'KRAVE_MART' | 'YANGO'>('FOODPANDA');
+  const isDemoTenant =
+    ctx.isSandbox || /\bdemo\b|sandbox/i.test(`${ctx.tenantName} ${ctx.branchName} ${ctx.tenantId}`);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const aggregatorOrders = useMemo(
@@ -130,6 +132,10 @@ export const AggregatorPayoutReconciliationView: React.FC<AggregatorPayoutReconc
   };
 
   const buildSampleStatementFromLiveOrders = async () => {
+    if (!isDemoTenant) {
+      setErrorMsg('Sample statements are only available on the demo tenant — upload the platform payout CSV instead.');
+      return;
+    }
     const commPct = ctx.aggregators.find((a) => a.id === platform)?.commissionPct ?? PLATFORM_META[platform].defaultComm;
     const rows: string[] = [
       'aggregator_order_id,gross_pkr,commission_pkr,promo_discount_pkr,wht_pkr,net_payout_pkr',
@@ -193,6 +199,10 @@ export const AggregatorPayoutReconciliationView: React.FC<AggregatorPayoutReconc
   };
 
   const dispatchWebhookOrder = async (targetPlatform: AggregatorPlatform) => {
+    if (!isDemoTenant) {
+      setErrorMsg('Dispatch simulator is only available on the demo tenant — real aggregator orders arrive via webhook.');
+      return;
+    }
     setBusy(true);
     setErrorMsg(null);
     try {
@@ -214,7 +224,7 @@ export const AggregatorPayoutReconciliationView: React.FC<AggregatorPayoutReconc
           expeditionType: 'delivery',
           delivery: {
             riderPickupTime: pickupEta,
-            address: { street: 'Gulberg III Main Blvd', city: 'Lahore' },
+            address: { street: 'Sample delivery address', city: '' },
           },
           customer: { firstName: 'Hamza', lastName: 'Tariq' },
           products: [
@@ -306,6 +316,7 @@ export const AggregatorPayoutReconciliationView: React.FC<AggregatorPayoutReconc
             </p>
           </div>
 
+          {isDemoTenant && (
           <div className="flex flex-wrap items-center gap-2">
             {(['FOODPANDA', 'YANGO_FOOD', 'KRAVE_MART'] as AggregatorPlatform[]).map((p) => (
               <button
@@ -320,6 +331,7 @@ export const AggregatorPayoutReconciliationView: React.FC<AggregatorPayoutReconc
               </button>
             ))}
           </div>
+          )}
         </div>
 
         {/* Top Operational Strip */}
@@ -424,6 +436,7 @@ export const AggregatorPayoutReconciliationView: React.FC<AggregatorPayoutReconc
                 </div>
 
                 <div className="flex items-center gap-2">
+                  {isDemoTenant && (
                   <button
                     type="button"
                     disabled={busy}
@@ -433,6 +446,7 @@ export const AggregatorPayoutReconciliationView: React.FC<AggregatorPayoutReconc
                     <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
                     <span>Load Statement From Current Orders</span>
                   </button>
+                  )}
                   <button
                     type="button"
                     disabled={busy || !csvText.trim()}

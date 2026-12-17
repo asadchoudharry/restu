@@ -10,7 +10,9 @@ import {
   Calendar,
   Users,
   Receipt,
+  Printer,
 } from 'lucide-react';
+import { printA4TableDocument } from '../utils/printDocument.ts';
 import type { SystemContextPayload } from '../types/rektrs.ts';
 
 interface ProposalLineItem {
@@ -459,7 +461,16 @@ export const BanquetProposalsHub: React.FC<{ ctx: SystemContextPayload }> = ({ c
                     <span>{p.venueName}</span>
                   </div>
                 </div>
-                <div className="text-right">
+                <div className="text-right space-y-1.5">
+                  <button type="button" className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-xl bg-slate-900 text-white hover:bg-slate-800 cursor-pointer" onClick={() => printA4TableDocument({
+                    title: 'Banquet Proposal', subtitle: p.proposalNumber,
+                    meta: [['Client', p.clientName], ['Phone', p.clientPhone], ['Email', p.clientEmail || ''], ['Event', p.eventTitle], ['Event date', p.eventDate], ['Venue', p.venueName], ['Guests', String(p.guestCount)], ['Status', p.status]],
+                    columns: [{ label: 'Item' }, { label: 'Qty', align: 'right' }, { label: 'Rate', align: 'right' }, { label: 'Amount', align: 'right' }],
+                    rows: p.items.map((i) => [i.label, i.qty, formatPkr(i.unitPricePaisa), formatPkr(i.lineTotalPaisa)]),
+                    totals: [['Subtotal', formatPkr(p.subtotalPaisa)], [p.taxSuppressed ? 'Tax (0%)' : `Tax (${p.taxRatePct}%)`, formatPkr(p.taxPaisa)], ['Grand Total', formatPkr(p.grandTotalPaisa)]],
+                    notes: p.status === 'SIGNED' && p.signerName ? `E-signed by ${p.signerName} (${p.signerDesignation || 'Authorized Signatory'})${p.signedAt ? ` on ${String(p.signedAt).slice(0, 10)}` : ''}.` : 'Please confirm this proposal to reserve the date. Payment milestones will be issued after confirmation.',
+                    emptyText: 'No line items on this proposal.',
+                  })}><Printer className="w-3.5 h-3.5" /> Print A4 Proposal</button>
                   <div className="text-base font-bold text-slate-900">{formatPkr(p.grandTotalPaisa)}</div>
                   <div className="text-[11px] text-slate-400">
                     {p.taxSuppressed ? 'Tax Exempt / Non-Filer (0%)' : `Incl. ${p.taxRatePct}% Tax`}

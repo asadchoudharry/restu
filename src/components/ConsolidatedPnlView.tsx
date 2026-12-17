@@ -135,7 +135,7 @@ export const ConsolidatedPnlView: React.FC = () => {
               Consolidated Income Statement &amp; Franchisor P&amp;L
             </h2>
             <p className="text-sm text-slate-500">
-              Real-time PostgreSQL aggregation across {data?.branchCount ?? branches.length} provisioned restaurant outlets
+              Real-time aggregation across {data?.branchCount ?? branches.length} provisioned restaurant outlets
             </p>
           </div>
 

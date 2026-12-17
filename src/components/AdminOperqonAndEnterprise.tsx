@@ -52,6 +52,9 @@ import { AggregatorPayoutReconciliationView } from './AggregatorPayoutReconcilia
 import { StaffAndDevicesPanel } from './StaffAndDevicesPanel.tsx';
 import { OwnerBusinessAndExportsView } from './OwnerBusinessAndExportsView.tsx';
 import { DataImportHubView } from './DataImportHubView.tsx';
+import { MenuSectionsPanel } from './MenuSectionsPanel.tsx';
+import { sectionTabNames } from '../lib/menu-sections.ts';
+import { PAKISTAN_FORECAST_CITIES, matchTenantCity } from '../lib/pakistan-cities.ts';
 
 interface AdminOperqonAndEnterpriseProps {
   mode:
@@ -70,13 +73,19 @@ interface AdminOperqonAndEnterpriseProps {
     | 'SENDQON_OUTBOX';
   ctx: SystemContextPayload;
   onRefresh: (next: SystemContextPayload) => void;
+  /** When mode is ENTERPRISE, render only this department's panel. */
+  enterpriseSection?: 'WHATSAPP_BOT' | 'CENTRAL_KITCHEN' | 'FRANCHISE' | 'CATERING' | 'AI_FORECAST' | 'MULTI_TERMINAL' | 'SUPPLIER_PO';
 }
 
 export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps> = ({
   mode,
   ctx,
   onRefresh,
+  enterpriseSection,
 }) => {
+  const showPanel = (id: string) =>
+    !enterpriseSection ||
+    ({ WHATSAPP_BOT: 'E01', CENTRAL_KITCHEN: 'E02', FRANCHISE: 'E03', CATERING: 'E05', AI_FORECAST: 'E06', MULTI_TERMINAL: 'E08', SUPPLIER_PO: 'E07' } as Record<string, string>)[enterpriseSection] === id;
   const [toast, setToast] = useState<string | null>(null);
   const [printPayslipStaff, setPrintPayslipStaff] = useState<StaffMember | null>(null);
   const [aiWaBusy, setAiWaBusy] = useState(false);
@@ -103,9 +112,9 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
 
   // Pulse CCTV Snapshot Modal & NVR Webhook state
   const [cctvModalLog, setCctvModalLog] = useState<SystemContextPayload['auditLogs'][number] | null>(null);
-  const [nvrEnabled, setNvrEnabled] = useState<boolean>(ctx.nvrWebhook?.enabled ?? true);
+  const [nvrEnabled, setNvrEnabled] = useState<boolean>(ctx.nvrWebhook?.enabled ?? false);
   const [nvrEndpointUrl, setNvrEndpointUrl] = useState<string>(ctx.nvrWebhook?.endpointUrl ?? '');
-  const [nvrCameraPrefix, setNvrCameraPrefix] = useState<string>(ctx.nvrWebhook?.cameraPrefix ?? 'CAM-01-TILL');
+  const [nvrCameraPrefix, setNvrCameraPrefix] = useState<string>(ctx.nvrWebhook?.cameraPrefix ?? '');
   const [nvrSaving, setNvrSaving] = useState(false);
 
   // Aggregator bulk sync state
@@ -114,7 +123,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
   // Workforce Peshgi, Geo-Selfie, Tip Pool & Staff/PINs CRUD state
   const [peshgiStaffId, setPeshgiStaffId] = useState(ctx.staff[2]?.id || '');
   const [poIngId, setPoIngId] = useState(ctx.ingredients[1]?.id || ctx.ingredients[0]?.id || '');
-  const [poSupplierName, setPoSupplierName] = useState('Al-Makkah Fresh Meat Traders');
+  const [poSupplierName, setPoSupplierName] = useState('');
   const [peshgiPkr, setPeshgiPkr] = useState('2500');
   const [geoModalStaff, setGeoModalStaff] = useState<SystemContextPayload['staff'][number] | null>(null);
   const [geoCoords, setGeoCoords] = useState<{
@@ -136,17 +145,17 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
   const [staffName, setStaffName] = useState('');
   const [staffRole, setStaffRole] = useState<UserRole>('CASHIER');
   const [staffPin, setStaffPin] = useState('');
-  const [staffSalaryPkr, setStaffSalaryPkr] = useState('42000');
-  const [staffShiftBlock, setStaffShiftBlock] = useState('Evening 4PM–12AM');
+  const [staffSalaryPkr, setStaffSalaryPkr] = useState('');
+  const [staffShiftBlock, setStaffShiftBlock] = useState('');
 
   // Enterprise Catering, Voice AI & Commissary state
   const [catClient, setCatClient] = useState('');
   const [catHeads, setCatHeads] = useState('150');
   const [prepEvent, setPrepEvent] = useState<SystemContextPayload['enterprise']['cateringEvents'][number] | null>(null);
-  const [reqBranch, setReqBranch] = useState('Johar Town Franchise');
-  const [reqItems, setReqItems] = useState('Marinated Zinger Fillets 20kg + Brioche Buns 100pcs');
-  const [waVoiceText, setWaVoiceText] = useState('Salam 1 Lahori Chicken Karahi aur 4 garlic naan DHA bhej dein');
-  const [waVoicePhone, setWaVoicePhone] = useState('0321-4490123');
+  const [reqBranch, setReqBranch] = useState(ctx.branchName);
+  const [reqItems, setReqItems] = useState('');
+  const [waVoiceText, setWaVoiceText] = useState('');
+  const [waVoicePhone, setWaVoicePhone] = useState('');
   const [voiceRecording, setVoiceRecording] = useState(false);
   const [voiceAudioPayload, setVoiceAudioPayload] = useState<{
     base64: string;
@@ -162,7 +171,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
   const [menuEditId, setMenuEditId] = useState<string>('');
   const [menuName, setMenuName] = useState('');
   const [menuUrdu, setMenuUrdu] = useState('');
-  const [menuCategory, setMenuCategory] = useState<MenuItem['category']>('Burgers');
+  const [menuCategory, setMenuCategory] = useState<string>('Burgers');
   const [menuStation, setMenuStation] = useState<MenuItem['station']>('Grill');
   const [menuPricePkr, setMenuPricePkr] = useState('650');
   const [menuHhPricePkr, setMenuHhPricePkr] = useState('520');
@@ -189,7 +198,13 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
   const [holidayAlerts, setHolidayAlerts] = useState<
     Array<{ date: string; name: string; daysUntil: number; isLongWeekend: boolean; rushRecommendation: string }>
   >([]);
-  const [weatherCity, setWeatherCity] = useState<string>('Lahore');
+  const [weatherCity, setWeatherCity] = useState<string>(() =>
+    matchTenantCity(
+      ctx.businessProfile?.address,
+      ctx.enterpriseProfile?.branchAddress,
+      ctx.branchName
+    )
+  );
   const [weatherSurge, setWeatherSurge] = useState<{
     city: string;
     tempC: number;
@@ -217,7 +232,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
   }, [mode, holidayCountry]);
 
   useEffect(() => {
-    if (mode !== 'ENTERPRISE') return;
+    if (mode !== 'ENTERPRISE' || !weatherCity) return;
     let active = true;
     fetch(`/api/v1/open-apis/weather?city=${encodeURIComponent(weatherCity)}`)
       .then((r) => (r.ok ? r.json() : null))
@@ -245,7 +260,16 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
 
   // Screen 20: Owner Live Pulse & Anti-Fraud + Menu 86 Control
   if (mode === 'PULSE') {
-    const paidOrders = ctx.orders.filter((o) => o.status === 'PAID');
+    const pulseToday = new Date();
+    const isPulseToday = (iso: string) => {
+      const at = new Date(iso);
+      return (
+        at.getFullYear() === pulseToday.getFullYear() &&
+        at.getMonth() === pulseToday.getMonth() &&
+        at.getDate() === pulseToday.getDate()
+      );
+    };
+    const paidOrders = ctx.orders.filter((o) => o.status === 'PAID' && isPulseToday(o.createdAt));
     const netSales = paidOrders.reduce((s, o) => s + o.subtotalPaisa - o.discountPaisa, 0);
     const cashSales = paidOrders.reduce(
       (s, o) => s + o.tenders.filter((t) => t.method === 'CASH').reduce((a, b) => a + Math.max(0, b.amountPaisa - o.changeDuePaisa), 0),
@@ -255,11 +279,33 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
       (s, o) => s + o.tenders.filter((t) => t.method !== 'CASH' && t.method !== 'UDHAAR').reduce((a, b) => a + b.amountPaisa, 0),
       0
     );
-    const totalSplit = Math.max(1, cashSales + digitalSales);
-    const cashPct = Math.round((cashSales / totalSplit) * 100);
+    const totalSplit = cashSales + digitalSales;
+    const cashPct = totalSplit > 0 ? Math.round((cashSales / totalSplit) * 100) : null;
+    // Oldest active kitchen ticket age from its real createdAt (+ recorded
+    // elapsed offset). Bumped tickets carry no completion timestamp, so no
+    // average prep window is claimed.
+    const activeKds = ctx.kdsTickets.filter((k) => k.status !== 'BUMPED');
+    const oldestActiveSeconds =
+      activeKds.length > 0
+        ? Math.max(
+            ...activeKds.map(
+              (k) =>
+                Math.max(0, Math.floor((Date.now() - new Date(k.createdAt).getTime()) / 1000)) +
+                (k.elapsedSecondsOffset || 0)
+            )
+          )
+        : null;
+    const taxCfg = ctx.taxConfig;
+    const taxLabel =
+      taxCfg && (taxCfg.cashTaxBps > 0 || taxCfg.digitalTaxBps > 0)
+        ? ` (${taxCfg.taxAuthority || 'Tax'} cash ${(taxCfg.cashTaxBps / 100).toFixed(taxCfg.cashTaxBps % 100 === 0 ? 0 : 2)}% / digital ${(taxCfg.digitalTaxBps / 100).toFixed(taxCfg.digitalTaxBps % 100 === 0 ? 0 : 2)}%)`
+        : ' (no tax configured)';
     const openTablesCount = ctx.tables.filter((t) => t.status !== 'FREE').length;
     const agingTables = ctx.tables.filter((t) => t.status !== 'FREE' && (t.seatedMinutes || 0) >= 45);
     const pulseM08Active = ctx.modules.some((m) => m.id === 'M-08' && m.active);
+    const branchManager =
+      ctx.staff.find((s) => s.role === 'MANAGER' && s.status !== 'DISABLED') ||
+      ctx.staff.find((s) => s.role === 'OWNER' && s.status !== 'DISABLED');
 
     return (
       <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
@@ -305,6 +351,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                 <Send className="w-3.5 h-3.5" />
                 <span>{pulseChartBusy ? 'Dispatching...' : 'Send Visual WhatsApp Pulse'}</span>
               </button>
+              {ctx.isSandbox && (
               <button
                 type="button"
                 onClick={async () => {
@@ -319,6 +366,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                 <RefreshCw className="w-3.5 h-3.5" />
                 <span>Reset Demo Data</span>
               </button>
+              )}
             </div>
           </div>
 
@@ -330,18 +378,24 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
               <p className="text-xs text-emerald-700 font-medium mt-1">{paidOrders.length} settled bills</p>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-5">
-              <p className="text-xs font-medium text-slate-500">Cash vs Digital Split (PRA 16%/8%)</p>
+              <p className="text-xs font-medium text-slate-500">Cash vs Digital Split{taxLabel}</p>
               <p className="text-2xl font-bold text-slate-900 font-mono-tabular mt-1">
-                {cashPct}% / {100 - cashPct}%
+                {cashPct === null ? '—' : `${cashPct}% / ${100 - cashPct}%`}
               </p>
-              <p className="text-xs text-blue-700 font-medium mt-1">Digital: {formatPKR(digitalSales)}</p>
+              <p className="text-xs text-blue-700 font-medium mt-1">
+                {cashPct === null ? 'No settled bills yet today' : `Cash: ${formatPKR(cashSales)} · Digital: ${formatPKR(digitalSales)}`}
+              </p>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-5">
               <p className="text-xs font-medium text-slate-500">Active KDS Tickets</p>
               <p className="text-2xl font-bold text-slate-900 font-mono-tabular mt-1">
                 {ctx.kdsTickets.filter((k) => k.status !== 'BUMPED').length}
               </p>
-              <p className="text-xs text-slate-500 mt-1">Avg prep window 11m 20s</p>
+              <p className="text-xs text-slate-500 mt-1">
+                  {oldestActiveSeconds === null
+                    ? 'Kitchen queue is clear'
+                    : `Oldest active ticket ${Math.floor(oldestActiveSeconds / 60)}m ${oldestActiveSeconds % 60}s in queue`}
+                </p>
             </div>
             <div className="bg-white border border-slate-200 rounded-xl p-5">
               <p className="text-xs font-medium text-slate-500">Open Dine-In Tables</p>
@@ -372,17 +426,23 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                   </p>
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => notify('Sent table-turn check alert to Floor Captain & Manager')}
-                className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
-              >
-                Ping Floor Captain
-              </button>
+              {branchManager && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    notify(
+                      `Manager on record: ${branchManager.name}${branchManager.phone ? ` (${branchManager.phone})` : ' — no phone on staff record'}`
+                    )
+                  }
+                  className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  Manager Contact
+                </button>
+              )}
             </div>
           )}
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className={enterpriseSection ? "grid grid-cols-1 gap-6" : "grid grid-cols-1 lg:grid-cols-2 gap-6"}>
             {/* Live Anomaly & CCTV Feed (M-08) */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
               <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -390,23 +450,27 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                   <ShieldAlert className="w-4 h-4 text-red-600" />
                   <span>Immutable Audit &amp; Fraud Anomaly Feed</span>
                 </h3>
-                {pulseM08Active && (
+                {pulseM08Active && branchManager && (
                   <button
                     type="button"
-                    onClick={() => notify('Initiated direct call to Branch Manager Bilal Khan (0300-9911223)')}
+                    onClick={() =>
+                      notify(
+                        `Branch Manager: ${branchManager.name}${branchManager.phone ? ` (${branchManager.phone})` : ' — no phone on staff record'}`
+                      )
+                    }
                     className="px-3 py-1.5 bg-red-50 hover:bg-red-100 border border-red-200 text-red-800 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Phone className="w-3.5 h-3.5" />
-                    <span>Call Branch Manager</span>
+                    <span>Manager: {branchManager.name}</span>
                   </button>
                 )}
               </div>
               {!pulseM08Active ? (
                 <div className="p-6 bg-slate-50 border border-slate-200 rounded-xl text-center space-y-3">
                   <ShieldAlert className="w-7 h-7 text-slate-400 mx-auto" />
-                  <p className="text-sm font-semibold text-slate-800">Anti-Fraud &amp; CCTV Bookmarks Require M-08</p>
+                  <p className="text-sm font-semibold text-slate-800">Anti-Fraud &amp; CCTV Bookmarks</p>
                   <p className="text-xs text-slate-500 max-w-sm mx-auto">
-                    Enable M-08 Owner Live Pulse to receive instant WhatsApp void alerts, &gt;45m open-bill watch, and NVR camera clip tags.
+                    Enable Owner Live Pulse to receive instant WhatsApp void alerts, &gt;45m open-bill watch, and NVR camera clip tags.
                   </p>
                   <button
                     type="button"
@@ -418,16 +482,21 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                       });
                       if (res.ok) {
                         onRefresh(await res.json());
-                        notify('Activated M-08 Owner Live Pulse & Anti-Fraud Telemetry');
+                        notify('Activated Owner Live Pulse & Anti-Fraud Telemetry');
                       }
                     }}
                     className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
                   >
-                    Activate M-08 Owner Pulse
+                    Activate Owner Pulse
                   </button>
                 </div>
               ) : (
               <div className="divide-y divide-slate-100 max-h-[380px] overflow-y-auto">
+                {ctx.auditLogs.length === 0 && (
+                  <p className="py-3 text-xs text-slate-500">
+                    No audit or anomaly events recorded yet. Voids, drawer kicks and refunds will appear here as they happen.
+                  </p>
+                )}
                 {ctx.auditLogs.slice(0, 12).map((log) => (
                   <div key={log.id} className="py-3 space-y-1">
                     <div className="flex items-center justify-between gap-2">
@@ -478,6 +547,11 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                 <span>Live Menu & Instant 86 Control (Syncs Till, Webstore, TV & Foodpanda)</span>
               </h3>
               <div className="divide-y divide-slate-100 max-h-[380px] overflow-y-auto">
+                {ctx.catalog.length === 0 && (
+                  <p className="py-3 text-xs text-slate-500">
+                    No menu items yet. Add your menu in Menu Studio — items will appear here for instant 86 control.
+                  </p>
+                )}
                 {ctx.catalog.map((item) => (
                   <div key={item.id} className="py-2.5 flex items-center justify-between gap-3">
                     <div>
@@ -678,7 +752,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl overflow-hidden">
               <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
                 <div>
-                  <p className="text-xs font-semibold text-blue-700">M-08 NVR / RTSP CCTV Bookmark</p>
+                  <p className="text-xs font-semibold text-blue-700">NVR / RTSP CCTV Bookmark</p>
                   <h3 className="text-base font-bold text-slate-900 font-mono-tabular">{cctvModalLog.cctvBookmarkId}</h3>
                 </div>
                 <button type="button" onClick={() => setCctvModalLog(null)} className="p-1.5 hover:bg-slate-100 rounded-lg cursor-pointer">
@@ -688,13 +762,18 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
               <div className="p-5 space-y-4">
                 <div className="bg-slate-950 text-emerald-400 rounded-xl p-5 font-mono-tabular space-y-2 border border-slate-800">
                   <div className="flex items-center justify-between text-xs">
-                    <span>CAM-01 · MAIN TILL &amp; CASH DRAWER</span>
-                    <span className="text-red-400 font-bold">● REC BOOKMARKED</span>
+                    <span>{ctx.nvrWebhook?.cameraPrefix || 'Camera not configured'}</span>
+                    <span className="text-amber-400 font-bold">BOOKMARK EVENT</span>
                   </div>
                   <div className="py-6 border border-slate-800 rounded-lg text-center text-xs text-slate-300 space-y-1">
                     <Video className="w-8 h-8 mx-auto text-emerald-400 mb-2" />
                     <p className="font-bold text-white">{cctvModalLog.action}</p>
                     <p>{new Date(cctvModalLog.timestamp).toLocaleString()}</p>
+                    <p className="text-slate-400">
+                      {ctx.nvrWebhook?.endpointUrl
+                        ? 'Clip is held by your NVR — open it there using this bookmark ID and time.'
+                        : 'No NVR endpoint configured, so no camera clip is attached to this bookmark yet.'}
+                    </p>
                   </div>
                 </div>
                 <p className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3">
@@ -849,7 +928,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             <div className="bg-white border border-slate-200 rounded-xl p-5">
               <p className="text-xs font-medium text-slate-500">Franchise Royalty Ledger (2101)</p>
               <p className="text-2xl font-bold text-amber-700 font-mono-tabular mt-1">{formatPKR(royaltyTotal)}</p>
-              <p className="text-xs text-slate-500 mt-1">Invoiced &amp; Paid E-03 Royalties</p>
+              <p className="text-xs text-slate-500 mt-1">Invoiced &amp; Paid Royalties</p>
             </div>
           </div>
 
@@ -1031,7 +1110,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             <div>
               <h2 className="text-xl font-bold text-slate-900">Menu, Combos &amp; Multi-Channel Pricing Studio</h2>
               <p className="text-sm text-slate-500">
-                Create or edit POS dishes, combo meal slots (M-05), Urdu KDS labels, Happy Hour schedules, and Foodpanda markup sync
+                Create or edit POS dishes, combo meal slots, Urdu KDS labels, Happy Hour schedules, and Foodpanda markup sync
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -1058,11 +1137,12 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                     : 'bg-slate-900 text-white'
                 }`}
               >
-                {combosActive ? `Happy Hour: ${ctx.happyHourActive ? 'LIVE ON ✓' : 'OFF (Enable)'}` : 'Enable M-05 for Happy Hour'}
+                {combosActive ? `Happy Hour: ${ctx.happyHourActive ? 'LIVE ON ✓' : 'OFF (Enable)'}` : 'Enable Combo Deals for Happy Hour'}
               </button>
             </div>
           </div>
 
+          <MenuSectionsPanel ctx={ctx} onRefresh={onRefresh} notify={notify} />
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3.5 h-fit">
               <div className="flex items-center justify-between">
@@ -1176,10 +1256,10 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
               <div className="grid grid-cols-2 gap-2.5">
                 <select
                   value={menuCategory}
-                  onChange={(e) => setMenuCategory(e.target.value as MenuItem['category'])}
+                  onChange={(e) => setMenuCategory(e.target.value)}
                   className="h-10 px-2.5 border border-slate-300 rounded-lg text-xs font-semibold"
                 >
-                  {(['Burgers', 'BBQ', 'Karahi', 'Deals', 'Sides', 'Drinks'] as const).map((c) => (
+                  {sectionTabNames(ctx.catalog, ctx.menuSections).map((c) => (
                     <option key={c} value={c}>{c}</option>
                   ))}
                 </select>
@@ -1295,7 +1375,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                     }}
                     className="accent-emerald-600"
                   />
-                  <span>Configure as Combo Meal Bundle (M-05)</span>
+                  <span>Combo deal (bundle)</span>
                 </label>
               </div>
 
@@ -1427,13 +1507,13 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                             <span className={`inline-flex items-center gap-0.5 ${item.soldOut86 ? 'text-red-600' : 'text-emerald-700'}`} title="POS Till Live Status">
                               <Monitor className="w-3 h-3" /> Till
                             </span>
-                            <span className={`inline-flex items-center gap-0.5 ${m11Active ? (item.soldOut86 ? 'text-red-600' : 'text-emerald-700') : 'text-slate-300'}`} title="M-11 QR & Direct Webstore">
+                            <span className={`inline-flex items-center gap-0.5 ${m11Active ? (item.soldOut86 ? 'text-red-600' : 'text-emerald-700') : 'text-slate-300'}`} title="QR & Direct Webstore">
                               <QrCode className="w-3 h-3" /> QR
                             </span>
-                            <span className={`inline-flex items-center gap-0.5 ${m13Active ? (item.soldOut86 ? 'text-red-600' : 'text-emerald-700') : 'text-slate-300'}`} title="M-13 Digital Menu Board TV">
+                            <span className={`inline-flex items-center gap-0.5 ${m13Active ? (item.soldOut86 ? 'text-red-600' : 'text-emerald-700') : 'text-slate-300'}`} title="Digital Menu Board TV">
                               <Tv className="w-3 h-3" /> TV
                             </span>
-                            <span className={`inline-flex items-center gap-0.5 ${m10Active && aggMapped ? (item.soldOut86 ? 'text-red-600' : 'text-emerald-700') : 'text-slate-300'}`} title="M-10 Aggregator Hub (Foodpanda / Careem)">
+                            <span className={`inline-flex items-center gap-0.5 ${m10Active && aggMapped ? (item.soldOut86 ? 'text-red-600' : 'text-emerald-700') : 'text-slate-300'}`} title="Aggregator Hub (Foodpanda / Careem)">
                               <Store className="w-3 h-3" /> Aggregators
                             </span>
                           </div>
@@ -1806,7 +1886,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
     );
   }
 
-  // Screen 21: Operqon À La Carte App Store & Guided Plugin Wizard
+  // Screen 21: Modules & Plugins & Guided Plugin Wizard
   if (mode === 'OPERQON') {
     const filteredMods = ctx.modules.filter((m) => {
       if (storeFilter === 'ALL') return true;
@@ -1887,7 +1967,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
         <div className="max-w-7xl mx-auto space-y-6">
           <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
             <div>
-              <p className="text-xs font-semibold text-emerald-700">Operqon À La Carte App Store</p>
+              <p className="text-xs font-semibold text-emerald-700">Modules & Plugins</p>
               <h2 className="text-2xl font-bold text-slate-900">Apna POS Khud Design Karein</h2>
               <p className="text-sm text-slate-500 mt-1">
                 Thin Core is Rs 0/mo forever. Toggle operational modules, BYOC fiscal/payment plugins, and Enterprise AI add-ons on demand.
@@ -1957,7 +2037,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             {[
               { id: 'STARTER' as const, title: 'Starter (Thin Core)', desc: 'Base Till + Shifts + Blind Close-Z + PRA' },
               { id: 'GROWTH' as const, title: 'Growth (Dine-In / QSR)', desc: 'Core + KDS + Tables + Split + Combos + Pulse' },
-              { id: 'SCALE' as const, title: 'Scale (ERP + Omnichannel)', desc: 'All Operational M-01..14 + Payment/Tax Plugins' },
+              { id: 'SCALE' as const, title: 'Scale (ERP + Omnichannel)', desc: 'All operations, payment and tax plugins' },
               { id: 'ENTERPRISE' as const, title: 'Enterprise Chain Suite', desc: 'All 31 Modules incl. WA AI Bot, Commissary & Royalty' },
             ].map((b) => (
               <button
@@ -1985,9 +2065,9 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
           <div className="flex flex-wrap items-center gap-1 p-1 bg-white border border-[#E5E7EB] rounded-lg w-fit">
             {[
               { id: 'ALL', label: 'All' },
-              { id: 'OPERATIONAL', label: 'Operations M-01..14' },
-              { id: 'PLUGIN', label: 'Fiscal & Payments P-01..09' },
-              { id: 'ENTERPRISE', label: 'Enterprise E-01..08' },
+              { id: 'OPERATIONAL', label: 'Operations' },
+              { id: 'PLUGIN', label: 'Fiscal & Payments' },
+              { id: 'ENTERPRISE', label: 'Enterprise' },
               { id: 'ACTIVE', label: `Active (${ctx.modules.filter((m) => m.active).length})` },
             ].map((tab) => (
               <button
@@ -2127,7 +2207,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                   </p>
                   <div className="flex flex-wrap gap-2">
                     {depPrompt.missingPaymentPlugins.map((pid) => {
-                      const label = pid === 'P-04' ? 'P-04 JazzCash' : pid === 'P-05' ? 'P-05 EasyPaisa' : 'P-06 Raast QR';
+                      const label = pid === 'P-04' ? 'JazzCash' : pid === 'P-05' ? 'EasyPaisa' : 'Raast QR';
                       const selected = depPrompt.selectedPaymentPluginId === pid;
                       return (
                         <button
@@ -2544,7 +2624,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
         <div className="max-w-7xl mx-auto space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-xl font-bold text-slate-900">Staff Roster, Geo-Selfie Attendance &amp; Peshgi Payroll (M-12)</h2>
+              <h2 className="text-xl font-bold text-slate-900">Staff Roster, Attendance &amp; Peshgi Payroll</h2>
               <p className="text-sm text-slate-500">
                 GPS radius clock-in, tip-pool share distribution, mid-month Peshgi advances &amp; 1-click Sendqon WhatsApp payslips
               </p>
@@ -2824,7 +2904,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                                     });
                                     const data = await res.json();
                                     if (!res.ok) {
-                                      notify(data.message || 'Enable P-07 Sendqon plugin to send WhatsApp payslips.');
+                                      notify(data.message || 'Enable the Sendqon plugin to send WhatsApp payslips.');
                                       return;
                                     }
                                     if (data.context) onRefresh(data.context);
@@ -2935,7 +3015,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4">
               <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                 <div>
-                  <p className="text-xs font-semibold text-emerald-700">M-12 Geo-Selfie Attendance Lock</p>
+                  <p className="text-xs font-semibold text-emerald-700">Attendance Lock</p>
                   <h3 className="text-lg font-bold text-slate-900">{geoModalStaff.name} ({geoModalStaff.role})</h3>
                 </div>
                 <button
@@ -3135,12 +3215,10 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
       <div className="max-w-7xl mx-auto space-y-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-xl font-bold text-slate-900">Enterprise Chain, Dark Kitchen & AI Suite (E-01..E-08)</h2>
-            <p className="text-sm text-slate-500">
-              WhatsApp Urdu AI Bot, Central Kitchen Dispatch, Franchise Royalties, Multi-Brand Dark Kitchen & Catering
-            </p>
+            <h2 className="text-xl font-bold text-slate-900">{{ WHATSAPP_BOT: 'WhatsApp AI Order Bot', CENTRAL_KITCHEN: 'Central Kitchen Dispatch', FRANCHISE: 'Chain Royalty Rollup', CATERING: 'Catering Event Planner', AI_FORECAST: 'AI Prep Forecast', MULTI_TERMINAL: 'Multi-Terminal LAN', SUPPLIER_PO: 'Supplier Auto-PO' }[enterpriseSection || 'WHATSAPP_BOT']}</h2>
+
           </div>
-          {/* Dark Kitchen Brand Switcher (E-04) */}
+          {enterpriseSection === 'FRANCHISE' && (
           <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
             {(['REKTRS_MAIN', 'NASHTA_EXPRESS', 'BIRYANI_HUB'] as const).map((brand) => (
               <button
@@ -3155,14 +3233,16 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
               </button>
             ))}
           </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          {/* E-01: WhatsApp AI Voice-Note Order Bot */}
+          {showPanel('E01') && (
+          <>
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
               <Bot className="w-4 h-4 text-emerald-700" />
-              <span>WhatsApp AI Order Bot Monitor (E-01)</span>
+              <span>WhatsApp AI Order Bot</span>
             </h3>
             <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
               <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -3380,11 +3460,13 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             </div>
           </div>
 
-          {/* E-02: Central Kitchen Dispatch & GRN */}
+          </>)}
+          {showPanel('E02') && (
+          <>
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
               <Truck className="w-4 h-4 text-blue-600" />
-              <span>Central Kitchen Commissary Dispatch (E-02)</span>
+              <span>Central Kitchen Dispatch</span>
             </h3>
             <div className="flex flex-wrap gap-2">
               <select
@@ -3392,10 +3474,21 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                 onChange={(e) => setReqBranch(e.target.value)}
                 className="h-10 px-2.5 border border-slate-300 rounded-lg text-xs font-semibold"
               >
-                <option value="Gulberg III Flagship">Gulberg III Flagship</option>
-                <option value="Johar Town Franchise">Johar Town Franchise</option>
-                <option value="DHA Phase 5 Express">DHA Phase 5 Express</option>
-                <option value="Islamabad F-7 Markaz">Islamabad F-7 Markaz</option>
+                {Array.from(
+                  new Set(
+                    [
+                      ctx.branchName,
+                      ...(((ctx as unknown as { franchiseBranches?: Array<{ branchName?: string }> }).franchiseBranches || []).map(
+                        (b) => b.branchName || ''
+                      )),
+                      ...(ctx.enterprise?.franchises || []).map((f) => f.branchName),
+                    ].filter(Boolean)
+                  )
+                ).map((name) => (
+                  <option key={name} value={name}>
+                    {name}
+                  </option>
+                ))}
               </select>
               <input
                 type="text"
@@ -3440,11 +3533,13 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             </div>
           </div>
 
-          {/* E-03: Franchise Royalty Rollup */}
+          </>)}
+          {showPanel('E03') && (
+          <>
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
               <Crown className="w-4 h-4 text-amber-600" />
-              <span>Franchise & Royalty Rollup (E-03)</span>
+              <span>Franchise & Royalty Rollup</span>
             </h3>
             <div className="divide-y divide-slate-100">
               {ctx.enterprise.franchises.map((fr) => {
@@ -3480,11 +3575,13 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             </div>
           </div>
 
-          {/* E-05: Catering Event Planner */}
+          </>)}
+          {showPanel('E05') && (
+          <>
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
               <Calendar className="w-4 h-4 text-emerald-700" />
-              <span>Banquet & Catering Event Planner (E-05)</span>
+              <span>Banquet & Catering Event Planner</span>
             </h3>
             <div className="flex gap-2">
               <input
@@ -3554,12 +3651,14 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             </div>
           </div>
 
-          {/* E-06: Live Gemini AI Demand Prep Forecast & Dynamic Queue Throttling */}
+          </>)}
+          {showPanel('E06') && (
+          <>
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-emerald-700" />
-                <span>Gemini AI Prep Forecast &amp; KDS Throttling (E-06)</span>
+                <span>AI Prep Forecast &amp; Kitchen Throttling</span>
               </h3>
               <div className="flex items-center gap-2 flex-wrap">
                 <button
@@ -3607,20 +3706,28 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             </div>
 
             {/* wttr.in Branch Weather Prep Surge & +15m Delivery Buffer (6h Cached) */}
-            {weatherSurge && (
+            {(
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
                 <div className="flex items-start gap-2.5">
                   <CloudRain className="w-4 h-4 text-sky-600 mt-0.5 shrink-0" />
                   <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-bold text-slate-900">
-                        Weather Prep Signal ({weatherSurge.city}): {weatherSurge.tempC}°C · {weatherSurge.condition}
+                    {weatherSurge ? (
+                      <>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-slate-900">
+                            Weather Prep Signal ({weatherSurge.city}): {weatherSurge.tempC}°C · {weatherSurge.condition}
+                          </span>
+                          <span className="font-mono-tabular text-slate-600">
+                            · Rain {weatherSurge.rainChancePct}% · ETA Buffer +{weatherSurge.deliveryBufferMinutes}m
+                          </span>
+                        </div>
+                        <p className="text-slate-600 mt-0.5">{weatherSurge.prepSuggestions.join(' · ')}</p>
+                      </>
+                    ) : (
+                      <span className="font-semibold text-slate-700">
+                        Select your branch city to load the weather prep signal.
                       </span>
-                      <span className="font-mono-tabular text-slate-600">
-                        · Rain {weatherSurge.rainChancePct}% · ETA Buffer +{weatherSurge.deliveryBufferMinutes}m
-                      </span>
-                    </div>
-                    <p className="text-slate-600 mt-0.5">{weatherSurge.prepSuggestions.join(' · ')}</p>
+                    )}
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -3630,11 +3737,12 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                     onChange={(e) => setWeatherCity(e.target.value)}
                     className="h-8 px-2 border border-slate-200 bg-white rounded-md text-xs font-semibold"
                   >
-                    {['Lahore', 'Karachi', 'Islamabad', 'Riyadh', 'Dubai', 'London'].map((c) => (
+                    <option value="">Select city</option>
+                    {PAKISTAN_FORECAST_CITIES.map((c) => (
                       <option key={c} value={c}>{c}</option>
                     ))}
                   </select>
-                  {weatherSurge.surgeLevel === 'RAIN_SURGE' && !ctx.enterprise.kdsQueueThrottled && (
+                  {weatherSurge?.surgeLevel === 'RAIN_SURGE' && !ctx.enterprise.kdsQueueThrottled && (
                     <button
                       type="button"
                       onClick={() => void eAction('TOGGLE_KDS_THROTTLE', {})}
@@ -3660,6 +3768,13 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
               </div>
             )}
             <div className="divide-y divide-slate-100 text-xs">
+              {ctx.enterprise.prepForecasts.length === 0 && (
+                <p className="py-2.5 text-slate-500">
+                  {ctx.catalog.length === 0
+                    ? 'No menu items yet — add your menu in Menu Studio, then generate a prep forecast from real sales.'
+                    : 'No prep forecast generated yet. Use Generate Live AI Forecast to build one from your actual menu and sales.'}
+                </p>
+              )}
               {ctx.enterprise.prepForecasts.map((pf) => (
                 <div key={pf.itemId} className="py-2.5 flex items-center justify-between gap-3">
                   <div>
@@ -3677,12 +3792,14 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             </div>
           </div>
 
-          {/* E-08: Multi-Terminal LAN Mesh (Zero SPOF Primary Election) */}
+          </>)}
+          {showPanel('E08') && (
+          <>
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
                 <Server className="w-4 h-4 text-blue-600" />
-                <span>Multi-Terminal LAN Mesh Zero-SPOF (E-08)</span>
+                <span>Multi-Terminal LAN</span>
               </h3>
               <div className="flex gap-2">
                 <button
@@ -3724,13 +3841,15 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
             </div>
           </div>
 
-          {/* E-07: Supplier B2B Auto-PO Queue & Mobile Rate Confirmation */}
+          </>)}
+          {showPanel('E07') && (
+          <>
           <div className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
                   <ShoppingBag className="w-4 h-4 text-emerald-700" />
-                  <span>Supplier B2B Auto-PO &amp; Rate Confirmation (E-07)</span>
+                  <span>Supplier Auto-PO &amp; Rate Confirmation</span>
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
                   Trigger WhatsApp B2B Purchase Orders on STOCK_LOW, confirm supplier mobile rates, and receive GRNs into Accounts Payable
@@ -3764,7 +3883,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                       body: JSON.stringify({ ingredientId: poIngId, supplierName: poSupplierName }),
                     });
                     const data = await res.json();
-                    if (!res.ok) return notify(data.message || 'Activate E-07 in Operqon App Store first');
+                    if (!res.ok) return notify(data.message || 'Activate this module in Modules & Plugins first');
                     onRefresh(data);
                     notify('Dispatched WhatsApp Auto-PO to supplier');
                   }}
@@ -3835,16 +3954,17 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
               ))}
             </div>
           </div>
+          </>)}
         </div>
       </div>
 
-      {/* E-05 Bulk Ingredient Forecaster & Stock Deficit Calculator Modal */}
+      {/* Bulk Ingredient Forecaster & Stock Deficit Calculator Modal */}
       {prepEvent && (
         <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
           <div className="w-full max-w-xl bg-white border border-slate-200 rounded-xl p-6 space-y-4">
             <div className="flex items-center justify-between">
               <div>
-                <p className="text-xs font-semibold text-emerald-700">E-05 Bulk Ingredient Forecaster vs Live Inventory</p>
+                <p className="text-xs font-semibold text-emerald-700">Bulk Ingredient Forecaster vs Live Inventory</p>
                 <h3 className="text-lg font-bold text-slate-900">{prepEvent.clientName}</h3>
               </div>
               <button type="button" onClick={() => setPrepEvent(null)} className="p-1.5 hover:bg-slate-100 rounded-lg cursor-pointer">

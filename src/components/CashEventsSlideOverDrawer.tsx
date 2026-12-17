@@ -49,6 +49,7 @@ export const CashEventsSlideOverDrawer: React.FC<CashEventsSlideOverDrawerProps>
   const [managerPin, setManagerPin] = useState('');
   const [pinFocus, setPinFocus] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [riderId, setRiderId] = useState('');
 
   if (!open) return null;
 
@@ -99,7 +100,7 @@ export const CashEventsSlideOverDrawer: React.FC<CashEventsSlideOverDrawerProps>
       const payload =
         tab === 'NO_SALE'
           ? { reasonCode, managerPin: managerPin || undefined }
-          : { type: tab, amountPaisa, reasonCode, managerPin: managerPin || undefined };
+          : { type: tab, amountPaisa, reasonCode, managerPin: managerPin || undefined, riderId: riderId || undefined };
 
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -121,7 +122,7 @@ export const CashEventsSlideOverDrawer: React.FC<CashEventsSlideOverDrawerProps>
       onNotify(
         'ok',
         tab === 'NO_SALE'
-          ? `Drawer kicked (${kickRes.transport}) — M-08 CCTV bookmark logged`
+          ? `Drawer kicked (${kickRes.transport}) — camera bookmark logged`
           : `${tab === 'PAY_IN' ? 'Pay-In' : 'Pay-Out'} ${formatPKR(amountPaisa)} logged & drawer kicked (${kickRes.transport})`
       );
       onClose();
@@ -182,6 +183,24 @@ export const CashEventsSlideOverDrawer: React.FC<CashEventsSlideOverDrawerProps>
         {/* Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
           {/* Amount Display (Hidden for No-Sale) */}
+        {tab === 'PAY_IN' && reasonCode === 'RIDER_FLOAT_RETURN' && (
+          <div className="px-5 pt-4">
+            <label className="block text-xs font-semibold text-slate-700 mb-1">Rider returning float</label>
+            <select
+              value={riderId}
+              onChange={(e) => setRiderId(e.target.value)}
+              className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm bg-white"
+            >
+              <option value="">Select rider…</option>
+              {(ctx.riders || []).filter((r) => r.openingFloatPaisa > 0).map((r) => (
+                <option key={r.id} value={r.id}>
+                  {r.name} — float {formatPKR(r.openingFloatPaisa)}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+
           {tab !== 'NO_SALE' && (
             <div
               onClick={() => setPinFocus(false)}

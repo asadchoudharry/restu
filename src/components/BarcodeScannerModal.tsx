@@ -263,26 +263,6 @@ export const BarcodeScannerModal: React.FC<BarcodeScannerModalProps> = ({
                     ))}
                 </div>
 
-                {ctx.giftCards.length > 0 && (
-                  <div className="pt-2 border-t border-slate-100">
-                    <p className="text-[11px] font-semibold text-slate-500 mb-2 flex items-center gap-1.5">
-                      <QrCode className="w-3.5 h-3.5 text-blue-600" />
-                      <span>Gift Card QR Codes</span>
-                    </p>
-                    <div className="flex flex-wrap gap-2">
-                      {ctx.giftCards.slice(0, 4).map((gc) => (
-                        <button
-                          key={gc.code}
-                          type="button"
-                          onClick={() => triggerCode(gc.code, { label: `${gc.code} (${formatPKR(gc.balancePaisa)})`, kind: 'GIFT_CARD' })}
-                          className="px-3 py-2 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg text-xs font-mono-tabular font-semibold text-blue-900 cursor-pointer"
-                        >
-                          {gc.code} · {formatPKR(gc.balancePaisa)}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
               </div>
             )}
           </div>

@@ -19,6 +19,15 @@ interface VendorPaymentQueueItem {
   id: string;
   paymentRef: string;
   payeeName: string;
+  contactId?: string;
+  contactKind?: string;
+  sourceType?: 'CASH_IN_HAND' | 'BANK';
+  sourceAccountLabel?: string;
+  destinationBankName?: string;
+  destinationAccountTitle?: string;
+  destinationIban?: string;
+  ledgerAllocatedPaisa?: number;
+  ledgerUnallocatedPaisa?: number;
   category: 'VENDOR_AP' | 'RENT_UTILITY' | 'PAYROLL' | 'TAX_REGULATORY' | 'OTHER';
   paymentMethod: 'IBFT' | 'CHEQUE' | 'RAAST' | 'CASH_VAULT';
   ibanOrChequeNo: string;
@@ -49,9 +58,24 @@ interface CashflowDayProjection {
   status: 'HEALTHY' | 'LIQUIDITY_ALERT';
 }
 
+interface ContactOption {
+  id: string; kind: 'SUPPLIER' | 'CUSTOMER'; name: string; company?: string;
+  phone?: string; balancePaisa?: number; balanceLabel?: string;
+  bankName?: string; accountTitle?: string; iban?: string;
+}
+interface BankOption { id: string; bankName: string; accountTitle: string; accountLast4: string; }
+interface AccountLedgerEntry {
+  id: string; date: string; paymentRef: string; payeeName: string; category: string; method: string;
+  sourceAccountLabel: string; destinationBankName?: string; destinationAccountTitle?: string;
+  destinationIban?: string; amountPaisa: number; journalId?: string;
+  ledgerAllocatedPaisa?: number; ledgerUnallocatedPaisa?: number;
+}
+
 interface CashflowOverview {
   kpis: {
     openingCashAndBankPaisa: number;
+    cashInHandPaisa?: number;
+    cashInBankPaisa?: number;
     minSafetyBufferPaisa: number;
     projected14DayClosingPaisa: number;
     pendingApprovalPaisa: number;
@@ -62,6 +86,7 @@ interface CashflowOverview {
   forecast: CashflowDayProjection[];
   queue: VendorPaymentQueueItem[];
   batches: PaymentDisbursementBatch[];
+  accountLedger?: AccountLedgerEntry[];
 }
 
 export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
@@ -70,17 +95,26 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
   const [loading, setLoading] = useState(false);
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
 
+  const [contacts, setContacts] = useState<ContactOption[]>([]);
+  const [banks, setBanks] = useState<BankOption[]>([]);
+  const [contactKey, setContactKey] = useState('');
+
   // Queue form
-  const [payeeName, setPayeeName] = useState('Al-Madina Poultry & Meats');
+  const [payeeName, setPayeeName] = useState('');
   const [category, setCategory] = useState<VendorPaymentQueueItem['category']>('VENDOR_AP');
   const [paymentMethod, setPaymentMethod] =
     useState<VendorPaymentQueueItem['paymentMethod']>('IBFT');
-  const [ibanOrChequeNo, setIbanOrChequeNo] = useState('PK36MEZN0002140104455667');
-  const [amountPkr, setAmountPkr] = useState('85000');
+  const [sourceKey, setSourceKey] = useState('CASH_IN_HAND');
+  const [destBank, setDestBank] = useState('');
+  const [destTitle, setDestTitle] = useState('');
+  const [ibanOrChequeNo, setIbanOrChequeNo] = useState('');
+  const [notes, setNotes] = useState('');
+  const [amountPkr, setAmountPkr] = useState('');
   const [dueDate, setDueDate] = useState(new Date().toISOString().slice(0, 10));
 
   // Liquidity form
-  const [openingPkr, setOpeningPkr] = useState('2450000');
+  const [cashHandPkr, setCashHandPkr] = useState('0');
+  const [cashBankPkr, setCashBankPkr] = useState('0');
   const [bufferPkr, setBufferPkr] = useState('500000');
 
   const loadOverview = useCallback(async () => {
@@ -92,7 +126,8 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
         setBanner({ kind: 'err', msg: json.error || json.message || 'Failed to load cash flow overview.' });
       } else {
         setData(json);
-        setOpeningPkr(String(Math.round((json.kpis?.openingCashAndBankPaisa || 0) / 100)));
+        setCashHandPkr(String(Math.round((json.kpis?.cashInHandPaisa || 0) / 100)));
+        setCashBankPkr(String(Math.round((json.kpis?.cashInBankPaisa ?? json.kpis?.openingCashAndBankPaisa ?? 0) / 100)));
         setBufferPkr(String(Math.round((json.kpis?.minSafetyBufferPaisa || 0) / 100)));
       }
     } catch (err) {
@@ -104,7 +139,32 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
 
   useEffect(() => {
     void loadOverview();
+    void fetch('/api/v1/procurement-ap/contacts', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (d?.ok && Array.isArray(d.contacts)) setContacts(d.contacts); })
+      .catch(() => {});
+    void fetch('/api/v1/production-readiness/dropdown-catalog', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.ok && Array.isArray(d.bankAccounts)) {
+          setBanks(d.bankAccounts);
+          if (d.bankAccounts.length > 0) setSourceKey((prev) => (prev === 'CASH_IN_HAND' ? `BANK:${d.bankAccounts[0].id}` : prev));
+        }
+      })
+      .catch(() => {});
   }, [loadOverview]);
+
+  const selectedContact = contacts.find((c) => `${c.kind}:${c.id}` === contactKey);
+  const onContactChange = (key: string) => {
+    setContactKey(key);
+    const c = contacts.find((x) => `${x.kind}:${x.id}` === key);
+    if (c) {
+      setPayeeName(c.name);
+      if (c.bankName) setDestBank(c.bankName);
+      if (c.accountTitle) setDestTitle(c.accountTitle);
+      if (c.iban) setIbanOrChequeNo(c.iban);
+    }
+  };
 
   const handleQueuePayment = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -116,11 +176,23 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           payeeName,
+          contactId: selectedContact?.id,
+          contactKind: selectedContact?.kind,
           category,
           paymentMethod,
+          sourceType: sourceKey === 'CASH_IN_HAND' ? 'CASH_IN_HAND' : 'BANK',
+          sourceAccountId: sourceKey.startsWith('BANK:') ? sourceKey.slice(5) : undefined,
+          sourceAccountLabel:
+            sourceKey === 'CASH_IN_HAND'
+              ? 'Cash in Hand'
+              : (() => { const b = banks.find((x) => `BANK:${x.id}` === sourceKey); return b ? `${b.bankName} ****${b.accountLast4} — ${b.accountTitle}` : ''; })(),
+          destinationBankName: destBank,
+          destinationAccountTitle: destTitle || payeeName,
+          destinationIban: ibanOrChequeNo,
           ibanOrChequeNo,
           amountPaisa: Math.round(Number(amountPkr) * 100),
           dueDate,
+          notes,
         }),
       });
       const json = await res.json();
@@ -192,7 +264,8 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          openingCashAndBankPaisa: Math.round(Number(openingPkr) * 100),
+          cashInHandPaisa: Math.round(Number(cashHandPkr) * 100),
+          cashInBankPaisa: Math.round(Number(cashBankPkr) * 100),
           minSafetyBufferPaisa: Math.round(Number(bufferPkr) * 100),
         }),
       });
@@ -210,17 +283,17 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900/80 p-5">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white shadow-sm p-5">
         <div>
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-sky-400">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-600">
             <Landmark className="h-4 w-4" />
-            Phase 42 • Treasury & Finance Pro Module • Cash Flow & IBFT Batches
+            Finance & Treasury • Cash Flow & Payments
           </div>
-          <h2 className="mt-1 text-xl font-bold text-white">
+          <h2 className="mt-1 text-xl font-bold text-slate-900">
             14-Day Cash Flow Forecast, Vendor Payment Queue & IBFT/Cheque Batches
           </h2>
           <p className="mt-0.5 text-xs text-slate-400">
-            Branch: <span className="text-slate-200">{ctx.branchName}</span> • Dual-step payout approvals, liquidity floor alerts, and 1-click batch disbursement GL (Dr 2000 / Cr 1010).
+            Branch: <span className="text-slate-700">{ctx.branchName}</span>
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -236,7 +309,7 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
             type="button"
             onClick={() => void loadOverview()}
             disabled={loading}
-            className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             Refresh
@@ -248,8 +321,8 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
         <div
           className={`flex items-center gap-2 rounded-xl border px-4 py-3 text-xs font-medium ${
             banner.kind === 'ok'
-              ? 'border-emerald-700/60 bg-emerald-950/60 text-emerald-200'
-              : 'border-rose-700/60 bg-rose-950/60 text-rose-200'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : 'border-rose-200 bg-rose-50 text-rose-800'
           }`}
         >
           {banner.kind === 'ok' ? <CheckCircle2 className="h-4 w-4" /> : <AlertTriangle className="h-4 w-4" />}
@@ -258,65 +331,75 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
       )}
 
       {/* 5-Card KPI Strip */}
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-3 xl:grid-cols-6">
+        <div className="rounded-xl border border-slate-200 bg-white shadow-sm p-4">
           <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Cash & Bank Liquidity</span>
-            <Landmark className="h-4 w-4 text-sky-400" />
+            <span>Cash in Hand</span>
+            <Banknote className="h-4 w-4 text-emerald-600" />
           </div>
-          <div className="mt-2 text-xl font-bold text-white">
-            {formatPKR(data?.kpis.openingCashAndBankPaisa ?? 0)}
+          <div className="mt-2 text-xl font-bold text-slate-900">
+            {formatPKR(data?.kpis.cashInHandPaisa ?? 0)}
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-400">
+          <div className="mt-0.5 text-xs text-slate-400">Till / vault cash</div>
+        </div>
+        <div className="rounded-xl border border-slate-200 bg-white shadow-sm p-4">
+          <div className="flex items-center justify-between text-xs text-slate-400">
+            <span>Cash in Bank</span>
+            <Landmark className="h-4 w-4 text-emerald-600" />
+          </div>
+          <div className="mt-2 text-xl font-bold text-slate-900">
+            {formatPKR(data?.kpis.cashInBankPaisa ?? data?.kpis.openingCashAndBankPaisa ?? 0)}
+          </div>
+          <div className="mt-0.5 text-xs text-slate-400">
             Buffer: {formatPKR(data?.kpis.minSafetyBufferPaisa ?? 0)}
           </div>
         </div>
-        <div className="rounded-xl border border-emerald-900/50 bg-emerald-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-emerald-300">
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
+          <div className="flex items-center justify-between text-xs text-emerald-700">
             <span>14-Day Closing</span>
             <TrendingUp className="h-4 w-4 text-emerald-400" />
           </div>
-          <div className="mt-2 text-xl font-bold text-emerald-300">
+          <div className="mt-2 text-xl font-bold text-emerald-700">
             {formatPKR(data?.kpis.projected14DayClosingPaisa ?? 0)}
           </div>
-          <div className="mt-0.5 text-[11px] text-emerald-300/70">Projected net cash</div>
+          <div className="mt-0.5 text-xs text-emerald-700">Projected net cash</div>
         </div>
-        <div className="rounded-xl border border-amber-900/50 bg-amber-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-amber-300">
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
+          <div className="flex items-center justify-between text-xs text-amber-700">
             <span>Pending Approvals</span>
             <Banknote className="h-4 w-4 text-amber-400" />
           </div>
-          <div className="mt-2 text-xl font-bold text-amber-300">
+          <div className="mt-2 text-xl font-bold text-amber-700">
             {formatPKR(data?.kpis.pendingApprovalPaisa ?? 0)}
           </div>
-          <div className="mt-0.5 text-[11px] text-amber-300/70">Awaiting owner sign-off</div>
+          <div className="mt-0.5 text-xs text-amber-700">Awaiting owner sign-off</div>
         </div>
-        <div className="rounded-xl border border-sky-900/50 bg-sky-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-sky-300">
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
+          <div className="flex items-center justify-between text-xs text-emerald-700">
             <span>Approved for Batch</span>
-            <Send className="h-4 w-4 text-sky-400" />
+            <Send className="h-4 w-4 text-emerald-600" />
           </div>
-          <div className="mt-2 text-xl font-bold text-sky-300">
+          <div className="mt-2 text-xl font-bold text-emerald-700">
             {formatPKR(data?.kpis.approvedReadyPaisa ?? 0)}
           </div>
-          <div className="mt-0.5 text-[11px] text-sky-300/70">
+          <div className="mt-0.5 text-xs text-emerald-700/70">
             {data?.kpis.batchesDisbursedCount ?? 0} batches posted
           </div>
         </div>
-        <div className="rounded-xl border border-rose-900/50 bg-rose-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-rose-300">
+        <div className="rounded-xl border border-rose-200 bg-rose-50 p-4">
+          <div className="flex items-center justify-between text-xs text-rose-700">
             <span>Liquidity Alert Days</span>
             <ShieldAlert className="h-4 w-4 text-rose-400" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-rose-300">
+          <div className="mt-2 text-2xl font-bold text-rose-700">
             {data?.kpis.liquidityAlertDays ?? 0}
           </div>
-          <div className="mt-0.5 text-[11px] text-rose-300/70">Days below safety buffer</div>
+          <div className="mt-0.5 text-xs text-rose-700">Days below safety buffer</div>
         </div>
       </div>
 
       {/* Sub-Tabs */}
-      <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3">
+      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
         {(
           [
             { id: 'PAYMENT_QUEUE', label: 'Daily Payment Queue & IBFT Batches', icon: Banknote },
@@ -332,8 +415,8 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
               onClick={() => setSubTab(tab.id)}
               className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition ${
                 active
-                  ? 'bg-sky-500 text-slate-950 shadow-sm'
-                  : 'border border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                  ? 'bg-emerald-500 text-slate-950 shadow-sm'
+                  : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
               }`}
             >
               <Icon className="h-4 w-4" />
@@ -348,25 +431,46 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
         <div className="grid gap-6 lg:grid-cols-12">
           <form
             onSubmit={handleQueuePayment}
-            className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5 lg:col-span-4"
+            className="space-y-3 rounded-2xl border border-slate-200 bg-white shadow-sm p-5 lg:col-span-4"
           >
-            <h3 className="text-sm font-bold text-white">Queue Vendor / Utility Payout</h3>
+            <h3 className="text-sm font-bold text-slate-900">Queue Vendor / Utility Payout</h3>
             <div>
-              <label className="block text-[11px] text-slate-400">Payee Name</label>
+              <label className="block text-xs text-slate-400">Vendor / Contact</label>
+              <select
+                value={contactKey}
+                onChange={(e) => onContactChange(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+              >
+                <option value="">Select contact (or type payee below)</option>
+                {contacts.map((c) => (
+                  <option key={`${c.kind}:${c.id}`} value={`${c.kind}:${c.id}`}>
+                    {c.name}{c.company ? ` — ${c.company}` : ''} ({c.kind === 'SUPPLIER' ? 'Supplier' : 'Customer'})
+                    {c.balancePaisa ? ` · ${c.balanceLabel} ${formatPKR(c.balancePaisa)}` : ''}
+                  </option>
+                ))}
+              </select>
+              {selectedContact && (
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Payment will be recorded in {selectedContact.name}&apos;s ledger on disbursement.
+                </p>
+              )}
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400">Payee Name</label>
               <input
                 value={payeeName}
                 onChange={(e) => setPayeeName(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                 required
               />
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="block text-[11px] text-slate-400">Category</label>
+                <label className="block text-xs text-slate-400">Category</label>
                 <select
                   value={category}
                   onChange={(e) => setCategory(e.target.value as typeof category)}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900"
                 >
                   <option value="VENDOR_AP">Vendor AP</option>
                   <option value="RENT_UTILITY">Rent / Utility</option>
@@ -376,52 +480,88 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
                 </select>
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400">Method</label>
+                <label className="block text-xs text-slate-400">Method</label>
                 <select
                   value={paymentMethod}
                   onChange={(e) => setPaymentMethod(e.target.value as typeof paymentMethod)}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900"
                 >
                   <option value="IBFT">IBFT</option>
                   <option value="CHEQUE">Cheque</option>
                   <option value="RAAST">Raast</option>
-                  <option value="CASH_VAULT">Cash Vault</option>
+                  <option value="CASH_VAULT">Cash</option>
                 </select>
               </div>
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400">IBAN / Cheque #</label>
+              <label className="block text-xs text-slate-400">Pay From (our account)</label>
+              <select
+                value={paymentMethod === 'CASH_VAULT' ? 'CASH_IN_HAND' : sourceKey}
+                disabled={paymentMethod === 'CASH_VAULT'}
+                onChange={(e) => setSourceKey(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 disabled:opacity-60"
+              >
+                <option value="CASH_IN_HAND">Cash in Hand</option>
+                {banks.map((b) => (
+                  <option key={b.id} value={`BANK:${b.id}`}>
+                    {b.bankName} ****{b.accountLast4} — {b.accountTitle}
+                  </option>
+                ))}
+              </select>
+              {banks.length === 0 && (
+                <p className="mt-1 text-[11px] text-amber-600">No bank account registered yet. Add one in Bank Accounts.</p>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-xs text-slate-400">Destination Bank</label>
+                <input value={destBank} onChange={(e) => setDestBank(e.target.value)} placeholder="e.g. Meezan Bank"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900" />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400">Account Title</label>
+                <input value={destTitle} onChange={(e) => setDestTitle(e.target.value)} placeholder="Account holder name"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900" />
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400">Destination IBAN / Account # {paymentMethod === 'CHEQUE' ? '/ Cheque #' : ''}</label>
               <input
                 value={ibanOrChequeNo}
                 onChange={(e) => setIbanOrChequeNo(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900"
               />
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="block text-[11px] text-slate-400">Amount (PKR)</label>
+                <label className="block text-xs text-slate-400">Amount (PKR)</label>
                 <input
                   type="number"
                   min={100}
                   value={amountPkr}
                   onChange={(e) => setAmountPkr(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                   required
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400">Due Date</label>
+                <label className="block text-xs text-slate-400">Due Date</label>
                 <input
                   type="date"
                   value={dueDate}
                   onChange={(e) => setDueDate(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900"
                 />
               </div>
             </div>
+            <div>
+              <label className="block text-xs text-slate-400">Reference / Notes</label>
+              <input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="e.g. Electricity bill June, invoice #"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900" />
+            </div>
             <button
               type="submit"
-              className="w-full rounded-xl bg-sky-500 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-sky-400"
+              className="w-full rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-sky-400"
             >
               Add to Daily Payment Queue
             </button>
@@ -429,27 +569,39 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
 
           <div className="space-y-3 lg:col-span-8">
             {(data?.queue || []).length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">
+              <div className="rounded-2xl border border-dashed border-slate-200 p-8 text-center text-xs text-slate-500">
                 No vendor or utility payouts queued yet. Add one on the left to approve & disburse in batches.
               </div>
             ) : (
               (data?.queue || []).map((item) => (
                 <div
                   key={item.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white shadow-sm p-4 text-xs"
                 >
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="font-mono text-[11px] text-sky-300">{item.paymentRef}</span>
-                      <span className="font-bold text-white">{item.payeeName}</span>
-                      <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300">
+                      <span className="font-mono text-xs text-emerald-700">{item.paymentRef}</span>
+                      <span className="font-bold text-slate-900">{item.payeeName}</span>
+                      <span className="rounded bg-white px-2 py-0.5 text-[10px] text-slate-600">
                         {item.paymentMethod} • {item.category}
                       </span>
                     </div>
-                    <div className="mt-1 text-[11px] text-slate-400">
-                      Amount: <strong className="text-white">{formatPKR(item.amountPaisa)}</strong> •
-                      Due {item.dueDate} • {item.ibanOrChequeNo}
+                    <div className="mt-1 text-xs text-slate-400">
+                      Amount: <strong className="text-slate-900">{formatPKR(item.amountPaisa)}</strong> •
+                      Due {item.dueDate}
                     </div>
+                    <div className="mt-0.5 text-xs text-slate-500">
+                      From: <strong className="text-slate-700">{item.sourceAccountLabel || 'Bank Account'}</strong>
+                      {' → '}To: <strong className="text-slate-700">{item.destinationAccountTitle || item.payeeName}</strong>
+                      {item.destinationBankName ? ` · ${item.destinationBankName}` : ''}
+                      {item.destinationIban || item.ibanOrChequeNo ? ` · ${item.destinationIban || item.ibanOrChequeNo}` : ''}
+                    </div>
+                    {item.status === 'BATCH_DISBURSED' && item.ledgerAllocatedPaisa !== undefined && (
+                      <div className="mt-0.5 text-[11px] text-emerald-700">
+                        Supplier ledger: {formatPKR(item.ledgerAllocatedPaisa)} allocated to open bills
+                        {(item.ledgerUnallocatedPaisa || 0) > 0 ? ` · ${formatPKR(item.ledgerUnallocatedPaisa!)} advance/unallocated` : ''}
+                      </div>
+                    )}
                   </div>
                   <div className="flex items-center gap-2">
                     {item.status === 'PENDING_APPROVAL' ? (
@@ -457,26 +609,26 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
                         <button
                           type="button"
                           onClick={() => void handleDecision(item.id, 'APPROVED')}
-                          className="rounded-lg bg-emerald-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                          className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-slate-900 hover:bg-emerald-500"
                         >
                           Approve
                         </button>
                         <button
                           type="button"
                           onClick={() => void handleDecision(item.id, 'REJECTED')}
-                          className="rounded-lg bg-rose-900/60 px-3 py-1.5 text-[11px] font-semibold text-rose-200 hover:bg-rose-800"
+                          className="rounded-lg bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-100"
                         >
                           Reject
                         </button>
                       </>
                     ) : (
                       <span
-                        className={`rounded-full px-3 py-1 text-[11px] font-bold ${
+                        className={`rounded-full px-3 py-1 text-xs font-bold ${
                           item.status === 'BATCH_DISBURSED'
-                            ? 'bg-emerald-500/20 text-emerald-300'
+                            ? 'bg-emerald-500/20 text-emerald-700'
                             : item.status === 'APPROVED'
-                              ? 'bg-sky-500/20 text-sky-300'
-                              : 'bg-rose-500/20 text-rose-300'
+                              ? 'bg-emerald-500/20 text-emerald-700'
+                              : 'bg-rose-500/20 text-rose-700'
                         }`}
                       >
                         {item.status.replace(/_/g, ' ')}
@@ -490,12 +642,35 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
         </div>
       )}
 
+      {(data?.accountLedger || []).length > 0 && (
+        <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm">
+          <h3 className="px-5 pt-4 text-sm font-bold text-slate-900">Account Ledger — Paid From / Paid To</h3>
+          <table className="mt-2 w-full text-left text-xs">
+            <thead className="border-b border-slate-200 bg-slate-50 text-[11px] uppercase text-slate-400">
+              <tr><th className="px-4 py-2.5">Date / Ref</th><th className="px-4 py-2.5">Contact</th><th className="px-4 py-2.5">Paid From</th><th className="px-4 py-2.5">Paid To</th><th className="px-4 py-2.5">Amount</th><th className="px-4 py-2.5">Journal</th></tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {(data?.accountLedger || []).map((e) => (
+                <tr key={e.id}>
+                  <td className="px-4 py-2.5 text-slate-600">{e.date.slice(0, 10)}<br /><span className="font-mono text-emerald-700">{e.paymentRef}</span></td>
+                  <td className="px-4 py-2.5 font-semibold text-slate-800">{e.payeeName}<br /><span className="font-normal text-slate-400">{e.category.replace(/_/g, ' ')} · {e.method}</span></td>
+                  <td className="px-4 py-2.5 text-slate-600">{e.sourceAccountLabel}</td>
+                  <td className="px-4 py-2.5 text-slate-600">{e.destinationAccountTitle || e.payeeName}{e.destinationBankName ? ` · ${e.destinationBankName}` : ''}{e.destinationIban ? <><br /><span className="font-mono">{e.destinationIban}</span></> : null}</td>
+                  <td className="px-4 py-2.5 font-bold text-slate-900">{formatPKR(e.amountPaisa)}</td>
+                  <td className="px-4 py-2.5 font-mono text-slate-500">{e.journalId || '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
       {/* TAB 2: 14-DAY FORECAST */}
       {subTab === 'CASHFLOW_FORECAST' && (
         <div className="grid gap-6 lg:grid-cols-12">
-          <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-slate-900/70 lg:col-span-8">
+          <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-sm lg:col-span-8">
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-800 bg-slate-950/60 text-[11px] uppercase text-slate-400">
+              <thead className="border-b border-slate-200 bg-slate-50 text-xs uppercase text-slate-400">
                 <tr>
                   <th className="px-4 py-3">Date</th>
                   <th className="px-4 py-3">Opening</th>
@@ -507,24 +682,24 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
               </thead>
               <tbody className="divide-y divide-slate-800/80">
                 {(data?.forecast || []).map((row) => (
-                  <tr key={row.date} className="hover:bg-slate-800/40">
-                    <td className="px-4 py-2.5 font-mono text-slate-200">{row.date}</td>
-                    <td className="px-4 py-2.5 text-slate-300">{formatPKR(row.openingPaisa)}</td>
-                    <td className="px-4 py-2.5 text-emerald-300">
+                  <tr key={row.date} className="hover:bg-slate-100/40">
+                    <td className="px-4 py-2.5 font-mono text-slate-700">{row.date}</td>
+                    <td className="px-4 py-2.5 text-slate-600">{formatPKR(row.openingPaisa)}</td>
+                    <td className="px-4 py-2.5 text-emerald-700">
                       +{formatPKR(row.projectedInflowPaisa)}
                     </td>
-                    <td className="px-4 py-2.5 text-rose-300">
+                    <td className="px-4 py-2.5 text-rose-700">
                       -{formatPKR(row.scheduledOutflowPaisa)}
                     </td>
-                    <td className="px-4 py-2.5 font-bold text-white">
+                    <td className="px-4 py-2.5 font-bold text-slate-900">
                       {formatPKR(row.closingPaisa)}
                     </td>
                     <td className="px-4 py-2.5">
                       <span
                         className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
                           row.status === 'LIQUIDITY_ALERT'
-                            ? 'bg-rose-500/20 text-rose-300'
-                            : 'bg-emerald-500/20 text-emerald-300'
+                            ? 'bg-rose-500/20 text-rose-700'
+                            : 'bg-emerald-500/20 text-emerald-700'
                         }`}
                       >
                         {row.status}
@@ -538,32 +713,42 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
 
           <form
             onSubmit={handleSaveLiquidity}
-            className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-5 lg:col-span-4"
+            className="space-y-4 rounded-2xl border border-slate-200 bg-white shadow-sm p-5 lg:col-span-4"
           >
-            <h3 className="text-sm font-bold text-white">Liquidity & Safety Buffer</h3>
+            <h3 className="text-sm font-bold text-slate-900">Liquidity & Safety Buffer</h3>
             <div>
-              <label className="block text-[11px] text-slate-400">Opening Cash & Bank (PKR)</label>
+              <label className="block text-xs text-slate-400">Cash in Hand (PKR)</label>
               <input
                 type="number"
                 min={0}
-                value={openingPkr}
-                onChange={(e) => setOpeningPkr(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                value={cashHandPkr}
+                onChange={(e) => setCashHandPkr(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
               />
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400">Min Safety Buffer (PKR)</label>
+              <label className="block text-xs text-slate-400">Cash in Bank (PKR)</label>
+              <input
+                type="number"
+                min={0}
+                value={cashBankPkr}
+                onChange={(e) => setCashBankPkr(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+              />
+            </div>
+            <div>
+              <label className="block text-xs text-slate-400">Min Safety Buffer (PKR)</label>
               <input
                 type="number"
                 min={0}
                 value={bufferPkr}
                 onChange={(e) => setBufferPkr(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
               />
             </div>
             <button
               type="submit"
-              className="w-full rounded-xl bg-sky-500 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-sky-400"
+              className="w-full rounded-xl bg-emerald-500 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-sky-400"
             >
               Update Treasury Parameters
             </button>

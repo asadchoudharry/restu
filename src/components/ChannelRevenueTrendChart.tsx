@@ -60,15 +60,6 @@ const CHANNEL_META: Record<
   },
 };
 
-function hashSeed(input: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < input.length; i++) {
-    h ^= input.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return Math.abs(h);
-}
-
 function minorFactor(): number {
   return getActiveCurrency() === 'KWD' ? 1000 : 100;
 }
@@ -202,19 +193,11 @@ export const ChannelRevenueTrendChart: React.FC<ChannelRevenueTrendChartProps> =
     };
   }, [ctx.orders, ctx.aggregators]);
 
-  // Build deterministic branch-scoped Recharts series enriched with live orders & aggregators
+  // Sales by channel, built only from recorded orders. Hours or days with
+  // no orders stay at zero rather than showing estimated figures.
   const series = useMemo<TrendDatum[]>(() => {
-    const seed = hashSeed(`${ctx.tenantId}:${ctx.branchName}`);
-    const branchScale = 0.85 + (seed % 35) / 100; // deterministic 0.85x–1.19x per tenant branch
-    const currScale = ctx.currency === 'PKR' ? 1 : ctx.currency === 'KWD' ? 0.015 : 0.05;
     const factor = minorFactor();
-
-    const toDatum = (
-      period: string,
-      dineInPaisa: number,
-      deliveryPaisa: number,
-      aggregatorsPaisa: number
-    ): TrendDatum => ({
+    const toDatum = (period: string, dineInPaisa: number, deliveryPaisa: number, aggregatorsPaisa: number): TrendDatum => ({
       period,
       dineIn: Number((dineInPaisa / factor).toFixed(2)),
       delivery: Number((deliveryPaisa / factor).toFixed(2)),
@@ -224,78 +207,43 @@ export const ChannelRevenueTrendChart: React.FC<ChannelRevenueTrendChartProps> =
       aggregatorsPaisa,
       totalPaisa: dineInPaisa + deliveryPaisa + aggregatorsPaisa,
     });
-
+    const channelOf = (channel: string): ChannelKey =>
+      channel === 'FOODPANDA' ? 'aggregators' : channel === 'DELIVERY' || channel === 'WEBSTORE' ? 'delivery' : 'dineIn';
+    const buckets = new Map<string, Record<ChannelKey, number>>();
+    const add = (key: string, channel: string, paisa: number) => {
+      const row = buckets.get(key) ?? { dineIn: 0, delivery: 0, aggregators: 0 };
+      row[channelOf(channel)] += paisa;
+      buckets.set(key, row);
+    };
+    const orders = ctx.orders.filter((o) => o.status !== 'VOIDED' && o.status !== 'REFUNDED');
     if (horizon === 'HOURLY') {
-      // Hourly service curve (12 PM – 10 PM)
-      const weights = [
-        { period: '12 PM', d: 0.06, del: 0.07, agg: 0.09 },
-        { period: '1 PM', d: 0.11, del: 0.09, agg: 0.11 },
-        { period: '2 PM', d: 0.13, del: 0.10, agg: 0.10 },
-        { period: '3 PM', d: 0.07, del: 0.07, agg: 0.08 },
-        { period: '4 PM', d: 0.05, del: 0.06, agg: 0.07 },
-        { period: '5 PM', d: 0.07, del: 0.08, agg: 0.08 },
-        { period: '6 PM', d: 0.09, del: 0.10, agg: 0.09 },
-        { period: '7 PM', d: 0.13, del: 0.13, agg: 0.12 },
-        { period: '8 PM', d: 0.16, del: 0.16, agg: 0.14 },
-        { period: '9 PM', d: 0.13, del: 0.14, agg: 0.12 },
-      ];
-
-      const baseDineInTotal = Math.round(4850000 * branchScale * currScale);
-      const baseDeliveryTotal = Math.round(2580000 * branchScale * currScale);
-      const baseAggTotal = Math.round(3150000 * branchScale * currScale);
-
-      // Fold live shift orders into the evening peak slots so placing new orders visibly updates the trend
-      const totalAggShift = Math.max(baseAggTotal, liveChannelStats.aggregatorPaisa);
-
-      return weights.map((w, idx) => {
-        const jitter = 0.94 + ((seed + idx * 17) % 13) / 100;
-        let dineInPaisa = Math.round(baseDineInTotal * w.d * jitter);
-        let deliveryPaisa = Math.round(baseDeliveryTotal * w.del * jitter);
-        let aggregatorsPaisa = Math.round(totalAggShift * w.agg * jitter);
-
-        if (idx === weights.length - 1) {
-          dineInPaisa += Math.round(liveChannelStats.dineInOrdersPaisa * 0.65);
-          deliveryPaisa += Math.round(liveChannelStats.deliveryOrdersPaisa * 0.65);
-        } else if (idx === weights.length - 2) {
-          dineInPaisa += Math.round(liveChannelStats.dineInOrdersPaisa * 0.35);
-          deliveryPaisa += Math.round(liveChannelStats.deliveryOrdersPaisa * 0.35);
-        }
-
-        return toDatum(w.period, dineInPaisa, deliveryPaisa, aggregatorsPaisa);
-      });
-    }
-
-    // 7-Day Trend (Mon–Sun), with Today reflecting live branch activity
-    const days = [
-      { period: 'Mon', d: 0.78, del: 0.82, agg: 0.86 },
-      { period: 'Tue', d: 0.84, del: 0.88, agg: 0.91 },
-      { period: 'Wed', d: 0.91, del: 0.93, agg: 0.95 },
-      { period: 'Thu', d: 1.02, del: 1.05, agg: 1.04 },
-      { period: 'Fri', d: 1.28, del: 1.18, agg: 1.24 },
-      { period: 'Sat', d: 1.38, del: 1.25, agg: 1.32 },
-      { period: 'Today', d: 1.0, del: 1.0, agg: 1.0 },
-    ];
-
-    const dailyDineIn = Math.round(5200000 * branchScale * currScale);
-    const dailyDelivery = Math.round(2800000 * branchScale * currScale);
-    const dailyAgg = Math.round(3400000 * branchScale * currScale);
-
-    return days.map((day, idx) => {
-      const jitter = 0.95 + ((seed + idx * 29) % 11) / 100;
-      if (day.period === 'Today') {
-        const dToday = Math.round(dailyDineIn * 0.92) + liveChannelStats.dineInOrdersPaisa;
-        const delToday = Math.round(dailyDelivery * 0.92) + liveChannelStats.deliveryOrdersPaisa;
-        const aggToday = Math.max(Math.round(dailyAgg * 0.92), liveChannelStats.aggregatorPaisa);
-        return toDatum('Today', dToday, delToday, aggToday);
+      const today = new Date().toDateString();
+      for (const ord of orders) {
+        const at = new Date(ord.createdAt);
+        if (Number.isNaN(at.getTime()) || at.toDateString() !== today) continue;
+        add(String(at.getHours()), ord.channel, ord.totalPaisa);
       }
-      return toDatum(
-        day.period,
-        Math.round(dailyDineIn * day.d * jitter),
-        Math.round(dailyDelivery * day.del * jitter),
-        Math.round(dailyAgg * day.agg * jitter)
-      );
+      return Array.from({ length: 24 }, (_, hour) => {
+        const row = buckets.get(String(hour)) ?? { dineIn: 0, delivery: 0, aggregators: 0 };
+        const label = hour === 0 ? '12 AM' : hour < 12 ? `${hour} AM` : hour === 12 ? '12 PM' : `${hour - 12} PM`;
+        return toDatum(label, row.dineIn, row.delivery, row.aggregators);
+      }).filter((d, hour) => d.totalPaisa > 0 || (hour >= 11 && hour <= 23));
+    }
+    const days: Array<{ key: string; label: string }> = [];
+    for (let i = 6; i >= 0; i--) {
+      const day = new Date();
+      day.setDate(day.getDate() - i);
+      days.push({ key: day.toDateString(), label: i === 0 ? 'Today' : day.toLocaleDateString(undefined, { weekday: 'short' }) });
+    }
+    for (const ord of orders) {
+      const at = new Date(ord.createdAt);
+      if (!Number.isNaN(at.getTime())) add(at.toDateString(), ord.channel, ord.totalPaisa);
+    }
+    return days.map(({ key, label }) => {
+      const row = buckets.get(key) ?? { dineIn: 0, delivery: 0, aggregators: 0 };
+      return toDatum(label, row.dineIn, row.delivery, row.aggregators);
     });
-  }, [ctx.tenantId, ctx.branchName, ctx.currency, horizon, liveChannelStats]);
+  }, [ctx.orders, horizon]);
 
   const totals = useMemo(() => {
     const dineIn = series.reduce((s, d) => s + d.dineInPaisa, 0);
@@ -364,7 +312,7 @@ export const ChannelRevenueTrendChart: React.FC<ChannelRevenueTrendChartProps> =
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Shift Hourly
+              Today by Hour
             </button>
             <button
               type="button"
@@ -420,13 +368,13 @@ export const ChannelRevenueTrendChart: React.FC<ChannelRevenueTrendChartProps> =
               key: 'dineIn' as const,
               amountPaisa: totals.dineIn,
               pct: totals.dineInPct,
-              detail: `${liveChannelStats.dineInCount} live table & QR bills · 0% commission`,
+              detail: `${liveChannelStats.dineInCount} dine-in and QR bills · 0% commission`,
             },
             {
               key: 'delivery' as const,
               amountPaisa: totals.delivery,
               pct: totals.deliveryPct,
-              detail: `${liveChannelStats.deliveryCount} direct dispatch & web orders · 0% commission`,
+              detail: `${liveChannelStats.deliveryCount} delivery and web orders · 0% commission`,
             },
             {
               key: 'aggregators' as const,

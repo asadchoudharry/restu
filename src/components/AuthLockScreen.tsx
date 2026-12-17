@@ -437,14 +437,14 @@ export const AuthLockScreen: React.FC<AuthLockScreenProps> = ({
                   className="flex-1 min-w-[160px] px-3 py-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-900 text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <PlusCircle className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Setup New Production Branch</span>
+                  <span>Set Up Your Restaurant</span>
                 </button>
               )}
             </div>
           </div>
 
           <div className="mt-6 pt-4 border-t border-slate-200 text-xs text-slate-500">
-            Tenant-Isolated Cloud SQL · Dual-Mode RBAC · Offline Edge Outbox
+            Secure Tenant Workspace · Role-Based Access · Offline Order Queue
           </div>
         </div>
       </div>

@@ -5,7 +5,7 @@ import {
   loadLastPoleDisplayState,
   type PoleDisplayState,
 } from '../lib/pole-display-channel.ts';
-import { formatPKR, setActiveCurrency } from '../utils/money.ts';
+import { formatPKR, isTenantTaxConfigured, setActiveCurrency, taxRatePctLabel } from '../utils/money.ts';
 import type { MenuItem } from '../types/rektrs.ts';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 
@@ -16,7 +16,8 @@ export const CustomerPoleDisplayView: React.FC = () => {
   const [poleState, setPoleState] = useState<PoleDisplayState | null>(() =>
     loadLastPoleDisplayState(tenantId)
   );
-  const [branchFallback, setBranchFallback] = useState('Gulberg III Flagship');
+  const [branchFallback, setBranchFallback] = useState('');
+  const [sessionTax, setSessionTax] = useState<{ cashTaxBps: number; digitalTaxBps: number } | null>(null);
   const [featuredItems, setFeaturedItems] = useState<MenuItem[]>([]);
   const [nowClock, setNowClock] = useState(() =>
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -37,6 +38,9 @@ export const CustomerPoleDisplayView: React.FC = () => {
         if (!d) return;
         if (d.currency) setActiveCurrency(d.currency);
         if (d.branchName) setBranchFallback(d.branchName);
+        if (isTenantTaxConfigured(d.taxConfig, d.enterpriseProfile)) {
+          setSessionTax({ cashTaxBps: d.taxConfig.cashTaxBps || 0, digitalTaxBps: d.taxConfig.digitalTaxBps || 0 });
+        }
         if (Array.isArray(d.catalog)) {
           const picks = (d.catalog as MenuItem[])
             .filter((item) => !item.soldOut86)
@@ -90,6 +94,9 @@ export const CustomerPoleDisplayView: React.FC = () => {
   const savingsPaisa = poleState
     ? Math.max(0, poleState.totalCashPaisa - poleState.totalDigitalPaisa)
     : 0;
+  const cashTaxRateLabel = taxRatePctLabel(poleState?.cashTaxBps ?? sessionTax?.cashTaxBps);
+  const digitalTaxRateLabel = taxRatePctLabel(poleState?.digitalTaxBps ?? sessionTax?.digitalTaxBps);
+  const poleTaxConfigured = Boolean(cashTaxRateLabel || digitalTaxRateLabel);
 
   return (
     <div className="min-h-screen bg-[#0B1120] text-white flex flex-col justify-between select-none">
@@ -104,7 +111,7 @@ export const CustomerPoleDisplayView: React.FC = () => {
               Customer Pole Display
             </p>
             <h1 className="text-2xl font-extrabold tracking-tight text-white">
-              Rektrs Kitchen · {branchName}
+              Rektrs Kitchen{branchName ? ` · ${branchName}` : ''}
             </h1>
           </div>
         </div>
@@ -219,7 +226,7 @@ export const CustomerPoleDisplayView: React.FC = () => {
 
                 <div className="grid grid-cols-2 gap-3 pt-2">
                   <div className="p-4 rounded-xl bg-slate-900 border border-slate-800">
-                    <p className="text-xs font-semibold text-slate-400">Cash Total (16% Tax)</p>
+                    <p className="text-xs font-semibold text-slate-400">Cash Total{cashTaxRateLabel ? ` (${cashTaxRateLabel} Tax)` : ''}</p>
                     <p className="text-2xl font-extrabold font-mono-tabular text-slate-200 mt-1">
                       {formatPKR(poleState.totalCashPaisa)}
                     </p>
@@ -230,7 +237,7 @@ export const CustomerPoleDisplayView: React.FC = () => {
                   <div className="p-4 rounded-xl bg-emerald-950/60 border border-emerald-500/50">
                     <p className="text-xs font-semibold text-emerald-300 flex items-center gap-1">
                       <CreditCard className="w-3.5 h-3.5" />
-                      <span>Digital / Raast (8%)</span>
+                      <span>Digital / Raast{digitalTaxRateLabel ? ` (${digitalTaxRateLabel})` : ''}</span>
                     </p>
                     <p className="text-2xl font-extrabold font-mono-tabular text-emerald-400 mt-1">
                       {formatPKR(poleState.totalDigitalPaisa)}
@@ -254,7 +261,7 @@ export const CustomerPoleDisplayView: React.FC = () => {
               <div className="p-5 bg-slate-900/90 border border-slate-800 rounded-2xl flex items-center gap-5">
                 <div className="bg-white p-1.5 rounded-xl shrink-0">
                   <QrCodeCanvas
-                    value={`RAAST://PK36REKT0000001123456702?amount=${(poleState.totalDigitalPaisa / 100).toFixed(2)}&branch=${encodeURIComponent(branchName)}`}
+                    value={`RAAST-CONFIGURE-IN-SETTINGS?amount=${(poleState.totalDigitalPaisa / 100).toFixed(2)}&branch=${encodeURIComponent(branchName)}`}
                     size={92}
                     label="Scan to Pay via Raast"
                   />
@@ -278,13 +285,15 @@ export const CustomerPoleDisplayView: React.FC = () => {
               <div className="space-y-3 max-w-2xl">
                 <div className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-widest text-emerald-400">
                   <Sparkles className="w-4 h-4" />
-                  <span>Welcome to {branchName}</span>
+                  <span>Welcome{branchName ? ` to ${branchName}` : ''}</span>
                 </div>
                 <h2 className="text-4xl md:text-5xl font-black tracking-tight text-white leading-tight">
                   Fresh off the Tandoor &amp; Charcoal Grill
                 </h2>
                 <p className="text-lg text-slate-300">
-                  Pay digitally with Raast, JazzCash, EasyPaisa, or Card to unlock reduced 8% digital tax automatically at checkout.
+                  {poleTaxConfigured && digitalTaxRateLabel
+                    ? `Pay digitally with Raast, JazzCash, EasyPaisa, or Card to unlock reduced ${digitalTaxRateLabel} digital tax automatically at checkout.`
+                    : 'Pay digitally with Raast, JazzCash, EasyPaisa, or Card at checkout.'}
                 </p>
               </div>
               <div className="p-6 bg-slate-900/90 border border-slate-700 rounded-2xl text-center shrink-0 min-w-[230px]">

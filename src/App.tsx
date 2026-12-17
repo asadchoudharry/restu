@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -22,6 +22,7 @@ import {
   Moon,
   PauseCircle,
   PlusCircle,
+  Printer,
   QrCode,
   Receipt,
   RefreshCw,
@@ -35,6 +36,12 @@ import {
   Utensils,
   Wallet,
   Webhook,
+  CalendarDays,
+  Gift,
+  Landmark,
+  ShieldCheck,
+  ArrowLeftRight,
+  Network,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -42,6 +49,7 @@ import { setActiveCurrency } from './utils/money.ts';
 import type { ModuleId, SystemContextPayload } from './types/rektrs.ts';
 import { AuthLockScreen } from './components/AuthLockScreen.tsx';
 import { RealtimeNotificationBell } from './components/RealtimeNotificationBell.tsx';
+import { PrintStationRunner } from './components/PrintStationRunner.tsx';
 import { TillWorkspace } from './components/TillWorkspace.tsx';
 import { KdsWorkspace } from './components/KdsWorkspace.tsx';
 import { FloorAndWaitlistView } from './components/FloorAndWaitlistView.tsx';
@@ -49,9 +57,11 @@ import { DeliveryAndMandiView } from './components/DeliveryAndMandiView.tsx';
 import { GuestAndDisplayViews } from './components/GuestAndDisplayViews.tsx';
 import { AdminOperqonAndEnterprise } from './components/AdminOperqonAndEnterprise.tsx';
 import { WaiterHandheldWorkspace } from './components/WaiterHandheldWorkspace.tsx';
+const PriceBookPromoHub = lazy(() => import('./components/PriceBookPromoHub.tsx').then((m) => ({ default: m.PriceBookPromoHub })));
 const MenuEngineeringView = lazy(() => import('./components/MenuEngineeringView.tsx').then((m) => ({ default: m.MenuEngineeringView })));
 const HardwareHubView = lazy(() => import('./components/HardwareHubView.tsx').then((m) => ({ default: m.HardwareHubView })));
 import { CustomerPoleDisplayView } from './components/CustomerPoleDisplayView.tsx';
+import { AuditLogView } from './components/AuditLogView.tsx';
 import { SelfServiceKioskView } from './components/SelfServiceKioskView.tsx';
 const ConsolidatedPnlView = lazy(() => import('./components/ConsolidatedPnlView.tsx').then((m) => ({ default: m.ConsolidatedPnlView })));
 const OpenApisHubView = lazy(() => import('./components/OpenApisHubView.tsx').then((m) => ({ default: m.OpenApisHubView })));
@@ -62,9 +72,11 @@ const SendqonAutomationConsole = lazy(() => import('./components/SendqonAutomati
 const RecipeCostingCalculator = lazy(() => import('./components/RecipeCostingCalculator.tsx').then((m) => ({ default: m.RecipeCostingCalculator })));
 const EnterpriseSuiteHubView = lazy(() => import('./components/EnterpriseSuiteHubView.tsx').then((m) => ({ default: m.EnterpriseSuiteHubView })));
 const WarehouseErpConsole = lazy(() => import('./components/WarehouseErpConsole.tsx').then((m) => ({ default: m.WarehouseErpConsole })));
+const AiBusinessIntelligenceHub = lazy(() => import('./components/AiBusinessIntelligenceHub.tsx').then((m) => ({ default: m.AiBusinessIntelligenceHub })));
 import { useRealtimeSync } from './lib/useRealtimeSync.ts';
 import { installAutoOfflineLanSync } from './utils/offlineQueue.ts';
-import { useHardwareHub } from './lib/hardware-hub.ts';
+import { hardwareHub, useHardwareHub } from './lib/hardware-hub.ts';
+import { setA4PrintSettings } from './utils/printDocument.ts';
 import {
   logOutFirebase,
   setActiveTenantHeader,
@@ -76,6 +88,7 @@ type TopSurface = 'POS' | 'WAITER' | 'KDS' | 'ADMIN' | 'GUEST';
 type PosRoute = 'TILL' | 'HELD' | 'TABLES' | 'DELIVERY' | 'AGGREGATORS' | 'MANDI' | 'CASH_DRAWER' | 'CLOSE_Z';
 type AdminRoute =
   | 'PULSE'
+  | 'AI_BI'
   | 'CONSOLIDATED_PNL'
   | 'ACCOUNTING'
   | 'MENU_STUDIO'
@@ -84,6 +97,9 @@ type AdminRoute =
   | 'DATA_IMPORT'
   | 'MENU_ENGINEERING'
   | 'INVENTORY'
+  | 'BUYER_CENTRE'
+  | 'CONTACTS'
+  | 'PRINT_STATION'
   | 'DELIVERY'
   | 'CUSTOMERS'
   | 'AGGREGATORS'
@@ -92,7 +108,15 @@ type AdminRoute =
   | 'BUSINESS_PROFILE'
   | 'EXPORT_CENTER'
   | 'ENTERPRISE'
-  | 'ENTERPRISE_HUB'
+  | 'FRANCHISE_BRANCHES'
+  | 'FINANCE_TREASURY'
+  | 'EVENTS_CATERING'
+  | 'BRAND_LOYALTY_GUEST'
+  | 'SAFETY_COMPLIANCE'
+  | 'IMPORT_EXPORT_LAN'
+  | 'BRANCH_FLOOR_OPS'
+  | 'HR_TEAM'
+  | 'MENU_INTELLIGENCE'
   | 'INTEGRATIONS'
   | 'AUTOMATIONS'
   | 'HARDWARE_HUB'
@@ -164,6 +188,51 @@ export default function App(props: LivePosEmbedProps = {}) {
   // Offline Edge Bridge Outbox Simulation
   const [offlineMode, setOfflineMode] = useState(false);
   const hardwareState = useHardwareHub();
+  // KDS on/off persists on the server (Business Settings / Hardware).
+  // Sync it into this terminal on load/refresh so KDS never reappears
+  // after the owner turned it off.
+  useEffect(() => {
+    const serverKds = ctx?.enterpriseProfile?.kdsDisplayEnabled;
+    if (typeof serverKds === 'boolean' && hardwareHub.getState().kdsDisplayEnabled !== serverKds) {
+      hardwareHub.setKdsDisplayEnabled(serverKds);
+    }
+  }, [ctx?.enterpriseProfile?.kdsDisplayEnabled]);
+  useEffect(() => {
+    if (!ctx) return;
+    setA4PrintSettings({
+      design: ctx.enterpriseProfile?.a4TemplateDesign || ctx.businessProfile?.a4TemplateDesign || 'MODERN',
+      headerText: ctx.enterpriseProfile?.a4HeaderText ?? ctx.businessProfile?.a4HeaderText ?? '',
+      footerText: ctx.enterpriseProfile?.a4FooterText ?? ctx.businessProfile?.a4FooterText ?? '',
+      showLogo: ctx.enterpriseProfile?.a4ShowLogo ?? ctx.businessProfile?.a4ShowLogo ?? true,
+      showBusinessName: ctx.enterpriseProfile?.a4ShowBusinessName ?? ctx.businessProfile?.a4ShowBusinessName ?? true,
+      showAddressPhone: ctx.enterpriseProfile?.a4ShowAddressPhone ?? ctx.businessProfile?.a4ShowAddressPhone ?? true,
+      showNtnStrn: ctx.enterpriseProfile?.a4ShowNtnStrn ?? ctx.businessProfile?.a4ShowNtnStrn ?? false,
+      orientation: ctx.enterpriseProfile?.a4Orientation || ctx.businessProfile?.a4Orientation || 'PORTRAIT',
+      marginMm: ctx.enterpriseProfile?.a4MarginMm ?? ctx.businessProfile?.a4MarginMm ?? 12,
+      accentColor: ctx.enterpriseProfile?.a4AccentColor || ctx.businessProfile?.a4AccentColor || '#047857',
+      businessName: ctx.businessProfile?.businessName || ctx.enterpriseProfile?.brandName || ctx.branchName,
+      logoUrl: ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl || '',
+      address: ctx.businessProfile?.address || ctx.enterpriseProfile?.branchAddress || '',
+      phone: ctx.businessProfile?.phone || ctx.enterpriseProfile?.phone || '',
+      ntn: ctx.businessProfile?.ntn || ctx.enterpriseProfile?.ntnNumber || '',
+      strn: ctx.businessProfile?.strn || ctx.enterpriseProfile?.strnNumber || '',
+    });
+    hardwareHub.setReceiptBranding({
+      businessName: ctx.businessProfile?.businessName || ctx.enterpriseProfile?.brandName || ctx.branchName,
+      header: ctx.businessProfile?.receiptHeader || ctx.enterpriseProfile?.receiptHeader || '',
+      footer: ctx.businessProfile?.receiptFooter || ctx.enterpriseProfile?.receiptFooter || '',
+      logoUrl: ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl || '',
+      template: ctx.businessProfile?.receiptTemplateDesign || 'CENTERED',
+      phone: ctx.businessProfile?.phone || '',
+      address: ctx.businessProfile?.address || '',
+      ntn: ctx.businessProfile?.ntn || '',
+      strn: ctx.businessProfile?.strn || '',
+      posId: ctx.businessProfile?.posRegistrationId || '',
+      printFields: ctx.businessProfile?.printFields || {},
+      customHeaderFields: ctx.businessProfile?.customHeaderFields || [],
+      customFooterFields: ctx.businessProfile?.customFooterFields || [],
+    });
+  }, [ctx?.businessProfile, ctx?.enterpriseProfile, ctx?.branchName]);
   const [offlineOutbox, setOfflineOutbox] = useState<Record<string, unknown>[]>(() => {
     try {
       const saved = localStorage.getItem(OFFLINE_OUTBOX_KEY);
@@ -174,6 +243,42 @@ export default function App(props: LivePosEmbedProps = {}) {
   });
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+
+  // Feature-module switches drive sidebar visibility: a department whose
+  // features are all switched off disappears from the menu entirely.
+  const [enabledFeatureIds, setEnabledFeatureIds] = useState<string[] | null>(null);
+  // Hooks must run before every early return below (loading / lock
+  // screen): declaring them after those returns changed the hook count
+  // when the session loaded and crashed the terminal (React #310).
+  useEffect(() => {
+    if (!ctx?.user) return;
+    let alive = true;
+    fetch('/api/v1/feature-modules/overview', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (alive && json?.ok && Array.isArray(json.enabledFeatureIds)) {
+          setEnabledFeatureIds(json.enabledFeatureIds);
+        }
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [ctx?.user?.id]);
+  // Edge Bridge heartbeat: this terminal registers as the branch edge host
+  // so Fleet Health Online/Offline reflects a real, recent pulse.
+  useEffect(() => {
+    if (!ctx?.user) return;
+    const beat = () => {
+      fetch('/api/v1/edge/heartbeat', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: `${ctx.branchName || 'Main Branch'} Terminal` }),
+      }).catch(() => {});
+    };
+    beat();
+    const timer = window.setInterval(beat, 60_000);
+    return () => window.clearInterval(timer);
+  }, [ctx?.user?.id]);
   const [sandboxBusy, setSandboxBusy] = useState(false);
   const [replayingOutbox, setReplayingOutbox] = useState(false);
   const [nightShift, setNightShift] = useState<boolean>(() => {
@@ -304,17 +409,51 @@ export default function App(props: LivePosEmbedProps = {}) {
     document.documentElement.classList.toggle('dark', nightShift);
   }, [nightShift]);
 
-  // Real browser connectivity sync with Offline Edge Bridge
+  // Real connectivity sync: browser offline event is NOT enough — when the
+  // internet drops but the router LAN stays up, the browser still reports
+  // "online" while every order hangs. Watchdog probes the server; a failed
+  // probe flips offline mode (orders queue + KOT prints locally), and a
+  // successful probe after offline auto-replays the outbox.
+  const offlineModeRef = useRef(offlineMode);
+  offlineModeRef.current = offlineMode;
+  const replayRef = useRef<() => Promise<void>>(async () => {});
   useEffect(() => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) setOfflineMode(true);
     const onOffline = () => setOfflineMode(true);
-    const onOnline = () => {
-      setOfflineMode(false);
+    const onOnline = () => { void probeServer(); };
+    const onUnreachable = () => setOfflineMode(true);
+    let probing = false;
+    const probeServer = async () => {
+      if (probing) return;
+      probing = true;
+      try {
+        const abort = new AbortController();
+        const t = window.setTimeout(() => abort.abort(), 5000);
+        const res = await fetch('/api/v1/health', { signal: abort.signal, cache: 'no-store' });
+        window.clearTimeout(t);
+        if (res.ok) {
+          if (offlineModeRef.current) {
+            setOfflineMode(false);
+            await replayRef.current();
+          }
+        } else if (res.status >= 502) {
+          setOfflineMode(true);
+        }
+      } catch {
+        setOfflineMode(true);
+      } finally {
+        probing = false;
+      }
     };
     window.addEventListener('offline', onOffline);
     window.addEventListener('online', onOnline);
+    window.addEventListener('zillbill:server-unreachable', onUnreachable);
+    const iv = window.setInterval(() => { void probeServer(); }, 20000);
     return () => {
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('zillbill:server-unreachable', onUnreachable);
+      window.clearInterval(iv);
     };
   }, []);
 
@@ -384,6 +523,7 @@ export default function App(props: LivePosEmbedProps = {}) {
       setReplayingOutbox(false);
     }
   };
+  replayRef.current = replayOfflineOutbox;
 
   const handleSwitchSandbox = async (enterSandbox: boolean) => {
     setSandboxBusy(true);
@@ -559,7 +699,7 @@ export default function App(props: LivePosEmbedProps = {}) {
             setCtx(nextCtx);
             setSurface('ADMIN');
             setAdminRoute('INTEGRATIONS');
-            setSyncNotice(`Production branch "${nextCtx.branchName}" provisioned cleanly in Cloud SQL.`);
+            setSyncNotice(`Production branch "${nextCtx.branchName}" provisioned cleanly.`);
             setTimeout(() => setSyncNotice(null), 5000);
           }}
         />
@@ -587,16 +727,44 @@ export default function App(props: LivePosEmbedProps = {}) {
   const fbrActive = isActive('P-02');
   const srbActive = isActive('P-03');
   const zatcaActive = isActive('P-09');
-  const fiscalBadgeLabel = zatcaActive
-    ? 'ZATCA Phase-2: 15% VAT'
-    : fbrActive
+  // Fiscal badge only when that fiscal module is on AND tax is actually configured
+  // for it. No Tax / cash-only setup shows no PRA badge in the header.
+  const taxCfg = ctx.taxConfig;
+  const taxAuthority = String(taxCfg?.taxAuthority || '').toUpperCase();
+  const taxConfigured = !!taxCfg && taxAuthority !== '' && taxAuthority !== 'NONE' &&
+    ((taxCfg.cashTaxBps || 0) > 0 || (taxCfg.digitalTaxBps || 0) > 0);
+  const pct = (bps?: number) => `${((bps || 0) / 100).toString().replace(/\.0$/, '')}%`;
+  const fiscalBadgeLabel = !taxConfigured
+    ? null
+    : zatcaActive && taxAuthority.includes('ZATCA')
+    ? `ZATCA: ${pct(taxCfg?.cashTaxBps)} VAT`
+    : fbrActive && taxAuthority.includes('FBR')
     ? 'FBR PRAL POS: Active'
-    : srbActive
+    : srbActive && (taxAuthority.includes('SRB') || taxAuthority.includes('KPRA'))
     ? 'SRB / KPRA: Dual-Tax'
-    : praActive
-    ? 'PRA e-IMS: Ready (16%/8%)'
-    : 'Core Fiscal: Standard';
+    : praActive && taxAuthority.includes('PRA')
+    ? `PRA e-IMS: Ready (${pct(taxCfg?.cashTaxBps)}/${pct(taxCfg?.digitalTaxBps)})`
+    : null;
   const enterpriseActive = ['E-01', 'E-02', 'E-03', 'E-04', 'E-05', 'E-06', 'E-07', 'E-08'].some((e) => isActive(e as ModuleId));
+
+  const sectionVisible = (featureIds: string[]) =>
+    enabledFeatureIds === null || featureIds.some((id) => enabledFeatureIds.includes(id));
+  const franchiseVisible = sectionVisible(['FRANCHISE', 'FRANCHISE_BOARDROOM']);
+  // Branch add is plan-gated (Growth Rs 12,000 = single branch): fail
+  // closed until feature_modules canonical state loads, never flash the
+  // New Branch option on a non-entitled plan.
+  const multiBranchVisible =
+    enabledFeatureIds !== null &&
+    ['BRANCH_REGISTRY', 'BRANCH_ROLLUP'].some((id) => enabledFeatureIds.includes(id));
+  const branchesMenuVisible = franchiseVisible || multiBranchVisible;
+  const financeVisible = sectionVisible(['TREASURY_RECON', 'CASHFLOW_PAYMENTS', 'BRANDING']);
+  const eventsVisible = sectionVisible(['EVENTS', 'CATERING_COMMISSARY', 'BANQUET_PROPOSALS_MILESTONES']);
+  const loyaltyVisible = sectionVisible(['GIFT_CARDS', 'GUEST_EXPERIENCE_TIPS', 'CRM_CHURN']);
+  const safetyVisible = sectionVisible(['HACCP_SAFETY', 'EQUIPMENT_UTILITY', 'LICENSE_COMPLIANCE_VAULT']);
+  const importLanVisible = sectionVisible(['LAN_SYNC']);
+  const floorOpsVisible = sectionVisible(['TABLE_QR_EXPO', 'RESERVATIONS_WAITLIST', 'KITCHEN_SLA', 'KDS_RECIPE_ALLERGEN_GUIDES']);
+  const hrVisible = sectionVisible(['HR_PAYROLL', 'STAFF_TRAINING_SOP', 'STAFF_PERFORMANCE', 'SHIFT_AUDIT']);
+  const menuIntelVisible = sectionVisible(['MENU_AB_UPSELL']);
 
   const heldCount = ctx.orders.filter((o) => o.status === 'HELD' || o.status === 'FIRED').length;
   const activeTicketsCount = ctx.kdsTickets.filter((k) => k.status !== 'BUMPED').length;
@@ -836,9 +1004,21 @@ export default function App(props: LivePosEmbedProps = {}) {
                 }}
                 className="bg-transparent text-xs font-semibold focus:outline-none cursor-pointer pr-1"
               >
-                <option value="Gulberg III Flagship" className="text-slate-900">Gulberg III Flagship</option>
-                <option value="DHA Phase 5 Express" className="text-slate-900">DHA Phase 5 Express</option>
-                <option value="Johar Town Franchise" className="text-slate-900">Johar Town Franchise</option>
+                {Array.from(
+                  new Set(
+                    [
+                      ctx.branchName,
+                      ...(((ctx as unknown as { franchiseBranches?: Array<{ branchName?: string }> }).franchiseBranches || []).map(
+                        (b) => b.branchName || ''
+                      )),
+                      ...(ctx.enterprise?.franchises || []).map((f) => f.branchName),
+                    ].filter(Boolean)
+                  )
+                ).map((name) => (
+                  <option key={name} value={name} className="text-slate-900">
+                    {name}
+                  </option>
+                ))}
               </select>
             )}
           </div>
@@ -884,10 +1064,14 @@ export default function App(props: LivePosEmbedProps = {}) {
               effectiveDark ? 'text-slate-300' : 'text-slate-600'
             }`}
           >
-            <span className="font-semibold">{fiscalBadgeLabel}</span>
-            <span className="opacity-35" aria-hidden="true">·</span>
-            <span>
-              {ctx.shift ? `Shift #${ctx.shift.shiftNumber}` : 'No Shift'} · {ctx.user.name}
+            {fiscalBadgeLabel && (
+              <>
+                <span className="font-semibold">{fiscalBadgeLabel}</span>
+                <span className="opacity-35" aria-hidden="true">·</span>
+              </>
+            )}
+            <span title="Current POS shift">
+              {ctx.shift ? `Current Shift #${ctx.shift.shiftNumber}` : 'No Shift Open'} · {ctx.user.name}
             </span>
           </div>
 
@@ -965,7 +1149,7 @@ export default function App(props: LivePosEmbedProps = {}) {
           <div className="flex items-center gap-2 tabular-nums">
             <WifiOff className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span>
-              Offline Edge Outbox: {offlineOutbox.length} queued order(s) awaiting confirmed Cloud SQL sync.
+              Offline Edge Outbox: {offlineOutbox.length} queued order(s) awaiting sync.
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -1002,6 +1186,8 @@ export default function App(props: LivePosEmbedProps = {}) {
           Accountant Read-Only Mode — Full access to Journals, Dual-Tax Reports, Consolidated P&amp;L &amp; CSV/JSON Export Center.
         </div>
       )}
+
+      <PrintStationRunner ctx={ctx} />
 
       {syncNotice && (
         <div className="px-4 py-2 bg-emerald-600 text-white text-xs font-semibold text-center shrink-0">
@@ -1069,7 +1255,7 @@ export default function App(props: LivePosEmbedProps = {}) {
             ) : posRoute === 'DELIVERY' && deliveryActive ? (
               <DeliveryAndMandiView mode="DELIVERY" ctx={ctx} onRefresh={safeSetCtx} />
             ) : posRoute === 'MANDI' && mandiActive ? (
-              <DeliveryAndMandiView mode="INVENTORY" ctx={ctx} onRefresh={safeSetCtx} />
+              <DeliveryAndMandiView mode="INVENTORY" invScope="BUYER" initialInvTab="MANDI" ctx={ctx} onRefresh={safeSetCtx} />
             ) : posRoute === 'AGGREGATORS' && aggActive ? (
               <AdminOperqonAndEnterprise mode="AGGREGATORS" ctx={ctx} onRefresh={safeSetCtx} />
             ) : (
@@ -1137,6 +1323,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                     icon={Activity}
                     label={pulseActive ? 'Dashboard & Pulse' : 'Sales Dashboard'}
                   />
+                  <SidebarBtn active={adminRoute === 'AI_BI'} onClick={() => setAdminRoute('AI_BI')} icon={Activity} label="AI Business Intelligence" />
                   {canUsePlatform && (
                     <SidebarBtn
                       active={adminRoute === 'CONSOLIDATED_PNL'}
@@ -1144,6 +1331,9 @@ export default function App(props: LivePosEmbedProps = {}) {
                       icon={BarChart3}
                       label="Consolidated P&L"
                     />
+                  )}
+                  {financeVisible && (
+                    <SidebarBtn active={adminRoute === 'FINANCE_TREASURY'} onClick={() => setAdminRoute('FINANCE_TREASURY')} icon={Landmark} label="Finance & Treasury" />
                   )}
                   <SidebarBtn active={adminRoute === 'ACCOUNTING'} onClick={() => setAdminRoute('ACCOUNTING')} icon={BookOpen} label="Journals & Z-Reports" />
                 </div>
@@ -1156,18 +1346,30 @@ export default function App(props: LivePosEmbedProps = {}) {
                 <div className="space-y-0.5">
                   <SidebarBtn active={adminRoute === 'MENU_STUDIO'} onClick={() => setAdminRoute('MENU_STUDIO')} icon={Utensils} label="Menu & Pricing" />
                   <SidebarBtn active={adminRoute === 'RECIPE_BOM'} onClick={() => setAdminRoute('RECIPE_BOM')} icon={ChefHat} label="Recipes & BOM Tagger" />
-                  <SidebarBtn active={adminRoute === 'WAREHOUSE_ERP'} onClick={() => setAdminRoute('WAREHOUSE_ERP')} icon={Building2} label="Warehouse ERP & Stock" />
-                  <SidebarBtn active={adminRoute === 'DATA_IMPORT'} onClick={() => setAdminRoute('DATA_IMPORT')} icon={BookOpen} label="Excel Import & Export" />
+                  <SidebarBtn active={adminRoute === 'WAREHOUSE_ERP'} onClick={() => setAdminRoute('WAREHOUSE_ERP')} icon={Building2} label="Warehouse & Inventory" />
                   <SidebarBtn active={adminRoute === 'MENU_ENGINEERING'} onClick={() => setAdminRoute('MENU_ENGINEERING')} icon={TrendingUp} label="Menu Engineering AI" />
                   {mandiActive && (
-                    <SidebarBtn active={adminRoute === 'INVENTORY'} onClick={() => setAdminRoute('INVENTORY')} icon={ShoppingBasket} label="Stock, Mandi & Waste" />
+                    <SidebarBtn active={adminRoute === 'BUYER_CENTRE'} onClick={() => setAdminRoute('BUYER_CENTRE')} icon={Store} label="Buyer Centre (Suppliers)" />
                   )}
+                  <SidebarBtn active={adminRoute === 'CONTACTS'} onClick={() => setAdminRoute('CONTACTS')} icon={Users} label="Contacts" />
                   {deliveryActive && (
                     <SidebarBtn active={adminRoute === 'DELIVERY'} onClick={() => setAdminRoute('DELIVERY')} icon={Bike} label="Delivery & Riders" />
                   )}
                   <SidebarBtn active={adminRoute === 'CUSTOMERS'} onClick={() => setAdminRoute('CUSTOMERS')} icon={Briefcase} label="Udhaar & Corporate" />
                   {aggActive && (
                     <SidebarBtn active={adminRoute === 'AGGREGATORS'} onClick={() => setAdminRoute('AGGREGATORS')} icon={Store} label="Aggregator Hub" />
+                  )}
+                  {floorOpsVisible && (
+                    <SidebarBtn active={adminRoute === 'BRANCH_FLOOR_OPS'} onClick={() => setAdminRoute('BRANCH_FLOOR_OPS')} icon={LayoutGrid} label="Branch & Floor Ops" />
+                  )}
+                  {menuIntelVisible && (
+                    <SidebarBtn active={adminRoute === 'MENU_INTELLIGENCE'} onClick={() => setAdminRoute('MENU_INTELLIGENCE')} icon={FlaskConical} label="Menu Intelligence" />
+                  )}
+                  {eventsVisible && (
+                    <SidebarBtn active={adminRoute === 'EVENTS_CATERING'} onClick={() => setAdminRoute('EVENTS_CATERING')} icon={CalendarDays} label="Events & Catering" />
+                  )}
+                  {loyaltyVisible && (
+                    <SidebarBtn active={adminRoute === 'BRAND_LOYALTY_GUEST'} onClick={() => setAdminRoute('BRAND_LOYALTY_GUEST')} icon={Gift} label="Brand, Loyalty & Guest" />
                   )}
                 </div>
               </div>
@@ -1178,38 +1380,43 @@ export default function App(props: LivePosEmbedProps = {}) {
                 </p>
                 <div className="space-y-0.5">
                   <SidebarBtn active={adminRoute === 'TEAM_PINS'} onClick={() => setAdminRoute('TEAM_PINS')} icon={CreditCard} label="Staff, PINs & Devices" />
-                  <SidebarBtn active={adminRoute === 'BUSINESS_PROFILE'} onClick={() => setAdminRoute('BUSINESS_PROFILE')} icon={Building2} label="Business & Receipt Profile" />
-                  <SidebarBtn active={adminRoute === 'ENTERPRISE_HUB'} onClick={() => setAdminRoute('ENTERPRISE_HUB')} icon={Crown} label="Franchise, Events & ERP" />
-                  <SidebarBtn active={adminRoute === 'EXPORT_CENTER'} onClick={() => setAdminRoute('EXPORT_CENTER')} icon={BookOpen} label="Data Export Center" />
-                  {workforceActive && (
-                    <SidebarBtn active={adminRoute === 'WORKFORCE'} onClick={() => setAdminRoute('WORKFORCE')} icon={Users} label="Roster & Peshgi" />
+                  {branchesMenuVisible && (
+                    <SidebarBtn active={adminRoute === 'FRANCHISE_BRANCHES'} onClick={() => setAdminRoute('FRANCHISE_BRANCHES')} icon={Network} label="Franchise & Branches" />
                   )}
-                  {enterpriseActive && (
-                    <SidebarBtn active={adminRoute === 'ENTERPRISE'} onClick={() => setAdminRoute('ENTERPRISE')} icon={Crown} label="Enterprise Suite" />
+                  {multiBranchVisible && (
+                    <SidebarBtn
+                      active={false}
+                      onClick={() => setOnboardingOpen(true)}
+                      icon={PlusCircle}
+                      label="New Branch Setup"
+                    />
+                  )}
+                  {(hrVisible || workforceActive) && (
+                    <SidebarBtn active={adminRoute === 'HR_TEAM'} onClick={() => setAdminRoute('HR_TEAM')} icon={Users} label="Human Resources" />
+                  )}
+                  {safetyVisible && (
+                    <SidebarBtn active={adminRoute === 'SAFETY_COMPLIANCE'} onClick={() => setAdminRoute('SAFETY_COMPLIANCE')} icon={ShieldCheck} label="Safety & Compliance" />
                   )}
                 </div>
               </div>
 
               <div>
                 <p className="px-2.5 text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">
-                  Operqon &amp; Platform
+                  Platform &amp; Settings
                 </p>
                 <div className="space-y-0.5">
+                  <SidebarBtn active={adminRoute === 'BUSINESS_PROFILE'} onClick={() => setAdminRoute('BUSINESS_PROFILE')} icon={Building2} label="Business & Receipt Profile" />
                   <SidebarBtn active={adminRoute === 'INTEGRATIONS'} onClick={() => setAdminRoute('INTEGRATIONS')} icon={Webhook} label="Live Integrations & Webhooks" />
-                  <SidebarBtn active={adminRoute === 'AUTOMATIONS'} onClick={() => setAdminRoute('AUTOMATIONS')} icon={MessageSquare} label="Sendqon 50 Automations & Coupons" />
+                  <SidebarBtn active={adminRoute === 'AUTOMATIONS'} onClick={() => setAdminRoute('AUTOMATIONS')} icon={MessageSquare} label="WhatsApp Automations & Coupons" />
                   <SidebarBtn active={adminRoute === 'HARDWARE_HUB'} onClick={() => setAdminRoute('HARDWARE_HUB')} icon={Cpu} label="Hardware & Peripherals" />
+                  <SidebarBtn active={adminRoute === 'PRINT_STATION'} onClick={() => setAdminRoute('PRINT_STATION')} icon={Printer} label="Print Centre" />
+                  <SidebarBtn active={adminRoute === 'IMPORT_EXPORT_LAN'} onClick={() => setAdminRoute('IMPORT_EXPORT_LAN')} icon={ArrowLeftRight} label="Data Import, Export & LAN" />
                   <SidebarBtn active={adminRoute === 'OPEN_APIS'} onClick={() => setAdminRoute('OPEN_APIS')} icon={Globe} label="Open APIs & FX Hub" />
                   <SidebarBtn active={adminRoute === 'OPERQON'} onClick={() => setAdminRoute('OPERQON')} icon={Layers} label="Modules & Plugins" />
-                  <SidebarBtn active={adminRoute === 'SENDQON_OUTBOX'} onClick={() => setAdminRoute('SENDQON_OUTBOX')} icon={MessageSquare} label="Sendqon WA Outbox" />
+                  <SidebarBtn active={adminRoute === 'SENDQON_OUTBOX'} onClick={() => setAdminRoute('SENDQON_OUTBOX')} icon={MessageSquare} label="WhatsApp Outbox" />
                   {canUsePlatform && (
                     <SidebarBtn active={adminRoute === 'PLATFORM_ADMIN'} onClick={() => setAdminRoute('PLATFORM_ADMIN')} icon={Building2} label="Platform Tenants" />
                   )}
-                  <SidebarBtn
-                    active={false}
-                    onClick={() => setOnboardingOpen(true)}
-                    icon={PlusCircle}
-                    label="New Branch Setup"
-                  />
                 </div>
               </div>
             </div>
@@ -1219,30 +1426,37 @@ export default function App(props: LivePosEmbedProps = {}) {
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <div className="md:hidden px-3 py-2 bg-white border-b border-slate-200 flex gap-2 overflow-x-auto">
               {[
-                { id: 'PULSE' as const, label: pulseActive ? 'Dashboard & Pulse' : 'Dashboard', show: true },
-                { id: 'CONSOLIDATED_PNL' as const, label: 'Consolidated P&L', show: true },
-                { id: 'INTEGRATIONS' as const, label: 'Integrations', show: true },
-                { id: 'AUTOMATIONS' as const, label: '50 Automations', show: true },
-                { id: 'OPERQON' as const, label: 'Operqon Store', show: true },
-                { id: 'OPEN_APIS' as const, label: 'Open APIs & FX', show: true },
-                { id: 'HARDWARE_HUB' as const, label: 'Hardware Hub', show: true },
-                { id: 'ACCOUNTING' as const, label: 'COA & Tax PDF', show: true },
-                { id: 'MENU_STUDIO' as const, label: 'Menu Studio', show: true },
-                { id: 'RECIPE_BOM' as const, label: 'Recipes & BOM', show: true },
-                { id: 'WAREHOUSE_ERP' as const, label: 'Warehouse ERP', show: true },
-                { id: 'DATA_IMPORT' as const, label: 'Excel Import/Export', show: true },
-                { id: 'MENU_ENGINEERING' as const, label: 'Menu Engineering', show: true },
-                { id: 'INVENTORY' as const, label: 'Mandi Stock', show: mandiActive },
-                { id: 'DELIVERY' as const, label: 'Riders', show: deliveryActive },
-                { id: 'CUSTOMERS' as const, label: 'Khata', show: true },
-                { id: 'AGGREGATORS' as const, label: 'Aggregators', show: aggActive },
-                { id: 'TEAM_PINS' as const, label: 'Staff & Devices', show: true },
-                { id: 'BUSINESS_PROFILE' as const, label: 'Business Profile', show: true },
-                { id: 'ENTERPRISE_HUB' as const, label: 'Franchise, Events & ERP', show: true },
-                { id: 'EXPORT_CENTER' as const, label: 'Export Center', show: true },
-                { id: 'WORKFORCE' as const, label: 'Payroll', show: workforceActive },
-                { id: 'ENTERPRISE' as const, label: 'Enterprise AI', show: enterpriseActive },
-                { id: 'SENDQON_OUTBOX' as const, label: 'Sendqon WA', show: true },
+                { id: 'PULSE' as const, label: pulseActive ? 'Dashboard & Pulse' : 'Sales Dashboard', show: true },
+                { id: 'AI_BI' as const, label: 'AI Business Intelligence', show: true },
+                { id: 'CONSOLIDATED_PNL' as const, label: 'Consolidated P&L', show: canUsePlatform },
+                { id: 'FINANCE_TREASURY' as const, label: 'Finance & Treasury', show: financeVisible },
+                { id: 'ACCOUNTING' as const, label: 'Journals & Z-Reports', show: true },
+                { id: 'MENU_STUDIO' as const, label: 'Menu & Pricing', show: true },
+                { id: 'RECIPE_BOM' as const, label: 'Recipes & BOM Tagger', show: true },
+                { id: 'WAREHOUSE_ERP' as const, label: 'Warehouse & Inventory', show: true },
+                { id: 'MENU_ENGINEERING' as const, label: 'Menu Engineering AI', show: true },
+                { id: 'BUYER_CENTRE' as const, label: 'Buyer Centre (Suppliers)', show: mandiActive },
+                { id: 'CONTACTS' as const, label: 'Contacts', show: true },
+                { id: 'DELIVERY' as const, label: 'Delivery & Riders', show: deliveryActive },
+                { id: 'CUSTOMERS' as const, label: 'Udhaar & Corporate', show: true },
+                { id: 'AGGREGATORS' as const, label: 'Aggregator Hub', show: aggActive },
+                { id: 'BRANCH_FLOOR_OPS' as const, label: 'Branch & Floor Ops', show: floorOpsVisible },
+                { id: 'MENU_INTELLIGENCE' as const, label: 'Menu Intelligence', show: menuIntelVisible },
+                { id: 'EVENTS_CATERING' as const, label: 'Events & Catering', show: eventsVisible },
+                { id: 'BRAND_LOYALTY_GUEST' as const, label: 'Brand, Loyalty & Guest', show: loyaltyVisible },
+                { id: 'TEAM_PINS' as const, label: 'Staff, PINs & Devices', show: true },
+                { id: 'FRANCHISE_BRANCHES' as const, label: 'Franchise & Branches', show: branchesMenuVisible },
+                { id: 'HR_TEAM' as const, label: 'Human Resources', show: hrVisible || workforceActive },
+                { id: 'SAFETY_COMPLIANCE' as const, label: 'Safety & Compliance', show: safetyVisible },
+                { id: 'BUSINESS_PROFILE' as const, label: 'Business & Receipt Profile', show: true },
+                { id: 'INTEGRATIONS' as const, label: 'Live Integrations & Webhooks', show: true },
+                { id: 'AUTOMATIONS' as const, label: 'WhatsApp Automations & Coupons', show: true },
+                { id: 'HARDWARE_HUB' as const, label: 'Hardware & Peripherals', show: true },
+                { id: 'PRINT_STATION' as const, label: 'Print Centre', show: true },
+                { id: 'IMPORT_EXPORT_LAN' as const, label: 'Data Import, Export & LAN', show: true },
+                { id: 'OPEN_APIS' as const, label: 'Open APIs & FX Hub', show: true },
+                { id: 'OPERQON' as const, label: 'Modules & Plugins', show: true },
+                { id: 'SENDQON_OUTBOX' as const, label: 'WhatsApp Outbox', show: true },
                 { id: 'PLATFORM_ADMIN' as const, label: 'Platform Tenants', show: canUsePlatform },
               ]
                 .filter((x) => x.show)
@@ -1275,29 +1489,165 @@ export default function App(props: LivePosEmbedProps = {}) {
                   />
                 </div>
               ) : adminRoute === 'AUTOMATIONS' ? (
-                <SendqonAutomationConsole
-                  ctx={ctx}
-                  onNotify={(msg) => {
-                    setSyncNotice(msg);
-                    setTimeout(() => setSyncNotice(null), 4500);
-                  }}
+                <TabbedAdminPage
+                  tabs={[
+                    { id: 'AUTO', label: 'WhatsApp Automations & Coupons', show: true },
+                    { id: 'BOT', label: 'WhatsApp AI Order Bot', show: enterpriseActive },
+                  ]}
+                  render={(tab) =>
+                    tab === 'BOT' ? (
+                      <AdminOperqonAndEnterprise mode="ENTERPRISE" enterpriseSection="WHATSAPP_BOT" ctx={ctx} onRefresh={safeSetCtx} />
+                    ) : (
+                      <SendqonAutomationConsole
+                        ctx={ctx}
+                        onNotify={(msg) => {
+                          setSyncNotice(msg);
+                          setTimeout(() => setSyncNotice(null), 4500);
+                        }}
+                      />
+                    )
+                  }
                 />
+              ) : adminRoute === 'AI_BI' ? (
+                <div className="h-full overflow-y-auto p-6"><AiBusinessIntelligenceHub /></div>
               ) : adminRoute === 'CONSOLIDATED_PNL' ? (
                 <ConsolidatedPnlView />
               ) : adminRoute === 'RECIPE_BOM' ? (
                 <RecipeCostingCalculator ctx={ctx} onRefresh={safeSetCtx} notify={(msg) => { setSyncNotice(msg); setTimeout(() => setSyncNotice(null), 4500); }} />
-              ) : adminRoute === 'WAREHOUSE_ERP' ? (
-                <WarehouseErpConsole ctx={ctx} onRefresh={safeSetCtx} />
-              ) : adminRoute === 'ENTERPRISE_HUB' ? (
-                <EnterpriseSuiteHubView ctx={ctx} onRefresh={safeSetCtx} />
+              ) : adminRoute === 'WAREHOUSE_ERP' || adminRoute === 'INVENTORY' ? (
+                <TabbedAdminPage
+                  tabs={[
+                    { id: 'WH', label: 'Warehouse & Inventory', show: true },
+                    { id: 'CK', label: 'Central Kitchen Dispatch', show: enterpriseActive },
+                  ]}
+                  render={(tab) =>
+                    tab === 'CK' ? (
+                      <AdminOperqonAndEnterprise mode="ENTERPRISE" enterpriseSection="CENTRAL_KITCHEN" ctx={ctx} onRefresh={safeSetCtx} />
+                    ) : (
+                      <div className="h-full overflow-y-auto">
+                        <WarehouseErpConsole ctx={ctx} onRefresh={safeSetCtx} embedded />
+                        {mandiActive && (
+                          <DeliveryAndMandiView mode="INVENTORY" invScope="WAREHOUSE" initialInvTab="STOCK" ctx={ctx} onRefresh={safeSetCtx} />
+                        )}
+                        <EnterpriseSuiteHubView ctx={ctx} onRefresh={safeSetCtx} section="WAREHOUSE_STOCK" embedded />
+                      </div>
+                    )
+                  }
+                />
+              ) : adminRoute === 'HR_TEAM' ? (
+                <TabbedAdminPage
+                  tabs={[
+                    { id: 'HR', label: 'HR, Roster & Payroll', show: hrVisible },
+                    { id: 'ROSTER', label: 'Roster & Peshgi', show: workforceActive },
+                  ]}
+                  render={(tab) =>
+                    tab === 'ROSTER' ? (
+                      <AdminOperqonAndEnterprise mode="WORKFORCE" ctx={ctx} onRefresh={safeSetCtx} />
+                    ) : (
+                      <EnterpriseSuiteHubView key="HR_TEAM" ctx={ctx} onRefresh={safeSetCtx} section="HR_TEAM" />
+                    )
+                  }
+                />
+              ) : adminRoute === 'IMPORT_EXPORT_LAN' ? (
+                <TabbedAdminPage
+                  tabs={[
+                    { id: 'EXCEL', label: 'Excel Import & Export', show: true },
+                    { id: 'EXPORT', label: 'Data Export Center', show: true },
+                    { id: 'LAN', label: 'Offline LAN Sync', show: importLanVisible },
+                    { id: 'MT', label: 'Multi-Terminal LAN', show: enterpriseActive },
+                  ]}
+                  render={(tab) =>
+                    tab === 'MT' ? (
+                      <AdminOperqonAndEnterprise mode="ENTERPRISE" enterpriseSection="MULTI_TERMINAL" ctx={ctx} onRefresh={safeSetCtx} />
+                    ) : tab === 'LAN' ? (
+                      <EnterpriseSuiteHubView key="IMPORT_EXPORT_LAN" ctx={ctx} onRefresh={safeSetCtx} section="IMPORT_EXPORT_LAN" />
+                    ) : (
+                      <AdminOperqonAndEnterprise
+                        mode={tab === 'EXPORT' ? 'EXPORT_CENTER' : 'DATA_IMPORT'}
+                        ctx={ctx}
+                        onRefresh={safeSetCtx}
+                      />
+                    )
+                  }
+                />
+              ) : adminRoute === 'FRANCHISE_BRANCHES' || adminRoute === 'EVENTS_CATERING' || adminRoute === 'MENU_INTELLIGENCE' ? (
+                <TabbedAdminPage
+                  key={adminRoute}
+                  tabs={[
+                    { id: 'MAIN', label: adminRoute === 'FRANCHISE_BRANCHES' ? 'Franchise & Branches' : adminRoute === 'EVENTS_CATERING' ? 'Events & Catering' : 'Menu A/B & Upsell', show: true },
+                    {
+                      id: 'PANEL',
+                      label: adminRoute === 'FRANCHISE_BRANCHES' ? 'Chain Royalty Rollup' : adminRoute === 'EVENTS_CATERING' ? 'Catering Event Planner' : 'AI Prep Forecast',
+                      show: enterpriseActive,
+                    },
+                  ]}
+                  render={(tab) =>
+                    tab === 'PANEL' ? (
+                      <AdminOperqonAndEnterprise
+                        mode="ENTERPRISE"
+                        enterpriseSection={adminRoute === 'FRANCHISE_BRANCHES' ? 'FRANCHISE' : adminRoute === 'EVENTS_CATERING' ? 'CATERING' : 'AI_FORECAST'}
+                        ctx={ctx}
+                        onRefresh={safeSetCtx}
+                      />
+                    ) : (
+                      <EnterpriseSuiteHubView key={adminRoute} ctx={ctx} onRefresh={safeSetCtx} section={adminRoute} />
+                    )
+                  }
+                />
+              ) : adminRoute === 'SAFETY_COMPLIANCE' ? (
+                <TabbedAdminPage
+                  tabs={[
+                    { id: 'SAFETY', label: 'Safety & Compliance', show: true },
+                    { id: 'AUDIT', label: 'Audit Log', show: true },
+                  ]}
+                  render={(tab) =>
+                    tab === 'AUDIT' ? (
+                      <AuditLogView ctx={ctx} />
+                    ) : (
+                      <EnterpriseSuiteHubView key={adminRoute} ctx={ctx} onRefresh={safeSetCtx} section={adminRoute} />
+                    )
+                  }
+                />
+              ) : adminRoute === 'FINANCE_TREASURY' || adminRoute === 'BRAND_LOYALTY_GUEST' || adminRoute === 'BRANCH_FLOOR_OPS' ? (
+                <EnterpriseSuiteHubView key={adminRoute} ctx={ctx} onRefresh={safeSetCtx} section={adminRoute} />
+              ) : adminRoute === 'MENU_STUDIO' ? (
+                <TabbedAdminPage
+                  tabs={[
+                    { id: 'MENU', label: 'Menu & Pricing', show: true },
+                    { id: 'PRICEBOOKS', label: 'Branch Price Books, Happy Hour & Combos', show: true },
+                  ]}
+                  render={(tab) =>
+                    tab === 'PRICEBOOKS' ? (
+                      <div className="h-full overflow-y-auto p-4 sm:p-6">
+                        <PriceBookPromoHub ctx={ctx} />
+                      </div>
+                    ) : (
+                      <AdminOperqonAndEnterprise mode="MENU_STUDIO" ctx={ctx} onRefresh={safeSetCtx} />
+                    )
+                  }
+                />
               ) : adminRoute === 'MENU_ENGINEERING' ? (
                 <MenuEngineeringView ctx={ctx} onRefresh={safeSetCtx} />
-              ) : adminRoute === 'HARDWARE_HUB' ? (
-                <HardwareHubView ctx={ctx} onRefresh={safeSetCtx} />
+              ) : adminRoute === 'HARDWARE_HUB' || adminRoute === 'PRINT_STATION' ? (
+                <HardwareHubView key={adminRoute} ctx={ctx} onRefresh={safeSetCtx} mode={adminRoute === 'PRINT_STATION' ? 'PRINT_STATION' : 'HARDWARE'} />
+              ) : adminRoute === 'BUYER_CENTRE' && mandiActive ? (
+                <TabbedAdminPage
+                  tabs={[
+                    { id: 'BUYER', label: 'Buyer Centre (Suppliers)', show: true },
+                    { id: 'PO', label: 'Supplier Auto-PO', show: enterpriseActive },
+                  ]}
+                  render={(tab) =>
+                    tab === 'PO' ? (
+                      <AdminOperqonAndEnterprise mode="ENTERPRISE" enterpriseSection="SUPPLIER_PO" ctx={ctx} onRefresh={safeSetCtx} />
+                    ) : (
+                      <DeliveryAndMandiView mode="INVENTORY" invScope="BUYER" initialInvTab="BUYER" ctx={ctx} onRefresh={safeSetCtx} />
+                    )
+                  }
+                />
+              ) : adminRoute === 'CONTACTS' ? (
+                <DeliveryAndMandiView mode="INVENTORY" invScope="CONTACTS" initialInvTab="CONTACTS" ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'OPEN_APIS' ? (
                 <OpenApisHubView ctx={ctx} onRefresh={safeSetCtx} />
-              ) : adminRoute === 'INVENTORY' && mandiActive ? (
-                <DeliveryAndMandiView mode="INVENTORY" ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'DELIVERY' && deliveryActive ? (
                 <DeliveryAndMandiView mode="DELIVERY" ctx={ctx} onRefresh={safeSetCtx} />
               ) : adminRoute === 'CUSTOMERS' ? (
@@ -1307,7 +1657,6 @@ export default function App(props: LivePosEmbedProps = {}) {
                   mode={
                     adminRoute === 'PULSE' ||
                     adminRoute === 'ACCOUNTING' ||
-                    adminRoute === 'MENU_STUDIO' ||
                     adminRoute === 'OPERQON' ||
                     adminRoute === 'AGGREGATORS' ||
                     adminRoute === 'WORKFORCE' ||
@@ -1344,7 +1693,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                 }`}
               >
                 <QrCode className="w-3.5 h-3.5" />
-                <span>QR Table Order (M-09)</span>
+                <span>QR Table Order</span>
               </button>
             )}
             {webstoreActive && (
@@ -1356,7 +1705,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                 }`}
               >
                 <Globe className="w-3.5 h-3.5" />
-                <span>Direct Webstore (M-11)</span>
+                <span>Direct Webstore</span>
               </button>
             )}
             {menuTvActive && (
@@ -1368,7 +1717,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                 }`}
               >
                 <Tv className="w-3.5 h-3.5" />
-                <span>Digital Menu TV (M-13)</span>
+                <span>Digital Menu TV</span>
               </button>
             )}
             <button
@@ -1427,7 +1776,7 @@ export default function App(props: LivePosEmbedProps = {}) {
           setCtx(nextCtx);
           setSurface('ADMIN');
           setAdminRoute('INTEGRATIONS');
-          setSyncNotice(`Production branch "${nextCtx.branchName}" provisioned cleanly in Cloud SQL.`);
+          setSyncNotice(`Production branch "${nextCtx.branchName}" provisioned cleanly.`);
           setTimeout(() => setSyncNotice(null), 5000);
         }}
       />
@@ -1456,3 +1805,41 @@ const SidebarBtn: React.FC<SidebarBtnProps> = ({ active, onClick, icon: Icon, la
     <span className="truncate">{label}</span>
   </button>
 );
+
+/**
+ * One menu entry, related tools as tabs inside the page. Used where the
+ * same job previously had two or three separate sidebar entries
+ * (HR + Roster, Excel Import + Export Center + LAN Sync).
+ */
+const TabbedAdminPage: React.FC<{
+  tabs: Array<{ id: string; label: string; show: boolean }>;
+  render: (tabId: string) => React.ReactNode;
+}> = ({ tabs, render }) => {
+  const visible = tabs.filter((t) => t.show);
+  const [active, setActive] = useState<string | null>(null);
+  const current = visible.some((t) => t.id === active) ? (active as string) : visible[0]?.id;
+  if (!current) return null;
+  return (
+    <div className="h-full flex flex-col overflow-hidden">
+      {visible.length > 1 && (
+        <div className="px-4 sm:px-6 pt-4">
+          <div className="flex flex-wrap gap-1 p-1 bg-slate-200/70 rounded-lg w-fit max-w-full">
+            {visible.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setActive(t.id)}
+                className={`px-3.5 py-2 text-xs font-semibold rounded-md cursor-pointer whitespace-nowrap shrink-0 ${
+                  current === t.id ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="flex-1 min-h-0 overflow-y-auto">{render(current)}</div>
+    </div>
+  );
+};

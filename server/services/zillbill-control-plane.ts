@@ -9,6 +9,8 @@ import { tenants, tenantSnapshots } from '../../src/db/schema.ts';
 import { withTransientSqlRetry } from '../../src/db/repository.ts';
 import { hashStaffPin } from '../../src/middleware/auth.ts';
 import { createInitialDatabase, type RektrsDatabase } from '../seed.ts';
+import { buildDefaultWarehouses } from './warehouse-erp.ts';
+import { buildDefaultBusinessProfile } from './enterprise-suite.ts';
 import type {
   CurrencyCode,
   FloorTable,
@@ -91,7 +93,7 @@ export interface ProvisionPosTenantInput {
   plan: PlanId;
   tablesCount: number;
   menuItems: MenuItemDraft[];
-  staffPin: string;
+  staffPin?: string;
   isDemo?: boolean;
 }
 
@@ -154,12 +156,18 @@ export function buildProvisionedPosDatabase(input: ProvisionPosTenantInput): Rek
   const activeSet = new Set<ModuleId>(getModuleIdsForZillBillPlan(input.plan));
   const branchName = input.branchName.trim() || `${input.restaurantName.trim()} Main Branch`;
   const ownerName = input.ownerName.trim() || 'Restaurant Owner';
-  const cleanPin = /^\d{4,6}$/.test(input.staffPin.trim()) ? input.staffPin.trim() : '1234';
+  const rawPin = (input.staffPin || '').trim();
+  const hasPin = /^\d{4,6}$/.test(rawPin);
+  const cleanPin = hasPin ? rawPin : '1234';
   const pinHash = hashStaffPin(cleanPin);
 
   const modules = base.modules.map((m) => ({
     ...m,
     active: activeSet.has(m.id),
+    // A fresh tenant has configured no integration wizard yet; demo
+    // merchant ids / endpoints must never leak into a real workspace.
+    wizardConfigured: input.isDemo ? m.wizardConfigured : false,
+    wizardMeta: input.isDemo ? m.wizardMeta : undefined,
   }));
 
   if (input.isDemo) {
@@ -183,21 +191,22 @@ export function buildProvisionedPosDatabase(input: ProvisionPosTenantInput): Rek
     };
   }
 
-  // Distinct manager override hash so OWNER never collides with or shadows CASHIER's bootstrap PIN (R-16)
-  const distinctOwnerOverridePin = (input.staffPin || '1234').trim() === '9999' ? '8888' : '9999';
-  const ownerOverrideHash = hashStaffPin(distinctOwnerOverridePin);
+  // Clean provisioning: only the real owner record exists. No invented
+  // cashier/kitchen/waiter staff and no invented override PIN — when
+  // onboarding supplied a PIN it is the owner's PIN, otherwise no PIN
+  // exists until setup configures one.
   const nowIso = new Date().toISOString();
-  const staff: StaffMember[] = [
+  const provisionedStaff: StaffMember[] = [
     {
       id: `staff-owner-${input.slug}`,
       name: ownerName,
       email: input.ownerEmail,
       role: 'OWNER',
       status: 'ACTIVE',
-      pinHash: ownerOverrideHash,
+      pinHash: hasPin ? hashStaffPin(rawPin) : undefined,
       pinAttempts: 0,
       lockedUntil: null,
-      pinUpdatedAt: nowIso,
+      pinUpdatedAt: hasPin ? nowIso : null,
       branch: branchName,
       assignedBranchIds: [branchName],
       baseSalaryPaisa: 0,
@@ -206,60 +215,6 @@ export function buildProvisionedPosDatabase(input: ProvisionPosTenantInput): Rek
       lateFinesPaisa: 0,
       peshgiPaisa: 0,
       shiftBlock: 'Full Day',
-    },
-    {
-      id: `staff-cashier-${input.slug}`,
-      name: `${branchName} Cashier`,
-      role: 'CASHIER',
-      status: 'ACTIVE',
-      pinHash,
-      pinAttempts: 0,
-      lockedUntil: null,
-      pinUpdatedAt: nowIso,
-      branch: branchName,
-      assignedBranchIds: [branchName],
-      baseSalaryPaisa: 5200000,
-      overtimePaisa: 0,
-      tipPoolPaisa: 0,
-      lateFinesPaisa: 0,
-      peshgiPaisa: 0,
-      shiftBlock: 'Morning 10-6',
-    },
-    {
-      id: `staff-kitchen-${input.slug}`,
-      name: `${branchName} Kitchen Lead`,
-      role: 'KITCHEN',
-      status: 'ACTIVE',
-      pinHash,
-      pinAttempts: 0,
-      lockedUntil: null,
-      pinUpdatedAt: nowIso,
-      branch: branchName,
-      assignedBranchIds: [branchName],
-      baseSalaryPaisa: 5800000,
-      overtimePaisa: 0,
-      tipPoolPaisa: 0,
-      lateFinesPaisa: 0,
-      peshgiPaisa: 0,
-      shiftBlock: 'Morning 10-6',
-    },
-    {
-      id: `staff-waiter-${input.slug}`,
-      name: `${branchName} Floor Server`,
-      role: 'WAITER',
-      status: 'ACTIVE',
-      pinHash,
-      pinAttempts: 0,
-      lockedUntil: null,
-      pinUpdatedAt: nowIso,
-      branch: branchName,
-      assignedBranchIds: [branchName],
-      baseSalaryPaisa: 4200000,
-      overtimePaisa: 0,
-      tipPoolPaisa: 0,
-      lateFinesPaisa: 0,
-      peshgiPaisa: 0,
-      shiftBlock: 'Evening 6-2',
     },
   ];
 
@@ -287,7 +242,7 @@ export function buildProvisionedPosDatabase(input: ProvisionPosTenantInput): Rek
             targetFoodCostPct: 32,
           };
         })
-      : base.catalog.slice(0, 6);
+      : [];
 
   const tables = buildFloorTables(input.tablesCount);
 
@@ -296,7 +251,7 @@ export function buildProvisionedPosDatabase(input: ProvisionPosTenantInput): Rek
     branchName,
     currency: 'PKR',
     modules,
-    staff,
+    staff: provisionedStaff,
     catalog,
     tables,
     orders: [],
@@ -304,22 +259,19 @@ export function buildProvisionedPosDatabase(input: ProvisionPosTenantInput): Rek
     waitlist: [],
     reservations: [],
     stockLogs: [],
-    riders: input.plan === 'pro' ? base.riders : [],
+    ingredients: [],
+    warehouses: buildDefaultWarehouses(),
+    warehouseBalances: [],
+    warehouseTransfers: [],
+    inventoryBatches: [],
+    productionBatches: [],
+    vendorContracts: [],
+    riders: [],
     customers: [],
     giftCards: [],
     corporates: [],
-    currentShift: {
-      id: `shift-1-${input.slug}`,
-      shiftNumber: 1,
-      tillName: `${branchName} Till #1`,
-      cashierName: ownerName,
-      openedAt: nowIso,
-      openingFloatPaisa: 1000000,
-      status: 'OPEN',
-      cashEvents: [],
-      hygieneChecklistDone: true,
-    },
-    nextShiftNumber: 2,
+    currentShift: null,
+    nextShiftNumber: 1,
     nextOrderSeq: 1001,
     journals: [],
     zReports: [],
@@ -334,7 +286,7 @@ export function buildProvisionedPosDatabase(input: ProvisionPosTenantInput): Rek
         severity: 'INFO',
       },
     ],
-    aggregators: base.aggregators.map((a) => ({ ...a, ordersToday: 0, salesPaisa: 0 })),
+    aggregators: base.aggregators.map((a) => ({ ...a, ordersToday: 0, salesPaisa: 0, paused: true })),
     feedbacks: [],
     happyHourActive: false,
     intercomPings: [],
@@ -346,12 +298,22 @@ export function buildProvisionedPosDatabase(input: ProvisionPosTenantInput): Rek
       deliveryLog: [],
     },
     fiscalOutbox: [],
+    // Tax starts NONE/unregistered until a fiscal plugin is configured.
+    taxConfig: { cashTaxBps: 0, digitalTaxBps: 0, dualTaxEnabled: false, taxAuthority: 'NONE' },
+    enterpriseProfile: buildDefaultBusinessProfile(branchName),
     enterprise: {
       ...base.enterprise,
       whatsappAiOrders: [],
       commissaryTransfers: [],
+      franchises: [],
       cateringEvents: [],
+      prepForecasts: [],
+      lanMeshNodes: [],
       supplierPOs: [],
+      scaleTargetGrams: 0,
+      scaleLiveGrams: 0,
+      activeDarkBrand: '' as typeof base.enterprise.activeDarkBrand,
+      kdsQueueThrottled: false,
     },
   };
 }

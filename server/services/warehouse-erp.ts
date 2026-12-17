@@ -3,6 +3,8 @@ import type {
   JournalEntry,
   Order,
   ProductionBatchOrder,
+  ReturnToVendorNote,
+  StockMovement,
   VendorRateContract,
   WarehouseLocation,
   WarehouseStockBalance,
@@ -15,27 +17,35 @@ export function buildDefaultWarehouses(): WarehouseLocation[] {
     {
       id: 'wh-main',
       code: 'WH-MAIN',
-      name: 'Main Warehouse (Dry & Bulk Store)',
+      name: 'Main Warehouse',
       type: 'MAIN_WAREHOUSE',
       temperatureZone: 'AMBIENT',
       isDefaultMain: true,
       active: true,
     },
     {
-      id: 'wh-cold',
-      code: 'WH-COLD',
-      name: 'Cold Storage (Chiller & Freezer)',
-      type: 'COLD_STORAGE',
-      temperatureZone: 'CHILLER_0_4C',
-      active: true,
-    },
-    {
       id: 'wh-kitchen',
       code: 'WH-KITCHEN',
-      name: 'Kitchen Warehouse (Line & Prep Sub-Store)',
+      name: 'Kitchen Warehouse',
       type: 'KITCHEN_STORE',
       temperatureZone: 'AMBIENT',
       isDefaultKitchen: true,
+      active: true,
+    },
+    {
+      id: 'wh-barbecue',
+      code: 'WH-BARBECUE',
+      name: 'Barbecue Warehouse',
+      type: 'BARBECUE_STORE',
+      temperatureZone: 'AMBIENT',
+      active: true,
+    },
+    {
+      id: 'wh-bar',
+      code: 'WH-BAR',
+      name: 'Bar Warehouse',
+      type: 'BAR_STORE',
+      temperatureZone: 'AMBIENT',
       active: true,
     },
   ];
@@ -51,10 +61,10 @@ export function issueWarehouseTransfer(params: {
   issuedLines?: { ingredientId: string; issuedQty: number; lotNumber?: string }[];
   issuedBy: string;
 }):
-  | { ok: true; totalIssuedValuePaisa: number }
+  | { ok: true; totalIssuedValuePaisa: number; journalLines: JournalEntry['lines'] }
   | { ok: false; status: number; error: string; message: string } {
   const { transfer, balances, issuedLines, issuedBy } = params;
-  if (transfer.status !== 'REQUESTED') {
+  if (transfer.status !== 'REQUESTED' && transfer.status !== 'APPROVED') {
     return {
       ok: false,
       status: 409,
@@ -103,7 +113,18 @@ export function issueWarehouseTransfer(params: {
   transfer.totalValuePaisa = totalIssuedValuePaisa;
   transfer.issuedBy = issuedBy;
   transfer.issuedAt = nowIso;
-  return { ok: true, totalIssuedValuePaisa };
+  // Ledger connection: stock leaving the source warehouse moves to
+  // Inventory In-Transit (1350) at issue; receive clears it into the
+  // destination. Without this the ledger kept showing issued stock in
+  // the source warehouse until receipt.
+  const journalLines: JournalEntry['lines'] =
+    totalIssuedValuePaisa > 0
+      ? [
+          { accountCode: '1350', accountName: 'Inventory In-Transit', debitPaisa: totalIssuedValuePaisa, creditPaisa: 0 },
+          { accountCode: '1301', accountName: 'Main Warehouse Inventory', debitPaisa: 0, creditPaisa: totalIssuedValuePaisa },
+        ]
+      : [];
+  return { ok: true, totalIssuedValuePaisa, journalLines };
 }
 
 /**
@@ -194,12 +215,14 @@ export function receiveWarehouseTransfer(params: {
     });
   }
   if (issuedValuePaisa > 0) {
-    journalLines.push({
-      accountCode: '1301',
-      accountName: 'Main Warehouse Inventory',
-      debitPaisa: 0,
-      creditPaisa: issuedValuePaisa,
-    });
+    // Clear Inventory In-Transit booked at issue (not source inventory,
+    // which was already credited when the transfer was issued). Legacy
+    // transfers issued before the issue journal existed credit source.
+    journalLines.push(
+      transfer.issueJournalId
+        ? { accountCode: '1350', accountName: 'Inventory In-Transit', debitPaisa: 0, creditPaisa: issuedValuePaisa }
+        : { accountCode: '1301', accountName: 'Main Warehouse Inventory', debitPaisa: 0, creditPaisa: issuedValuePaisa }
+    );
   }
   if (transitVariancePaisa > 0) {
     journalLines.push({
@@ -591,4 +614,224 @@ export function applyKitchenWarehouseDelta(params: {
   kitchenBal.avgCostPaisa = avgCostPaisa;
   kitchenBal.updatedAt = nowIso;
   return kitchenBal;
+}
+
+/**
+ * Approves a requested stock issue / return / transfer note.
+ * REQUESTED -> APPROVED; dispatch (issue) then moves the stock.
+ * No stock or ledger movement happens at approval.
+ */
+export function approveWarehouseTransfer(params: {
+  transfer: WarehouseTransferOrder;
+  approvedBy: string;
+}): { ok: true } | { ok: false; status: number; error: string; message: string } {
+  const { transfer, approvedBy } = params;
+  if (transfer.status !== 'REQUESTED') {
+    return {
+      ok: false,
+      status: 409,
+      error: 'INVALID_TRANSFER_STATE',
+      message: `Transfer ${transfer.transferNo} is already ${transfer.status}; only a REQUESTED note can be approved.`,
+    };
+  }
+  transfer.status = 'APPROVED';
+  transfer.approvedBy = approvedBy;
+  transfer.approvedAt = new Date().toISOString();
+  return { ok: true };
+}
+
+function movementWarehouseLabel(warehouseId: string, warehouses: WarehouseLocation[]): string {
+  const wh = warehouses.find((w) => w.id === warehouseId);
+  if (!wh) return warehouseId;
+  return wh.name && wh.code ? `${wh.name} (${wh.code})` : wh.name || wh.code || warehouseId;
+}
+
+/**
+ * Movement history for the receipt centre: one row per real stage a stock
+ * document passed through (requested / approved / dispatched OUT / received
+ * IN), plus goods receipts (GRN, IN from supplier), returns to vendor
+ * (RETURN) and central-kitchen production. Derived only from recorded
+ * documents — a stage that never happened never appears, and an empty
+ * tenant honestly gets an empty history.
+ */
+export function buildStockMovements(params: {
+  transfers: WarehouseTransferOrder[];
+  warehouses: WarehouseLocation[];
+  rtvNotes?: ReturnToVendorNote[];
+  productionBatches?: ProductionBatchOrder[];
+  supplierPOs?: Array<{
+    poNumber: string;
+    supplierName: string;
+    ingredientName: string;
+    qty: number;
+    receivedQty?: number;
+    unit: string;
+    unitRatePaisa: number;
+    status: string;
+    grnNumber?: string;
+    grnWarehouseId?: string;
+    receivedAt?: string;
+    receivedBy?: string;
+    journalId?: string;
+  }>;
+}): StockMovement[] {
+  const { transfers, warehouses } = params;
+  const movements: StockMovement[] = [];
+
+  for (const t of transfers || []) {
+    const isReturn = t.kind === 'RETURN_TO_MAIN';
+    const movementType: StockMovement['movementType'] = isReturn
+      ? 'STOCK_RETURN'
+      : t.kind === 'INTER_BRANCH'
+        ? 'STOCK_TRANSFER'
+        : 'STOCK_ISSUE';
+    const base = {
+      reference: t.transferNo,
+      movementType,
+      fromWarehouseId: t.fromWarehouseId,
+      fromLabel: movementWarehouseLabel(t.fromWarehouseId, warehouses),
+      toWarehouseId: t.toWarehouseId,
+      toLabel: movementWarehouseLabel(t.toWarehouseId, warehouses),
+      totalValuePaisa: t.totalValuePaisa || 0,
+      requestedBy: t.requestedBy,
+      approvedBy: t.approvedBy,
+      issuedBy: t.issuedBy,
+      receivedBy: t.receivedBy,
+    };
+    const linesFor = (qtyOf: (l: WarehouseTransferLine) => number) =>
+      (t.lines || []).map((l) => ({
+        ingredientName: l.ingredientName,
+        unit: l.unit,
+        qty: qtyOf(l),
+        requestedQty: l.requestedQty,
+        issuedQty: l.issuedQty,
+        receivedQty: l.receivedQty,
+        unitCostPaisa: l.unitCostPaisa,
+        lotNumber: l.lotNumber,
+      }));
+
+    movements.push({
+      ...base,
+      id: `${t.id}-requested`,
+      direction: isReturn ? 'RETURN' : 'OUT',
+      status: 'REQUESTED',
+      lines: linesFor((l) => l.requestedQty),
+      createdAt: t.createdAt,
+    });
+    if (t.approvedAt) {
+      movements.push({
+        ...base,
+        id: `${t.id}-approved`,
+        direction: isReturn ? 'RETURN' : 'OUT',
+        status: 'APPROVED',
+        lines: linesFor((l) => l.requestedQty),
+        createdAt: t.approvedAt,
+      });
+    }
+    if (t.issuedAt || t.status === 'ISSUED_IN_TRANSIT' || t.status === 'RECEIVED') {
+      movements.push({
+        ...base,
+        id: `${t.id}-dispatched`,
+        direction: isReturn ? 'RETURN' : 'OUT',
+        status: 'DISPATCHED',
+        lines: linesFor((l) => l.issuedQty || l.requestedQty),
+        journalId: t.issueJournalId,
+        createdAt: t.issuedAt || t.createdAt,
+      });
+    }
+    if (t.receivedAt || t.status === 'RECEIVED') {
+      movements.push({
+        ...base,
+        id: `${t.id}-received`,
+        direction: isReturn ? 'RETURN' : 'IN',
+        status: 'RECEIVED',
+        lines: linesFor((l) => l.receivedQty || l.issuedQty || l.requestedQty),
+        journalId: t.journalId,
+        createdAt: t.receivedAt || t.issuedAt || t.createdAt,
+      });
+    }
+  }
+
+  for (const po of params.supplierPOs || []) {
+    if (po.status !== 'RECEIVED_GRN' || !po.grnNumber) continue;
+    const qty = po.receivedQty || po.qty;
+    movements.push({
+      id: `grn-${po.grnNumber}`,
+      reference: po.grnNumber,
+      movementType: 'GOODS_RECEIPT',
+      direction: 'IN',
+      status: 'RECEIVED',
+      fromWarehouseId: '',
+      fromLabel: po.supplierName || 'Supplier',
+      toWarehouseId: po.grnWarehouseId || '',
+      toLabel: po.grnWarehouseId
+        ? movementWarehouseLabel(po.grnWarehouseId, warehouses)
+        : 'Warehouse (not recorded on GRN)',
+      lines: [{
+        ingredientName: po.ingredientName,
+        unit: po.unit,
+        qty,
+        receivedQty: qty,
+        unitCostPaisa: po.unitRatePaisa,
+      }],
+      totalValuePaisa: Math.round(qty * (po.unitRatePaisa || 0)),
+      receivedBy: po.receivedBy,
+      journalId: po.journalId,
+      createdAt: po.receivedAt || new Date(0).toISOString(),
+    });
+  }
+
+  for (const rtv of params.rtvNotes || []) {
+    movements.push({
+      id: rtv.id,
+      reference: rtv.rtvNumber,
+      movementType: 'RETURN_TO_VENDOR',
+      direction: 'RETURN',
+      status: 'RETURNED',
+      fromWarehouseId: rtv.warehouseId,
+      fromLabel: movementWarehouseLabel(rtv.warehouseId, warehouses),
+      toWarehouseId: '',
+      toLabel: rtv.supplierName,
+      lines: [{
+        ingredientName: rtv.ingredientName,
+        unit: rtv.unit,
+        qty: rtv.qty,
+        issuedQty: rtv.qty,
+        unitCostPaisa: rtv.unitRatePaisa,
+      }],
+      totalValuePaisa: rtv.totalPaisa || 0,
+      issuedBy: rtv.authorizedBy,
+      journalId: rtv.journalId,
+      createdAt: rtv.createdAt,
+    });
+  }
+
+  for (const batch of params.productionBatches || []) {
+    movements.push({
+      id: batch.id,
+      reference: batch.batchNo,
+      movementType: 'PRODUCTION',
+      direction: 'IN',
+      status: batch.status,
+      fromWarehouseId: batch.sourceWarehouseId,
+      fromLabel: movementWarehouseLabel(batch.sourceWarehouseId, warehouses),
+      toWarehouseId: batch.outputWarehouseId,
+      toLabel: movementWarehouseLabel(batch.outputWarehouseId, warehouses),
+      lines: [{
+        ingredientName: batch.outputName,
+        unit: batch.outputUnit,
+        qty: batch.outputQty,
+        receivedQty: batch.outputQty,
+        unitCostPaisa: batch.unitCostPaisa,
+        lotNumber: batch.lotNumber,
+      }],
+      totalValuePaisa: batch.totalCostPaisa || 0,
+      issuedBy: batch.createdBy,
+      receivedBy: batch.createdBy,
+      journalId: batch.journalId,
+      createdAt: batch.createdAt,
+    });
+  }
+
+  return movements.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
 }
