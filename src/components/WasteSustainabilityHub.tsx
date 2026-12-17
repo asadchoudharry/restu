@@ -268,24 +268,24 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900/80 p-5">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5">
         <div>
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-400">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-600">
             <Leaf className="h-4 w-4" />
-            Phase 38 • Food Waste Audit & Sustainability ESG
+            Food Waste & Sustainability
           </div>
-          <h2 className="mt-1 text-xl font-bold text-white">
+          <h2 className="mt-1 text-xl font-bold text-slate-900">
             Food Waste & Spoilage Audit, Surplus Recovery & Carbon-Cost Tracker
           </h2>
-          <p className="mt-0.5 text-xs text-slate-400">
-            Branch: <span className="text-slate-200">{ctx.branchName}</span> • Stock-linked spoilage write-offs (Dr 5150 / Cr 1200), charity/staff meal diversion, and CO2e impact accounting.
+          <p className="mt-0.5 text-xs text-slate-500">
+            Branch: <span className="text-slate-700">{ctx.branchName}</span> • Stock-linked spoilage write-offs (Dr 5150 / Cr 1200), charity/staff meal diversion, and CO2e impact accounting.
           </p>
         </div>
         <button
           type="button"
           onClick={() => void loadOverview()}
           disabled={loading}
-          className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+          className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-slate-100 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-200 disabled:opacity-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           Refresh
@@ -296,8 +296,8 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
         <div
           className={`flex items-center gap-2 rounded-xl border px-4 py-3 text-xs font-medium ${
             banner.kind === 'ok'
-              ? 'border-emerald-700/60 bg-emerald-950/60 text-emerald-200'
-              : 'border-rose-700/60 bg-rose-950/60 text-rose-200'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+              : 'border-rose-200 bg-rose-50 text-rose-700'
           }`}
         >
           {banner.kind === 'ok' ? <CheckCircle2 className="h-4 w-4" /> : <AlertTriangle className="h-4 w-4" />}
@@ -307,66 +307,66 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
 
       {/* 5-Card KPI Strip */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <div className="rounded-xl border border-rose-900/50 bg-rose-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-rose-300">
+        <div className="rounded-xl border border-rose-200 bg-rose-50 p-4">
+          <div className="flex items-center justify-between text-xs text-rose-600">
             <span>Spoilage Loss</span>
-            <Trash2 className="h-4 w-4 text-rose-400" />
+            <Trash2 className="h-4 w-4 text-rose-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-rose-300">
+          <div className="mt-2 text-2xl font-bold text-rose-600">
             {formatPKR(data?.kpis.totalWasteLossPaisa ?? 0)}
           </div>
-          <div className="mt-0.5 text-[11px] text-rose-300/70">
+          <div className="mt-0.5 text-[11px] text-rose-600">
             {data?.kpis.capUtilizationPct ?? 0}% of monthly cap
           </div>
         </div>
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
+        <div className="rounded-xl border border-slate-200 bg-white p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
             <span>GL Write-Off Posted</span>
-            <Scale className="h-4 w-4 text-sky-400" />
+            <Scale className="h-4 w-4 text-emerald-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-white">
+          <div className="mt-2 text-2xl font-bold text-slate-900">
             {formatPKR(data?.kpis.wasteGlPostedPaisa ?? 0)}
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-400">Dr 5150 / Cr 1200</div>
+          <div className="mt-0.5 text-[11px] text-slate-500">Dr 5150 / Cr 1200</div>
         </div>
-        <div className="rounded-xl border border-emerald-900/50 bg-emerald-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-emerald-300">
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
+          <div className="flex items-center justify-between text-xs text-emerald-700">
             <span>Surplus Recovered</span>
-            <HeartHandshake className="h-4 w-4 text-emerald-400" />
+            <HeartHandshake className="h-4 w-4 text-emerald-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-emerald-300">
+          <div className="mt-2 text-2xl font-bold text-emerald-700">
             {formatPKR(data?.kpis.totalRecoveredValuePaisa ?? 0)}
           </div>
-          <div className="mt-0.5 text-[11px] text-emerald-300/70">
+          <div className="mt-0.5 text-[11px] text-emerald-700">
             {data?.kpis.totalPortionsSaved ?? 0} portions saved
           </div>
         </div>
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
+        <div className="rounded-xl border border-slate-200 bg-white p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
             <span>Waste vs Avoided CO2e</span>
-            <Leaf className="h-4 w-4 text-teal-400" />
+            <Leaf className="h-4 w-4 text-emerald-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-white">
+          <div className="mt-2 text-2xl font-bold text-slate-900">
             {data?.kpis.totalWasteCo2eKg ?? 0} kg
           </div>
-          <div className="mt-0.5 text-[11px] text-teal-300">
+          <div className="mt-0.5 text-[11px] text-emerald-700">
             Avoided: {data?.kpis.totalCo2eAvoidedKg ?? 0} kg CO2e
           </div>
         </div>
-        <div className="rounded-xl border border-amber-900/50 bg-amber-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-amber-300">
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
+          <div className="flex items-center justify-between text-xs text-amber-600">
             <span>Diversion Rate</span>
-            <Recycle className="h-4 w-4 text-amber-400" />
+            <Recycle className="h-4 w-4 text-amber-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-amber-300">
+          <div className="mt-2 text-2xl font-bold text-amber-600">
             {data?.kpis.wasteDiversionRatePct ?? 0}%
           </div>
-          <div className="mt-0.5 text-[11px] text-amber-300/70">Surplus saved vs total waste</div>
+          <div className="mt-0.5 text-[11px] text-amber-600">Surplus saved vs total waste</div>
         </div>
       </div>
 
       {/* Sub-Tabs */}
-      <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3">
+      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
         {(
           [
             { id: 'WASTE_AUDIT', label: 'Spoilage & Waste Audit Log', icon: Trash2 },
@@ -384,7 +384,7 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
               className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition ${
                 active
                   ? 'bg-emerald-500 text-slate-950 shadow-sm'
-                  : 'border border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                  : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-100'
               }`}
             >
               <Icon className="h-4 w-4" />
@@ -399,15 +399,15 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
         <div className="grid gap-6 lg:grid-cols-12">
           <form
             onSubmit={handleLogWaste}
-            className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-5 lg:col-span-4"
+            className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 lg:col-span-4"
           >
-            <h3 className="text-sm font-bold text-white">Log Food Waste / Spoilage</h3>
+            <h3 className="text-sm font-bold text-slate-900">Log Food Waste / Spoilage</h3>
             <div>
-              <label className="block text-[11px] text-slate-400">Ingredient</label>
+              <label className="block text-[11px] text-slate-500">Ingredient</label>
               <select
                 value={ingredientId}
                 onChange={(e) => setIngredientId(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
               >
                 {(data?.ingredients || []).map((ing) => (
                   <option key={ing.id} value={ing.id}>
@@ -418,23 +418,23 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-[11px] text-slate-400">Quantity</label>
+                <label className="block text-[11px] text-slate-500">Quantity</label>
                 <input
                   type="number"
                   step="0.1"
                   min="0.1"
                   value={wasteQty}
                   onChange={(e) => setWasteQty(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                   required
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400">Reason Code</label>
+                <label className="block text-[11px] text-slate-500">Reason Code</label>
                 <select
                   value={reasonCode}
                   onChange={(e) => setReasonCode(e.target.value as FoodWasteRecord['reasonCode'])}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                 >
                   <option value="EXPIRED_SPOILAGE">Expired / Spoilage</option>
                   <option value="PREP_TRIM">Prep Trim Loss</option>
@@ -445,20 +445,20 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
               </div>
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400">Station</label>
+              <label className="block text-[11px] text-slate-500">Station</label>
               <input
                 value={stationName}
                 onChange={(e) => setStationName(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
               />
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400">Notes</label>
+              <label className="block text-[11px] text-slate-500">Notes</label>
               <input
                 value={wasteNotes}
                 onChange={(e) => setWasteNotes(e.target.value)}
                 placeholder="Batch details or root cause..."
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
               />
             </div>
             <button
@@ -471,39 +471,39 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
 
           <div className="space-y-3 lg:col-span-8">
             {(data?.wasteRecords || []).length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">
+              <div className="rounded-2xl border border-dashed border-slate-200 p-8 text-center text-xs text-slate-500">
                 No waste events logged yet. Record spoilage on the left to deduct stock and track CO2e impact.
               </div>
             ) : (
               (data?.wasteRecords || []).map((rec) => (
                 <div
                   key={rec.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 text-xs"
                 >
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="font-mono text-[11px] text-rose-300">{rec.auditRef}</span>
-                      <span className="font-bold text-white">
+                      <span className="font-mono text-[11px] text-rose-600">{rec.auditRef}</span>
+                      <span className="font-bold text-slate-900">
                         {rec.ingredientName} × {rec.qty} {rec.unit}
                       </span>
-                      <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300">
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-600">
                         {rec.reasonCode.replace(/_/g, ' ')}
                       </span>
                     </div>
-                    <div className="mt-1 text-[11px] text-slate-400">
-                      Loss: <span className="font-semibold text-rose-300">{formatPKR(rec.totalLossPaisa)}</span>{' '}
+                    <div className="mt-1 text-[11px] text-slate-500">
+                      Loss: <span className="font-semibold text-rose-600">{formatPKR(rec.totalLossPaisa)}</span>{' '}
                       • {rec.co2eKg} kg CO2e • {rec.stationName}
                     </div>
                   </div>
                   {rec.status === 'GL_POSTED' ? (
-                    <span className="rounded-full bg-emerald-500/20 px-3 py-1 text-[11px] font-semibold text-emerald-300">
+                    <span className="rounded-full bg-emerald-500/20 px-3 py-1 text-[11px] font-semibold text-emerald-700">
                       GL Posted ({rec.journalId})
                     </span>
                   ) : (
                     <button
                       type="button"
                       onClick={() => void handlePostWasteGl(rec.id)}
-                      className="rounded-lg bg-sky-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-sky-500"
+                      className="rounded-lg bg-emerald-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500"
                     >
                       Post Spoilage GL (5150/1200)
                     </button>
@@ -520,17 +520,17 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
         <div className="grid gap-6 lg:grid-cols-12">
           <form
             onSubmit={handleLogRecovery}
-            className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-5 lg:col-span-4"
+            className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 lg:col-span-4"
           >
-            <h3 className="text-sm font-bold text-white">Log Surplus Recovery / Donation</h3>
+            <h3 className="text-sm font-bold text-slate-900">Log Surplus Recovery / Donation</h3>
             <div>
-              <label className="block text-[11px] text-slate-400">Destination Type</label>
+              <label className="block text-[11px] text-slate-500">Destination Type</label>
               <select
                 value={destinationType}
                 onChange={(e) =>
                   setDestinationType(e.target.value as SurplusRecoveryRecord['destinationType'])
                 }
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
               >
                 <option value="CHARITY_DONATION">Charity / NGO Donation</option>
                 <option value="STAFF_MEAL">Staff Meal Program</option>
@@ -538,55 +538,55 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
               </select>
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400">Partner / Recipient</label>
+              <label className="block text-[11px] text-slate-500">Partner / Recipient</label>
               <input
                 value={partnerOrRecipient}
                 onChange={(e) => setPartnerOrRecipient(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                 required
               />
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400">Items Summary</label>
+              <label className="block text-[11px] text-slate-500">Items Summary</label>
               <input
                 value={itemSummary}
                 onChange={(e) => setItemSummary(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                 required
               />
             </div>
             <div className="grid grid-cols-3 gap-2">
               <div>
-                <label className="block text-[11px] text-slate-400">Portions</label>
+                <label className="block text-[11px] text-slate-500">Portions</label>
                 <input
                   type="number"
                   min={1}
                   value={portionsCount}
                   onChange={(e) => setPortionsCount(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900"
                   required
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400">Weight (kg)</label>
+                <label className="block text-[11px] text-slate-500">Weight (kg)</label>
                 <input
                   type="number"
                   step="0.5"
                   min="0.5"
                   value={estimatedWeightKg}
                   onChange={(e) => setEstimatedWeightKg(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900"
                   required
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-slate-400">Value (PKR)</label>
+                <label className="block text-[11px] text-slate-500">Value (PKR)</label>
                 <input
                   type="number"
                   min={0}
                   value={recoveredValuePkr}
                   onChange={(e) => setRecoveredValuePkr(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-white"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900"
                   required
                 />
               </div>
@@ -601,31 +601,31 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
 
           <div className="space-y-3 lg:col-span-8">
             {(data?.recoveryRecords || []).length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">
+              <div className="rounded-2xl border border-dashed border-slate-200 p-8 text-center text-xs text-slate-500">
                 No surplus donations or staff-meal recoveries logged yet.
               </div>
             ) : (
               (data?.recoveryRecords || []).map((rec) => (
                 <div
                   key={rec.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4 text-xs"
                 >
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="font-mono text-[11px] text-emerald-300">{rec.recoveryRef}</span>
-                      <span className="font-bold text-white">{rec.partnerOrRecipient}</span>
-                      <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-300">
+                      <span className="font-mono text-[11px] text-emerald-700">{rec.recoveryRef}</span>
+                      <span className="font-bold text-slate-900">{rec.partnerOrRecipient}</span>
+                      <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] text-emerald-700">
                         {rec.destinationType.replace(/_/g, ' ')}
                       </span>
                     </div>
-                    <div className="mt-1 text-[11px] text-slate-400">
+                    <div className="mt-1 text-[11px] text-slate-500">
                       {rec.itemSummary} • {rec.portionsCount} portions ({rec.estimatedWeightKg} kg) •
                       Value {formatPKR(rec.recoveredValuePaisa)} •{' '}
-                      <span className="text-teal-300">{rec.co2eAvoidedKg} kg CO2e avoided</span>
+                      <span className="text-emerald-700">{rec.co2eAvoidedKg} kg CO2e avoided</span>
                     </div>
                   </div>
                   {rec.status === 'VERIFIED' ? (
-                    <span className="rounded-full bg-emerald-500/20 px-3 py-1 text-[11px] font-semibold text-emerald-300">
+                    <span className="rounded-full bg-emerald-500/20 px-3 py-1 text-[11px] font-semibold text-emerald-700">
                       Verified Handover
                     </span>
                   ) : (
@@ -647,8 +647,8 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
       {/* TAB 3: CARBON-COST BREAKDOWN & CAP */}
       {subTab === 'CARBON_BUDGET' && (
         <div className="grid gap-6 lg:grid-cols-12">
-          <div className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-5 lg:col-span-7">
-            <h3 className="text-sm font-bold text-white">Waste & CO2e Breakdown by Root Cause</h3>
+          <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 lg:col-span-7">
+            <h3 className="text-sm font-bold text-slate-900">Waste & CO2e Breakdown by Root Cause</h3>
             {(data?.reasonBreakdown || []).length === 0 ? (
               <div className="py-6 text-xs text-slate-500">
                 Log waste events to view cost and carbon attribution by root cause.
@@ -657,17 +657,17 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
               (data?.reasonBreakdown || []).map((row) => (
                 <div
                   key={row.reasonCode}
-                  className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/60 px-4 py-3 text-xs"
+                  className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs"
                 >
                   <div>
-                    <div className="font-semibold text-white">
+                    <div className="font-semibold text-slate-900">
                       {row.reasonCode.replace(/_/g, ' ')}
                     </div>
-                    <div className="text-[11px] text-slate-400">{row.count} event(s)</div>
+                    <div className="text-[11px] text-slate-500">{row.count} event(s)</div>
                   </div>
                   <div className="text-right">
-                    <div className="font-bold text-rose-300">{formatPKR(row.totalLossPaisa)}</div>
-                    <div className="text-[11px] text-teal-300">{row.co2eKg} kg CO2e</div>
+                    <div className="font-bold text-rose-600">{formatPKR(row.totalLossPaisa)}</div>
+                    <div className="text-[11px] text-emerald-700">{row.co2eKg} kg CO2e</div>
                   </div>
                 </div>
               ))
@@ -676,21 +676,21 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
 
           <form
             onSubmit={handleSaveCap}
-            className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-5 lg:col-span-5"
+            className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 lg:col-span-5"
           >
-            <h3 className="text-sm font-bold text-white">Monthly Waste Budget Cap</h3>
-            <p className="text-xs text-slate-400">
+            <h3 className="text-sm font-bold text-slate-900">Monthly Waste Budget Cap</h3>
+            <p className="text-xs text-slate-500">
               Set the branch-level monthly food waste threshold to trigger sustainability alerts.
             </p>
             <div>
-              <label className="block text-[11px] text-slate-400">Monthly Cap (PKR)</label>
+              <label className="block text-[11px] text-slate-500">Monthly Cap (PKR)</label>
               <input
                 type="number"
                 min={1000}
                 step={1000}
                 value={capPkr}
                 onChange={(e) => setCapPkr(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                 required
               />
             </div>

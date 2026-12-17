@@ -107,6 +107,30 @@ export interface DualTaxRatesBps {
  *   assigning any 1-paisa remainder deterministically to the first tender line.
  * - Produces exact per-tender allocations separating 2210-CASH vs 2210-DIGITAL tax liabilities.
  */
+export function isTaxConfigured(cfg?: {taxAuthority?:string;cashTaxBps?:number;digitalTaxBps?:number;zatcaTaxBps?:number}|null): boolean {
+  if (!cfg) return false;
+  const a=String(cfg.taxAuthority||'').toUpperCase();
+  return a!=='' && a!=='NONE' && ((cfg.cashTaxBps||0)>0 || (cfg.digitalTaxBps||0)>0 || (cfg.zatcaTaxBps||0)>0);
+}
+
+/** Tenant-level tax gate: a No-Tax / unregistered business never charges or
+ *  labels tax, even if stale rates remain in taxConfig. Percentages on pay
+ *  surfaces must come only from the configured rates when this is true. */
+export function isTenantTaxConfigured(
+  cfg?: {taxAuthority?:string;cashTaxBps?:number;digitalTaxBps?:number;zatcaTaxBps?:number}|null,
+  profile?: {taxMode?:string;taxRegistered?:boolean}|null
+): boolean {
+  if (profile && (profile.taxMode==='NONE' || profile.taxRegistered===false)) return false;
+  return isTaxConfigured(cfg);
+}
+
+/** 1600 -> "16%", 850 -> "8.5%", 0/invalid -> "" (no percentage shown). */
+export function taxRatePctLabel(bps?: number|null): string {
+  const v=Math.round(Number(bps)||0);
+  if (v<=0) return '';
+  const pct=(v/100).toFixed(2).replace(/\.?0+$/,'');
+  return `${pct}%`;
+}
 export function computeDualTax(
   netSubtotalPaisa: number,
   tenders: Array<Pick<TenderLine, 'method' | 'amountPaisa'> & { id?: string }>,
@@ -115,9 +139,11 @@ export function computeDualTax(
   taxExempt: boolean = false,
   ratesBps?: DualTaxRatesBps
 ): DualTaxComputationResult {
-  const cashBps = Math.max(0, Math.round(ratesBps?.cashTaxBps ?? 1600));
-  const digitalBps = Math.max(0, Math.round(ratesBps?.digitalTaxBps ?? 800));
-  const zatcaBps = Math.max(0, Math.round(ratesBps?.zatcaTaxBps ?? 1500));
+  const cashBps = Math.max(0, Math.round(ratesBps?.cashTaxBps ?? (dualTaxEnabled?1600:0)));
+  const digitalBps = Math.max(0, Math.round(ratesBps?.digitalTaxBps ?? (dualTaxEnabled?800:0)));
+  const zatcaBps = Math.max(0, Math.round(ratesBps?.zatcaTaxBps ?? (zatcaEnabled?1500:0)));
+  if (!dualTaxEnabled && !zatcaEnabled) return {taxPaisa:0,cashTaxPaisa:0,digitalTaxPaisa:0,savingsVsCashPaisa:0,taxRateLabel:'',digitalSharePct:0,allocations:[]};
+  if (ratesBps && cashBps===0 && digitalBps===0 && zatcaBps===0) return {taxPaisa:0,cashTaxPaisa:0,digitalTaxPaisa:0,savingsVsCashPaisa:0,taxRateLabel:'',digitalSharePct:0,allocations:[]};
 
   if (taxExempt) {
     return {
@@ -125,7 +151,7 @@ export function computeDualTax(
       cashTaxPaisa: 0,
       digitalTaxPaisa: 0,
       savingsVsCashPaisa: 0,
-      taxRateLabel: 'Tax Exempt (0%)',
+      taxRateLabel: '',
       digitalSharePct: 0,
       allocations: [],
     };

@@ -17,6 +17,9 @@ export interface PoleDisplayState {
   discountPaisa: number;
   cashTaxPaisa: number;
   digitalTaxPaisa: number;
+  /** Configured rates only; 0/absent = no tax, show no percentage. */
+  cashTaxBps?: number;
+  digitalTaxBps?: number;
   totalCashPaisa: number;
   totalDigitalPaisa: number;
   paidTotalPaisa?: number;

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import type { KdsTicket, KitchenProfile, Order, OrderItem, TenderLine } from '../types/rektrs.ts';
+import type { KdsTicket, KitchenProfile, Order, OrderItem, PrintRoutingConfig, PrinterProfile, TenderLine } from '../types/rektrs.ts';
 
 export const ALL_KITCHEN_STATIONS = ['Grill', 'Tandoor', 'Fryer', 'Drinks', 'Karahi'];
 
@@ -29,6 +29,183 @@ export function resolveKitchens(kitchens?: KitchenProfile[] | null): KitchenProf
   const list = (kitchens || []).filter((k) => k && k.id);
   return list.length > 0 ? list : defaultKitchens();
 }
+
+export function newKitchen(existing: KitchenProfile[]): KitchenProfile {
+  const n = existing.length + 1;
+  return {
+    id: `kitchen-${Date.now().toString(36)}-${n}`,
+    name: `Kitchen ${n}`,
+    stations: [],
+    output: 'KOT',
+    kotTransport: 'BLUETOOTH',
+    enabled: true,
+  };
+}
+
+export function defaultPrinters(kitchens?: KitchenProfile[] | null): PrinterProfile[] {
+  const list: PrinterProfile[] = [
+    { id: 'printer-receipt', name: 'POS Receipt Printer', kind: 'RECEIPT', transport: 'OS_PRINT', paperWidth: '80mm', enabled: true },
+  ];
+  for (const k of resolveKitchens(kitchens)) {
+    list.push({
+      id: `printer-${k.id}`,
+      name: `${k.name} KOT Printer`,
+      kind: 'KOT',
+      transport: k.kotTransport === 'LAN' ? 'LAN' : k.kotTransport === 'OS_PRINT' ? 'OS_PRINT' : 'BLUETOOTH',
+      ip: k.kotPrinterIp,
+      port: 9100,
+      bluetoothPrinterName: k.bluetoothPrinterName,
+      paperWidth: '80mm',
+      enabled: k.enabled,
+    });
+  }
+  list.push({ id: 'printer-label', name: 'Label Printer', kind: 'LABEL', transport: 'BLUETOOTH', paperWidth: '58mm', enabled: false });
+  return list;
+}
+
+export function resolvePrinters(
+  printers?: PrinterProfile[] | null,
+  kitchens?: KitchenProfile[] | null
+): PrinterProfile[] {
+  const list = (printers || []).filter((p) => p && p.id);
+  return list.length > 0 ? list : defaultPrinters(kitchens);
+}
+
+export function newPrinter(existing: PrinterProfile[]): PrinterProfile {
+  const n = existing.length + 1;
+  return {
+    id: `printer-${Date.now().toString(36)}-${n}`,
+    name: `Printer ${n}`,
+    kind: 'KOT',
+    transport: 'LAN',
+    port: 9100,
+    paperWidth: '80mm',
+    enabled: true,
+  };
+}
+
+export function printersForKind(printers: PrinterProfile[], kind: PrinterProfile['kind']): PrinterProfile[] {
+  return printers.filter((p) => p.enabled && (p.kind === kind || p.kind === 'ANY'));
+}
+
+export function resolvePrintRouting(
+  routing: PrintRoutingConfig | null | undefined,
+  printers: PrinterProfile[]
+): Required<PrintRoutingConfig> {
+  const pick = (id: string | undefined, kind: PrinterProfile['kind']) =>
+    printersForKind(printers, kind).find((p) => p.id === id)?.id ||
+    printersForKind(printers, kind)[0]?.id ||
+    printers.find((p) => p.enabled)?.id ||
+    '';
+  const receipt = pick(routing?.receiptPrinterId, 'RECEIPT');
+  return {
+    receiptPrinterId: receipt,
+    preBillPrinterId: pick(routing?.preBillPrinterId, 'RECEIPT') || receipt,
+    labelPrinterId: pick(routing?.labelPrinterId, 'LABEL'),
+    defaultKotPrinterId: pick(routing?.defaultKotPrinterId, 'KOT'),
+    zReportPrinterId: pick(routing?.zReportPrinterId, 'RECEIPT') || receipt,
+  };
+}
+
+/**
+ * The POS/receipt printer chosen in the Hardware routing dropdowns.
+ * Recipe cards and stock movement receipts print on this printer.
+ */
+export function resolveReceiptPrinter(
+  printers?: PrinterProfile[] | null,
+  routing?: PrintRoutingConfig | null,
+  kitchens?: KitchenProfile[] | null
+): PrinterProfile | null {
+  const list = resolvePrinters(printers, kitchens);
+  const routingResolved = resolvePrintRouting(routing, list);
+  return list.find((p) => p.id === routingResolved.receiptPrinterId && p.enabled) || null;
+}
+
+/** Apply a kitchen's assigned printer onto its legacy transport fields. */
+export function kitchenWithPrinter(kitchen: KitchenProfile, printers: PrinterProfile[]): KitchenProfile {
+  const printer = printers.find((p) => p.id === kitchen.printerId && p.enabled);
+  if (!printer) return kitchen;
+  return {
+    ...kitchen,
+    kotTransport: printer.transport === 'LAN' ? 'LAN' : printer.transport === 'BLUETOOTH' ? 'BLUETOOTH' : 'OS_PRINT',
+    kotPrinterIp: printer.ip || kitchen.kotPrinterIp,
+    bluetoothPrinterName: printer.bluetoothPrinterName || kitchen.bluetoothPrinterName,
+  };
+}
+/** One clear mapping row: station -> kitchen -> printer. */
+export interface StationRoutingRow {
+  station: string;
+  kitchenId: string;
+  kitchenName: string;
+  printerId: string;
+  printerName: string;
+}
+
+export function stationRoutingRows(
+  kitchens: KitchenProfile[],
+  printers: PrinterProfile[],
+  routing?: PrintRoutingConfig | null
+): StationRoutingRow[] {
+  const resolvedRouting = resolvePrintRouting(routing, printers);
+  const stations = [...ALL_KITCHEN_STATIONS, ...kitchens.flatMap((k) => k.stations).filter((s) => !ALL_KITCHEN_STATIONS.includes(s))];
+  return [...new Set(stations)].map((station) => {
+    const kitchen = kitchens.find((k) => k.enabled && k.stations.includes(station));
+    const printerId = kitchen?.printerId || resolvedRouting.defaultKotPrinterId || '';
+    const printer = printers.find((p) => p.id === printerId);
+    return {
+      station,
+      kitchenId: kitchen?.id || '',
+      kitchenName: kitchen?.name || 'Not assigned',
+      printerId,
+      printerName: printer?.name || 'No printer — add one above',
+    };
+  });
+}
+
+/** Assign a station to exactly one kitchen (exclusive, no duplicate prints). */
+export function assignStationToKitchen(kitchens: KitchenProfile[], station: string, kitchenId: string): KitchenProfile[] {
+  return kitchens.map((k) => ({
+    ...k,
+    stations: k.id === kitchenId
+      ? [...new Set([...k.stations, station])]
+      : k.stations.filter((s) => s !== station),
+  }));
+}
+
+/**
+ * Migrate the old single-printer settings (receipt IP / KOT IP kept on the
+ * terminal) into the printer registry so removing the old duplicate
+ * section loses nothing. Registry values already set always win.
+ */
+export function migrateLegacyPrinterSettings(
+  printers: PrinterProfile[],
+  kitchens: KitchenProfile[],
+  legacy: { receiptIp?: string; receiptPort?: number; kotIp?: string; bluetoothPrinterName?: string }
+): { printers: PrinterProfile[]; kitchens: KitchenProfile[] } {
+  const nextPrinters = printers.map((p) => {
+    if (p.kind === 'RECEIPT' && !p.ip && legacy.receiptIp) {
+      return { ...p, transport: 'LAN' as const, ip: legacy.receiptIp, port: legacy.receiptPort || 9100 };
+    }
+    if (p.kind === 'KOT' && !p.ip && legacy.kotIp && p.id === `printer-${kitchens[0]?.id}`) {
+      return { ...p, transport: 'LAN' as const, ip: legacy.kotIp, port: 9100 };
+    }
+    if (p.kind === 'KOT' && !p.bluetoothPrinterName && legacy.bluetoothPrinterName && p.transport === 'BLUETOOTH') {
+      return { ...p, bluetoothPrinterName: legacy.bluetoothPrinterName };
+    }
+    return p;
+  });
+  // Every kitchen gets an explicit printer so dropdowns never look empty:
+  // its own registry printer if present, else the first enabled KOT printer.
+  const firstKot = nextPrinters.find((p) => p.enabled && (p.kind === 'KOT' || p.kind === 'ANY'));
+  const nextKitchens = kitchens.map((k) => {
+    if (k.printerId && nextPrinters.some((p) => p.id === k.printerId)) return k;
+    const own = nextPrinters.find((p) => p.id === `printer-${k.id}`);
+    const chosen = own || firstKot;
+    return chosen ? { ...k, printerId: chosen.id } : k;
+  });
+  return { printers: nextPrinters, kitchens: nextKitchens };
+}
+
 import { formatPKR, generateZatcaTlvBase64 } from '../utils/money.ts';
 import { playDrawerKickSound } from '../utils/sound.ts';
 
@@ -38,9 +215,9 @@ export type ScaleTransport = 'SERIAL' | 'MANUAL';
 
 export interface EscPosJob {
   id: string;
-  kind: 'RECEIPT' | 'PRE_BILL' | 'KOT' | 'STICKER' | 'Z_REPORT' | 'DRAWER_KICK' | 'TEST_PAGE';
+  kind: 'RECEIPT' | 'PRE_BILL' | 'KOT' | 'STICKER' | 'Z_REPORT' | 'DRAWER_KICK' | 'TEST_PAGE' | 'TRANSFER_CHALLAN' | 'MOVEMENT_RECEIPT' | 'RECIPE_CARD';
   title: string;
-  width: '80mm' | '58mm' | 'A4';
+  width: '80mm' | '72mm' | '58mm' | 'A4';
   transport: PrinterTransport;
   textPreview: string;
   hexDump: string;
@@ -71,7 +248,7 @@ export interface FailedKotRecord {
 export interface HardwareHubState {
   printerTransport: PrinterTransport;
   printerDeviceName: string;
-  printerPaperWidth: '80mm' | '58mm';
+  printerPaperWidth: '80mm' | '72mm' | '58mm';
   networkPrinterIp: string;
   networkPrinterPort: number;
   kotPrinterIp: string;
@@ -82,6 +259,8 @@ export interface HardwareHubState {
   kotPrinterTransport: KotPrinterTransport;
   bluetoothPrinterName: string;
   bluetoothPrinterConnected: boolean;
+  // This terminal is the Cashier Print Station (claims server KOT jobs).
+  printStationTerminal: boolean;
   failedKotQueue: FailedKotRecord[];
   drawerAutoKickOnCash: boolean;
   drawerKickCount: number;
@@ -144,6 +323,16 @@ export const BLE_PRINTER_SERVICES = [
   'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
 ];
 
+// Phase A trust fix: hardware/branding settings are scoped to this
+// tenant host, so a shared browser never leaks one restaurant's printer
+// or receipt branding into another restaurant.
+function tenantStorageScope(): string {
+  if (typeof window === 'undefined') return 'server';
+  return window.location.hostname.toLowerCase().replace(/[^a-z0-9.-]/g, '') || 'local';
+}
+function scopedKey(base: string): string {
+  return `${base}:${tenantStorageScope()}`;
+}
 const STORAGE_KEY = 'rektrs_hardware_hub_v2';
 const FAILED_KOT_KEY = 'rektrs_failed_kot_queue_v1';
 
@@ -232,91 +421,21 @@ async function generateQrDataUrl(payload: string, size = 140): Promise<string | 
 }
 
 /**
- * Prints an isolated HTML document via a hidden iframe and OS Print Spooler (`contentWindow.print()`).
- * Avoids `window.open` completely and formats thermal 80mm/58mm/A4 @page dimensions accurately.
+ * SILENT PRINT ONLY (owner order 2026-12-16): the OS print / Save-as-PDF
+ * dialog must NEVER open. Printing goes direct to the paired Bluetooth /
+ * LAN / USB printer, or it is recorded + queued for retry. This former
+ * iframe-dialog helper is now a permanent no-op so no code path can
+ * open a print dialog again.
  */
-export async function printHtmlViaIframe(html: string): Promise<boolean> {
-  if (typeof document === 'undefined') return false;
-  return new Promise<boolean>((resolve) => {
-    const iframe = document.createElement('iframe');
-    iframe.style.position = 'fixed';
-    iframe.style.right = '0';
-    iframe.style.bottom = '0';
-    iframe.style.width = '0';
-    iframe.style.height = '0';
-    iframe.style.border = '0';
-    iframe.style.opacity = '0';
-    iframe.style.pointerEvents = 'none';
-    iframe.setAttribute('aria-hidden', 'true');
-
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      setTimeout(() => {
-        try {
-          iframe.remove();
-        } catch {
-          // ignore
-        }
-      }, 400);
-    };
-
-    document.body.appendChild(iframe);
-    const doc = iframe.contentDocument || iframe.contentWindow?.document;
-    const win = iframe.contentWindow;
-    if (!doc || !win) {
-      cleanup();
-      resolve(false);
-      return;
-    }
-
-    doc.open();
-    doc.write(html);
-    doc.close();
-
-    const triggerPrint = async () => {
-      try {
-        const imgs = Array.from(doc.images || []);
-        await Promise.all(
-          imgs.map(
-            (img) =>
-              new Promise<void>((resImg) => {
-                if (img.complete) {
-                  resImg();
-                  return;
-                }
-                img.onload = () => resImg();
-                img.onerror = () => resImg();
-                setTimeout(resImg, 600);
-              })
-          )
-        );
-        win.addEventListener('afterprint', cleanup, { once: true });
-        win.focus();
-        win.print();
-        setTimeout(cleanup, 15000);
-        resolve(true);
-      } catch {
-        cleanup();
-        resolve(false);
-      }
-    };
-
-    if (doc.readyState === 'complete') {
-      void triggerPrint();
-    } else {
-      iframe.onload = () => void triggerPrint();
-      setTimeout(() => void triggerPrint(), 350);
-    }
-  });
+export async function printHtmlViaIframe(_html: string): Promise<boolean> {
+  return false;
 }
 
-function wrapThermalDocument(opts: { width: '80mm' | '58mm' | 'A4'; title: string; bodyHtml: string }): string {
+function wrapThermalDocument(opts: { width: '80mm' | '72mm' | '58mm' | 'A4'; title: string; bodyHtml: string }): string {
   const pageSize =
-    opts.width === '58mm' ? '58mm auto' : opts.width === '80mm' ? '80mm auto' : 'A4 portrait';
+    opts.width === '58mm' ? '58mm auto' : opts.width === '72mm' ? '72mm auto' : opts.width === '80mm' ? '80mm auto' : 'A4 portrait';
   const containerWidth =
-    opts.width === '58mm' ? '54mm' : opts.width === '80mm' ? '74mm' : '190mm';
+    opts.width === '58mm' ? '54mm' : opts.width === '72mm' ? '68mm' : opts.width === '80mm' ? '74mm' : '190mm';
   const pagePadding = opts.width === 'A4' ? '12mm' : '3mm 2.5mm';
 
   return `<!DOCTYPE html>
@@ -364,11 +483,210 @@ function wrapThermalDocument(opts: { width: '80mm' | '58mm' | 'A4'; title: strin
 </html>`;
 }
 
+export interface ReceiptBranding {
+  businessName?: string;
+  header?: string;
+  footer?: string;
+  logoUrl?: string;
+  phone?: string;
+  address?: string;
+  ntn?: string;
+  strn?: string;
+  posId?: string;
+  printFields?: Partial<import('../types/rektrs.ts').PrintFieldSelection>;
+  customHeaderFields?: import('../types/rektrs.ts').PrintCustomField[];
+  customFooterFields?: import('../types/rektrs.ts').PrintCustomField[];
+  // Header/footer design template (Business Settings selection)
+  template?: 'CLASSIC' | 'CENTERED' | 'MINIMAL';
+}
+const BRANDING_KEY = 'zillbill_receipt_branding_v1';
+export function loadReceiptBranding(): ReceiptBranding {
+  try {
+    const raw = typeof window !== 'undefined' ? localStorage.getItem(scopedKey(BRANDING_KEY)) : null;
+    return raw ? (JSON.parse(raw) as ReceiptBranding) : {};
+  } catch { return {}; }
+}
+export const DEFAULT_PRINT_FIELDS: import('../types/rektrs.ts').PrintFieldSelection = {
+  businessName: true, logo: true, branch: true, address: true, phone: true,
+  ntn: false, strn: false, posId: false, fiscalProvider: true,
+  orderNumber: true, channel: true, dateTime: true, table: true, guest: true,
+  itemModifiers: true, itemNotes: true, subtotal: true, discount: true,
+  serviceCharge: true, tax: true, deliveryFee: true, tip: true,
+  tenders: true, change: true, fiscalInvoice: true, footer: true,
+};
+export function resolvePrintFields(b?: ReceiptBranding) {
+  return { ...DEFAULT_PRINT_FIELDS, ...(b?.printFields || {}) };
+}
+function customFieldLines(fields: ReceiptBranding['customHeaderFields'], cols: number): string[] {
+  return (fields || [])
+    .filter((f) => f && (f.value?.trim() || f.label?.trim()))
+    .map((f) => centerLine(f.showLabel && f.label?.trim() ? `${f.label.trim()}: ${f.value.trim()}` : f.value.trim(), cols));
+}
+export function saveReceiptBranding(b: ReceiptBranding) {
+  try { localStorage.setItem(scopedKey(BRANDING_KEY), JSON.stringify(b)); } catch { /* ignore */ }
+}
+
+
+/** Shared receipt header — ONE design for receipt, pre-bill and previews. */
+export function buildReceiptHeaderLines(
+  branding: ReceiptBranding,
+  branchName: string,
+  cols: number,
+  opts?: { brandOverride?: string; title?: string }
+): string[] {
+  const pf = resolvePrintFields(branding);
+  const brand = opts?.brandOverride?.trim() || branding.businessName?.trim() || 'REKTRS KITCHEN';
+  const lines: string[] = [];
+  if (branding.template === 'CLASSIC') lines.push('='.repeat(cols));
+  if (pf.businessName) lines.push(centerLine(brand, cols));
+  if (opts?.title) lines.push(centerLine(opts.title, cols));
+  for (const h of (branding.header || '').split('\n').map((x) => x.trim()).filter(Boolean)) {
+    lines.push(branding.template === 'MINIMAL' ? h.slice(0, cols) : centerLine(h, cols));
+  }
+  lines.push(...customFieldLines(branding.customHeaderFields, cols));
+  if (pf.branch && branchName) lines.push(centerLine(branchName, cols));
+  if (pf.address && branding.address?.trim()) lines.push(centerLine(branding.address.trim(), cols));
+  if (pf.phone && branding.phone?.trim()) lines.push(centerLine(branding.phone.trim(), cols));
+  const taxIds = [
+    pf.ntn && branding.ntn?.trim() ? `NTN: ${branding.ntn.trim()}` : '',
+    pf.strn && branding.strn?.trim() ? `STRN: ${branding.strn.trim()}` : '',
+    pf.posId && branding.posId?.trim() ? `POS ID: ${branding.posId.trim()}` : '',
+  ].filter(Boolean);
+  if (taxIds.length) lines.push(centerLine(taxIds.join(' · '), cols));
+  if (branding.template === 'CLASSIC') lines.push('='.repeat(cols));
+  return lines;
+}
+
+export function buildReceiptFooterLines(branding: ReceiptBranding, cols: number): string[] {
+  const pf = resolvePrintFields(branding);
+  const lines: string[] = [...customFieldLines(branding.customFooterFields, cols)];
+  if (pf.footer) {
+    for (const ftr of (branding.footer?.trim() || 'Thank you for dining with us!').split('\n')) {
+      if (ftr.trim()) lines.push(centerLine(ftr.trim(), cols));
+    }
+  }
+  return lines;
+}
+
+/**
+ * Thermal logo raster (GS v 0). The logo MUST print on paper — receipt and
+ * pre-bill both prepend these bytes when the Logo field is on. Pure pixel
+ * packer is exported for tests; browser path decodes the data URL on canvas.
+ */
+export function packLogoRaster(pixels: Uint8ClampedArray, width: number, height: number): Uint8Array {
+  const bytesPerRow = Math.ceil(width / 8);
+  const out = new Uint8Array(8 + bytesPerRow * height);
+  out.set([GS, 0x76, 0x30, 0x00, bytesPerRow & 0xff, (bytesPerRow >> 8) & 0xff, height & 0xff, (height >> 8) & 0xff]);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      const alpha = pixels[i + 3] / 255;
+      const lum = (0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2]) * alpha + 255 * (1 - alpha);
+      if (lum < 160) out[8 + y * bytesPerRow + (x >> 3)] |= 0x80 >> (x & 7);
+    }
+  }
+  return out;
+}
+
+export async function buildLogoRasterBytes(
+  logoUrl: string | undefined,
+  width: '80mm' | '72mm' | '58mm'
+): Promise<Uint8Array | null> {
+  const url = logoUrl?.trim();
+  if (!url || typeof document === 'undefined') return null;
+  try {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error('logo load failed'));
+      img.src = url;
+    });
+    const maxW = width === '58mm' ? 240 : 320;
+    const scale = Math.min(1, maxW / Math.max(1, img.naturalWidth));
+    const w = Math.max(8, Math.floor((img.naturalWidth * scale) / 8) * 8);
+    const h = Math.max(1, Math.min(160, Math.round(img.naturalHeight * (w / Math.max(1, img.naturalWidth)))));
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    const cx = canvas.getContext('2d');
+    if (!cx) return null;
+    cx.fillStyle = '#ffffff'; cx.fillRect(0, 0, w, h);
+    cx.drawImage(img, 0, 0, w, h);
+    const data = cx.getImageData(0, 0, w, h);
+    // Center align + raster + line feed
+    return concatBytes([new Uint8Array([ESC, 0x61, 0x01]), packLogoRaster(data.data, w, h), new Uint8Array([0x0a, ESC, 0x61, 0x00])]);
+  } catch {
+    return null;
+  }
+}
+
+export interface PreBillParams {
+  branchName: string;
+  tableName: string;
+  guestsCount?: number;
+  items: OrderItem[];
+  subtotalPaisa: number;
+  discountPaisa: number;
+  serviceChargePaisa: number;
+  cashTaxPaisa: number;
+  digitalTaxPaisa: number;
+  cashTotalPaisa: number;
+  digitalTotalPaisa: number;
+  customerName?: string;
+  dualTaxActive?: boolean;
+}
+
+/** Pre-bill uses the SAME header/footer design as the paid receipt. */
+export function buildEscPosPreBill(
+  params: PreBillParams,
+  width: '80mm' | '72mm' | '58mm' = '80mm',
+  branding: ReceiptBranding = loadReceiptBranding(),
+  logoBytes?: Uint8Array | null
+): { bytes: Uint8Array; textPreview: string } {
+  const cols = width === '58mm' ? 32 : 42;
+  const rule = '-'.repeat(cols);
+  const pf = resolvePrintFields(branding);
+  const lines: string[] = [
+    ...buildReceiptHeaderLines(branding, params.branchName, cols, { title: 'GUEST CHECK (PRE-BILL)' }),
+    rule,
+    padRow(`Table: ${params.tableName}`, params.guestsCount ? `Guests: ${params.guestsCount}` : 'Dine-In', cols),
+    ...(pf.guest && params.customerName ? [padRow('Guest', params.customerName, cols)] : []),
+    padRow('Time', new Date().toLocaleString(), cols),
+    rule,
+    ...params.items.flatMap((it) => [
+      padRow(`${it.qty}x ${it.name}`, formatPKR(it.unitPricePaisa * it.qty), cols),
+      ...(pf.itemModifiers && it.modifiers.length > 0
+        ? [`   + ${it.modifiers.map((m) => m.label).join(', ')}`.slice(0, cols)] : []),
+      ...(pf.itemNotes && it.note ? [`   * Note: ${it.note}`.slice(0, cols)] : []),
+    ]),
+    rule,
+    ...(pf.subtotal ? [padRow('Subtotal', formatPKR(params.subtotalPaisa), cols)] : []),
+    ...(pf.discount && params.discountPaisa > 0 ? [padRow('Discount', `-${formatPKR(params.discountPaisa)}`, cols)] : []),
+    ...(pf.serviceCharge && params.serviceChargePaisa > 0 ? [padRow('Service Charge', formatPKR(params.serviceChargePaisa), cols)] : []),
+     ...(params.cashTaxPaisa>0?[padRow('Tax',formatPKR(params.cashTaxPaisa),cols)]:[]),
+    padRow(params.dualTaxActive?'Cash Total':'Total', formatPKR(params.cashTotalPaisa), cols),
+    ...(params.dualTaxActive ? [padRow('Card / Digital Total', formatPKR(params.digitalTotalPaisa), cols)] : []),
+    rule,
+    centerLine('NOT A TAX RECEIPT - PRE-BILL', cols),
+    ...buildReceiptFooterLines(branding, cols),
+  ];
+  const textPreview = lines.join('\n');
+  const bytes = concatBytes([
+    new Uint8Array([ESC, 0x40]),
+    ...(logoBytes && pf.logo ? [logoBytes] : []),
+    encoder.encode(`${textPreview}\n\n\n`),
+    new Uint8Array([GS, 0x56, 0x42, 0x00]),
+  ]);
+  return { bytes, textPreview };
+}
+
 export function buildEscPosReceipt(
   order: Order,
   branchName: string,
-  width: '80mm' | '58mm' = '80mm',
-  includeDrawerKick = false
+  width: '80mm' | '72mm' | '58mm' = '80mm',
+  includeDrawerKick = false,
+  branding: ReceiptBranding = loadReceiptBranding(),
+  logoBytes?: Uint8Array | null
 ): { bytes: Uint8Array; textPreview: string } {
   const cols = width === '58mm' ? 32 : 42;
   const rule = '-'.repeat(cols);
@@ -377,70 +695,75 @@ export function buildEscPosReceipt(
   const brand =
     order.virtualBrand && order.virtualBrand !== 'REKTRS_MAIN'
       ? order.virtualBrand.replace(/_/g, ' ')
-      : 'REKTRS KITCHEN';
+      : (branding.businessName?.trim() || 'REKTRS KITCHEN');
 
-  lines.push(centerLine(brand, cols));
-  lines.push(centerLine(branchName, cols));
-  lines.push(centerLine(order.fiscalProvider || 'PRA e-IMS Fiscal POS', cols));
+  const pf = resolvePrintFields(branding);
+  lines.push(...buildReceiptHeaderLines(branding, branchName, cols, { brandOverride: brand }));
+  if (pf.fiscalProvider && branding.template !== 'MINIMAL') {
+    if (order.fiscalProvider && order.taxPaisa>0) lines.push(centerLine(order.fiscalProvider, cols));
+  }
   lines.push(rule);
-  lines.push(padRow(`Order: ${order.orderNumber}`, order.channel, cols));
-  lines.push(
-    padRow(
-      new Date(order.paidAt || order.createdAt).toLocaleString(),
-      order.tableName || 'Counter',
+  if (pf.orderNumber || pf.channel) {
+    lines.push(padRow(pf.orderNumber ? `Order: ${order.orderNumber}` : '', pf.channel ? order.channel : '', cols));
+  }
+  if (pf.dateTime || pf.table) {
+    lines.push(padRow(
+      pf.dateTime ? new Date(order.paidAt || order.createdAt).toLocaleString() : '',
+      pf.table ? (order.tableName || 'Counter') : '',
       cols
-    )
-  );
-  if (order.customerName) {
+    ));
+  }
+  if (pf.guest && order.customerName) {
     lines.push(padRow('Guest', order.customerName, cols));
   }
   lines.push(rule);
 
   for (const item of order.items) {
     lines.push(padRow(`${item.qty}x ${item.name}`, formatPKR(item.unitPricePaisa * item.qty), cols));
-    if (item.modifiers.length > 0) {
+    if (pf.itemModifiers && item.modifiers.length > 0) {
       lines.push(`   + ${item.modifiers.map((m) => m.label).join(', ')}`.slice(0, cols));
     }
-    if (item.note) {
+    if (pf.itemNotes && item.note) {
       lines.push(`   * Note: ${item.note}`.slice(0, cols));
     }
   }
 
   lines.push(rule);
-  lines.push(padRow('Subtotal', formatPKR(order.subtotalPaisa), cols));
-  if (order.discountPaisa > 0) {
+  if (pf.subtotal) lines.push(padRow('Subtotal', formatPKR(order.subtotalPaisa), cols));
+  if (pf.discount && order.discountPaisa > 0) {
     lines.push(padRow('Discount', `-${formatPKR(order.discountPaisa)}`, cols));
   }
-  if ((order.serviceChargePaisa || 0) > 0) {
+  if (pf.serviceCharge && (order.serviceChargePaisa || 0) > 0) {
     lines.push(padRow('Service Charge', formatPKR(order.serviceChargePaisa || 0), cols));
   }
-  lines.push(padRow(order.taxRateLabel || 'Tax', formatPKR(order.taxPaisa), cols));
-  if (order.deliveryFeePaisa > 0) {
+  if (pf.tax) lines.push(padRow(order.taxRateLabel || 'Tax', formatPKR(order.taxPaisa), cols));
+  if (pf.deliveryFee && order.deliveryFeePaisa > 0) {
     lines.push(padRow('Delivery Fee', formatPKR(order.deliveryFeePaisa), cols));
   }
-  if (order.tipPaisa > 0) {
+  if (pf.tip && order.tipPaisa > 0) {
     lines.push(padRow('Tip', formatPKR(order.tipPaisa), cols));
   }
   lines.push(rule);
   lines.push(padRow('TOTAL DUE', formatPKR(order.totalPaisa), cols));
-  for (const t of order.tenders) {
+  for (const t of pf.tenders ? order.tenders : []) {
     lines.push(padRow(`Paid (${t.method})`, formatPKR(t.amountPaisa), cols));
   }
-  if (order.changeDuePaisa > 0) {
+  if (pf.change && order.changeDuePaisa > 0) {
     lines.push(padRow('Change Returned', formatPKR(order.changeDuePaisa), cols));
   }
   lines.push(rule);
-  if (order.fiscalInvoiceNo) {
+  if (pf.fiscalInvoice && order.fiscalInvoiceNo) {
     lines.push(centerLine(`Fiscal Inv: ${order.fiscalInvoiceNo}`, cols));
   }
-  lines.push(centerLine('Thank you for dining with us!', cols));
+  lines.push(...buildReceiptFooterLines(branding, cols));
 
   const textPreview = lines.join('\n');
 
   const chunks: Uint8Array[] = [
     new Uint8Array([ESC, 0x40]),
+    ...(logoBytes && pf.logo ? [logoBytes] : []),
     new Uint8Array([ESC, 0x61, 0x01, ESC, 0x45, 0x01]),
-    encoder.encode(`${brand}\n`),
+    encoder.encode(`${pf.businessName ? brand : (lines[0] || '')}\n`),
     new Uint8Array([ESC, 0x45, 0x00, ESC, 0x61, 0x00]),
     encoder.encode(`${lines.slice(1).join('\n')}\n\n\n`),
     new Uint8Array([GS, 0x56, 0x42, 0x00]),
@@ -453,7 +776,7 @@ export function buildEscPosReceipt(
   return { bytes: concatBytes(chunks), textPreview };
 }
 
-export function buildEscPosTestSlip(branchName: string, width: '80mm' | '58mm'): { bytes: Uint8Array; textPreview: string } {
+export function buildEscPosTestSlip(branchName: string, width: '80mm' | '72mm' | '58mm'): { bytes: Uint8Array; textPreview: string } {
   const cols = width === '58mm' ? 32 : 42;
   const rule = '='.repeat(cols);
   const lines = [
@@ -488,7 +811,7 @@ export function buildEscPosKot(
     orderNote?: string;
   },
   branchName: string,
-  width: '80mm' | '58mm' = '80mm'
+  width: '80mm' | '72mm' | '58mm' = '80mm'
 ): { bytes: Uint8Array; textPreview: string } {
   const cols = width === '58mm' ? 32 : 42;
   const rule = '='.repeat(cols);
@@ -532,10 +855,325 @@ export function buildEscPosKot(
   return { bytes, textPreview };
 }
 
+
+export function stockTransferStatusLabel(status: string): string {
+  switch (String(status || '').toUpperCase()) {
+    case 'REQUESTED': return 'Requested';
+    case 'APPROVED': return 'Approved';
+    case 'DISPATCHED':
+    case 'ISSUED_IN_TRANSIT': return 'Dispatched (In Transit)';
+    case 'RETURNED': return 'Returned';
+    case 'RECEIVED': return 'Received';
+    case 'CANCELLED': return 'Cancelled';
+    default: return String(status || '').replace(/_/g, ' ');
+  }
+}
+
+export interface StockTransferChallanLine {
+  ingredientName: string;
+  unit: string;
+  requestedQty: number;
+  issuedQty?: number;
+  receivedQty?: number;
+  unitCostPaisa?: number;
+  lotNumber?: string;
+}
+
+export interface StockTransferChallanParams {
+  branchName?: string;
+  transferNo: string;
+  kind?: string;
+  status: string;
+  /** Receipt title override, e.g. STOCK MOVEMENT RECEIPT / STOCK ISSUE NOTE. */
+  title?: string;
+  /** OUT (stock gaya) / IN (stock aaya) / RETURN (wapas gaya). */
+  direction?: 'OUT' | 'IN' | 'RETURN';
+  approvedBy?: string;
+  journalId?: string;
+  fromWarehouseLabel: string;
+  toWarehouseLabel: string;
+  requestedBy?: string;
+  issuedBy?: string;
+  receivedBy?: string;
+  createdAt?: string;
+  lines: StockTransferChallanLine[];
+  totalValuePaisa: number;
+}
+
+function formatTransferQty(qty: number): string {
+  return String(Number((Number(qty) || 0).toFixed(3)));
+}
+
+/** Thermal stock transfer challan (Store Issue Note) — same header/footer design as the receipt. */
+export function buildEscPosStockTransferChallan(
+  params: StockTransferChallanParams,
+  width: '80mm' | '72mm' | '58mm' = '80mm',
+  branding: ReceiptBranding = loadReceiptBranding(),
+  logoBytes?: Uint8Array | null
+): { bytes: Uint8Array; textPreview: string } {
+  const cols = width === '58mm' ? 32 : 42;
+  const rule = '-'.repeat(cols);
+  const pf = resolvePrintFields(branding);
+  const directionLabel =
+    params.direction === 'IN'
+      ? 'STOCK IN (Received)'
+      : params.direction === 'RETURN'
+        ? 'STOCK RETURN (Wapas)'
+        : params.direction === 'OUT'
+          ? 'STOCK OUT (Issued)'
+          : '';
+  const lines: string[] = [
+    ...buildReceiptHeaderLines(branding, params.branchName || '', cols, {
+      title: params.title || 'STOCK TRANSFER CHALLAN',
+    }),
+    rule,
+    ...(directionLabel ? [centerLine(`*** ${directionLabel} ***`, cols)] : []),
+    padRow(`Ref: ${params.transferNo}`, stockTransferStatusLabel(params.status), cols),
+    padRow(
+      params.kind ? params.kind.replace(/_/g, ' ') : 'Store Issue Note',
+      params.createdAt
+        ? new Date(params.createdAt).toLocaleString('en-PK', { dateStyle: 'medium', timeStyle: 'short' })
+        : '',
+      cols
+    ),
+    `From: ${params.fromWarehouseLabel}`.slice(0, cols),
+    `To:   ${params.toWarehouseLabel}`.slice(0, cols),
+    ...(params.requestedBy ? [padRow('Requested By', params.requestedBy, cols)] : []),
+    ...(params.approvedBy ? [padRow('Approved By', params.approvedBy, cols)] : []),
+    ...(params.issuedBy ? [padRow('Issued By', params.issuedBy, cols)] : []),
+    ...(params.receivedBy ? [padRow('Received By', params.receivedBy, cols)] : []),
+    ...(params.journalId ? [padRow('Ledger Journal', params.journalId, cols)] : []),
+    rule,
+    ...params.lines.flatMap((line) => {
+      const lineValuePaisa = Math.round((Number(line.requestedQty) || 0) * (Number(line.unitCostPaisa) || 0));
+      const detail = [
+        (line.issuedQty || 0) > 0 ? `Issued ${formatTransferQty(line.issuedQty || 0)} ${line.unit}` : '',
+        (line.receivedQty || 0) > 0 ? `Received ${formatTransferQty(line.receivedQty || 0)} ${line.unit}` : '',
+        line.lotNumber ? `Lot ${line.lotNumber}` : '',
+      ].filter(Boolean).join(' · ');
+      return [
+        padRow(`${formatTransferQty(line.requestedQty)} ${line.unit} x ${line.ingredientName}`, lineValuePaisa > 0 ? formatPKR(lineValuePaisa) : '', cols),
+        ...(detail ? [`   ${detail}`.slice(0, cols)] : []),
+      ];
+    }),
+    rule,
+    padRow('TOTAL VALUE', formatPKR(params.totalValuePaisa || 0), cols),
+    padRow('Lines', String(params.lines.length), cols),
+    rule,
+    '',
+    padRow('Issued By: __________', 'Received By: __________', cols),
+    ...buildReceiptFooterLines(branding, cols),
+  ];
+  const textPreview = lines.join('\n');
+  const bytes = concatBytes([
+    new Uint8Array([ESC, 0x40]),
+    ...(logoBytes && pf.logo ? [logoBytes] : []),
+    new Uint8Array([ESC, 0x61, 0x01, ESC, 0x45, 0x01]),
+    encoder.encode(`${lines[0] || 'STOCK TRANSFER CHALLAN'}\n`),
+    new Uint8Array([ESC, 0x45, 0x00, ESC, 0x61, 0x00]),
+    encoder.encode(`${lines.slice(1).join('\n')}\n\n\n`),
+    new Uint8Array([GS, 0x56, 0x42, 0x00]),
+  ]);
+  return { bytes, textPreview };
+}
+
+
+export interface RecipeCardLine {
+  ingredientName: string;
+  /** Quantity for one portion. */
+  qtyPerPortion: number;
+  unit: string;
+  /** Cost of this line for one portion, when costing data exists. */
+  costPerPortionPaisa?: number;
+  prepNote?: string;
+}
+
+export interface RecipeCardParams {
+  branchName?: string;
+  dishName: string;
+  category?: string;
+  station?: string;
+  /** Base recipe yield the ingredient quantities belong to. */
+  yieldQty?: number;
+  yieldUnit?: string;
+  lines: RecipeCardLine[];
+  /** Total recipe cost for one portion, when available. */
+  costPerPortionPaisa?: number;
+  sellingPricePaisa?: number;
+  portionSpec?: string;
+  methodSteps?: string[];
+  notes?: string[];
+  allergens?: string[];
+}
+
+function wrapThermalText(text: string, cols: number, indent = ''): string[] {
+  const words = String(text || '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+  const out: string[] = [];
+  let current = indent;
+  for (const word of words) {
+    if (current.trim() && current.length + 1 + word.length > cols) {
+      out.push(current);
+      current = `${indent}${word}`;
+    } else {
+      current = current.trim() ? `${current} ${word}` : `${indent}${word}`;
+    }
+  }
+  if (current.trim()) out.push(current.slice(0, cols));
+  return out;
+}
+
+/** Thermal recipe card for the POS/receipt printer — dish, per-portion ingredients, cost and method. */
+export function buildEscPosRecipeCard(
+  params: RecipeCardParams,
+  width: '80mm' | '72mm' | '58mm' = '80mm',
+  branding: ReceiptBranding = loadReceiptBranding(),
+  logoBytes?: Uint8Array | null
+): { bytes: Uint8Array; textPreview: string } {
+  const cols = width === '58mm' ? 32 : 42;
+  const rule = '-'.repeat(cols);
+  const pf = resolvePrintFields(branding);
+  const yieldLabel =
+    params.yieldQty && params.yieldQty !== 1
+      ? `Base yield: ${formatTransferQty(params.yieldQty)} ${params.yieldUnit || 'portions'}`
+      : 'Per portion';
+  const lines: string[] = [
+    ...buildReceiptHeaderLines(branding, params.branchName || '', cols, { title: 'RECIPE CARD' }),
+    rule,
+    centerLine(params.dishName.toUpperCase(), cols),
+    ...(params.category || params.station
+      ? [centerLine([params.category, params.station].filter(Boolean).join(' · '), cols)]
+      : []),
+    padRow(yieldLabel, new Date().toLocaleDateString('en-PK'), cols),
+    ...(params.portionSpec ? wrapThermalText(`Portion: ${params.portionSpec}`, cols) : []),
+    rule,
+    centerLine('INGREDIENTS (PER PORTION)', cols),
+    ...(params.lines.length === 0
+      ? [centerLine('No recipe ingredients mapped yet.', cols)]
+      : params.lines.flatMap((line) => [
+          padRow(
+            `${formatTransferQty(line.qtyPerPortion)} ${line.unit} x ${line.ingredientName}`,
+            line.costPerPortionPaisa ? formatPKR(line.costPerPortionPaisa) : '',
+            cols
+          ),
+          ...(line.prepNote ? wrapThermalText(line.prepNote, cols, '   ') : []),
+        ])),
+    rule,
+    ...(params.costPerPortionPaisa
+      ? [padRow('RECIPE COST / PORTION', formatPKR(params.costPerPortionPaisa), cols)]
+      : []),
+    ...(params.sellingPricePaisa
+      ? [padRow('Menu Price', formatPKR(params.sellingPricePaisa), cols)]
+      : []),
+    ...((params.methodSteps || []).length > 0
+      ? [
+          rule,
+          centerLine('METHOD', cols),
+          ...(params.methodSteps || []).flatMap((step, idx) =>
+            wrapThermalText(`${idx + 1}. ${step}`, cols)
+          ),
+        ]
+      : []),
+    ...((params.notes || []).length > 0
+      ? [rule, ...(params.notes || []).flatMap((note) => wrapThermalText(note, cols))]
+      : []),
+    ...((params.allergens || []).length > 0
+      ? [wrapThermalText(`Allergens: ${(params.allergens || []).join(', ')}`, cols)].flat()
+      : []),
+    rule,
+    ...buildReceiptFooterLines(branding, cols),
+  ];
+  const textPreview = lines.join('\n');
+  const bytes = concatBytes([
+    new Uint8Array([ESC, 0x40]),
+    ...(logoBytes && pf.logo ? [logoBytes] : []),
+    new Uint8Array([ESC, 0x61, 0x01, ESC, 0x45, 0x01]),
+    encoder.encode(`${lines[0] || 'RECIPE CARD'}\n`),
+    new Uint8Array([ESC, 0x45, 0x00, ESC, 0x61, 0x00]),
+    encoder.encode(`${lines.slice(1).join('\n')}\n\n\n`),
+    new Uint8Array([GS, 0x56, 0x42, 0x00]),
+  ]);
+  return { bytes, textPreview };
+}
+
+/**
+ * Print Centre template gallery: every print design rendered from the SAME
+ * builders that print on paper, with the owner's branding/fields applied.
+ * Receipt and pre-bill share one header/footer design; KOT is kitchen-only.
+ */
+export function buildPrintTemplatePreviews(
+  branding: ReceiptBranding,
+  branchName: string,
+  width: '80mm' | '72mm' | '58mm' = '80mm'
+): Array<{ id: string; title: string; textPreview: string; hasLogo: boolean }> {
+  const item = (name: string, qty: number, unitPricePaisa: number, station: string): OrderItem => ({
+    lineId: `sample-${name}`, menuItemId: 'sample', name, qty, unitPricePaisa,
+    discountPaisa: 0, station: station as OrderItem['station'], modifiers: [],
+  } as unknown as OrderItem);
+  const items = [item('Chicken Karahi (Half)', 1, 145000, 'Karahi'), item('Garlic Naan', 4, 12000, 'Tandoor'), item('Mint Margarita', 2, 35000, 'Drinks')];
+  const sampleOrder = {
+    id: 'sample', orderNumber: 'A-1024', idempotencyKey: 'sample', shiftId: 'sample',
+    channel: 'DINE_IN', tableName: 'Table 7', customerName: 'Guest',
+    deliveryFeePaisa: 0, status: 'PAID', items,
+    subtotalPaisa: 263000, discountPaisa: 0, taxPaisa: 0, taxRateLabel: 'Tax',
+    tipPaisa: 0, serviceChargePaisa: 0, totalPaisa: 263000,
+    tenders: [{ method: 'CASH', amountPaisa: 263000 }], changeDuePaisa: 0,
+    createdAt: new Date().toISOString(), paidAt: new Date().toISOString(),
+  } as unknown as Order;
+  const hasLogo = Boolean(resolvePrintFields(branding).logo && branding.logoUrl?.trim());
+  return [
+    { id: 'RECEIPT', title: 'Paid Receipt', hasLogo,
+      textPreview: buildEscPosReceipt(sampleOrder, branchName, width, false, branding).textPreview },
+    { id: 'PRE_BILL', title: 'Guest Check (Pre-Bill)', hasLogo,
+      textPreview: buildEscPosPreBill({
+        branchName, tableName: 'Table 7', guestsCount: 4, items,
+        subtotalPaisa: 263000, discountPaisa: 0, serviceChargePaisa: 0,
+        cashTaxPaisa: 0, digitalTaxPaisa: 0, cashTotalPaisa: 263000,
+        digitalTotalPaisa: 263000, customerName: 'Guest',
+      }, width, branding).textPreview },
+    { id: 'KOT', title: 'Kitchen Order Ticket (KOT)', hasLogo: false,
+      textPreview: buildEscPosKot({
+        orderNumber: 'A-1024', channel: 'DINE_IN', tableName: 'Table 7',
+        waiterOrCashier: 'Waiter', items,
+      }, branchName, width).textPreview },
+    { id: 'TRANSFER_CHALLAN', title: 'Stock Transfer Challan', hasLogo,
+      textPreview: buildEscPosStockTransferChallan({
+        branchName,
+        transferNo: 'SIN-1001',
+        kind: 'KITCHEN_REQUISITION',
+        status: 'ISSUED_IN_TRANSIT',
+        fromWarehouseLabel: 'Main Warehouse (WH-MAIN)',
+        toWarehouseLabel: 'Kitchen Warehouse (WH-KITCHEN)',
+        requestedBy: 'Kitchen Chef',
+        issuedBy: 'Storekeeper',
+        createdAt: new Date().toISOString(),
+        lines: [
+          { ingredientName: 'Chicken Boneless Breast', unit: 'kg', requestedQty: 10, issuedQty: 10, unitCostPaisa: 78000 },
+          { ingredientName: 'Fresh Tomatoes (Mandi)', unit: 'kg', requestedQty: 5, issuedQty: 5, unitCostPaisa: 14000 },
+        ],
+        totalValuePaisa: 850000,
+      }, width, branding).textPreview },
+    { id: 'RECIPE_CARD', title: 'Recipe Card', hasLogo,
+      textPreview: buildEscPosRecipeCard({
+        branchName,
+        dishName: 'Chicken Karahi (Half)',
+        category: 'Karahi',
+        station: 'Karahi',
+        lines: [
+          { ingredientName: 'Chicken Boneless Breast', qtyPerPortion: 0.35, unit: 'kg', costPerPortionPaisa: 27300 },
+          { ingredientName: 'Fresh Tomatoes (Mandi)', qtyPerPortion: 0.15, unit: 'kg', costPerPortionPaisa: 2100 },
+        ],
+        costPerPortionPaisa: 29400,
+        sellingPricePaisa: 145000,
+      }, width, branding).textPreview },
+    { id: 'TEST', title: 'Printer Test Slip', hasLogo: false,
+      textPreview: buildEscPosTestSlip(branchName, width).textPreview },
+  ];
+}
+
 function loadPersistedSettings(): Partial<HardwareHubState> {
   if (typeof window === 'undefined') return {};
   try {
-    const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('rektrs_hardware_hub_v1');
+    const raw = localStorage.getItem(scopedKey(STORAGE_KEY));
     if (!raw) return {};
     return JSON.parse(raw) as Partial<HardwareHubState>;
   } catch {
@@ -546,7 +1184,7 @@ function loadPersistedSettings(): Partial<HardwareHubState> {
 function loadFailedKotQueue(): FailedKotRecord[] {
   if (typeof window === 'undefined') return [];
   try {
-    const raw = localStorage.getItem(FAILED_KOT_KEY);
+    const raw = localStorage.getItem(scopedKey(FAILED_KOT_KEY));
     const parsed = raw ? JSON.parse(raw) : [];
     return Array.isArray(parsed) ? (parsed as FailedKotRecord[]) : [];
   } catch {
@@ -563,23 +1201,35 @@ class HardwareHubController {
   private serialScale: SerialPortLike | null = null;
   private blePrinter: BleDeviceLike | null = null;
   private bleWriteChar: BleCharacteristicLike | null = null;
+  private bleListenerDevices = new WeakSet<object>();
+  private bleReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private bleReconnectAttempts = 0;
+  private bleWriteQueue: Promise<unknown> = Promise.resolve();
   private scaleReaderActive = false;
 
   constructor() {
     const saved = loadPersistedSettings();
     const initialTransport: PrinterTransport =
-      saved.printerTransport === 'NETWORK_IP' ? 'NETWORK_IP' : 'OS_PRINT';
+      saved.printerTransport === 'NETWORK_IP'
+        ? 'NETWORK_IP'
+        : saved.printerTransport === 'BLUETOOTH' && saved.bluetoothPrinterName
+          ? 'BLUETOOTH'
+          : 'OS_PRINT';
     this.state = {
       printerTransport: initialTransport,
       printerDeviceName:
         initialTransport === 'NETWORK_IP' && saved.networkPrinterIp
           ? `LAN Thermal (${saved.networkPrinterIp}:${saved.networkPrinterPort || 9100})`
-          : 'OS System Printer Spooler (80mm / 58mm / PDF)',
-      printerPaperWidth: saved.printerPaperWidth === '58mm' ? '58mm' : '80mm',
-      networkPrinterIp: saved.networkPrinterIp || '192.168.1.87',
+          : initialTransport === 'BLUETOOTH'
+            ? `Bluetooth Printer (${saved.bluetoothPrinterName})`
+            : 'OS System Printer Spooler (80mm / 58mm / PDF)',
+      printerPaperWidth: saved.printerPaperWidth === '58mm' || saved.printerPaperWidth === '72mm' ? saved.printerPaperWidth : '80mm',
+      networkPrinterIp: saved.networkPrinterIp || '',
       networkPrinterPort: typeof saved.networkPrinterPort === 'number' ? saved.networkPrinterPort : 9100,
       kotPrinterIp: saved.kotPrinterIp || '',
-      autoPrintReceipt: saved.autoPrintReceipt === true,
+      // POS receipt auto-prints on checkout by default (owner order);
+      // only an explicit OFF in Hardware settings stops it.
+      autoPrintReceipt: saved.autoPrintReceipt !== false,
       autoPrintKot: saved.autoPrintKot === true || saved.kdsDisplayEnabled === false,
       kdsDisplayEnabled: saved.kdsDisplayEnabled !== false,
       kotPrinterTransport:
@@ -588,18 +1238,24 @@ class HardwareHubController {
           : 'BLUETOOTH',
       bluetoothPrinterName: saved.bluetoothPrinterName || '',
       bluetoothPrinterConnected: false,
+      printStationTerminal: saved.printStationTerminal === true,
       failedKotQueue: loadFailedKotQueue(),
       drawerAutoKickOnCash: saved.drawerAutoKickOnCash !== false,
       drawerKickCount: typeof saved.drawerKickCount === 'number' ? saved.drawerKickCount : 0,
       lastDrawerKickAt: saved.lastDrawerKickAt || null,
       scaleTransport: 'MANUAL',
-      scaleDeviceName: 'Manual Calibrated Scale / RS-232 Ready',
-      scaleRawGrams: 248,
+      scaleDeviceName: 'No scale connected',
+      scaleRawGrams: 0,
       scaleTareOffsetGrams: 0,
-      scaleConnected: true,
+      scaleConnected: false,
       jobs: [],
       lastPreviewJob: null,
     };
+    // Paired Bluetooth printer: reconnect silently on load so the first
+    // print does not report "not connected" after a page refresh.
+    if (this.state.bluetoothPrinterName && typeof window !== 'undefined') {
+      setTimeout(() => void this.reconnectBluetoothPrinter(), 800);
+    }
   }
 
   public getState(): HardwareHubState {
@@ -615,7 +1271,7 @@ class HardwareHubController {
     if (typeof window !== 'undefined') {
       try {
         localStorage.setItem(
-          STORAGE_KEY,
+          scopedKey(STORAGE_KEY),
           JSON.stringify({
             printerTransport:
               this.state.printerTransport === 'USB' || this.state.printerTransport === 'SERIAL'
@@ -630,6 +1286,7 @@ class HardwareHubController {
             kdsDisplayEnabled: this.state.kdsDisplayEnabled,
             kotPrinterTransport: this.state.kotPrinterTransport,
             bluetoothPrinterName: this.state.bluetoothPrinterName,
+            printStationTerminal: this.state.printStationTerminal,
             drawerAutoKickOnCash: this.state.drawerAutoKickOnCash,
             drawerKickCount: this.state.drawerKickCount,
             lastDrawerKickAt: this.state.lastDrawerKickAt,
@@ -639,7 +1296,7 @@ class HardwareHubController {
         // ignore storage quota
       }
       try {
-        localStorage.setItem(FAILED_KOT_KEY, JSON.stringify(this.state.failedKotQueue));
+        localStorage.setItem(scopedKey(FAILED_KOT_KEY), JSON.stringify(this.state.failedKotQueue));
       } catch {
         // ignore storage quota
       }
@@ -652,7 +1309,10 @@ class HardwareHubController {
     this.emit();
   }
 
-  public setPaperWidth(width: '80mm' | '58mm') {
+  /** Universal receipt branding from Business Settings (logo/header/footer). */
+  public setReceiptBranding(b: ReceiptBranding) { saveReceiptBranding(b); }
+
+  public setPaperWidth(width: '80mm' | '72mm' | '58mm') {
     this.patch({ printerPaperWidth: width });
   }
 
@@ -674,6 +1334,10 @@ class HardwareHubController {
       kdsDisplayEnabled: enabled,
       ...(enabled ? {} : { autoPrintKot: true }),
     });
+  }
+
+  public setPrintStationTerminal(enabled: boolean) {
+    this.patch({ printStationTerminal: enabled });
   }
 
   public setKotPrinterTransport(transport: KotPrinterTransport) {
@@ -713,14 +1377,26 @@ class HardwareHubController {
     if (!writeChar) throw new Error('No writable BLE characteristic found on this printer.');
     this.blePrinter = device;
     this.bleWriteChar = writeChar;
-    device.addEventListener?.('gattserverdisconnected', () => {
-      this.bleWriteChar = null;
-      this.patch({ bluetoothPrinterConnected: false });
-    });
+    this.bleReconnectAttempts = 0;
+    if (!this.bleListenerDevices.has(device)) {
+      this.bleListenerDevices.add(device);
+      device.addEventListener?.('gattserverdisconnected', () => {
+        if (this.blePrinter !== device) return;
+        this.bleWriteChar = null;
+        this.patch({ bluetoothPrinterConnected: false });
+        // Thermal printers drop BLE when idle/asleep: reconnect on our own
+        // instead of leaving the terminal "unconnected" until a manual pair.
+        this.scheduleBleReconnect();
+      });
+    }
     this.patch({
       bluetoothPrinterName: device.name || 'Bluetooth Kitchen Printer',
       bluetoothPrinterConnected: true,
       kotPrinterTransport: 'BLUETOOTH',
+      // Paired Bluetooth printer is the direct print target for receipts,
+      // test slips and KOTs — never the OS/PDF dialog by default.
+      printerTransport: 'BLUETOOTH',
+      printerDeviceName: `Bluetooth Printer (${device.name || 'BLE printer'})`,
     });
   }
 
@@ -751,9 +1427,30 @@ class HardwareHubController {
     }
   }
 
+  private scheduleBleReconnect() {
+    if (this.bleReconnectTimer || !this.state.bluetoothPrinterName) return;
+    const delays = [1500, 4000, 10000, 30000, 60000];
+    const delay = delays[Math.min(this.bleReconnectAttempts, delays.length - 1)];
+    this.bleReconnectAttempts += 1;
+    this.bleReconnectTimer = setTimeout(() => {
+      this.bleReconnectTimer = null;
+      void this.reconnectBluetoothPrinter().then((ok) => {
+        if (!ok && this.bleReconnectAttempts < 8) this.scheduleBleReconnect();
+      });
+    }, delay);
+  }
+
   /** Reconnect a previously paired BLE printer without a picker, when the browser allows it. */
   public async reconnectBluetoothPrinter(): Promise<boolean> {
     if (this.bleWriteChar && this.blePrinter?.gatt?.connected) return true;
+    if (this.blePrinter) {
+      try {
+        await this.attachBlePrinter(this.blePrinter);
+        return true;
+      } catch {
+        this.bleWriteChar = null;
+      }
+    }
     const nav = navigator as unknown as {
       bluetooth?: { getDevices?: () => Promise<BleDeviceLike[]> };
     };
@@ -770,26 +1467,63 @@ class HardwareHubController {
     }
   }
 
+  /**
+   * Manual Print tap: silent reconnect first; only if the browser has no
+   * remembered permission for this site (Windows pairing alone is not
+   * enough for Web Bluetooth) open the one-time pairing picker, then print.
+   * Never opens the OS print/PDF dialog.
+   */
+  public async ensureBluetoothPrinterInteractive(): Promise<boolean> {
+    if (await this.reconnectBluetoothPrinter()) return true;
+    const res = await this.connectBluetoothPrinter();
+    return res.ok;
+  }
+
   private async writeBleEscPos(bytes: Uint8Array, printerName?: string): Promise<void> {
+    // Serialize BLE writes: receipt + KOT firing together must not
+    // interleave chunks on one characteristic (drops the connection).
+    const run = () => this.writeBleEscPosNow(bytes, printerName);
+    const result = this.bleWriteQueue.then(run, run);
+    this.bleWriteQueue = result.catch(() => undefined);
+    return result;
+  }
+
+  private async writeBleEscPosNow(bytes: Uint8Array, printerName?: string): Promise<void> {
     if (printerName && this.state.bluetoothPrinterName !== printerName) {
       this.bleWriteChar = null;
       this.patch({ bluetoothPrinterName: printerName, bluetoothPrinterConnected: false });
     }
-    if (!this.bleWriteChar) {
-      const ok = await this.reconnectBluetoothPrinter();
-      if (!ok || !this.bleWriteChar) throw new Error('Bluetooth kitchen printer is not connected.');
-    }
-    const CHUNK = 180;
-    for (let i = 0; i < bytes.length; i += CHUNK) {
-      const chunk = bytes.slice(i, i + CHUNK);
-      if (this.bleWriteChar.writeValueWithoutResponse) {
-        await this.bleWriteChar.writeValueWithoutResponse(chunk);
-      } else {
-        await this.bleWriteChar.writeValue(chunk);
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        if (!this.bleWriteChar || !this.blePrinter?.gatt?.connected) {
+          const ok = await this.reconnectBluetoothPrinter();
+          if (!ok || !this.bleWriteChar) throw new Error('Bluetooth printer is not connected.');
+        }
+        const CHUNK = 180;
+        for (let i = 0; i < bytes.length; i += CHUNK) {
+          const chunk = bytes.slice(i, i + CHUNK);
+          if (this.bleWriteChar.writeValueWithoutResponse) {
+            await this.bleWriteChar.writeValueWithoutResponse(chunk);
+          } else {
+            await this.bleWriteChar.writeValue(chunk);
+          }
+          // Small pacing delay: BLE thermal printers drop bytes on back-to-back writes.
+          await new Promise((r) => setTimeout(r, 12));
+        }
+        if (!this.state.bluetoothPrinterConnected) {
+          this.patch({ bluetoothPrinterConnected: true });
+        }
+        return;
+      } catch (err) {
+        lastErr = err;
+        this.bleWriteChar = null;
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 700));
       }
-      // Small pacing delay: BLE thermal printers drop bytes on back-to-back writes.
-      await new Promise((r) => setTimeout(r, 12));
     }
+    this.patch({ bluetoothPrinterConnected: false });
+    this.scheduleBleReconnect();
+    throw lastErr instanceof Error ? lastErr : new Error('Bluetooth printer is not connected.');
   }
 
   public setLastPreviewJob(job: EscPosJob | null) {
@@ -888,14 +1622,104 @@ class HardwareHubController {
   private async transmitRawEscPos(
     bytes: Uint8Array,
     label: string,
-    overrideHost?: string
+    overrideHost?: string,
+    opts?: { interactivePairing?: boolean; printer?: PrinterProfile | null }
   ): Promise<{ transport: PrinterTransport; ok: boolean; statusMessage: string }> {
+    // Routing-dropdown printer (Hardware settings): the selected POS/receipt
+    // printer decides the transport. OS_PRINT never opens a dialog — the job
+    // is honestly queued for retry until a direct printer is selected/paired.
+    const routed = opts?.printer || null;
+    if (routed && !overrideHost) {
+      if (routed.transport === 'OS_PRINT') {
+        return {
+          transport: 'OS_PRINT',
+          ok: false,
+          statusMessage: `"${routed.name}" is set to Direct / OS print, which cannot print silently — job queued for retry. Select a Bluetooth or LAN printer for the POS Receipt Printer in Hardware settings; no dialog opened`,
+        };
+      }
+      if (routed.transport === 'LAN') {
+        if (!routed.ip?.trim()) {
+          return {
+            transport: 'NETWORK_IP',
+            ok: false,
+            statusMessage: `"${routed.name}" has no LAN IP saved — job queued for retry. Add the printer IP in Hardware settings; no dialog opened`,
+          };
+        }
+        overrideHost = routed.ip.trim();
+      }
+      if (routed.transport === 'BLUETOOTH') {
+        try {
+          await this.writeBleEscPos(bytes, routed.bluetoothPrinterName || undefined);
+          return {
+            transport: 'BLUETOOTH',
+            ok: true,
+            statusMessage: `Printed directly on ${routed.name} (${this.state.bluetoothPrinterName || 'BLE printer'})`,
+          };
+        } catch (err) {
+          if (opts?.interactivePairing && (await this.ensureBluetoothPrinterInteractive())) {
+            try {
+              await this.writeBleEscPos(bytes);
+              return {
+                transport: 'BLUETOOTH',
+                ok: true,
+                statusMessage: `Printed directly on ${routed.name} (${this.state.bluetoothPrinterName || 'BLE printer'})`,
+              };
+            } catch {
+              // fall through to queued failure below
+            }
+          }
+          return {
+            transport: 'BLUETOOTH',
+            ok: false,
+            statusMessage: `${routed.name} not reachable (${err instanceof Error ? err.message : 'not connected'}) — job queued for retry, no dialog opened`,
+          };
+        }
+      }
+    }
+    // Direct-to-paired-Bluetooth first: a paired BT printer must receive
+    // receipts/test slips/KOTs itself, not the OS Save-as-PDF dialog.
+    // Explicit LAN override (kitchen IP) still wins for that kitchen.
+    const bluetoothPaired =
+      this.state.printerTransport === 'BLUETOOTH' ||
+      (this.state.printerTransport === 'OS_PRINT' &&
+        this.state.kotPrinterTransport === 'BLUETOOTH' &&
+        Boolean(this.state.bluetoothPrinterName));
+    if (!overrideHost && (bluetoothPaired || opts?.interactivePairing)) {
+      try {
+        await this.writeBleEscPos(bytes);
+        return {
+          transport: 'BLUETOOTH',
+          ok: true,
+          statusMessage: `Printed directly on Bluetooth printer (${this.state.bluetoothPrinterName || 'BLE printer'})`,
+        };
+      } catch (err) {
+        // Manual Print tap and silent reconnect failed: one-time pairing
+        // picker (this site has no remembered device), then print direct.
+        if (opts?.interactivePairing && (await this.ensureBluetoothPrinterInteractive())) {
+          try {
+            await this.writeBleEscPos(bytes);
+            return {
+              transport: 'BLUETOOTH',
+              ok: true,
+              statusMessage: `Printed directly on Bluetooth printer (${this.state.bluetoothPrinterName || 'BLE printer'})`,
+            };
+          } catch {
+            // fall through to recorded failure below
+          }
+        }
+        return {
+          transport: 'BLUETOOTH',
+          ok: false,
+          statusMessage: `Bluetooth printer not reachable (${err instanceof Error ? err.message : 'not connected'}) — print recorded for retry, no dialog opened`,
+        };
+      }
+    }
     if (this.state.printerTransport === 'USB' && this.usbPrinter) {
       try {
         await this.usbPrinter.transferOut(this.usbOutEndpoint, bytes);
         return { transport: 'USB', ok: true, statusMessage: 'Sent raw ESC/POS over WebUSB' };
       } catch {
-        this.switchPrinterToOsSpooler();
+        return { transport: 'USB', ok: false, statusMessage: 'USB printer failed — print recorded for retry, no dialog opened' };
       }
     }
     if (this.state.printerTransport === 'SERIAL' && this.serialPrinter?.writable) {
@@ -905,7 +1729,7 @@ class HardwareHubController {
         writer.releaseLock();
         return { transport: 'SERIAL', ok: true, statusMessage: 'Sent raw ESC/POS over Web Serial' };
       } catch {
-        this.switchPrinterToOsSpooler();
+        return { transport: 'SERIAL', ok: false, statusMessage: 'Serial printer failed — print recorded for retry, no dialog opened' };
       }
     }
     const lanHost = overrideHost?.trim() || (this.state.printerTransport === 'NETWORK_IP' ? this.state.networkPrinterIp.trim() : '');
@@ -916,7 +1740,7 @@ class HardwareHubController {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             host: lanHost,
-            port: this.state.networkPrinterPort || 9100,
+            port: routed?.transport === 'LAN' && routed.port ? routed.port : this.state.networkPrinterPort || 9100,
             bytesBase64: uint8ToBase64(bytes),
             label,
           }),
@@ -926,29 +1750,29 @@ class HardwareHubController {
           return {
             transport: 'NETWORK_IP',
             ok: true,
-            statusMessage: `Printed to LAN ${lanHost}:${this.state.networkPrinterPort}`,
+            statusMessage: `Printed to ${routed ? `${routed.name} ` : ''}LAN ${lanHost}:${routed?.transport === 'LAN' && routed.port ? routed.port : this.state.networkPrinterPort}`,
           };
         }
         return {
-          transport: 'OS_PRINT',
+          transport: 'NETWORK_IP',
           ok: false,
-          statusMessage: data.message || `LAN ${lanHost} unreachable — opened OS Print dialog`,
+          statusMessage: data.message || `LAN printer ${lanHost} unreachable — print recorded for retry, no dialog opened`,
         };
       } catch {
         return {
-          transport: 'OS_PRINT',
+          transport: 'NETWORK_IP',
           ok: false,
-          statusMessage: `LAN ${lanHost} unreachable — opened OS Print dialog`,
+          statusMessage: `LAN printer ${lanHost} unreachable — print recorded for retry, no dialog opened`,
         };
       }
     }
-    return { transport: 'OS_PRINT', ok: true, statusMessage: 'Dispatched to OS Print Spooler' };
+    return { transport: 'OS_PRINT', ok: false, statusMessage: 'No direct printer paired on this terminal — pair the Bluetooth printer in Hardware settings; print recorded, no dialog opened' };
   }
 
   private recordJob(
     kind: EscPosJob['kind'],
     title: string,
-    width: '80mm' | '58mm' | 'A4',
+    width: '80mm' | '72mm' | '58mm' | 'A4',
     transport: PrinterTransport,
     textPreview: string,
     bytes: Uint8Array,
@@ -983,7 +1807,7 @@ class HardwareHubController {
     order: Order,
     branchName: string,
     opts?: {
-      width?: '80mm' | '58mm';
+      width?: '80mm' | '72mm' | '58mm';
       kickDrawer?: boolean;
       openOsPrint?: boolean;
       forceOsDialog?: boolean;
@@ -994,15 +1818,29 @@ class HardwareHubController {
       isTaxFree?: boolean;
       ntn?: string;
       strn?: string;
+      interactivePairing?: boolean;
     }
   ): Promise<EscPosJob> {
     const width = opts?.width || this.state.printerPaperWidth;
-    const { bytes, textPreview } = buildEscPosReceipt(order, branchName, width, Boolean(opts?.kickDrawer));
+    const branding: ReceiptBranding = {
+      ...loadReceiptBranding(),
+      ...(opts?.businessName ? { businessName: opts.businessName } : {}),
+      ...(opts?.receiptFooter ? { footer: opts.receiptFooter } : {}),
+      ...(opts?.logoUrl ? { logoUrl: opts.logoUrl } : {}),
+    };
+    const logoBytes = resolvePrintFields(branding).logo
+      ? await buildLogoRasterBytes(branding.logoUrl, width)
+      : null;
+    const { bytes, textPreview } = buildEscPosReceipt(
+      order, branchName, width, Boolean(opts?.kickDrawer), branding, logoBytes
+    );
 
-    let tx = await this.transmitRawEscPos(bytes, `Receipt ${order.orderNumber}`);
-    const shouldOpenOs =
-      opts?.forceOsDialog ||
-      (tx.transport === 'OS_PRINT' && (opts?.openOsPrint !== false));
+    let tx = await this.transmitRawEscPos(bytes, `Receipt ${order.orderNumber}`, undefined, {
+      interactivePairing: opts?.interactivePairing,
+    });
+    // Silent direct print only: forceOsDialog/openOsPrint are ignored —
+    // the OS/PDF dialog never opens (owner order).
+    const shouldOpenOs = false;
 
     if (shouldOpenOs) {
       const qrPayload =
@@ -1030,7 +1868,7 @@ class HardwareHubController {
         : [
             opts?.ntn ? `NTN: ${opts.ntn}` : '',
             opts?.strn ? `STRN: ${opts.strn}` : '',
-            order.fiscalProvider || 'PRA e-IMS Fiscal POS',
+            order.fiscalProvider || '',
           ]
             .filter(Boolean)
             .join(' · ');
@@ -1113,7 +1951,8 @@ class HardwareHubController {
       textPreview,
       bytes,
       tx.statusMessage,
-      true
+      true,
+      { printStatus: tx.ok ? 'PRINTED' : 'FAILED', orderNumber: order.orderNumber }
     );
   }
 
@@ -1131,36 +1970,23 @@ class HardwareHubController {
     digitalTotalPaisa: number;
     customerName?: string;
     dualTaxActive?: boolean;
+    logoUrl?: string;
+    businessName?: string;
+    receiptFooter?: string;
   }): Promise<EscPosJob> {
     const width = this.state.printerPaperWidth;
-    const cols = width === '58mm' ? 32 : 42;
-    const rule = '-'.repeat(cols);
-    const lines = [
-      centerLine('GUEST CHECK (PRE-BILL)', cols),
-      centerLine(params.branchName, cols),
-      rule,
-      padRow(`Table: ${params.tableName}`, params.guestsCount ? `Guests: ${params.guestsCount}` : 'Dine-In', cols),
-      padRow('Time', new Date().toLocaleTimeString(), cols),
-      rule,
-      ...params.items.map((it) => padRow(`${it.qty}x ${it.name}`, formatPKR(it.unitPricePaisa * it.qty), cols)),
-      rule,
-      padRow('Subtotal', formatPKR(params.subtotalPaisa), cols),
-      ...(params.discountPaisa > 0 ? [padRow('Discount', `-${formatPKR(params.discountPaisa)}`, cols)] : []),
-      ...(params.serviceChargePaisa > 0 ? [padRow('Service Charge', formatPKR(params.serviceChargePaisa), cols)] : []),
-      padRow('Cash Total (16%)', formatPKR(params.cashTotalPaisa), cols),
-      ...(params.dualTaxActive ? [padRow('Card/Raast (8%)', formatPKR(params.digitalTotalPaisa), cols)] : []),
-      rule,
-      centerLine('NOT A TAX RECEIPT - PRE-BILL', cols),
-    ];
-    const textPreview = lines.join('\n');
-    const bytes = concatBytes([
-      new Uint8Array([ESC, 0x40]),
-      encoder.encode(`${textPreview}\n\n\n`),
-      new Uint8Array([GS, 0x56, 0x42, 0x00]),
-    ]);
-
+    const branding: ReceiptBranding = {
+      ...loadReceiptBranding(),
+      ...(params.businessName ? { businessName: params.businessName } : {}),
+      ...(params.receiptFooter ? { footer: params.receiptFooter } : {}),
+      ...(params.logoUrl ? { logoUrl: params.logoUrl } : {}),
+    };
+    const logoBytes = resolvePrintFields(branding).logo
+      ? await buildLogoRasterBytes(branding.logoUrl, width)
+      : null;
+    const { bytes, textPreview } = buildEscPosPreBill(params, width, branding, logoBytes);
     const tx = await this.transmitRawEscPos(bytes, `Pre-Bill ${params.tableName}`);
-    if (tx.transport === 'OS_PRINT') {
+    if (false) { // silent print only
       const itemsHtml = params.items
         .map(
           (it) => `
@@ -1188,7 +2014,7 @@ class HardwareHubController {
             <span>Table: <strong class="mono">${escapeHtml(params.tableName)}</strong></span>
             <span>${params.guestsCount ? `Guests: ${params.guestsCount}` : 'Dine-In'}</span>
           </div>
-          ${params.customerName ? `<div class="sub">Guest: ${escapeHtml(params.customerName)}</div>` : ''}
+          ${params.customerName ? `<div class="sub">Guest: ${escapeHtml(params.customerName || '')}</div>` : ''}
           <div class="sub">Printed: ${escapeHtml(new Date().toLocaleTimeString())}</div>
           <div class="rule"></div>
           ${itemsHtml}
@@ -1202,13 +2028,13 @@ class HardwareHubController {
           ${
             params.dualTaxActive
               ? `<div class="row bold" style="margin-top:4px;padding:4px;border:1px solid #0f172a;">
-                   <span>CARD / RAAST (8% TAX)</span>
+                   <span>CARD / RAAST TOTAL</span>
                    <span class="mono">${escapeHtml(formatPKR(params.digitalTotalPaisa))}</span>
                  </div>`
               : ''
           }
           <div class="rule"></div>
-          <div class="center sub">Please review check · Ask server for Card/Raast 8% tax rate</div>
+          <div class="center sub">Please review check · Ask server for Card/Raast payment</div>
         `,
       });
       await printHtmlViaIframe(html);
@@ -1236,14 +2062,14 @@ class HardwareHubController {
       orderNote?: string;
     },
     branchName: string,
-    opts?: { forceOsDialog?: boolean; isRetry?: boolean; kitchen?: KitchenProfile }
+    opts?: { forceOsDialog?: boolean; isRetry?: boolean; kitchen?: KitchenProfile; noOsFallback?: boolean; interactivePairing?: boolean }
   ): Promise<EscPosJob> {
     const width = this.state.printerPaperWidth;
     const { bytes, textPreview } = buildEscPosKot(ticket, branchName, width);
     const transport = opts?.kitchen?.kotTransport || this.state.kotPrinterTransport;
     let tx: { transport: PrinterTransport; ok: boolean; statusMessage: string } | null = null;
 
-    if (!opts?.forceOsDialog && transport === 'BLUETOOTH') {
+    if (transport === 'BLUETOOTH' || transport === 'OS_PRINT') {
       try {
         await this.writeBleEscPos(bytes, opts?.kitchen?.bluetoothPrinterName || undefined);
         tx = {
@@ -1252,17 +2078,33 @@ class HardwareHubController {
           statusMessage: `KOT printed on Bluetooth kitchen printer (${this.state.bluetoothPrinterName || 'BLE printer'})`,
         };
       } catch (err) {
-        tx = {
-          transport: 'BLUETOOTH',
-          ok: false,
-          statusMessage: `Bluetooth KOT failed (${err instanceof Error ? err.message : 'not connected'}) — opened OS Print dialog`,
-        };
+        let printed = false;
+        if (opts?.interactivePairing && (await this.ensureBluetoothPrinterInteractive())) {
+          try {
+            await this.writeBleEscPos(bytes, opts?.kitchen?.bluetoothPrinterName || undefined);
+            printed = true;
+          } catch {
+            printed = false;
+          }
+        }
+        tx = printed
+          ? {
+              transport: 'BLUETOOTH',
+              ok: true,
+              statusMessage: `KOT printed on Bluetooth kitchen printer (${this.state.bluetoothPrinterName || 'BLE printer'})`,
+            }
+          : {
+              transport: 'BLUETOOTH',
+              ok: false,
+              statusMessage: `Bluetooth KOT failed (${err instanceof Error ? err.message : 'not connected'}) — KOT queued for retry, no dialog opened`,
+            };
       }
-    } else if (!opts?.forceOsDialog && transport === 'LAN') {
+    } else if (transport === 'LAN') {
       tx = await this.transmitRawEscPos(bytes, `KOT ${ticket.orderNumber}`, opts?.kitchen?.kotPrinterIp || this.state.kotPrinterIp);
     }
 
-    const needsOsDialog = Boolean(opts?.forceOsDialog || !tx || !tx.ok || transport === 'OS_PRINT');
+    const needsOsDialog = false; // silent print only — failed KOT queues for retry below
+    if (!tx) tx = { transport: 'OS_PRINT', ok: false, statusMessage: 'No direct printer route for this kitchen' };
     if (needsOsDialog) {
       const html = wrapThermalDocument({
         width,
@@ -1371,8 +2213,13 @@ class HardwareHubController {
     },
     branchName: string,
     kitchens: KitchenProfile[] | undefined,
-    kdsModuleActive: boolean
+    kdsModuleActive: boolean,
+    printStationQueueActive = false,
+    forcePaper = false
   ): Promise<EscPosJob[]> {
+    // Cashier Print Station owns KOT printing: this device (waiter mobile /
+    // till) must not print locally or open a PDF dialog; server queued it.
+    if (printStationQueueActive) return [];
     const profiles = resolveKitchens(kitchens).filter((k) => k.enabled);
     const jobs: EscPosJob[] = [];
     const assigned = new Set<string>();
@@ -1380,9 +2227,14 @@ class HardwareHubController {
       const items = ticket.items.filter((it) => kitchen.stations.includes(it.station));
       if (items.length === 0) continue;
       items.forEach((it) => assigned.add(it.lineId));
+      // Per-kitchen select: KDS only / Paper KOT only / Both.
+      // Global KDS OFF overrides KDS-only: paper must print, order never lost.
+      // Offline: server/KDS unreachable, paper is the only kitchen channel.
       const shouldPrint =
+        forcePaper ||
         kitchen.output === 'KOT' ||
         kitchen.output === 'BOTH' ||
+        (kitchen.output === 'KDS' && !this.state.kdsDisplayEnabled) ||
         (kitchen.output === 'AUTO' && this.shouldAutoPrintKot(kdsModuleActive));
       if (!shouldPrint) continue;
       jobs.push(
@@ -1395,7 +2247,7 @@ class HardwareHubController {
     }
     // Items belonging to no configured kitchen still need paper when there is no KDS.
     const unassigned = ticket.items.filter((it) => !assigned.has(it.lineId));
-    if (unassigned.length > 0 && this.shouldAutoPrintKot(kdsModuleActive)) {
+    if (unassigned.length > 0 && (forcePaper || this.shouldAutoPrintKot(kdsModuleActive))) {
       jobs.push(await this.printKitchenKot({ ...ticket, items: unassigned }, branchName));
     }
     return jobs;
@@ -1438,7 +2290,7 @@ class HardwareHubController {
       new Uint8Array([GS, 0x56, 0x42, 0x00]),
     ]);
     const tx = await this.transmitRawEscPos(bytes, `Sticker ${ticket.orderNumber}`);
-    if (tx.transport === 'OS_PRINT') {
+    if (false) { // silent print only
       const html = wrapThermalDocument({
         width,
         title: `Bag Sticker ${ticket.orderNumber}`,
@@ -1503,8 +2355,8 @@ class HardwareHubController {
       padRow('Digital Sales', formatPKR(params.digitalSalesPaisa), cols),
       padRow('Udhaar/Corp', formatPKR(params.udhaarSalesPaisa), cols),
       padRow('Expected Drawer', formatPKR(params.expectedCashPaisa), cols),
-      ...(params.countedCashPaisa !== null ? [padRow('Counted Cash', formatPKR(params.countedCashPaisa), cols)] : []),
-      ...(params.variancePaisa !== null ? [padRow('Variance', formatPKR(params.variancePaisa), cols)] : []),
+      ...(params.countedCashPaisa !== null ? [padRow('Counted Cash', formatPKR(params.countedCashPaisa || 0), cols)] : []),
+      ...(params.variancePaisa !== null ? [padRow('Variance', formatPKR(params.variancePaisa || 0), cols)] : []),
       rule,
     ].join('\n');
 
@@ -1523,7 +2375,7 @@ class HardwareHubController {
       tx = await this.transmitRawEscPos(bytes, `Z-Report #${params.shiftNumber}`);
     }
 
-    if (params.layout === 'A4' || tx.transport === 'OS_PRINT') {
+    if (false) { // silent print only — no OS/PDF dialog for Z-report
       const html = wrapThermalDocument({
         width,
         title: `Daily Z-Report Shift #${params.shiftNumber}`,
@@ -1566,8 +2418,8 @@ class HardwareHubController {
           <div class="row"><span>Cash Pay-Out / Mandi</span><span class="mono">-${escapeHtml(formatPKR(params.payOutPaisa))}</span></div>
           <div class="solid-rule"></div>
           <div class="row bold" style="font-size:13px;"><span>Expected Drawer Cash</span><span class="mono">${escapeHtml(formatPKR(params.expectedCashPaisa))}</span></div>
-          ${params.countedCashPaisa !== null ? `<div class="row"><span>Counted Cash Sealed</span><span class="mono bold">${escapeHtml(formatPKR(params.countedCashPaisa))}</span></div>` : ''}
-          ${params.variancePaisa !== null ? `<div class="row bold"><span>Variance</span><span class="mono">${escapeHtml(formatPKR(params.variancePaisa))}</span></div>` : ''}
+          ${params.countedCashPaisa !== null ? `<div class="row"><span>Counted Cash Sealed</span><span class="mono bold">${escapeHtml(formatPKR(params.countedCashPaisa || 0))}</span></div>` : ''}
+          ${params.variancePaisa !== null ? `<div class="row bold"><span>Variance</span><span class="mono">${escapeHtml(formatPKR(params.variancePaisa || 0))}</span></div>` : ''}
         `,
       });
       await printHtmlViaIframe(html);
@@ -1576,11 +2428,11 @@ class HardwareHubController {
     return this.recordJob('Z_REPORT', `Z-Report Shift #${params.shiftNumber}`, width, tx.transport, textPreview, bytes, tx.statusMessage, false);
   }
 
-  public async printTestSlip(branchName: string, openOsDialog = true): Promise<EscPosJob> {
+  public async printTestSlip(branchName: string, openOsDialog = false): Promise<EscPosJob> {
     const width = this.state.printerPaperWidth;
     const { bytes, textPreview } = buildEscPosTestSlip(branchName, width);
     const tx = await this.transmitRawEscPos(bytes, 'ESC/POS Hardware Self-Test');
-    if (openOsDialog && tx.transport === 'OS_PRINT') {
+    if (false) { // silent print only — test slip goes direct to paired printer
       const html = wrapThermalDocument({
         width,
         title: 'Rektrs Printer Self-Test',
@@ -1601,6 +2453,90 @@ class HardwareHubController {
       await printHtmlViaIframe(html);
     }
     return this.recordJob('TEST_PAGE', `ESC/POS Self-Test (${width})`, width, tx.transport, textPreview, bytes, tx.statusMessage, true);
+  }
+
+  /**
+   * Stock transfer challan on the paired thermal printer — direct ESC/POS
+   * only, the OS/PDF dialog never opens (silent print rule). A failed send
+   * is recorded as a FAILED job for retry, never silently lost.
+   */
+  public async printStockTransferChallan(
+    params: StockTransferChallanParams,
+    opts?: {
+      width?: '80mm' | '72mm' | '58mm';
+      businessName?: string;
+      logoUrl?: string;
+      /** Selected POS/receipt printer from the Hardware routing dropdowns. */
+      printer?: PrinterProfile | null;
+      jobKind?: 'TRANSFER_CHALLAN' | 'MOVEMENT_RECEIPT';
+    }
+  ): Promise<EscPosJob> {
+    const width = opts?.width || opts?.printer?.paperWidth || this.state.printerPaperWidth;
+    const branding: ReceiptBranding = {
+      ...loadReceiptBranding(),
+      ...(opts?.businessName ? { businessName: opts.businessName } : {}),
+      ...(opts?.logoUrl ? { logoUrl: opts.logoUrl } : {}),
+    };
+    const logoBytes = resolvePrintFields(branding).logo
+      ? await buildLogoRasterBytes(branding.logoUrl, width)
+      : null;
+    const { bytes, textPreview } = buildEscPosStockTransferChallan(params, width, branding, logoBytes);
+    const tx = await this.transmitRawEscPos(bytes, `Stock Transfer ${params.transferNo}`, undefined, {
+      interactivePairing: true,
+      printer: opts?.printer,
+    });
+    return this.recordJob(
+      opts?.jobKind || 'TRANSFER_CHALLAN',
+      `${params.title || 'Stock Transfer Challan'} ${params.transferNo} (${width})`,
+      width,
+      tx.transport,
+      textPreview,
+      bytes,
+      tx.statusMessage,
+      true,
+      { printStatus: tx.ok ? 'PRINTED' : 'QUEUED_RETRY', orderNumber: params.transferNo }
+    );
+  }
+
+  /**
+   * Recipe card on the selected POS/receipt printer — direct ESC/POS only,
+   * never a print dialog. No reachable printer = QUEUED_RETRY job the
+   * operator can reprint from the same button after pairing.
+   */
+  public async printRecipeCard(
+    params: RecipeCardParams,
+    opts?: {
+      width?: '80mm' | '72mm' | '58mm';
+      businessName?: string;
+      logoUrl?: string;
+      printer?: PrinterProfile | null;
+    }
+  ): Promise<EscPosJob> {
+    const width = opts?.width || opts?.printer?.paperWidth || this.state.printerPaperWidth;
+    const branding: ReceiptBranding = {
+      ...loadReceiptBranding(),
+      ...(opts?.businessName ? { businessName: opts.businessName } : {}),
+      ...(opts?.logoUrl ? { logoUrl: opts.logoUrl } : {}),
+    };
+    const logoBytes = resolvePrintFields(branding).logo
+      ? await buildLogoRasterBytes(branding.logoUrl, width)
+      : null;
+    const { bytes, textPreview } = buildEscPosRecipeCard(params, width, branding, logoBytes);
+    const tx = await this.transmitRawEscPos(bytes, `Recipe Card ${params.dishName}`, undefined, {
+      interactivePairing: true,
+      printer: opts?.printer,
+    });
+    return this.recordJob(
+      'RECIPE_CARD',
+      `Recipe Card ${params.dishName} (${width})`,
+      width,
+      tx.transport,
+      textPreview,
+      bytes,
+      tx.statusMessage,
+      true,
+      { printStatus: tx.ok ? 'PRINTED' : 'QUEUED_RETRY', orderNumber: params.dishName }
+    );
   }
 
   public async kickCashDrawer(params: { reason?: string; orderNumber?: string } = {}): Promise<{
@@ -1651,17 +2587,13 @@ class HardwareHubController {
   }
 
   public setManualScaleGrams(grams: number) {
+    // A typed-in weight is a manual entry, never a connected scale reading.
     this.patch({
       scaleTransport: 'MANUAL',
-      scaleDeviceName: 'Manual Calibrated Weight Entry',
+      scaleDeviceName: 'Manual weight entry (no scale connected)',
       scaleRawGrams: Math.max(0, Math.round(grams)),
-      scaleConnected: true,
+      scaleConnected: false,
     });
-  }
-
-  // Backward-compatible alias
-  public setSimulatedScaleGrams(grams: number) {
-    this.setManualScaleGrams(grams);
   }
 
   public tareScale() {
@@ -1677,7 +2609,7 @@ class HardwareHubController {
     if (!nav.serial) {
       return {
         ok: false,
-        message: 'Web Serial is unavailable in this browser. Manual calibrated entry remains active.',
+        message: 'Web Serial is unavailable in this browser. You can still type a manual weight entry.',
       };
     }
     try {

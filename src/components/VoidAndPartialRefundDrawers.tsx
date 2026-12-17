@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { AlertTriangle, Minus, Plus, ShieldCheck, X } from 'lucide-react';
 import type { Order, SystemContextPayload } from '../types/rektrs.ts';
-import { computeDualTax, computeRefundTaxReversal, formatPKR } from '../utils/money.ts';
+import { computeDualTax, computeRefundTaxReversal, formatPKR, isTenantTaxConfigured, taxRatePctLabel } from '../utils/money.ts';
 
 const VOID_REASONS = [
   { code: 'CUSTOMER_CHANGED_MIND', label: 'Customer Changed Mind' },
@@ -192,6 +192,9 @@ export const PartialLineItemRefundDrawer: React.FC<PartialLineRefundDrawerProps>
 
   const isPrivilegedSession =
     ctx.user?.role === 'OWNER' || ctx.user?.role === 'MANAGER' || ctx.user?.role === 'PLATFORM_ADMIN';
+  const refundTaxConfigured = isTenantTaxConfigured(ctx.taxConfig, ctx.enterpriseProfile);
+  const cashTaxRateLabel = refundTaxConfigured ? taxRatePctLabel(ctx.taxConfig?.cashTaxBps) : '';
+  const digitalTaxRateLabel = refundTaxConfigured ? taxRatePctLabel(ctx.taxConfig?.digitalTaxBps) : '';
 
   const preview = useMemo(() => {
     if (!order) return null;
@@ -199,7 +202,7 @@ export const PartialLineItemRefundDrawer: React.FC<PartialLineRefundDrawerProps>
     const allocs =
       order.tenderTaxAllocations && order.tenderTaxAllocations.length > 0
         ? order.tenderTaxAllocations
-        : computeDualTax(origNetBase, order.tenders, true, false, Boolean(order.taxExempt), ctx.taxConfig).allocations;
+        : computeDualTax(origNetBase, order.tenders, refundTaxConfigured && order.taxPaisa > 0, false, Boolean(order.taxExempt), ctx.taxConfig).allocations;
 
     if (refundMode === 'FULL') {
       const rev = computeRefundTaxReversal(allocs, origNetBase);
@@ -226,7 +229,7 @@ export const PartialLineItemRefundDrawer: React.FC<PartialLineRefundDrawerProps>
       ...rev,
       totalPaisa: basePaisa + rev.totalTaxReversalPaisa,
     };
-  }, [order, refundMode, selectedQty, ctx.taxConfig]);
+  }, [order, refundMode, selectedQty, ctx.taxConfig, refundTaxConfigured]);
 
   if (!order || !preview) return null;
 
@@ -369,19 +372,23 @@ export const PartialLineItemRefundDrawer: React.FC<PartialLineRefundDrawerProps>
 
           {/* Proportional Tax Reversal Preview */}
           <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2 text-xs">
-            <p className="font-bold text-slate-900">Exact Dual-Tax Reversal Preview</p>
+            <p className="font-bold text-slate-900">{preview.totalTaxReversalPaisa > 0 ? 'Exact Tax Reversal Preview' : 'Refund Preview'}</p>
             <div className="flex justify-between">
               <span className="text-slate-600">Net Taxable Base Reversed</span>
               <span className="font-mono-tabular font-semibold">{formatPKR(preview.basePaisa)}</span>
             </div>
+            {preview.cashTaxReversalPaisa > 0 && (
             <div className="flex justify-between">
-              <span className="text-slate-600">2210-CASH Tax Reversal (16%)</span>
+              <span className="text-slate-600">2210-CASH Tax Reversal{cashTaxRateLabel ? ` (${cashTaxRateLabel})` : ''}</span>
               <span className="font-mono-tabular font-semibold">{formatPKR(preview.cashTaxReversalPaisa)}</span>
             </div>
+            )}
+            {preview.digitalTaxReversalPaisa > 0 && (
             <div className="flex justify-between">
-              <span className="text-slate-600">2210-DIGITAL Tax Reversal (8%)</span>
+              <span className="text-slate-600">2210-DIGITAL Tax Reversal{digitalTaxRateLabel ? ` (${digitalTaxRateLabel})` : ''}</span>
               <span className="font-mono-tabular font-semibold text-emerald-700">{formatPKR(preview.digitalTaxReversalPaisa)}</span>
             </div>
+            )}
             <div className="pt-2 border-t border-slate-200 flex justify-between text-sm font-bold text-slate-900">
               <span>Total Refund Posted</span>
               <span className="font-mono-tabular text-red-700">{formatPKR(preview.totalPaisa)}</span>

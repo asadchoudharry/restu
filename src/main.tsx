@@ -5,6 +5,10 @@ import { installApiFetchInterceptor } from './lib/firebase.ts';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 
 installApiFetchInterceptor();
+window.addEventListener('vite:preloadError', (event) => {
+  event.preventDefault();
+  void import('./lib/chunk-recovery.ts').then((m) => m.recoverFromStaleChunk());
+});
 
 // When a new service worker takes control (autoUpdate deploy), reload once
 // so the page never keeps running a stale precached shell that is missing
@@ -13,6 +17,15 @@ if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
   let reloading = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
     if (reloading) return;
+    // Production guard: never auto-refresh an operational terminal
+    // (POS / waiter / kitchen / tenant admin) — a reload mid-order can
+    // lose the cashier's in-progress work. The new shell applies on the
+    // next manual navigation/refresh. Marketing pages may reload.
+    const host = window.location.hostname.toLowerCase();
+    const path = window.location.pathname.toLowerCase();
+    const tenantHost = host.endsWith('.zillbill.com') && host !== 'www.zillbill.com';
+    const operationalPath = /^\/(t\/|pos|kitchen|waiter|admin|app)(\/|$)/.test(path);
+    if (tenantHost || operationalPath) return;
     reloading = true;
     window.location.reload();
   });

@@ -109,6 +109,8 @@ export const TreasuryReconciliationHub: React.FC<{ ctx: SystemContextPayload }> 
   const [direction, setDirection] = useState<'CREDIT' | 'DEBIT'>('DEBIT');
   const [amountPkr, setAmountPkr] = useState('2450');
   const [manualJournalInputs, setManualJournalInputs] = useState<Record<string, string>>({});
+  const [csvText, setCsvText] = useState('');
+  const [cashBalances, setCashBalances] = useState<{ hand: number; bank: number } | null>(null);
 
   // CIT Deposit Slip Form
   const [citBank, setCitBank] = useState('HBL Corporate Branch');
@@ -154,7 +156,31 @@ export const TreasuryReconciliationHub: React.FC<{ ctx: SystemContextPayload }> 
         }
       })
       .catch(() => {});
+    void fetch('/api/v1/cashflow-payments/overview', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.ok) setCashBalances({ hand: d.kpis?.cashInHandPaisa || 0, bank: d.kpis?.cashInBankPaisa ?? d.kpis?.openingCashAndBankPaisa ?? 0 });
+      })
+      .catch(() => {});
   }, [loadOverview]);
+
+  const handleImportCsv = async () => {
+    if (!csvText.trim()) { notify('err', 'Paste statement CSV rows first.'); return; }
+    setBusy(true);
+    try {
+      const res = await fetch('/api/v1/treasury-recon/statement-lines/import-csv', {
+        method: 'POST', credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bankName, accountLast4, csv: csvText }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.ok) { notify('err', json.message || 'CSV import failed.'); return; }
+      notify('ok', `Imported ${json.imported} lines (${json.matched} auto-matched, ${json.duplicates} duplicates skipped, ${json.invalid} invalid).`);
+      setCsvText('');
+      await loadOverview();
+    } catch { notify('err', 'Network error during CSV import.'); }
+    finally { setBusy(false); }
+  };
 
   const handleImportLine = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -368,7 +394,17 @@ export const TreasuryReconciliationHub: React.FC<{ ctx: SystemContextPayload }> 
       )}
 
       {/* KPI Strip */}
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-7">
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Cash in Hand</div>
+          <div className="mt-1 text-xl font-bold text-slate-900">{formatPKR(cashBalances?.hand ?? 0)}</div>
+          <div className="text-[11px] text-slate-500">Till / vault cash</div>
+        </div>
+        <div className="rounded-xl border border-slate-200 bg-white p-3.5">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Cash in Bank</div>
+          <div className="mt-1 text-xl font-bold text-slate-900">{formatPKR(cashBalances?.bank ?? 0)}</div>
+          <div className="text-[11px] text-slate-500">All bank accounts</div>
+        </div>
         <div className="rounded-xl border border-slate-200 bg-white p-3.5">
           <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Match Rate</div>
           <div className="mt-1 text-xl font-bold text-emerald-700">{kpis?.matchRatePct ?? 100}%</div>
@@ -534,6 +570,39 @@ export const TreasuryReconciliationHub: React.FC<{ ctx: SystemContextPayload }> 
             >
               Import &amp; Run Auto-Match
             </button>
+            <div className="border-t border-slate-100 pt-3 space-y-2">
+              <label className="block text-[11px] font-semibold text-slate-600">
+                Bulk Import Statement (CSV)
+              </label>
+              <p className="text-[11px] text-slate-500">
+                One row per transaction: date, description, debit, credit, reference.
+                Duplicates are skipped automatically.
+              </p>
+              <textarea
+                value={csvText}
+                onChange={(e) => setCsvText(e.target.value)}
+                rows={5}
+                placeholder={'2026-12-01,Electricity bill,45000,,LESCO-123\n2026-12-02,Card settlement,,125000,POS-456'}
+                className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-mono"
+              />
+              <input
+                type="file"
+                accept=".csv,text/csv"
+                className="text-xs"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) void file.text().then(setCsvText);
+                }}
+              />
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleImportCsv()}
+                className="w-full rounded-lg bg-slate-800 py-2 text-xs font-semibold text-white hover:bg-slate-900 disabled:opacity-50"
+              >
+                Import CSV &amp; Auto-Match
+              </button>
+            </div>
           </form>
 
           <div className="lg:col-span-2 rounded-xl border border-slate-200 bg-white p-4">

@@ -92,6 +92,9 @@ export interface SessionPayload {
   deviceSessionId?: string;
   surface?: string;
   assignedBranchIds?: string[];
+  branchId?: string;
+  franchiseId?: string;
+  branchSessionVersion?: number;
   isSandboxSession?: boolean;
   isSupportReadOnly?: boolean;
   supportReason?: string;

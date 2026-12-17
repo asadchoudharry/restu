@@ -1,3 +1,4 @@
+import { sectionTabNames } from '../lib/menu-sections.ts';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bell,
@@ -48,6 +49,8 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
   const [selectedTableId, setSelectedTableId] = useState<string>(ctx.tables[0]?.id || '');
   const [activeCourse, setActiveCourse] = useState<1 | 2 | 3>(1);
   const [activeSeat, setActiveSeat] = useState<number>(1);
+  const [persons, setPersons] = useState<number>(2);
+  const [occupiedSeats, setOccupiedSeats] = useState<number[]>([1, 2]);
   const [cart, setCart] = useState<OrderItem[]>([]);
   const [search, setSearch] = useState('');
   const [selectedCat, setSelectedCat] = useState<string>('All');
@@ -87,9 +90,8 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
   }, [ctx.tables]);
 
   const categories = useMemo(() => {
-    const cats = Array.from(new Set(ctx.catalog.map((c) => c.category)));
-    return ['All', ...cats];
-  }, [ctx.catalog]);
+    return ['All', ...sectionTabNames(ctx.catalog, ctx.menuSections, { onlyWithItems: true })];
+  }, [ctx.catalog, ctx.menuSections]);
 
   const filteredTables = useMemo(
     () => ctx.tables.filter((t) => selectedZone === 'All' || t.zone === selectedZone),
@@ -121,6 +123,15 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
     });
   }, [ctx.catalog, selectedCat, search]);
 
+  // KDS off = paper KOT kitchen: no Expo, no bump, no ready voice.
+  // Waiter checks the sent order on the pad/checks and marks delivered.
+  const kdsOff =
+    ctx.enterpriseProfile?.kdsDisplayEnabled === false ||
+    !ctx.modules.some((m) => m.id === 'M-01' && m.active);
+  useEffect(() => {
+    if (kdsOff && tab === 'READY') setTab('BILLS');
+  }, [kdsOff, tab]);
+
   const readyTickets = useMemo(
     () =>
       ctx.kdsTickets.filter(
@@ -141,6 +152,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
 
   // Relevant Waiter-Targeted Voice & Sound Announcement when Kitchen bumps an order to Ready
   useEffect(() => {
+    if (kdsOff) return;
     const currentUserId = ctx.user?.id;
     const currentUserName = (ctx.user?.name || '').trim().toLowerCase();
     const newlyReady = readyTickets.filter((t) => !announcedReadyIdsRef.current.has(t.id));
@@ -165,7 +177,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
         showToast(`Order ${t.orderNumber} (${t.tableName || 'Expo'}) is READY to serve!`);
       }
     }
-  }, [readyTickets, ctx.tables, ctx.user?.id, ctx.user?.name, voiceAlertsEnabled]);
+  }, [kdsOff, readyTickets, ctx.tables, ctx.user?.id, ctx.user?.name, voiceAlertsEnabled]);
 
   const heldCourseTickets = useMemo(
     () => ctx.kdsTickets.filter((t) => t.status === 'HELD_COURSE'),
@@ -271,6 +283,8 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
         body: JSON.stringify({
           channel: 'DINE_IN',
           tableId: selectedTable.id,
+          guestsCount: persons,
+          occupiedSeatNos: occupiedSeats,
           items: cart,
           mode: 'FIRE',
         }),
@@ -296,7 +310,8 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
           },
           ctx.branchName,
           ctx.enterpriseProfile?.kitchens,
-          kdsModuleActive
+          kdsModuleActive,
+          Boolean(ctx.enterpriseProfile?.printStationEnabled)
         );
       }
       const heldCourses = Array.from(new Set(cart.filter((c) => (c.courseNo || 1) > 1).map((c) => c.courseNo)));
@@ -305,7 +320,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
       setOrderViewOpen(false);
       showToast(
         heldCourses.length > 0
-          ? `Sent to ${selectedTable.name}! Course 1 fired · Course ${heldCourses.join(', ')} held on KDS.`
+          ? `Sent to ${selectedTable.name}! Course 1 fired · Course ${heldCourses.join(', ')} held${kdsOff ? '' : ' on KDS'}.`
           : `Fired ${data.order.orderNumber} to kitchen for ${selectedTable.name}.`
       );
     } finally {
@@ -355,7 +370,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
         const data = await res.json();
         onContextUpdate(data.context);
         playOrderBell();
-        showToast(`Fired Course ${courseNo} (${data.firedCount} ticket(s) sent to KDS).`);
+        showToast(`Fired Course ${courseNo} (${data.firedCount} ticket(s) sent to kitchen).`);
       }
     } finally {
       setBusy(false);
@@ -375,6 +390,24 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
         onContextUpdate(next);
         playClickTone();
         showToast('Marked served at table.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const markOrderDelivered = async (orderId: string, tableId?: string) => {
+    setBusy(true);
+    try {
+      const res = await fetch('/api/v1/waiter/mark-served', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ orderId, tableId }),
+      });
+      if (res.ok) {
+        onContextUpdate((await res.json()) as SystemContextPayload);
+        playClickTone();
+        showToast('Check marked delivered ✓');
       }
     } finally {
       setBusy(false);
@@ -432,7 +465,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
               <span className="hidden sm:inline-block rounded-md bg-slate-800 px-2 py-0.5 text-[10px] font-bold text-slate-300">
                 {ctx.branchName}
               </span>
-              {readyTickets.length > 0 && (
+              {!kdsOff && readyTickets.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setTab('READY')}
@@ -477,6 +510,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
             </span>
           </button>
 
+          {!kdsOff && (
           <button
             type="button"
             onClick={() => {
@@ -502,6 +536,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
             {voiceAlertsEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
             <span className="hidden md:inline">{voiceAlertsEnabled ? 'Ready Voice: ON' : 'Voice: OFF'}</span>
           </button>
+          )}
 
           {/* Desktop quick tab switcher */}
           <div className="hidden items-center gap-1 rounded-xl bg-slate-900 p-1 border border-slate-800 lg:flex">
@@ -509,7 +544,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
               [
                 { id: 'TABLES', label: 'Floor', count: ctx.tables.filter((t) => t.status !== 'FREE').length },
                 { id: 'ORDER', label: 'Order Pad', count: unsentCount },
-                { id: 'READY', label: 'Expo Ready', count: readyTickets.length + heldCourseTickets.length },
+                ...(kdsOff ? [] : [{ id: 'READY' as const, label: 'Expo Ready', count: readyTickets.length + heldCourseTickets.length }]),
                 { id: 'BILLS', label: 'Checks', count: activeTablesWithBills.length },
               ] as const
             ).map((t) => (
@@ -732,7 +767,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
                   <div className="flex items-center gap-2">
                     <select
                       value={selectedTable?.id || ''}
-                      onChange={(e) => setSelectedTableId(e.target.value)}
+                      onChange={(e) => { setSelectedTableId(e.target.value); const t = ctx.tables.find((x) => x.id === e.target.value); const g = Math.min(t?.guestsCount || 2, t?.seats || 2); setPersons(g); setOccupiedSeats(t?.occupiedSeatNos?.length ? t.occupiedSeatNos : Array.from({length:g},(_,i)=>i+1)); setActiveSeat(1); }}
                       className="rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-extrabold text-slate-900"
                     >
                       {ctx.tables.map((t) => (
@@ -751,23 +786,26 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
                     </button>
                   </div>
 
-                  {/* Seat Selector (Oracle Simphony / Toast) */}
-                  <div className="flex items-center gap-1">
-                    <span className="text-[10px] font-bold uppercase text-slate-400 mr-1">Seat:</span>
-                    {[1, 2, 3, 4, 5, 6].map((s) => (
-                      <button
-                        key={s}
-                        type="button"
-                        onClick={() => setActiveSeat(s)}
-                        className={`w-7 h-7 rounded-lg text-[11px] font-extrabold transition cursor-pointer ${
-                          activeSeat === s
-                            ? 'bg-slate-950 text-white'
-                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                        }`}
-                      >
-                        S{s}
-                      </button>
-                    ))}
+                  {/* Persons + occupied seats */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[10px] font-bold uppercase text-slate-400">Persons:</span>
+                    <button type="button" onClick={() => { const n=Math.max(1,persons-1); setPersons(n); setOccupiedSeats(Array.from({length:n},(_,i)=>i+1)); }} className="w-7 h-7 rounded-lg bg-slate-100 font-extrabold cursor-pointer">-</button>
+                    <span className="font-mono font-black text-sm w-6 text-center">{persons}</span>
+                    <button type="button" onClick={() => { const cap=selectedTable?.seats||persons; const n=Math.min(cap,persons+1); setPersons(n); setOccupiedSeats(Array.from({length:n},(_,i)=>i+1)); }} className="w-7 h-7 rounded-lg bg-slate-100 font-extrabold cursor-pointer">+</button>
+                    <span className="text-[10px] font-bold uppercase text-slate-400 ml-2">Seats ({occupiedSeats.length}/{selectedTable?.seats || 0} occupied):</span>
+                    {Array.from({length: selectedTable?.seats || 6},(_,i)=>i+1).map((seat) => {
+                      const occupied = occupiedSeats.includes(seat);
+                      return (
+                        <button key={seat} type="button" title={occupied ? 'Occupied - tap to set active / tap again to free' : 'Free seat'}
+                          onClick={() => {
+                            if (!occupied) { const next=[...occupiedSeats,seat].sort((a,b)=>a-b); setOccupiedSeats(next); setPersons(next.length); setActiveSeat(seat); }
+                            else if (activeSeat === seat && occupiedSeats.length > 1) { const next=occupiedSeats.filter((x)=>x!==seat); setOccupiedSeats(next); setPersons(next.length); setActiveSeat(next[0]); }
+                            else setActiveSeat(seat);
+                          }}
+                          className={`w-7 h-7 rounded-lg text-[11px] font-extrabold cursor-pointer ${activeSeat===seat ? 'bg-slate-950 text-white' : occupied ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-500'}`}>S{seat}</button>
+                      );
+                    })}
+                    {cartTotalPaisa > 0 && persons > 0 && <span className="text-[11px] font-bold text-slate-600">Per head: {formatMoney(Math.round(cartTotalPaisa/persons))}</span>}
                   </div>
                 </div>
 
@@ -1038,7 +1076,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
         )}
 
         {/* TAB 3: EXPO READY & HELD COURSES */}
-        {tab === 'READY' && (
+        {tab === 'READY' && !kdsOff && (
           <div className="mx-auto max-w-5xl space-y-5">
             <div className="space-y-3">
               <div className="flex items-center justify-between">
@@ -1152,6 +1190,30 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
                           {ord ? formatMoney(ord.totalPaisa) : formatMoney(0)}
                         </p>
                       </div>
+                      {kdsOff && ord && (
+                        <div className="space-y-1.5 border-y border-slate-100 py-2">
+                          {ord.items.map((it) => (
+                            <p key={it.lineId} className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                              <span className={ord.deliveredAt ? 'text-emerald-600' : 'text-slate-300'}>✓</span>
+                              {it.qty}× {it.name}
+                            </p>
+                          ))}
+                          {ord.deliveredAt ? (
+                            <p className="text-xs font-extrabold text-emerald-700">
+                              Delivered ✓{ord.deliveredBy ? ` by ${ord.deliveredBy}` : ''} · {new Date(ord.deliveredAt).toLocaleTimeString()}
+                            </p>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void markOrderDelivered(ord.id, tbl.id)}
+                              className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <CheckCircle2 className="w-4 h-4" /> Mark Delivered
+                            </button>
+                          )}
+                        </div>
+                      )}
                       <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
@@ -1223,12 +1285,12 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
       )}
 
       {/* Mobile Bottom Thumb Navigation */}
-      <nav className="fixed bottom-0 left-0 right-0 z-30 grid grid-cols-4 border-t border-slate-800 bg-slate-950 text-slate-400 lg:hidden">
+      <nav className={`fixed bottom-0 left-0 right-0 z-30 grid ${kdsOff ? 'grid-cols-3' : 'grid-cols-4'} border-t border-slate-800 bg-slate-950 text-slate-400 lg:hidden`}>
         {(
           [
             { id: 'TABLES', label: 'Floor', icon: Utensils, badge: 0 },
             { id: 'ORDER', label: 'Order Pad', icon: ShoppingBag, badge: unsentCount },
-            { id: 'READY', label: 'Expo', icon: Bell, badge: readyTickets.length },
+            ...(kdsOff ? [] : [{ id: 'READY' as const, label: 'Expo', icon: Bell, badge: readyTickets.length }]),
             { id: 'BILLS', label: 'Checks', icon: Receipt, badge: activeTablesWithBills.length },
           ] as const
         ).map((item) => {
@@ -1264,7 +1326,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
         currency={ctx.currency}
         unsentItems={cart}
         sentOrder={activeTableSentOrder}
-        guestsCount={selectedTable?.seats}
+        guestsCount={persons}
         isWithoutTax={isWithoutTaxBusiness}
         estimatedTaxPaisa={0}
         busy={busy}

@@ -8,6 +8,7 @@ import {
   Package,
   PackagePlus,
   Plus,
+  Printer,
   RefreshCw,
   Send,
   ShoppingCart,
@@ -15,12 +16,27 @@ import {
   Truck,
   Warehouse,
 } from 'lucide-react';
-import type { SystemContextPayload, WarehouseLocation, WarehouseStockBalance, WarehouseTransferOrder } from '../types/rektrs.ts';
+import type { StockMovement, SystemContextPayload, WarehouseLocation, WarehouseStockBalance, WarehouseTransferOrder } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
+import {
+  printStockMovementA4,
+  printStockMovementThermal,
+  printStockTransferA4,
+  printStockTransferThermal,
+  receiptPrinterFor,
+  resolveWarehouseLabel,
+  stockDirectionLabel,
+  stockMovementTypeLabel,
+  stockTransferDirection,
+  stockTransferStatusLabel,
+} from '../utils/transferPrint.ts';
 
 interface WarehouseOverviewPayload {
   totalStockValuationPaisa: number;
   warehouseCount: number;
+  totalIngredientCount?: number;
+  stockedIngredientCount?: number;
+  zeroStockIngredientCount?: number;
   pendingPoCount: number;
   inTransitTransferCount: number;
   lowStockForPoCount: number;
@@ -52,15 +68,32 @@ interface WarehouseOverviewPayload {
     suggestedTransferQty: number;
   }>;
   supplierPOs: SystemContextPayload['enterprise']['supplierPOs'];
+  grns?: Array<{
+    grnNumber: string; supplierName: string; vendorInvoiceNumber: string;
+    warehouseName: string; status: string; lineCount: number;
+    receivedLineCount: number; holdLineCount: number; totalPaisa: number;
+    receivedValuePaisa: number; journalRef: string; receivedAt: string; receivedBy: string;
+  }>;
+  receivedGrnCount?: number;
+  grnHoldLineCount?: number;
+  inventoryItems?: Array<{
+    ingredientId: string; name: string; unit: string; stockQty: number;
+    mainWarehouseQty: number; avgCostPaisa: number; valuePaisa: number;
+    purchaseQty: number | null; purchaseUnit: string | null;
+    purchaseRatePaisa: number | null; vendorInvoiceNumber: string | null;
+    grnNumber: string | null; grnStatus: string | null;
+  }>;
   transfers: WarehouseTransferOrder[];
+  movements?: StockMovement[];
 }
 
 interface WarehouseErpConsoleProps {
   ctx: SystemContextPayload;
   onRefresh: (next: SystemContextPayload) => void;
+  embedded?: boolean;
 }
 
-export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, onRefresh }) => {
+export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, onRefresh, embedded = false }) => {
   const [tab, setTab] = useState<'OVERVIEW' | 'AUTO_PO' | 'GRN' | 'TRANSFERS' | 'BLIND_COUNT'>('OVERVIEW');
   const [overview, setOverview] = useState<WarehouseOverviewPayload | null>(null);
   const [loading, setLoading] = useState(false);
@@ -90,11 +123,13 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
     new Date(Date.now() + 14 * 86400_000).toISOString().slice(0, 10)
   );
 
-  // Manual Transfer form
+  // Stock issue / return / transfer form (multi-line)
+  const [trfKind, setTrfKind] = useState<WarehouseTransferOrder['kind']>('KITCHEN_REQUISITION');
   const [trfFromId, setTrfFromId] = useState('wh-main');
   const [trfToId, setTrfToId] = useState('wh-kitchen');
-  const [trfIngId, setTrfIngId] = useState(ctx.ingredients[0]?.id || '');
-  const [trfQty, setTrfQty] = useState('5');
+  const [trfLines, setTrfLines] = useState<Array<{ ingredientId: string; qty: string }>>([
+    { ingredientId: ctx.ingredients[0]?.id || '', qty: '5' },
+  ]);
 
   // Blind Stock Count state
   const [countWhId, setCountWhId] = useState('wh-main');
@@ -134,7 +169,7 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
         }
       }
     } catch {
-      notify('err', 'Failed to load Warehouse ERP overview.');
+      notify('err', 'Failed to load Warehouse & Inventory overview.');
     } finally {
       setLoading(false);
     }
@@ -248,7 +283,11 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
 
   const handleCreateTransfer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!trfIngId || !(Number(trfQty) > 0)) return;
+    const lines = trfLines
+      .filter((l) => l.ingredientId && Number(l.qty) > 0)
+      .map((l) => ({ ingredientId: l.ingredientId, requestedQty: Number(l.qty) }));
+    if (lines.length === 0) return notify('err', 'Add at least one item with quantity.');
+    if (trfFromId === trfToId) return notify('err', 'From and To warehouse must be different.');
     setBusy(true);
     try {
       const res = await fetch('/api/v1/warehouses/transfers', {
@@ -257,19 +296,25 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
         body: JSON.stringify({
           fromWarehouseId: trfFromId,
           toWarehouseId: trfToId,
-          lines: [{ ingredientId: trfIngId, requestedQty: Number(trfQty) }],
+          kind: trfKind,
+          lines,
         }),
       });
       const data = await res.json();
       if (!res.ok) return notify('err', data.message || 'Transfer creation failed');
-      notify('ok', `Store Issue Note ${data.transfer?.transferNo || ''} requested!`);
+      notify('ok', `${stockMovementTypeLabel(trfKind)} ${data.transfer?.transferNo || ''} requested!`);
+      setTrfLines([{ ingredientId: ctx.ingredients[0]?.id || '', qty: '5' }]);
       await loadOverview();
     } finally {
       setBusy(false);
     }
   };
 
-  const handleTransferAction = async (transferId: string, action: 'issue' | 'receive') => {
+  const balanceOf = (warehouseId: string, ingredientId: string) =>
+    overview?.balances.find((b) => b.warehouseId === warehouseId && b.ingredientId === ingredientId)
+      ?.qtyOnHand;
+
+  const handleTransferAction = async (transferId: string, action: 'approve' | 'issue' | 'receive') => {
     setBusy(true);
     try {
       const res = await fetch(`/api/v1/warehouses/transfers/${transferId}/${action}`, {
@@ -280,11 +325,37 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
       const data = await res.json();
       if (!res.ok) return notify('err', data.message || `Transfer ${action} failed`);
       if (data.context) onRefresh(data.context);
-      notify('ok', `Transfer ${action === 'issue' ? 'issued (In-Transit)' : 'received into destination warehouse'}!`);
+      notify(
+        'ok',
+        action === 'approve'
+          ? 'Note approved — ready to dispatch.'
+          : action === 'issue'
+            ? 'Stock dispatched (out of From warehouse, in transit).'
+            : 'Stock received into To warehouse.'
+      );
       await loadOverview();
     } finally {
       setBusy(false);
     }
+  };
+
+  const handlePrintTransferA4 = (trf: WarehouseTransferOrder) => {
+    printStockTransferA4(trf, overview?.warehouses, ctx.branchName);
+  };
+
+  const handlePrintTransferThermal = async (trf: WarehouseTransferOrder) => {
+    const job = await printStockTransferThermal(
+      trf,
+      overview?.warehouses,
+      ctx.branchName,
+      receiptPrinterFor(ctx)
+    );
+    notify(job.printStatus === 'PRINTED' ? 'ok' : 'err', job.statusMessage);
+  };
+
+  const handlePrintMovementReceipt = async (movement: StockMovement) => {
+    const job = await printStockMovementThermal(movement, ctx.branchName, receiptPrinterFor(ctx));
+    notify(job.printStatus === 'PRINTED' ? 'ok' : 'err', job.statusMessage);
   };
 
   const handleSubmitBlindCount = async () => {
@@ -315,14 +386,14 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
     }
   };
 
-  const pendingPOs = (overview?.supplierPOs || []).filter((p) => p.status !== 'RECEIVED_GRN');
+  const pendingPOs = (overview?.supplierPOs || []).filter((p) => p.status !== 'RECEIVED_GRN' && p.status !== 'GRN_HOLD');
   const selectedPo = pendingPOs.find((p) => p.id === selectedPoId);
   const grnSubtotalPaisa = Math.round((Number(grnQty) || 0) * (Number(grnRatePkr) || 0) * 100);
   const grnTaxPaisa = Math.round((grnSubtotalPaisa * (Number(grnTaxPct) || 0)) / 100);
   const grnTotalPaisa = grnSubtotalPaisa + grnTaxPaisa;
 
   return (
-    <div className="h-full overflow-y-auto bg-[#F8FAFC] p-5 md:p-6">
+    <div className={embedded ? 'bg-[#F8FAFC] p-5 md:p-6' : 'h-full overflow-y-auto bg-[#F8FAFC] p-5 md:p-6'}>
       {toast && (
         <div
           className={`fixed bottom-5 right-5 z-50 px-4 py-3 text-white text-sm font-semibold rounded-xl shadow-lg ${
@@ -339,7 +410,7 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
           <div>
             <h2 className="text-xl font-bold text-slate-900 flex items-center gap-2">
               <Warehouse className="w-6 h-6 text-indigo-600" />
-              Warehouse ERP &amp; Procurement Command Center
+              Warehouse &amp; Inventory
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               Multi-Warehouse Stock, Kitchen Par-Level Auto-Replenishment, WhatsApp Auto-PO, GRN with Odoo Purchase Input Tax (GL 1150) &amp; Blind Variance Counts
@@ -376,7 +447,7 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
         {/* KPI Strip */}
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
           <div className="bg-white border border-slate-200 rounded-xl p-4">
-            <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Stock Value</p>
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Stock Valuation</p>
             <p className="text-lg font-bold font-mono-tabular text-slate-900 mt-1">
               {formatPKR(overview?.totalStockValuationPaisa || 0)}
             </p>
@@ -394,9 +465,9 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
             </p>
           </div>
           <div className="bg-white border border-slate-200 rounded-xl p-4">
-            <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Pending POs (GRN)</p>
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">GRNs Received</p>
             <p className="text-lg font-bold font-mono-tabular text-emerald-700 mt-1">
-              {overview?.pendingPoCount || 0} Open
+              {overview?.receivedGrnCount || 0} Received{(overview?.grnHoldLineCount || 0) > 0 ? ` · ${overview?.grnHoldLineCount} Hold` : ''}
             </p>
           </div>
           <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -413,7 +484,7 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
             { id: 'OVERVIEW', label: 'Warehouses & Par Alerts', icon: Building2 },
             { id: 'AUTO_PO', label: 'Auto-Reorder POs', icon: ShoppingCart },
             { id: 'GRN', label: 'Receive GRN (Tax + Batch)', icon: PackagePlus },
-            { id: 'TRANSFERS', label: 'Store Transfers (SIN)', icon: ArrowRightLeft },
+            { id: 'TRANSFERS', label: 'Stock Issue / Return / Transfer', icon: ArrowRightLeft },
             { id: 'BLIND_COUNT', label: 'Blind Stock Count', icon: ClipboardCheck },
           ].map((t) => {
             const Icon = t.icon;
@@ -449,7 +520,7 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
                     <h3 className="text-sm font-bold text-slate-900">{wh.name}</h3>
                     <div className="grid grid-cols-3 gap-2 pt-2 border-t border-slate-100 text-xs">
                       <div>
-                        <span className="text-slate-400 block">SKUs</span>
+                        <span className="text-slate-400 block">Items in Stock</span>
                         <span className="font-bold text-slate-800">{wh.skuCount}</span>
                       </div>
                       <div>
@@ -469,6 +540,41 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
                 ))}
               </div>
 
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                <h3 className="text-sm font-bold text-slate-900">All Inventory Items ({overview?.totalIngredientCount ?? ctx.ingredients.length})</h3>
+                <p className="text-xs text-slate-500">{overview?.stockedIngredientCount ?? ctx.ingredients.filter((i)=>i.stockQty>0).length} items in stock · {overview?.zeroStockIngredientCount ?? ctx.ingredients.filter((i)=>!(i.stockQty>0)).length} items with zero stock. Purchasing stock is included in Main Warehouse.</p>
+                <div className="max-h-96 overflow-auto border border-slate-100 rounded-lg">
+                  <table className="w-full text-xs"><thead className="bg-slate-50 sticky top-0"><tr><th className="text-left p-2">Item</th><th className="text-left p-2">Unit</th><th className="text-right p-2">Pricing Quantity</th><th className="text-right p-2">Purchase Rate</th><th className="text-right p-2">Stock (Main)</th><th className="text-right p-2">Avg Cost</th><th className="text-right p-2">Stock Value</th><th className="text-left p-2">GRN</th></tr></thead>
+                  <tbody>{(overview?.inventoryItems && overview.inventoryItems.length > 0 ? overview.inventoryItems : ctx.ingredients.map((ing) => ({ ingredientId: ing.id, name: ing.name, unit: ing.unit, stockQty: ing.stockQty, mainWarehouseQty: ing.stockQty, avgCostPaisa: ing.avgCostPaisa, valuePaisa: Math.round(ing.stockQty * ing.avgCostPaisa), purchaseQty: null, purchaseUnit: null, purchaseRatePaisa: null, vendorInvoiceNumber: null, grnNumber: null, grnStatus: null }))).map((ing)=>(<tr key={ing.ingredientId} className="border-t border-slate-100"><td className="p-2 font-medium">{ing.name}</td><td className="p-2">{ing.unit}</td><td className="p-2 text-right font-mono-tabular">{ing.purchaseQty !== null && ing.purchaseQty !== undefined ? `${ing.purchaseQty} ${ing.purchaseUnit || ''}` : '—'}</td><td className="p-2 text-right">{ing.purchaseRatePaisa ? formatPKR(ing.purchaseRatePaisa) : '—'}</td><td className="p-2 text-right font-mono-tabular">{ing.mainWarehouseQty}</td><td className="p-2 text-right">{ing.avgCostPaisa ? formatPKR(ing.avgCostPaisa) : '—'}</td><td className="p-2 text-right font-mono-tabular font-bold">{formatPKR(ing.valuePaisa)}</td><td className="p-2 font-mono">{ing.grnNumber || '—'}</td></tr>))}</tbody></table>
+                </div>
+              </div>
+              <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                <h3 className="text-sm font-bold text-slate-900">Goods Received Notes (GRN) — Vendor Bill → GRN → Main Warehouse → Ledger</h3>
+                <p className="text-xs text-slate-500">Every vendor bill is received through a GRN into Main Warehouse; the ledger journal reference is shown for each receipt. Hold lines are not added to stock until identified.</p>
+                {(overview?.grns || []).length === 0 ? (
+                  <p className="text-xs text-slate-500">—</p>
+                ) : (
+                  <div className="overflow-x-auto"><table className="w-full text-xs">
+                    <thead className="bg-slate-50 text-slate-500"><tr>
+                      <th className="text-left p-2">GRN Number</th><th className="text-left p-2">Vendor Bill</th>
+                      <th className="text-left p-2">Supplier</th><th className="text-left p-2">Warehouse</th>
+                      <th className="text-right p-2">Lines Received</th><th className="text-right p-2">Received Value</th>
+                      <th className="text-left p-2">Ledger</th><th className="text-left p-2">Status</th>
+                    </tr></thead>
+                    <tbody>{(overview?.grns || []).map((g) => (
+                      <tr key={g.grnNumber} className="border-t border-slate-100">
+                        <td className="p-2 font-mono font-bold">{g.grnNumber}</td>
+                        <td className="p-2">{g.vendorInvoiceNumber || '—'}</td>
+                        <td className="p-2">{g.supplierName}</td>
+                        <td className="p-2">{g.warehouseName}</td>
+                        <td className="p-2 text-right font-mono-tabular">{g.receivedLineCount}/{g.lineCount}{g.holdLineCount > 0 ? ` (${g.holdLineCount} hold)` : ''}</td>
+                        <td className="p-2 text-right font-mono-tabular font-bold text-emerald-700">{formatPKR(g.receivedValuePaisa)}</td>
+                        <td className="p-2 font-mono">{g.journalRef || '—'}</td>
+                        <td className="p-2"><span className={`px-2 py-0.5 rounded-full font-semibold ${g.status === 'RECEIVED' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>{g.status === 'RECEIVED' ? 'Received' : g.status === 'RECEIVED_WITH_HOLD' ? 'Received · Hold lines' : 'Hold'}</span></td>
+                      </tr>))}
+                    </tbody></table></div>
+                )}
+              </div>
               {/* Kitchen Par-Level Replenishment Suggestions */}
               <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
                 <div className="flex items-center justify-between">
@@ -663,7 +769,7 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
                         <td className="py-2.5 px-3 text-slate-700">{po.supplierName}</td>
                         <td className="py-2.5 px-3 font-semibold text-slate-800">{po.ingredientName}</td>
                         <td className="py-2.5 px-3 font-mono-tabular">
-                          {po.qty} {po.unit}
+                          {po.purchaseQty !== undefined ? `${po.purchaseQty} ${po.purchaseUnit || ''} (${po.qty} ${po.unit})` : `${po.qty} ${po.unit}`}
                         </td>
                         <td className="py-2.5 px-3 font-mono-tabular font-semibold">{formatPKR(po.totalPaisa)}</td>
                         <td className="py-2.5 px-3">
@@ -674,11 +780,11 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
                                 : 'bg-amber-50 text-amber-700'
                             }`}
                           >
-                            {po.status === 'RECEIVED_GRN' ? `GRN ${po.grnNumber || 'Posted'}` : po.status}
+                            {po.status === 'RECEIVED_GRN' ? `${po.grnNumber || 'GRN'} · Received` : po.status === 'GRN_HOLD' ? `${po.grnNumber || 'GRN'} · Hold` : po.status}
                           </span>
                         </td>
                         <td className="py-2.5 px-3 text-right">
-                          {po.status !== 'RECEIVED_GRN' && (
+                          {po.status !== 'RECEIVED_GRN' && po.status !== 'GRN_HOLD' && (
                             <button
                               type="button"
                               onClick={() => {
@@ -839,109 +945,319 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
           </form>
         )}
 
-        {/* TAB 4: STORE TRANSFERS (SIN) */}
+        {/* TAB 4: STOCK ISSUE / RETURN / TRANSFER + MOVEMENT HISTORY */}
         {tab === 'TRANSFERS' && (
           <div className="space-y-4">
             <form onSubmit={handleCreateTransfer} className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-              <h3 className="text-sm font-bold text-slate-900">Create Store Issue Note (Warehouse → Kitchen Transfer)</h3>
-              <div className="grid grid-cols-1 md:grid-cols-5 gap-3 text-xs">
-                <select
-                  value={trfFromId}
-                  onChange={(e) => setTrfFromId(e.target.value)}
-                  className="h-10 px-2.5 border border-slate-300 rounded-lg"
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Stock Issue / Return / Transfer Note</h3>
+                <p className="text-xs text-slate-500">
+                  Choose where stock goes from and to — Main, Kitchen, Barbecue or Bar. Flow: Requested → Approved → Dispatched → Received. Balances and ledger update on dispatch and receipt.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                <label className="font-semibold text-slate-700">
+                  Movement Type
+                  <select
+                    value={trfKind}
+                    onChange={(e) => {
+                      const kind = e.target.value as WarehouseTransferOrder['kind'];
+                      setTrfKind(kind);
+                      if (kind === 'RETURN_TO_MAIN') {
+                        setTrfFromId('wh-kitchen');
+                        setTrfToId('wh-main');
+                      } else if (kind === 'KITCHEN_REQUISITION') {
+                        setTrfFromId('wh-main');
+                        setTrfToId('wh-kitchen');
+                      }
+                    }}
+                    className="mt-1 w-full h-10 px-2.5 border border-slate-300 rounded-lg font-normal"
+                  >
+                    <option value="KITCHEN_REQUISITION">Stock Issue (to Kitchen)</option>
+                    <option value="RETURN_TO_MAIN">Stock Return (wapas)</option>
+                    <option value="INTER_BRANCH">Stock Transfer (warehouse to warehouse)</option>
+                  </select>
+                </label>
+                <label className="font-semibold text-slate-700">
+                  From Warehouse (stock yahan se jayega)
+                  <select
+                    value={trfFromId}
+                    onChange={(e) => setTrfFromId(e.target.value)}
+                    className="mt-1 w-full h-10 px-2.5 border border-slate-300 rounded-lg font-normal"
+                  >
+                    {(overview?.warehouses || []).map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name} ({w.code})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="font-semibold text-slate-700">
+                  To Warehouse (stock yahan aayega)
+                  <select
+                    value={trfToId}
+                    onChange={(e) => setTrfToId(e.target.value)}
+                    className="mt-1 w-full h-10 px-2.5 border border-slate-300 rounded-lg font-normal"
+                  >
+                    {(overview?.warehouses || []).map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name} ({w.code})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <p className="text-xs font-semibold text-indigo-700">
+                {stockDirectionLabel(trfKind === 'RETURN_TO_MAIN' ? 'RETURN' : 'OUT')}:{' '}
+                {resolveWarehouseLabel(trfFromId, overview?.warehouses)} →{' '}
+                {resolveWarehouseLabel(trfToId, overview?.warehouses)}
+              </p>
+              <div className="space-y-2">
+                {trfLines.map((line, idx) => {
+                  const ing = ctx.ingredients.find((i) => i.id === line.ingredientId);
+                  const fromBal = line.ingredientId ? balanceOf(trfFromId, line.ingredientId) : undefined;
+                  const toBal = line.ingredientId ? balanceOf(trfToId, line.ingredientId) : undefined;
+                  return (
+                    <div key={idx} className="grid grid-cols-1 md:grid-cols-12 gap-2 text-xs items-center">
+                      <select
+                        value={line.ingredientId}
+                        onChange={(e) =>
+                          setTrfLines((prev) =>
+                            prev.map((l, i) => (i === idx ? { ...l, ingredientId: e.target.value } : l))
+                          )
+                        }
+                        className="md:col-span-5 h-10 px-2.5 border border-slate-300 rounded-lg"
+                        aria-label="Item"
+                      >
+                        <option value="">Select item...</option>
+                        {ctx.ingredients.map((item) => (
+                          <option key={item.id} value={item.id}>
+                            {item.name} ({item.unit})
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="number"
+                        step="0.001"
+                        min="0"
+                        value={line.qty}
+                        onChange={(e) =>
+                          setTrfLines((prev) =>
+                            prev.map((l, i) => (i === idx ? { ...l, qty: e.target.value } : l))
+                          )
+                        }
+                        placeholder="Qty"
+                        className="md:col-span-2 h-10 px-3 border border-slate-300 rounded-lg font-mono-tabular"
+                        aria-label="Quantity"
+                      />
+                      <span className="md:col-span-4 text-slate-500">
+                        {ing
+                          ? `Balance — From: ${fromBal ?? 0} ${ing.unit} · To: ${toBal ?? 0} ${ing.unit}`
+                          : 'Select an item to see both balances.'}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={trfLines.length <= 1}
+                        onClick={() => setTrfLines((prev) => prev.filter((_, i) => i !== idx))}
+                        className="md:col-span-1 h-10 text-rose-700 font-semibold disabled:opacity-40 cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setTrfLines((prev) => [...prev, { ingredientId: ctx.ingredients[0]?.id || '', qty: '1' }])
+                  }
+                  className="h-10 px-4 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold rounded-lg cursor-pointer"
                 >
-                  {(overview?.warehouses || []).map((w) => (
-                    <option key={w.id} value={w.id}>
-                      From: {w.code}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  value={trfToId}
-                  onChange={(e) => setTrfToId(e.target.value)}
-                  className="h-10 px-2.5 border border-slate-300 rounded-lg"
-                >
-                  {(overview?.warehouses || []).map((w) => (
-                    <option key={w.id} value={w.id}>
-                      To: {w.code}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  value={trfIngId}
-                  onChange={(e) => setTrfIngId(e.target.value)}
-                  className="h-10 px-2.5 border border-slate-300 rounded-lg"
-                >
-                  {ctx.ingredients.map((ing) => (
-                    <option key={ing.id} value={ing.id}>
-                      {ing.name} ({ing.unit})
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="number"
-                  step="0.1"
-                  value={trfQty}
-                  onChange={(e) => setTrfQty(e.target.value)}
-                  placeholder="Qty"
-                  className="h-10 px-3 border border-slate-300 rounded-lg font-mono-tabular"
-                />
+                  Add Item
+                </button>
                 <button
                   type="submit"
                   disabled={busy}
-                  className="h-10 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg cursor-pointer"
+                  className="h-10 px-5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-50"
                 >
-                  Request SIN Transfer
+                  Request {stockMovementTypeLabel(trfKind)}
                 </button>
               </div>
             </form>
 
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-              <h3 className="text-sm font-bold text-slate-900">Active &amp; Completed Store Issue Notes</h3>
+              <h3 className="text-sm font-bold text-slate-900">Stock Issue / Return / Transfer Notes</h3>
               {(overview?.transfers.length || 0) === 0 ? (
-                <p className="text-xs text-slate-500">No warehouse transfers yet.</p>
+                <p className="text-xs text-slate-500">No stock issue, return or transfer notes yet.</p>
               ) : (
                 <div className="space-y-2.5">
                   {overview?.transfers.map((trf) => (
                     <div
                       key={trf.id}
-                      className="p-3.5 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-3 text-xs"
+                      className="p-3.5 border border-slate-200 rounded-lg space-y-2 text-xs"
                     >
-                      <div>
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <p className="font-bold text-slate-900">
+                            {trf.transferNo} · {stockMovementTypeLabel(trf.kind)} ·{' '}
+                            {stockDirectionLabel(stockTransferDirection(trf))}
+                          </p>
+                          <p className="text-slate-600">
+                            From: <strong>{resolveWarehouseLabel(trf.fromWarehouseId, overview?.warehouses)}</strong>{' '}
+                            → To: <strong>{resolveWarehouseLabel(trf.toWarehouseId, overview?.warehouses)}</strong>
+                          </p>
+                          <p className="text-slate-500">
+                            {trf.lines.length} line(s) · Value {formatPKR(trf.totalValuePaisa)} · Status:{' '}
+                            <strong className="text-indigo-700">{stockTransferStatusLabel(trf.status)}</strong>
+                            {trf.requestedBy ? ` · Requested by ${trf.requestedBy}` : ''}
+                            {trf.approvedBy ? ` · Approved by ${trf.approvedBy}` : ''}
+                            {trf.issuedBy ? ` · Issued by ${trf.issuedBy}` : ''}
+                            {trf.receivedBy ? ` · Received by ${trf.receivedBy}` : ''}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => void handlePrintTransferThermal(trf)}
+                            className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-lg cursor-pointer inline-flex items-center gap-1"
+                          >
+                            <Printer className="w-3.5 h-3.5" /> Print Receipt
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handlePrintTransferA4(trf)}
+                            className="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold rounded-lg cursor-pointer inline-flex items-center gap-1"
+                          >
+                            <Printer className="w-3.5 h-3.5" /> Print A4
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handlePrintTransferThermal(trf)}
+                            className="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold rounded-lg cursor-pointer inline-flex items-center gap-1"
+                          >
+                            <Printer className="w-3.5 h-3.5" /> Print Thermal
+                          </button>
+                          {trf.status === 'REQUESTED' && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleTransferAction(trf.id, 'approve')}
+                              className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg cursor-pointer"
+                            >
+                              Approve
+                            </button>
+                          )}
+                          {(trf.status === 'REQUESTED' || trf.status === 'APPROVED') && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleTransferAction(trf.id, 'issue')}
+                              className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-lg cursor-pointer"
+                            >
+                              Dispatch Stock
+                            </button>
+                          )}
+                          {trf.status === 'ISSUED_IN_TRANSIT' && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => void handleTransferAction(trf.id, 'receive')}
+                              className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg cursor-pointer"
+                            >
+                              Receive at Destination
+                            </button>
+                          )}
+                          {trf.status === 'RECEIVED' && (
+                            <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+                              <CheckCircle2 className="w-4 h-4" /> Completed
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left">
+                          <thead className="text-slate-500 border-b border-slate-100">
+                            <tr>
+                              <th className="py-1 pr-3">Item</th>
+                              <th className="py-1 pr-3 text-right">Requested</th>
+                              <th className="py-1 pr-3 text-right">Issued</th>
+                              <th className="py-1 pr-3 text-right">Received</th>
+                              <th className="py-1 pr-3 text-right">From Balance</th>
+                              <th className="py-1 text-right">To Balance</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-50">
+                            {trf.lines.map((line) => (
+                              <tr key={line.ingredientId}>
+                                <td className="py-1 pr-3 font-semibold text-slate-800">{line.ingredientName}</td>
+                                <td className="py-1 pr-3 text-right font-mono-tabular">{line.requestedQty} {line.unit}</td>
+                                <td className="py-1 pr-3 text-right font-mono-tabular">{line.issuedQty || '—'}{line.issuedQty ? ` ${line.unit}` : ''}</td>
+                                <td className="py-1 pr-3 text-right font-mono-tabular">{line.receivedQty || '—'}{line.receivedQty ? ` ${line.unit}` : ''}</td>
+                                <td className="py-1 pr-3 text-right font-mono-tabular">{balanceOf(trf.fromWarehouseId, line.ingredientId) ?? 0} {line.unit}</td>
+                                <td className="py-1 text-right font-mono-tabular">{balanceOf(trf.toWarehouseId, line.ingredientId) ?? 0} {line.unit}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">Stock Movement History</h3>
+                <p className="text-xs text-slate-500">
+                  Every issue, return, transfer and goods receipt — which warehouse stock left, where it went, and whether it came back. Print a receipt for any movement.
+                </p>
+              </div>
+              {(overview?.movements?.length || 0) === 0 ? (
+                <p className="text-xs text-slate-500">No stock movements recorded yet.</p>
+              ) : (
+                <div className="space-y-2">
+                  {(overview?.movements || []).map((movement) => (
+                    <div
+                      key={movement.id}
+                      className="p-3 border border-slate-200 rounded-lg flex flex-wrap items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="min-w-0">
                         <p className="font-bold text-slate-900">
-                          {trf.transferNo} · {trf.fromWarehouseId} → {trf.toWarehouseId}
+                          {movement.reference} · {stockMovementTypeLabel(movement.movementType)} ·{' '}
+                          <span className={movement.direction === 'IN' ? 'text-emerald-700' : movement.direction === 'RETURN' ? 'text-amber-700' : 'text-indigo-700'}>
+                            {stockDirectionLabel(movement.direction)}
+                          </span>{' '}
+                          · {stockTransferStatusLabel(movement.status)}
+                        </p>
+                        <p className="text-slate-600">
+                          From: <strong>{movement.fromLabel}</strong> → To: <strong>{movement.toLabel}</strong>
                         </p>
                         <p className="text-slate-500">
-                          {trf.lines.length} line(s) · Value {formatPKR(trf.totalValuePaisa)} · Status:{' '}
-                          <strong className="text-indigo-700">{trf.status}</strong>
+                          {movement.lines.map((l) => `${l.qty} ${l.unit} ${l.ingredientName}`).join(', ')}
+                          {' · '}{formatPKR(movement.totalValuePaisa)}
+                          {' · '}{new Date(movement.createdAt).toLocaleString('en-PK')}
+                          {movement.issuedBy ? ` · Issued by ${movement.issuedBy}` : ''}
+                          {movement.receivedBy ? ` · Received by ${movement.receivedBy}` : ''}
                         </p>
                       </div>
-                      <div className="flex items-center gap-2">
-                        {trf.status === 'REQUESTED' && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void handleTransferAction(trf.id, 'issue')}
-                            className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white font-semibold rounded-lg cursor-pointer"
-                          >
-                            Issue Stock (Dispatch)
-                          </button>
-                        )}
-                        {trf.status === 'ISSUED_IN_TRANSIT' && (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => void handleTransferAction(trf.id, 'receive')}
-                            className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-lg cursor-pointer"
-                          >
-                            Receive at Destination
-                          </button>
-                        )}
-                        {trf.status === 'RECEIVED' && (
-                          <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
-                            <CheckCircle2 className="w-4 h-4" /> Completed
-                          </span>
-                        )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handlePrintMovementReceipt(movement)}
+                          className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white font-semibold rounded-lg cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <Printer className="w-3.5 h-3.5" /> Print Receipt
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => printStockMovementA4(movement, ctx.branchName)}
+                          className="px-3 py-1.5 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 font-semibold rounded-lg cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <Printer className="w-3.5 h-3.5" /> Print A4
+                        </button>
                       </div>
                     </div>
                   ))}

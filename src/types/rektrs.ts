@@ -6,7 +6,7 @@ export type ModuleId =
   | 'P-01' | 'P-02' | 'P-03' | 'P-04' | 'P-05' | 'P-06' | 'P-07' | 'P-08' | 'P-09'
   | 'E-01' | 'E-02' | 'E-03' | 'E-04' | 'E-05' | 'E-06' | 'E-07' | 'E-08';
 
-export type UserRole = 'PLATFORM_ADMIN' | 'OWNER' | 'MANAGER' | 'CASHIER' | 'WAITER' | 'KITCHEN' | 'ACCOUNTANT';
+export type UserRole = 'PLATFORM_ADMIN' | 'OWNER' | 'MANAGER' | 'CASHIER' | 'WAITER' | 'KITCHEN' | 'ACCOUNTANT' | 'STAFF';
 export type CurrencyCode = 'PKR' | 'AED' | 'SAR' | 'KWD' | 'BHD' | 'GBP';
 
 export interface TenantSummary {
@@ -238,6 +238,26 @@ export interface StaffMember {
     verifiedAt: string;
   };
   weeklyRoster?: Record<'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | 'Sat' | 'Sun', 'Morning 10-6' | 'Evening 6-2' | 'OFF'>;
+  // HR Employee Master (Phase 1): employee record is separate from system
+  // login. HR-only staff (cleaning, janitor, kitchen helper) have
+  // systemAccess=false and no PIN; they never appear on POS login surfaces.
+  employeeCode?: string;
+  phone?: string;
+  fatherName?: string;
+  cnic?: string;
+  emergencyContact?: string;
+  department?: string;
+  designation?: string;
+  employmentType?: 'FULL_TIME' | 'PART_TIME' | 'DAILY_WAGE' | 'CONTRACT' | 'OUTSOURCED';
+  salaryType?: 'MONTHLY' | 'DAILY' | 'HOURLY';
+  dailyRatePaisa?: number;
+  joiningDate?: string;
+  probationEndDate?: string;
+  supervisorName?: string;
+  systemAccess?: boolean;
+  medicalCertificateRequired?: boolean;
+  hrStatus?: 'ACTIVE' | 'ON_LEAVE' | 'LEFT' | 'TERMINATED';
+  lastWorkingDay?: string;
 }
 
 export interface ModuleManifest {
@@ -348,17 +368,26 @@ export interface ImportBatchRecord {
   createdAt: string;
 }
 
+export interface MenuSection {
+  id: string;
+  name: string;
+  urduName?: string;
+  sortOrder: number;
+  active: boolean;
+  station?: MenuItem['station'];
+}
+
 export interface MenuItem {
   id: string;
   code?: string;
   deliveryPackagingIngredientId?: string;
   name: string;
   urduName?: string;
-  category: 'Burgers' | 'BBQ' | 'Karahi' | 'Deals' | 'Sides' | 'Drinks';
+  category: string; // Menu section name (Menu Sections master)
   pricePaisa: number;
   happyHourPricePaisa?: number;
   prepMinutes: number;
-  station: 'Grill' | 'Tandoor' | 'Fryer' | 'Drinks' | 'Karahi';
+  station: 'Grill' | 'Tandoor' | 'Fryer' | 'Drinks' | 'Karahi' | 'BBQ' | 'Chinese' | 'Rice & Biryani' | 'Fast Food' | 'Continental' | 'Soup' | 'Salad & Raita' | 'Dessert' | 'Tea & Juice';
   barcode: string;
   imageUrl?: string;
   soldOut86: boolean;
@@ -484,6 +513,7 @@ export interface Order {
   serviceChargePaisa?: number;
   taxExempt?: boolean;
   guestsCount?: number;
+  occupiedSeatNos?: number[];
   orderNote?: string;
   totalPaisa: number;
   tenders: TenderLine[];
@@ -492,6 +522,8 @@ export interface Order {
   fiscalProvider?: string;
   createdAt: string;
   paidAt?: string;
+  deliveredAt?: string;
+  deliveredBy?: string;
   voidReason?: string;
   voidReasonCode?: string;
   voidAuthMode?: 'OWNER_SESSION_OIDC' | 'MANAGER_PIN_OVERRIDE';
@@ -543,6 +575,7 @@ export interface FloorTable {
   status: 'FREE' | 'OCCUPIED' | 'FOOD_READY' | 'BILLED';
   activeOrderId?: string;
   guestsCount?: number;
+  occupiedSeatNos?: number[];
   seatedMinutes?: number;
   billPaisa?: number;
   qrApprovalPending?: boolean;
@@ -609,7 +642,7 @@ export interface Ingredient {
 
 export interface StockLog {
   id: string;
-  type: 'MANDI_PURCHASE' | 'MANDI_RATE_UPDATE' | 'WASTAGE' | 'STAFF_MEAL' | 'RECIPE_DEPLETION' | 'STOCK_COUNT_VARIANCE' | 'GRN_RECEIPT' | 'VOID_RESTORE';
+  type: 'MANDI_PURCHASE' | 'MANDI_RATE_UPDATE' | 'WASTAGE' | 'STAFF_MEAL' | 'RECIPE_DEPLETION' | 'STOCK_COUNT_VARIANCE' | 'GRN_RECEIPT' | 'VOID_RESTORE' | 'PURCHASE';
   ingredientName: string;
   qtyDelta: number;
   unit: string;
@@ -617,6 +650,10 @@ export interface StockLog {
   reason?: string;
   authorizedBy?: string;
   createdAt: string;
+  ingredientId?: string;
+  warehouseId?: string;
+  grnNumber?: string;
+  vendorInvoiceNumber?: string;
 }
 
 export interface Rider {
@@ -696,7 +733,10 @@ export interface Customer {
 }
 
 export interface GiftCard {
+  id?: string;
   code: string;
+  /** Hash of the 4-digit redemption PIN. Never sent to clients. */
+  pinHash?: string;
   balancePaisa: number;
   issuedTo: string;
   initialValuePaisa?: number;
@@ -930,18 +970,59 @@ export interface DeviceSessionRecord {
   isCurrent?: boolean;
 }
 
+export interface PrintCustomField {
+  id: string;
+  label: string;
+  value: string;
+  showLabel: boolean;
+}
+/** Print Station field selection: konsi system field bill par aye, konsi nahi. */
+export interface PrintFieldSelection {
+  businessName: boolean; logo: boolean; branch: boolean; address: boolean;
+  phone: boolean; ntn: boolean; strn: boolean; posId: boolean;
+  fiscalProvider: boolean; orderNumber: boolean; channel: boolean;
+  dateTime: boolean; table: boolean; guest: boolean;
+  itemModifiers: boolean; itemNotes: boolean;
+  subtotal: boolean; discount: boolean; serviceCharge: boolean;
+  tax: boolean; deliveryFee: boolean; tip: boolean;
+  tenders: boolean; change: boolean; fiscalInvoice: boolean; footer: boolean;
+}
 export interface BusinessBrandingProfile {
   businessName: string;
+  phone?: string;
+  address?: string;
+  printFields?: Partial<PrintFieldSelection>;
+  customHeaderFields?: PrintCustomField[];
+  customFooterFields?: PrintCustomField[];
   logoDataUrl?: string;
   ntn?: string;
   strn?: string;
   posRegistrationId?: string;
+  receiptHeader?: string;
   receiptFooter?: string;
+  receiptTemplateDesign?: 'CLASSIC' | 'CENTERED' | 'MINIMAL';
+  a4TemplateDesign?: 'CLASSIC' | 'MODERN' | 'MINIMAL';
+  a4HeaderText?: string;
+  a4FooterText?: string;
+  a4ShowLogo?: boolean;
+  a4ShowBusinessName?: boolean;
+  a4ShowAddressPhone?: boolean;
+  a4ShowNtnStrn?: boolean;
+  a4Orientation?: 'PORTRAIT' | 'LANDSCAPE';
+  a4MarginMm?: number;
+  a4AccentColor?: string;
   invoicePrefix?: string;
   bilingualUrdu?: boolean;
   cashTaxBps: number;
   digitalTaxBps: number;
   taxAuthority: string;
+  /** Public review page shown to every guest equally after feedback. */
+  googleReviewUrl?: string;
+  serviceChargeEnabled?: boolean;
+  serviceChargeBps?: number;
+  serviceChargeApplyDineIn?: boolean;
+  serviceChargeApplyTakeaway?: boolean;
+  serviceChargeApplyDelivery?: boolean;
   updatedAt?: string;
 }
 
@@ -951,7 +1032,7 @@ export interface FeedbackEntry {
   orderNumber: string;
   rating: 'HAPPY' | 'NEUTRAL' | 'SAD';
   comment?: string;
-  routedTo: 'GOOGLE_MAPS' | 'PRIVATE_INTERCEPT';
+  routedTo: 'REVIEW_CENTRE' | 'GOOGLE_MAPS' | 'PRIVATE_INTERCEPT';
   voucherIssued?: string;
   createdAt: string;
 }
@@ -1021,6 +1102,7 @@ export interface EnterpriseState {
     ip: string;
     role: 'PRIMARY' | 'STANDBY' | 'OFFLINE';
     lastHeartbeatSec: number;
+    lastHeartbeatAt?: string;
   }[];
   supplierPOs: {
     id: string;
@@ -1033,14 +1115,26 @@ export interface EnterpriseState {
     unit: string;
     unitRatePaisa: number;
     totalPaisa: number;
-    channel: 'WHATSAPP' | 'EMAIL';
-    status: 'SENT_WA' | 'RATE_CONFIRMED' | 'RECEIVED_GRN';
+    channel: 'WHATSAPP' | 'EMAIL' | 'VENDOR_BILL';
+    status: 'SENT_WA' | 'RATE_CONFIRMED' | 'RECEIVED_GRN' | 'GRN_HOLD';
     receivedQty?: number;
     receivedAt?: string;
     receivedBy?: string;
     grnNumber?: string;
+    /** Warehouse the GRN stock was placed into (movement receipt From/To). */
+    grnWarehouseId?: string;
     journalId?: string;
     createdAt: string;
+    /** Vendor-bill -> GRN workflow fields (original pricing quantity from source file). */
+    vendorInvoiceNumber?: string;
+    docId?: string;
+    purchaseQty?: number;
+    purchaseUnit?: string;
+    packContentInBase?: number;
+    baseQty?: number;
+    baseUnit?: string;
+    journalRef?: string;
+    holdReason?: string;
   }[];
 }
 
@@ -1065,6 +1159,7 @@ export interface SystemContextPayload {
   modules: ModuleManifest[];
   active_modules?: string[];
   catalog: MenuItem[];
+  menuSections?: MenuSection[];
   orders: Order[];
   kdsTickets: KdsTicket[];
   tables: FloorTable[];
@@ -1141,6 +1236,30 @@ export interface PrintSpoolJob {
   createdBy: string;
 }
 
+export interface KotPrintJob {
+  id: string;
+  dedupeKey: string;
+  orderId: string;
+  orderNumber: string;
+  kitchenId: string;
+  kitchenName: string;
+  printerId?: string;
+  channel: string;
+  tableName?: string;
+  waiterOrCashier: string;
+  items: OrderItem[];
+  orderNote?: string;
+  branchName: string;
+  status: 'QUEUED' | 'CLAIMED' | 'PRINTED' | 'FAILED';
+  attempts: number;
+  claimedBy?: string;
+  claimedAt?: string;
+  printedAt?: string;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface InventoryBatch {
   id: string;
   ingredientId: string;
@@ -1158,6 +1277,7 @@ export type WarehouseType =
   | 'COLD_STORAGE'
   | 'FREEZER'
   | 'KITCHEN_STORE'
+  | 'BARBECUE_STORE'
   | 'BAR_STORE'
   | 'CENTRAL_COMMISSARY';
 
@@ -1199,17 +1319,60 @@ export interface WarehouseTransferOrder {
   fromWarehouseId: string;
   toWarehouseId: string;
   kind: 'KITCHEN_REQUISITION' | 'INTER_BRANCH' | 'RETURN_TO_MAIN';
-  status: 'REQUESTED' | 'ISSUED_IN_TRANSIT' | 'RECEIVED' | 'CANCELLED';
+  // REQUESTED -> APPROVED -> ISSUED_IN_TRANSIT (Dispatched) -> RECEIVED.
+  // Dispatch also stays allowed straight from REQUESTED for older notes.
+  status: 'REQUESTED' | 'APPROVED' | 'ISSUED_IN_TRANSIT' | 'RECEIVED' | 'CANCELLED';
   lines: WarehouseTransferLine[];
   totalValuePaisa: number;
   transitVariancePaisa: number;
   journalId?: string;
+  /** Issue journal (Dr Inventory In-Transit / Cr source) booked at dispatch. */
+  issueJournalId?: string;
   requestedBy: string;
+  approvedBy?: string;
   issuedBy?: string;
   receivedBy?: string;
   createdAt: string;
+  approvedAt?: string;
   issuedAt?: string;
   receivedAt?: string;
+}
+
+/**
+ * One printable stock movement (issue / return / transfer / receipt).
+ * Derived from the real transfer, GRN, RTV and production records — every
+ * stage a note actually passed through becomes one movement row, so the
+ * movement history and its receipt always match stock and ledger reality.
+ */
+export interface StockMovement {
+  id: string;
+  /** Document reference, e.g. SIN-1001, GRN-123456, RTV-1001. */
+  reference: string;
+  movementType: 'STOCK_ISSUE' | 'STOCK_RETURN' | 'STOCK_TRANSFER' | 'GOODS_RECEIPT' | 'RETURN_TO_VENDOR' | 'PRODUCTION';
+  /** OUT = stock gaya (left the from-warehouse), IN = stock aaya, RETURN = wapas gaya. */
+  direction: 'OUT' | 'IN' | 'RETURN';
+  status: string;
+  fromWarehouseId: string;
+  fromLabel: string;
+  toWarehouseId: string;
+  toLabel: string;
+  lines: Array<{
+    ingredientName: string;
+    unit: string;
+    qty: number;
+    requestedQty?: number;
+    issuedQty?: number;
+    receivedQty?: number;
+    unitCostPaisa?: number;
+    lotNumber?: string;
+  }>;
+  totalValuePaisa: number;
+  requestedBy?: string;
+  approvedBy?: string;
+  issuedBy?: string;
+  receivedBy?: string;
+  journalId?: string;
+  createdAt: string;
 }
 
 export interface ProductionBatchOrder {
@@ -1271,6 +1434,26 @@ export type ReceiptTemplateId =
   | 'NO_TAX_CLEAN_80MM'
   | 'A4_CATERING_INVOICE';
 
+export interface PrinterProfile {
+  id: string;
+  name: string;
+  kind: 'RECEIPT' | 'KOT' | 'LABEL' | 'ANY';
+  transport: 'BLUETOOTH' | 'LAN' | 'USB' | 'SERIAL' | 'OS_PRINT';
+  ip?: string;
+  port?: number;
+  bluetoothPrinterName?: string;
+  paperWidth?: '80mm' | '72mm' | '58mm';
+  enabled: boolean;
+}
+
+export interface PrintRoutingConfig {
+  receiptPrinterId?: string;
+  preBillPrinterId?: string;
+  labelPrinterId?: string;
+  defaultKotPrinterId?: string;
+  zReportPrinterId?: string;
+}
+
 export interface KitchenProfile {
   id: string;
   name: string;
@@ -1279,6 +1462,7 @@ export interface KitchenProfile {
   kotTransport: 'BLUETOOTH' | 'LAN' | 'OS_PRINT';
   kotPrinterIp?: string;
   bluetoothPrinterName?: string;
+  printerId?: string;
   enabled: boolean;
 }
 
@@ -1289,6 +1473,8 @@ export interface BusinessProfileConfig {
   phone: string;
   email?: string;
   website?: string;
+  /** Public review page (e.g. Google listing) shown to every guest equally. */
+  googleReviewUrl?: string;
   logoUrl?: string;
   taxMode: 'NONE' | 'GST_DUAL' | 'VAT_FLAT';
   taxRegistered: boolean;
@@ -1298,6 +1484,17 @@ export interface BusinessProfileConfig {
   posId?: string;
   flatTaxRatePct?: number;
   receiptTemplate: ReceiptTemplateId;
+  receiptTemplateDesign?: 'CLASSIC' | 'CENTERED' | 'MINIMAL';
+  a4TemplateDesign?: 'CLASSIC' | 'MODERN' | 'MINIMAL';
+  a4HeaderText?: string;
+  a4FooterText?: string;
+  a4ShowLogo?: boolean;
+  a4ShowBusinessName?: boolean;
+  a4ShowAddressPhone?: boolean;
+  a4ShowNtnStrn?: boolean;
+  a4Orientation?: 'PORTRAIT' | 'LANDSCAPE';
+  a4MarginMm?: number;
+  a4AccentColor?: string;
   receiptHeader: string;
   receiptFooter: string;
   showQrOnReceipt: boolean;
@@ -1305,6 +1502,12 @@ export interface BusinessProfileConfig {
   showWaiterName: boolean;
   showTableName: boolean;
   kitchens?: KitchenProfile[];
+  printers?: PrinterProfile[];
+  printRouting?: PrintRoutingConfig;
+  // Cashier Print Station: server queues KOT jobs, cashier terminal prints.
+  printStationEnabled?: boolean;
+  // Server-side kitchen mode for AUTO kitchens: false = paper KOT.
+  kdsDisplayEnabled?: boolean;
 }
 
 export interface FranchiseBranchConfig {

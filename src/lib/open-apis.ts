@@ -302,7 +302,7 @@ export interface OpenFoodFactsProduct {
   productName: string;
   brand: string;
   quantity: string;
-  categoryHint: 'Drinks' | 'Sides' | 'Burgers' | 'BBQ' | 'Karahi' | 'Deals';
+  categoryHint: string;
   allergens: string[];
   ingredientsText: string;
   nutriscore: string;
@@ -504,14 +504,14 @@ export async function lookupGeoIp(
         organization_name?: string;
         organization?: string;
       };
-      const cc = (json.country_code || 'PK').toUpperCase();
-      const city = json.city || 'Lahore';
-      const country = json.country || 'Pakistan';
+      const cc = (json.country_code || expectedCountryCode || '').toUpperCase();
+      const city = json.city || 'Unknown';
+      const country = json.country || '';
       const suspicious = Boolean(expectedCountryCode && cc !== expectedCountryCode.toUpperCase());
       return {
         ip: json.ip || safeIp || 'Local LAN',
         city,
-        region: json.region || 'Punjab',
+        region: json.region || '',
         country,
         countryCode: cc,
         isp: json.organization_name || json.organization || 'Commercial ISP',
@@ -523,10 +523,10 @@ export async function lookupGeoIp(
     },
     fallback: () => ({
       ip: safeIp || '127.0.0.1 (LAN)',
-      city: 'Lahore',
-      region: 'Punjab',
-      country: 'Pakistan',
-      countryCode: 'PK',
+      city: 'Unknown',
+      region: '',
+      country: '',
+      countryCode: (expectedCountryCode || '').toUpperCase(),
       isp: 'Branch Local Network',
       suspicious: false,
     }),
@@ -655,7 +655,7 @@ export async function getUpcomingHolidays(
 export interface DemoMenuDish {
   id: string;
   name: string;
-  category: 'Burgers' | 'BBQ' | 'Karahi' | 'Sides' | 'Drinks';
+  category: string;
   station: 'Grill' | 'Tandoor' | 'Fryer' | 'Drinks' | 'Karahi';
   pricePaisa: number;
   prepMinutes: number;
@@ -794,10 +794,30 @@ export interface WeatherSurgePayload {
 }
 
 export async function getBranchWeatherSurge(
-  rawCity = 'Lahore',
+  rawCity = '',
   forceRefresh = false
 ): Promise<CachedApiEnvelope<WeatherSurgePayload>> {
-  const city = rawCity.replace(/[^a-zA-Z0-9 -]/g, '').trim().slice(0, 32) || 'Lahore';
+  const city = rawCity.replace(/[^a-zA-Z0-9 -]/g, '').trim().slice(0, 32);
+  if (!city) {
+    const now = new Date().toISOString();
+    return {
+      provider: 'wttr.in Open Weather (6h Cached)',
+      cacheKey: 'weather:not-configured',
+      source: 'FALLBACK',
+      fetchedAt: now,
+      expiresAt: now,
+      data: {
+        city: '',
+        tempC: 0,
+        feelsLikeC: 0,
+        condition: 'Branch city not configured',
+        rainChancePct: 0,
+        surgeLevel: 'NORMAL',
+        deliveryBufferMinutes: 0,
+        prepSuggestions: ['Set the branch city to load the weather prep signal.'],
+      },
+    };
+  }
 
   return cachedFetch<WeatherSurgePayload>({
     cacheKey: `weather:${city.toLowerCase()}`,
@@ -843,19 +863,21 @@ export async function getBranchWeatherSurge(
     },
     fallback: () => ({
       city,
-      tempC: 28,
-      feelsLikeC: 29,
-      condition: 'Clear Evening (Cached Default)',
-      rainChancePct: 12,
+      tempC: 0,
+      feelsLikeC: 0,
+      condition: 'Weather unavailable',
+      rainChancePct: 0,
       surgeLevel: 'NORMAL',
       deliveryBufferMinutes: 0,
-      prepSuggestions: ['Standard balanced grill & fryer prep cadence'],
+      prepSuggestions: ['Weather signal unavailable — use standard prep cadence.'],
     }),
   });
 }
 
 // =============================================================================
-// 7. ZERO-QUOTA LOCAL ZONE + OPTIONAL 24H-CACHED PHOTON ADDRESS DISTANCE ENGINE
+// 7. OPTIONAL 24H-CACHED PHOTON ADDRESS SEARCH (neutral — no default city/hub;
+//    distance & fee are only estimated when branch hub coordinates are supplied,
+//    otherwise fee is 0 and the tenant's configured delivery zones govern)
 // =============================================================================
 export interface AddressEstimateResult {
   label: string;
@@ -868,32 +890,32 @@ export interface AddressEstimateResult {
   source: 'LOCAL_ZONE' | 'PHOTON_CACHED';
 }
 
-const HUB_LAT = 31.5102;
-const HUB_LNG = 74.3441;
-
-const LOCAL_LAHORE_ZONES: Array<{ label: string; lat: number; lng: number }> = [
-  { label: 'Gulberg III · MM Alam Road', lat: 31.5145, lng: 74.3512 },
-  { label: 'Liberty Market · Gulberg', lat: 31.5112, lng: 74.3418 },
-  { label: 'Model Town · C Block', lat: 31.4835, lng: 74.3258 },
-  { label: 'DHA Phase 3 · Y Block', lat: 31.4742, lng: 74.3765 },
-  { label: 'DHA Phase 5 · Sector K', lat: 31.4697, lng: 74.4095 },
-  { label: 'Johar Town · Emporium Mall', lat: 31.4675, lng: 74.2662 },
-  { label: 'Bahria Town · Main Blvd', lat: 31.3685, lng: 74.1842 },
-];
-
 function computeRoadEstimate(
   label: string,
   lat: number,
   lng: number,
-  source: 'LOCAL_ZONE' | 'PHOTON_CACHED'
+  source: 'LOCAL_ZONE' | 'PHOTON_CACHED',
+  hub?: { lat: number; lng: number } | null
 ): AddressEstimateResult {
+  if (!hub || !Number.isFinite(hub.lat) || !Number.isFinite(hub.lng)) {
+    return {
+      label,
+      lat,
+      lng,
+      roadDistanceKm: 0,
+      etaMinutes: 0,
+      deliveryFeePaisa: 0,
+      feeTier: 'Branch location not configured — delivery fee not estimated; use configured delivery zones',
+      source,
+    };
+  }
   const toRad = (d: number) => (d * Math.PI) / 180;
   const R = 6371;
-  const dLat = toRad(lat - HUB_LAT);
-  const dLng = toRad(lng - HUB_LNG);
+  const dLat = toRad(lat - hub.lat);
+  const dLng = toRad(lng - hub.lng);
   const h =
     Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos(toRad(HUB_LAT)) * Math.cos(toRad(lat)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    Math.cos(toRad(hub.lat)) * Math.cos(toRad(lat)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
   const geodesicKm = 2 * R * Math.asin(Math.sqrt(h));
   const roadDistanceKm = Number(Math.max(0.8, geodesicKm * 1.28).toFixed(1)); // urban road winding factor
   const etaMinutes = Math.max(12, Math.round(10 + roadDistanceKm * 3.2));
@@ -922,31 +944,30 @@ function computeRoadEstimate(
 
 export async function searchDeliveryAddress(
   rawQuery: string,
-  allowPhoton = true
+  allowPhoton = true,
+  hub?: { lat: number; lng: number } | null
 ): Promise<CachedApiEnvelope<AddressEstimateResult[]>> {
   const query = rawQuery.replace(/[^a-zA-Z0-9 ,.-]/g, '').trim().slice(0, 72);
-  const localMatches = LOCAL_LAHORE_ZONES.filter(
-    (z) => !query || z.label.toLowerCase().includes(query.toLowerCase())
-  ).map((z) => computeRoadEstimate(z.label, z.lat, z.lng, 'LOCAL_ZONE'));
 
-  if (!query || query.length < 3 || !allowPhoton || localMatches.length >= 3) {
+  if (!query || query.length < 3 || !allowPhoton) {
     const now = new Date().toISOString();
     return {
-      provider: 'Rektrs Zero-Quota Zone Engine',
-      cacheKey: `addr:local:${query.toLowerCase()}`,
+      provider: 'Photon (Komoot) 24h Cached',
+      cacheKey: `addr:empty:${query.toLowerCase()}`,
       source: 'MEMORY_CACHE',
       fetchedAt: now,
       expiresAt: now,
-      data: localMatches.length > 0 ? localMatches : LOCAL_LAHORE_ZONES.slice(0, 5).map((z) => computeRoadEstimate(z.label, z.lat, z.lng, 'LOCAL_ZONE')),
+      data: [],
     };
   }
 
   return cachedFetch<AddressEstimateResult[]>({
     cacheKey: `photon:${query.toLowerCase()}`,
-    provider: 'Photon (Komoot) 24h Cached + Local Fallback',
+    provider: 'Photon (Komoot) 24h Cached',
     ttlMs: 24 * 60 * 60 * 1000,
     fetcher: async () => {
-      const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(`${query} Lahore`)}&limit=4&lat=${HUB_LAT}&lon=${HUB_LNG}`;
+      const bias = hub && Number.isFinite(hub.lat) && Number.isFinite(hub.lng) ? `&lat=${hub.lat}&lon=${hub.lng}` : '';
+      const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(query)}&limit=4${bias}`;
       const json = (await fetchJsonWithTimeout(url, 2400)) as {
         features?: Array<{
           geometry?: { coordinates?: [number, number] };
@@ -960,16 +981,13 @@ export async function searchDeliveryAddress(
           const p = f.properties || {};
           const parts = [p.name, p.street, p.district, p.city].filter(Boolean);
           const lbl = parts.slice(0, 3).join(' · ') || query;
-          return computeRoadEstimate(lbl, coords[1], coords[0], 'PHOTON_CACHED');
+          return computeRoadEstimate(lbl, coords[1], coords[0], 'PHOTON_CACHED', hub);
         })
         .filter((x): x is AddressEstimateResult => Boolean(x));
 
-      return [...localMatches, ...photonResults].slice(0, 6);
+      return photonResults.slice(0, 6);
     },
-    fallback: () =>
-      localMatches.length > 0
-        ? localMatches
-        : LOCAL_LAHORE_ZONES.slice(0, 4).map((z) => computeRoadEstimate(z.label, z.lat, z.lng, 'LOCAL_ZONE')),
+    fallback: () => [],
   });
 }
 

@@ -6,6 +6,11 @@ import {
   ProductionDatabaseRequiredError,
 } from '../../server/services/runtime-mode.ts';
 
+/** Canonical PostgreSQL session/transaction GUC names & platform bypass sentinel (F-01). */
+export const CANONICAL_TENANT_GUC = 'app.current_tenant_id';
+export const CANONICAL_BYPASS_GUC = 'app.bypass_tenant_rls';
+export const CANONICAL_BYPASS_VALUE = 'platform_admin';
+
 declare global {
   var _postgresPool: Pool | undefined;
 }
@@ -168,8 +173,8 @@ export async function withTenantTransaction<T>(
   const client = await activePool.connect();
   try {
     await client.query('BEGIN');
-    await client.query(`SELECT set_config('app.current_tenant_id', $1, true)`, [cleanTenantId]);
-    await client.query(`SELECT set_config('app.bypass_tenant_rls', '', true)`);
+    await client.query(`SELECT set_config('${CANONICAL_TENANT_GUC}', $1, true)`, [cleanTenantId]);
+    await client.query(`SELECT set_config('${CANONICAL_BYPASS_GUC}', '', true)`);
     const result = await fn(client);
     await client.query('COMMIT');
     return result;
@@ -183,7 +188,8 @@ export async function withTenantTransaction<T>(
 
 /**
  * Executes a platform-admin / system transaction (e.g. tenant directory lookup)
- * using explicit transaction-local scoping.
+ * using explicit transaction-local scoping. Clears any residual tenant GUC
+ * and sets canonical `app.bypass_tenant_rls = 'platform_admin'` (F-01).
  */
 export async function withPlatformTransaction<T>(
   fn: (client: PoolClient) => Promise<T>,
@@ -193,7 +199,8 @@ export async function withPlatformTransaction<T>(
   const client = await activePool.connect();
   try {
     await client.query('BEGIN');
-    await client.query(`SELECT set_config('app.bypass_tenant_rls', 'platform_admin', true)`);
+    await client.query(`SELECT set_config('${CANONICAL_TENANT_GUC}', '', true)`);
+    await client.query(`SELECT set_config('${CANONICAL_BYPASS_GUC}', '${CANONICAL_BYPASS_VALUE}', true)`);
     const result = await fn(client);
     await client.query('COMMIT');
     return result;

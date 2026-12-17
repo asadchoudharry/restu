@@ -65,15 +65,17 @@ export function computeMenuEngineeringReport(
   const raw = catalog.map((item) => {
     const sellingPricePaisa = item.branchPrices?.[branchName] ?? item.pricePaisa;
     const { costPaisa, hasRecipe } = computeRecipeCostForItem(item, catalog, ingredients);
-    // If no explicit recipe is mapped yet, flag hasRecipe=false and estimate 34% COGS transparently
-    const effectiveCostPaisa = hasRecipe ? costPaisa : Math.round(sellingPricePaisa * 0.34);
-    const unitMarginPaisa = Math.max(0, sellingPricePaisa - effectiveCostPaisa);
+    // No recipe mapped = cost unknown. Never estimate a COGS percentage:
+    // uncosted items carry zero cost/margin here and are excluded from every
+    // margin aggregate below; the UI shows them as "recipe not set".
+    const effectiveCostPaisa = hasRecipe ? costPaisa : 0;
+    const unitMarginPaisa = hasRecipe ? sellingPricePaisa - effectiveCostPaisa : 0;
     const foodCostPct =
       sellingPricePaisa > 0 ? Number(((effectiveCostPaisa / sellingPricePaisa) * 100).toFixed(1)) : 0;
     const grossMarginPct =
       sellingPricePaisa > 0 ? Number(((unitMarginPaisa / sellingPricePaisa) * 100).toFixed(1)) : 0;
 
-    // Seed deterministic baseline velocity only when shift has zero orders at all, else use live orders
+    // Units sold come only from actual orders; zero stays zero.
     const unitsSold = unitsByItem.get(item.id) || 0;
     const totalRevenuePaisa = sellingPricePaisa * unitsSold;
     const totalCogsPaisa = effectiveCostPaisa * unitsSold;
@@ -98,10 +100,13 @@ export function computeMenuEngineeringReport(
     };
   });
 
+  const costed = raw.filter((r) => r.hasRecipe);
   const totalUnitsSold = raw.reduce((s, r) => s + r.unitsSold, 0);
   const totalMenuRevenuePaisa = raw.reduce((s, r) => s + r.totalRevenuePaisa, 0);
-  const totalMenuCogsPaisa = raw.reduce((s, r) => s + r.totalCogsPaisa, 0);
-  const totalContributionPaisa = raw.reduce((s, r) => s + r.totalContributionPaisa, 0);
+  const costedRevenuePaisa = costed.reduce((s, r) => s + r.totalRevenuePaisa, 0);
+  const totalMenuCogsPaisa = costed.reduce((s, r) => s + r.totalCogsPaisa, 0);
+  const totalContributionPaisa = costed.reduce((s, r) => s + r.totalContributionPaisa, 0);
+  const costedUnitsSold = costed.reduce((s, r) => s + r.unitsSold, 0);
 
   // Classic Kasavana & Smith (BCG Hospitality) benchmarks:
   // 1) Popularity benchmark = (1 / N) * 70%
@@ -109,15 +114,17 @@ export function computeMenuEngineeringReport(
   const itemCount = Math.max(1, raw.length);
   const popularityBenchmarkPct = Number(((100 / itemCount) * 0.7).toFixed(1));
   const avgContributionMarginPaisa =
-    totalUnitsSold > 0
-      ? Math.round(totalContributionPaisa / totalUnitsSold)
-      : Math.round(raw.reduce((s, r) => s + r.unitMarginPaisa, 0) / itemCount);
+    costedUnitsSold > 0
+      ? Math.round(totalContributionPaisa / costedUnitsSold)
+      : costed.length > 0
+        ? Math.round(costed.reduce((s, r) => s + r.unitMarginPaisa, 0) / costed.length)
+        : 0;
 
+  // Weighted over costed items only; 0 means "not measurable yet", and the
+  // UI renders that as an empty state rather than a food-cost claim.
   const weightedFoodCostPct =
-    totalMenuRevenuePaisa > 0
-      ? Number(((totalMenuCogsPaisa / totalMenuRevenuePaisa) * 100).toFixed(1))
-      : raw.length > 0
-      ? Number((raw.reduce((s, r) => s + r.foodCostPct, 0) / raw.length).toFixed(1))
+    costedRevenuePaisa > 0
+      ? Number(((totalMenuCogsPaisa / costedRevenuePaisa) * 100).toFixed(1))
       : 0;
 
   const quadrantCounts: Record<BcgQuadrant, number> = {
@@ -143,8 +150,10 @@ export function computeMenuEngineeringReport(
     else if (highProfit && !highPopularity) quadrant = 'PUZZLE';
     else quadrant = 'DOG';
 
-    quadrantCounts[quadrant]++;
-    if (quadrant === 'STAR') starRevenuePaisa += r.totalRevenuePaisa;
+    if (r.hasRecipe) {
+      quadrantCounts[quadrant]++;
+      if (quadrant === 'STAR') starRevenuePaisa += r.totalRevenuePaisa;
+    }
 
     return {
       ...r,
@@ -154,8 +163,8 @@ export function computeMenuEngineeringReport(
   });
 
   const starRevenueSharePct =
-    totalMenuRevenuePaisa > 0
-      ? Number(((starRevenuePaisa / totalMenuRevenuePaisa) * 100).toFixed(1))
+    costedRevenuePaisa > 0
+      ? Number(((starRevenuePaisa / costedRevenuePaisa) * 100).toFixed(1))
       : 0;
 
   return {
