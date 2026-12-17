@@ -65,7 +65,13 @@ function ensureSuiteHydrated(): Promise<void> {
             const target = canonical[plan.id];
             if (target && plan.monthlyPaisa !== target) { plan.monthlyPaisa = target; pricingChanged = true; }
           }
-          if (ensureZillBillEmailTemplates(platformState) || pricingChanged || applyEnvSmtpRelayOverride(platformState)) persistSuiteState();
+          // Phase A trust fix: remove invented CRM leads seeded before.
+          const leadsBefore = platformState.crmLeads?.length || 0;
+          platformState.crmLeads = (platformState.crmLeads || []).filter(
+            (l) => l.id !== 'lead-101' && l.id !== 'lead-102'
+          );
+          const leadsPurged = platformState.crmLeads.length !== leadsBefore;
+          if (leadsPurged || ensureZillBillEmailTemplates(platformState) || pricingChanged || applyEnvSmtpRelayOverride(platformState)) persistSuiteState();
         }
       } catch (err) {
         console.warn('[super-admin-suite] hydrate failed, using defaults:', err instanceof Error ? err.message : String(err));

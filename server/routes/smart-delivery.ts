@@ -164,7 +164,7 @@ export function createSmartDeliveryRouter(deps: SmartDeliveryRouterDeps) {
   // Auto-assign the best available rider to a single delivery order
   router.post('/auto-assign', (req: Request, res: Response) => {
     const db = deps.getDb();
-    const { orderId, etaMinutes = 30, allowBusyFallback = true } = req.body as {
+    const { orderId, etaMinutes, allowBusyFallback = true } = req.body as {
       orderId?: string;
       etaMinutes?: number;
       allowBusyFallback?: boolean;
@@ -197,7 +197,10 @@ export function createSmartDeliveryRouter(deps: SmartDeliveryRouterDeps) {
       order,
       rider: selection.rider,
       autoAssigned: true,
-      etaMinutes: Math.max(10, Math.min(120, Math.round(Number(etaMinutes) || 30))),
+      etaMinutes:
+        typeof etaMinutes === 'number' && etaMinutes > 0
+          ? Math.max(5, Math.min(180, Math.round(etaMinutes)))
+          : undefined,
       actorName: actor?.name ?? 'Smart Dispatch',
       actorRole: actor?.role ?? 'CASHIER',
       customerPhone: cust?.phone,
@@ -216,7 +219,7 @@ export function createSmartDeliveryRouter(deps: SmartDeliveryRouterDeps) {
   // Batch auto-assign all unassigned active DELIVERY orders
   router.post('/auto-assign-all', (req: Request, res: Response) => {
     const db = deps.getDb();
-    const { etaMinutes = 30, allowBusyFallback = true } = (req.body || {}) as {
+    const { etaMinutes, allowBusyFallback = true } = (req.body || {}) as {
       etaMinutes?: number;
       allowBusyFallback?: boolean;
     };
@@ -248,7 +251,10 @@ export function createSmartDeliveryRouter(deps: SmartDeliveryRouterDeps) {
         order,
         rider: selection.rider,
         autoAssigned: true,
-        etaMinutes: Math.max(10, Math.min(120, Math.round(Number(etaMinutes) || 30))),
+        etaMinutes:
+        typeof etaMinutes === 'number' && etaMinutes > 0
+          ? Math.max(5, Math.min(180, Math.round(etaMinutes)))
+          : undefined,
         actorName: actor?.name ?? 'Smart Dispatch',
         actorRole: actor?.role ?? 'CASHIER',
         customerPhone: cust?.phone,

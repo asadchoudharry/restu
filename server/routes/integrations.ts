@@ -466,35 +466,9 @@ export function createIntegrationsRouter(deps: IntegrationsRouterDeps): Router {
   });
 
   router.post('/integrations/outbox/:id/retry', adminOnly, (req: AuthedRequest, res: Response) => {
-    const scope = getRequestScope();
-    const jobId = String(req.params.id || '').trim();
-    const forceFail = Boolean(req.body?.simulateFailure);
-    const updated = markOutboxJobAttempt(scope.tenantId, jobId, {
-      ok: !forceFail,
-      httpStatus: forceFail ? 503 : 200,
-      error: forceFail ? 'Upstream endpoint returned HTTP 503 (re-queued with backoff)' : null,
-    });
-    if (!updated) {
-      res.status(404).json({ error: 'OUTBOX_JOB_NOT_FOUND' });
-      return;
-    }
-
-    if (updated.jobType === 'FISCAL_USIN_SYNC' && updated.status === 'SUCCEEDED') {
-      const fRec = listFiscalUsinRecords(scope.tenantId).find((f) => f.usin === updated.referenceId);
-      if (fRec) {
-        fRec.status = 'SYNCED';
-        fRec.syncedAt = new Date().toISOString();
-        fRec.authorityInvoiceNo = `${fRec.authority}-AUTH-${Date.now().toString().slice(-6)}`;
-        const dbEntry = (scope.db.fiscalOutbox || []).find((e) => e.orderId === fRec.orderId);
-        if (dbEntry) {
-          dbEntry.status = 'SYNCED';
-          dbEntry.invoiceNo = fRec.authorityInvoiceNo;
-          dbEntry.lastError = undefined;
-        }
-      }
-    }
-
-    res.json({ ok: true, job: updated, context: deps.getPublicContext() });
+    // Honest: no generic outbox dispatcher exists yet. Never fabricate SUCCEEDED
+    // or an authority invoice number. Fiscal retry uses /fiscal/retry-queue.
+    res.status(501).json({ ok: false, error: 'OUTBOX_DISPATCH_NOT_WIRED', message: 'Outbox retry dispatch is not wired yet; job remains queued. Use the fiscal retry queue for fiscal jobs.' });
   });
 
   // =========================================================================

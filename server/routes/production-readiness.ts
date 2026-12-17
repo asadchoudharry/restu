@@ -3,7 +3,6 @@ import { getRequestScope } from '../context.ts';
 import {
   addRegisteredBankAccount,
   buildDropdownCatalog,
-  runProductionReadinessAudit,
 } from '../services/production-readiness-audit.ts';
 
 export function createProductionReadinessRouter(deps: {
@@ -12,13 +11,8 @@ export function createProductionReadinessRouter(deps: {
 }) {
   const router = express.Router();
 
-  router.get('/audit', deps.adminOnly, (_req: Request, res: Response) => {
-    const scope = getRequestScope();
-    res.json({
-      ok: true,
-      ...runProductionReadinessAudit(scope.tenantId, scope.db),
-    });
-  });
+  // Internal infrastructure audit details are not exposed to restaurant
+  // tenants. Bank accounts and dropdown catalog remain available below.
 
   router.get('/dropdown-catalog', deps.tillRoles, (_req: Request, res: Response) => {
     const scope = getRequestScope();

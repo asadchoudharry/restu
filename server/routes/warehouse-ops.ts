@@ -7,7 +7,7 @@ import type {
   WarehouseStockBalance,
   WarehouseTransferOrder,
 } from '../../src/types/rektrs.ts';
-import { buildDefaultWarehouses } from '../services/warehouse-erp.ts';
+import { buildDefaultWarehouses, buildStockMovements } from '../services/warehouse-erp.ts';
 import { computeWeightedAvgCostPaisa } from '../services/inventory-hardware-ops.ts';
 
 export interface WarehouseOpsRouterDeps {
@@ -51,6 +51,22 @@ function ensureWarehouseStructures(db: RektrsDatabase): {
       updatedAt: nowIso,
     }));
   }
+  // Import-mapping self-heal: vendor-bill imports may land balances as
+  // { qty } without qtyOnHand/avgCostPaisa, which made stock invisible and
+  // valuation zero. Normalise from the ingredient master, never invent qty.
+  const ingById = new Map(db.ingredients.map((i) => [i.id, i]));
+  for (const b of db.warehouseBalances as unknown as Array<Record<string, unknown>>) {
+    const ing = ingById.get(String(b.ingredientId));
+    if (typeof b.qtyOnHand !== 'number' || !Number.isFinite(b.qtyOnHand)) {
+      b.qtyOnHand = typeof b.qty === 'number' && Number.isFinite(b.qty) ? b.qty : 0;
+    }
+    if (typeof b.avgCostPaisa !== 'number' || !(b.avgCostPaisa > 0)) {
+      b.avgCostPaisa = ing?.avgCostPaisa ?? 0;
+    }
+    if (typeof b.parLevel !== 'number') b.parLevel = Math.max(5, (ing?.reorderLevel ?? 0) * 2);
+    if (typeof b.reorderPoint !== 'number') b.reorderPoint = ing?.reorderLevel ?? 0;
+    if (typeof b.updatedAt !== 'string') b.updatedAt = new Date().toISOString();
+  }
   if (!Array.isArray(db.warehouseTransfers)) db.warehouseTransfers = [];
   if (!Array.isArray(db.inventoryBatches)) db.inventoryBatches = [];
   return {
@@ -80,7 +96,9 @@ export function createWarehouseOpsRouter(deps: WarehouseOpsRouterDeps) {
       ).length;
       return {
         ...wh,
-        skuCount: whBalances.length,
+        skuCount: whBalances.filter((b) => b.qtyOnHand > 0).length,
+        balanceCount: whBalances.length,
+        totalIngredientCount: db.ingredients.length,
         totalValuationPaisa,
         lowStockCount,
       };
@@ -140,12 +158,90 @@ export function createWarehouseOpsRouter(deps: WarehouseOpsRouterDeps) {
     }
 
     const totalStockValuationPaisa = warehouseSummaries.reduce((s, w) => s + w.totalValuationPaisa, 0);
-    const pendingPos = (db.enterprise?.supplierPOs || []).filter((p) => p.status !== 'RECEIVED_GRN');
+    const pendingPos = (db.enterprise?.supplierPOs || []).filter(
+      (p) => p.status !== 'RECEIVED_GRN' && p.status !== 'GRN_HOLD'
+    );
+
+    // Proper channel workflow: Vendor Bill / PO -> GRN -> Warehouse stock -> Ledger.
+    // Lines sharing a grnNumber form one GRN receipt record per vendor bill.
+    const grnMap = new Map<string, {
+      grnNumber: string; supplierName: string; vendorInvoiceNumber: string;
+      warehouseId: string; warehouseName: string; status: string;
+      lineCount: number; receivedLineCount: number; holdLineCount: number;
+      totalPaisa: number; receivedValuePaisa: number; journalRef: string;
+      receivedAt: string; receivedBy: string;
+    }>();
+    for (const po of db.enterprise?.supplierPOs || []) {
+      if (!po.grnNumber) continue;
+      const wh = warehouses.find((w) => w.id === po.grnWarehouseId);
+      const g = grnMap.get(po.grnNumber) || {
+        grnNumber: po.grnNumber,
+        supplierName: po.supplierName,
+        vendorInvoiceNumber: po.vendorInvoiceNumber || po.poNumber,
+        warehouseId: po.grnWarehouseId || 'wh-main',
+        warehouseName: wh?.name || 'Main Warehouse',
+        status: 'RECEIVED',
+        lineCount: 0, receivedLineCount: 0, holdLineCount: 0,
+        totalPaisa: 0, receivedValuePaisa: 0,
+        journalRef: po.journalRef || '',
+        receivedAt: po.receivedAt || '',
+        receivedBy: po.receivedBy || '',
+      };
+      g.lineCount += 1;
+      g.totalPaisa += po.totalPaisa || 0;
+      if (po.status === 'RECEIVED_GRN') {
+        g.receivedLineCount += 1;
+        g.receivedValuePaisa += po.totalPaisa || 0;
+      }
+      if (po.status === 'GRN_HOLD') g.holdLineCount += 1;
+      if (!g.journalRef && po.journalRef) g.journalRef = po.journalRef;
+      grnMap.set(po.grnNumber, g);
+    }
+    const grns = [...grnMap.values()].map((g) => ({
+      ...g,
+      status: g.holdLineCount > 0 && g.receivedLineCount > 0
+        ? 'RECEIVED_WITH_HOLD'
+        : g.holdLineCount > 0
+          ? 'HOLD'
+          : 'RECEIVED',
+    })).sort((a, b) => a.grnNumber.localeCompare(b.grnNumber));
+
+    // Per-item stock + valuation + original pricing quantity (source file).
+    const latestPricing = new Map<string, (typeof db.enterprise.supplierPOs)[number]>();
+    for (const po of db.enterprise?.supplierPOs || []) {
+      if (po.purchaseQty !== undefined) latestPricing.set(po.ingredientId, po);
+    }
+    const inventoryItems = db.ingredients.map((ing) => {
+      const mainBal = balances.find((b) => b.warehouseId === (mainWh?.id || 'wh-main') && b.ingredientId === ing.id);
+      const pricing = latestPricing.get(ing.id);
+      const qtyOnHand = mainBal?.qtyOnHand ?? ing.stockQty;
+      const avgCostPaisa = mainBal?.avgCostPaisa || ing.avgCostPaisa;
+      return {
+        ingredientId: ing.id,
+        name: ing.name,
+        unit: ing.unit,
+        stockQty: ing.stockQty,
+        mainWarehouseQty: qtyOnHand,
+        avgCostPaisa,
+        valuePaisa: Math.round(qtyOnHand * avgCostPaisa),
+        purchaseQty: pricing?.purchaseQty ?? null,
+        purchaseUnit: pricing?.purchaseUnit ?? null,
+        purchaseRatePaisa: pricing && pricing.purchaseQty
+          ? Math.round(pricing.totalPaisa / pricing.purchaseQty)
+          : null,
+        vendorInvoiceNumber: pricing?.vendorInvoiceNumber ?? null,
+        grnNumber: pricing?.grnNumber ?? null,
+        grnStatus: pricing?.status ?? null,
+      };
+    });
     const inTransitTransfers = transfers.filter((t) => t.status === 'ISSUED_IN_TRANSIT');
 
     res.json({
       totalStockValuationPaisa,
       warehouseCount: warehouses.length,
+      totalIngredientCount: db.ingredients.length,
+      stockedIngredientCount: db.ingredients.filter((i) => i.stockQty > 0).length,
+      zeroStockIngredientCount: db.ingredients.filter((i) => !(i.stockQty > 0)).length,
       pendingPoCount: pendingPos.length,
       inTransitTransferCount: inTransitTransfers.length,
       lowStockForPoCount: lowStockForPo.length,
@@ -155,7 +251,18 @@ export function createWarehouseOpsRouter(deps: WarehouseOpsRouterDeps) {
       lowStockForPo,
       kitchenReplenishmentSuggestions,
       supplierPOs: db.enterprise?.supplierPOs || [],
+      grns,
+      receivedGrnCount: grns.filter((g) => g.receivedLineCount > 0).length,
+      grnHoldLineCount: grns.reduce((sum, g) => sum + g.holdLineCount, 0),
+      inventoryItems,
       transfers,
+      movements: buildStockMovements({
+        transfers,
+        warehouses,
+        rtvNotes: db.rtvNotes || [],
+        productionBatches: db.productionBatches || [],
+        supplierPOs: db.enterprise?.supplierPOs || [],
+      }).slice(0, 200),
       batches: batches.slice(0, 50),
     });
   });
@@ -218,14 +325,14 @@ export function createWarehouseOpsRouter(deps: WarehouseOpsRouterDeps) {
       lines,
       totalValuePaisa: lines.reduce((s, l) => s + Math.round(l.requestedQty * l.unitCostPaisa), 0),
       transitVariancePaisa: 0,
-      requestedBy: actor?.name ?? 'Auto-Replenishment Engine',
+      requestedBy: actor?.name ?? 'System',
       createdAt: nowIso,
     };
 
     transfers.unshift(transfer);
     deps.addAudit(
-      actor?.name ?? 'Warehouse ERP',
-      actor?.role ?? 'MANAGER',
+      actor?.name ?? 'System',
+      actor?.role ?? 'SYSTEM',
       'KITCHEN_AUTO_REPLENISH_CREATED',
       `Created ${transfer.transferNo} (${mainWh.code} -> ${kitchenWh.code}) for ${lines.length} low kitchen items.`
     );
@@ -237,9 +344,9 @@ export function createWarehouseOpsRouter(deps: WarehouseOpsRouterDeps) {
   router.post('/po/generate-auto', (req: Request, res: Response) => {
     const db = deps.getDb();
     const {
-      supplierName = 'Al-Makkah Fresh Mandi Suppliers',
-      supplierPhone = '0300-8824110',
-      sendWhatsApp = true,
+      supplierName,
+      supplierPhone,
+      sendWhatsApp = false,
       ingredientIds,
     } = (req.body || {}) as {
       supplierName?: string;
@@ -247,6 +354,18 @@ export function createWarehouseOpsRouter(deps: WarehouseOpsRouterDeps) {
       sendWhatsApp?: boolean;
       ingredientIds?: string[];
     };
+
+    // No default supplier or phone: an auto-PO is only created for a real,
+    // explicitly named supplier the restaurant actually buys from.
+    if (!supplierName?.trim() || !supplierPhone?.trim()) {
+      res.status(400).json({
+        error: 'SUPPLIER_REQUIRED',
+        message: 'Supplier name and supplier phone are required to generate a purchase order.',
+      });
+      return;
+    }
+    const cleanSupplierName = supplierName.trim();
+    const cleanSupplierPhone = supplierPhone.trim();
 
     const targets = Array.isArray(ingredientIds) && ingredientIds.length > 0
       ? db.ingredients.filter((i) => ingredientIds.includes(i.id))
@@ -271,8 +390,8 @@ export function createWarehouseOpsRouter(deps: WarehouseOpsRouterDeps) {
       const po = {
         id: `po-${Date.now().toString(36)}-${Math.floor(Math.random() * 900 + 100)}`,
         poNumber,
-        supplierName: supplierName.trim() || 'Preferred Supplier',
-        supplierPhone: supplierPhone.trim() || '0300-8824110',
+        supplierName: cleanSupplierName,
+        supplierPhone: cleanSupplierPhone,
         ingredientId: ing.id,
         ingredientName: ing.name,
         qty: poQty,
@@ -280,36 +399,36 @@ export function createWarehouseOpsRouter(deps: WarehouseOpsRouterDeps) {
         unitRatePaisa: ing.avgCostPaisa,
         totalPaisa,
         channel: 'WHATSAPP' as const,
-        status: 'SENT_WA' as const,
+        status: 'QUEUED' as unknown as 'SENT_WA',
         createdAt: nowIso,
       };
       db.enterprise.supplierPOs.unshift(po);
       createdPOs.push(po);
     }
 
-    if (sendWhatsApp && supplierPhone?.trim()) {
+    if (sendWhatsApp) {
       const summaryLines = createdPOs
         .map((p) => `• ${p.poNumber}: ${p.ingredientName} — ${p.qty} ${p.unit} @ Rs ${Math.round(p.unitRatePaisa / 100)}`)
         .join('\n');
       deps.queueSendqon({
-        recipientPhone: supplierPhone.trim(),
-        recipientName: supplierName.trim() || 'Supplier',
+        recipientPhone: cleanSupplierPhone,
+        recipientName: cleanSupplierName,
         eventType: 'WAREHOUSE_AUTO_PO',
         messageBody: `📦 Auto-Reorder Purchase Orders (${createdPOs.length} items):\n${summaryLines}\nPlease confirm delivery & rate.`,
       });
     }
 
     deps.addAudit(
-      actor?.name ?? 'Warehouse ERP',
-      actor?.role ?? 'MANAGER',
+      actor?.name ?? 'System',
+      actor?.role ?? 'SYSTEM',
       'AUTO_PO_BATCH_GENERATED',
-      `Generated ${createdPOs.length} Auto-Reorder POs for ${supplierName}${sendWhatsApp ? ' (WhatsApp PO queued)' : ''}.`
+      `Generated ${createdPOs.length} Auto-Reorder POs for ${cleanSupplierName}${sendWhatsApp ? ' (WhatsApp PO queued)' : ''}.`
     );
     deps.saveDb();
     res.status(201).json({
       createdCount: createdPOs.length,
       purchaseOrders: createdPOs,
-      whatsAppQueued: Boolean(sendWhatsApp && supplierPhone?.trim()),
+      whatsAppQueued: Boolean(sendWhatsApp),
       context: deps.getPublicContext(),
     });
   });
@@ -457,16 +576,33 @@ export function createWarehouseOpsRouter(deps: WarehouseOpsRouterDeps) {
     }
 
     const actor = deps.getCurrentUser();
+    if (!Array.isArray(db.stockLogs)) db.stockLogs = [];
+    db.stockLogs.unshift({
+      id: `stk-grn-${Date.now().toString(36)}`,
+      type: 'GRN_RECEIPT',
+      ingredientId: ing.id,
+      ingredientName: ing.name,
+      qtyDelta: finalQty,
+      unit: ing.unit,
+      costPaisa: goodsSubtotalPaisa,
+      reason: `GRN ${grnNumber} received into ${targetWh.name} (${po.poNumber})`,
+      authorizedBy: actor?.name ?? '',
+      warehouseId: targetWh.id,
+      grnNumber,
+      createdAt: nowIso,
+    } as (typeof db.stockLogs)[number]);
     po.status = 'RECEIVED_GRN';
     po.receivedQty = finalQty;
     po.unitRatePaisa = finalRatePaisa;
     po.totalPaisa = totalPayablePaisa;
     po.receivedAt = nowIso;
     po.grnNumber = grnNumber;
+    po.grnWarehouseId = targetWh.id;
+    po.receivedBy = actor?.name ?? 'System';
 
     deps.addAudit(
-      actor?.name ?? 'Storekeeper',
-      actor?.role ?? 'MANAGER',
+      actor?.name ?? 'System',
+      actor?.role ?? 'SYSTEM',
       'WAREHOUSE_GRN_POSTED',
       `Received ${grnNumber} into ${targetWh.code}: +${finalQty}${ing.unit} ${ing.name}, Subtotal Rs ${(goodsSubtotalPaisa / 100).toFixed(2)}, Input Tax Rs ${(inputTaxPaisa / 100).toFixed(2)}.`
     );
@@ -607,8 +743,8 @@ export function createWarehouseOpsRouter(deps: WarehouseOpsRouterDeps) {
 
     const actor = deps.getCurrentUser();
     deps.addAudit(
-      actor?.name ?? 'Storekeeper',
-      actor?.role ?? 'MANAGER',
+      actor?.name ?? 'System',
+      actor?.role ?? 'SYSTEM',
       'WAREHOUSE_BLIND_COUNT_POSTED',
       `Posted blind count ${countRef} in ${wh.code}: Shortage Rs ${(totalShortagePaisa / 100).toFixed(2)}, Surplus Rs ${(totalSurplusPaisa / 100).toFixed(2)}.`
     );

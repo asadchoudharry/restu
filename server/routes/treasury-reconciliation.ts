@@ -1,9 +1,11 @@
 import express, { type Request, type RequestHandler, type Response } from 'express';
 import { getRequestScope } from '../context.ts';
+import { postJournal as postNormalizedGlJournal, recordGlPostingFailure } from '../services/accounting-gl-engine.ts';
 import {
   advanceDepositSlipStatus,
   createCashDepositSlip,
   getTenantTreasuryState,
+  importBankStatementCsv,
   importBankStatementLine,
   manualMatchStatementLine,
   upsertPnlBudgetRow,
@@ -48,6 +50,14 @@ export function createTreasuryReconciliationRouter(deps: {
       budgets: state.budgets,
       varianceAlerts,
     });
+  });
+
+  router.post('/statement-lines/import-csv', deps.adminOnly, (req: Request, res: Response) => {
+    const scope = getRequestScope();
+    const state = getTenantTreasuryState(scope.tenantId);
+    const result = importBankStatementCsv(state, scope.db, req.body || {});
+    if (!result.ok) { res.status(400).json(result); return; }
+    res.status(201).json(result);
   });
 
   router.post('/statement-lines', deps.adminOnly, (req: Request, res: Response) => {
@@ -95,6 +105,25 @@ export function createTreasuryReconciliationRouter(deps: {
       const code = result.error === 'SLIP_NOT_FOUND' ? 404 : 409;
       res.status(code).json(result);
       return;
+    }
+    try {
+      const slip = (result as { slip?: { id?: string; slipNumber?: string; status?: string; amountPaisa?: number } }).slip;
+      if (slip && (slip.status === 'DEPOSITED' || slip.status === 'BANK_CREDITED' || slip.status === 'CLEARED') && Number(slip.amountPaisa || 0) > 0) {
+        postNormalizedGlJournal(scope.tenantId, {
+          ref: slip.slipNumber || `DEP-${slip.id}`,
+          branchId: scope.db?.branchName || 'HQ',
+          sourceModule: 'TreasuryDepositSlip',
+          sourceDocId: slip.id || String(req.params.id),
+          description: `Safe-to-Bank CIT deposit cleared (${slip.slipNumber || slip.id})`,
+          createdBy: scope.user?.name || 'Manager',
+          lines: [
+            { accountCode: '1010', debitPaisa: Math.round(Number(slip.amountPaisa)), creditPaisa: 0 },
+            { accountCode: '1002', debitPaisa: 0, creditPaisa: Math.round(Number(slip.amountPaisa)) },
+          ],
+        });
+      }
+    } catch (glErr) {
+      recordGlPostingFailure(scope.tenantId, { ref: String(req.params.id), sourceModule: 'TreasuryDepositSlip', sourceDocId: String(req.params.id), errorMessage: glErr instanceof Error ? glErr.message : String(glErr) });
     }
     res.json(result);
   });

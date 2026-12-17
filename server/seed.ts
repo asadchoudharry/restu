@@ -16,6 +16,7 @@ import type {
   KdsTicket,
   KhataCollectionEvent,
   MenuItem,
+  MenuSection,
   ModuleManifest,
   NvrWebhookConfig,
   Order,
@@ -40,6 +41,7 @@ import type {
   SubRecipeBatch,
   ImportBatchRecord,
   PrintSpoolJob,
+  KotPrintJob,
 } from '../src/types/rektrs.ts';
 
 export interface RektrsDatabase {
@@ -52,6 +54,7 @@ export interface RektrsDatabase {
   modules: ModuleManifest[];
   staff: StaffMember[];
   catalog: MenuItem[];
+  menuSections?: MenuSection[];
   orders: Order[];
   kdsTickets: KdsTicket[];
   tables: FloorTable[];
@@ -90,6 +93,7 @@ export interface RektrsDatabase {
   enterpriseProfile?: BusinessProfileConfig;
   offlineLanSyncedKeys?: string[];
   printSpoolQueue?: PrintSpoolJob[];
+  kotPrintJobs?: KotPrintJob[];
   subRecipes?: SubRecipeBatch[];
   importBatches?: ImportBatchRecord[];
   chartOfAccounts?: Array<{ code: string; name: string; type: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'REVENUE' | 'EXPENSE'; balancePaisa: number }>;
@@ -1621,7 +1625,7 @@ export function createInitialDatabase(): RektrsDatabase {
       { id: 'cat-2', clientName: 'Arfa Tower Tech Summit', eventDate: '2026-12-22', headCount: 120, perHeadPaisa: 165000, advancePaidPaisa: 10000000, menuSummary: 'Zinger Box Meals + Fries + Cold Drinks' },
     ],
     scaleTargetGrams: 180,
-    scaleLiveGrams: 182,
+    scaleLiveGrams: 0,
     activeDarkBrand: 'REKTRS_MAIN',
     kdsQueueThrottled: false,
     prepForecasts: [

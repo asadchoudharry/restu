@@ -1,4 +1,6 @@
+import { getRequestScopeOrNull } from '../context.ts';
 import { DurableTenantStore } from './durable-module-store.ts';
+import { postBanquetAdvanceReliefJournal, postJournal as postNormalizedGlJournal, recordGlPostingFailure } from './accounting-gl-engine.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -100,191 +102,29 @@ function splitMilestonesExactPaisa(
   });
 }
 
+const SEEDED_PROPOSAL_IDS = new Set(['bqt-prop-1', 'bqt-prop-2']);
+const SEEDED_MILESTONE_IDS = new Set(['bqt-ms-1','bqt-ms-2','bqt-ms-3','bqt-ms-4','bqt-ms-5','bqt-ms-6']);
+
 function buildSeedState(): TenantBanquetProposalState {
-  const nowIso = new Date().toISOString();
-
-  // Proposal 1: SIGNED corporate banquet with 3 milestones (1 PAID, 1 ISSUED, 1 PENDING)
-  const p1Items: ProposalLineItem[] = [
-    { id: 'li-1', label: 'Executive Buffet Menu (Per Head)', qty: 150, unitPricePaisa: 320_000, lineTotalPaisa: 48_000_000 },
-    { id: 'li-2', label: 'Grand Hall AV, Stage & Floral Setup', qty: 1, unitPricePaisa: 12_000_000, lineTotalPaisa: 12_000_000 },
-  ];
-  const p1Subtotal = 60_000_000; // PKR 600,000
-  const p1Hash = sha256Hex(`BQT-2026-001|${p1Subtotal}|Crescent Textile Mills Ltd`);
-  const p1SignedAt = new Date(Date.now() - 3 * 86_400_000).toISOString();
-  const p1SigHash = sha256Hex(`bqt-prop-1|${p1Hash}|Salman Qureshi|${p1SignedAt}`);
-
-  const p1: BanquetProposal = {
-    id: 'bqt-prop-1',
-    proposalNumber: 'BQT-2026-001',
-    clientName: 'Crescent Textile Mills Ltd',
-    clientPhone: '+923001122334',
-    clientEmail: 'events@crescenttextile.pk',
-    eventTitle: 'Annual Distributors Gala Dinner',
-    eventDate: isoDateOffset(14),
-    venueName: 'Royal Marquee Hall A',
-    guestCount: 150,
-    items: p1Items,
-    subtotalPaisa: p1Subtotal,
-    taxRatePct: 0,
-    taxPaisa: 0,
-    grandTotalPaisa: p1Subtotal,
-    taxSuppressed: true,
-    status: 'SIGNED',
-    contentHash: p1Hash,
-    proposalToken: 'tok_bqt_2026_001',
-    sentAt: new Date(Date.now() - 5 * 86_400_000).toISOString(),
-    signedAt: p1SignedAt,
-    signerName: 'Salman Qureshi',
-    signerDesignation: 'VP Corporate Affairs',
-    signatureHash: p1SigHash,
-    createdAt: new Date(Date.now() - 6 * 86_400_000).toISOString(),
-  };
-
-  // Proposal 2: SENT wedding walima proposal awaiting client e-signature
-  const p2Items: ProposalLineItem[] = [
-    { id: 'li-3', label: 'Royal Walima 1-Dish + Live BBQ Menu', qty: 250, unitPricePaisa: 280_000, lineTotalPaisa: 70_000_000 },
-    { id: 'li-4', label: 'Bridal Lounge & Valet Parking Package', qty: 1, unitPricePaisa: 5_000_000, lineTotalPaisa: 5_000_000 },
-  ];
-  const p2Subtotal = 75_000_000; // PKR 750,000
-  const p2Hash = sha256Hex(`BQT-2026-002|${p2Subtotal}|Dr. Tariq Mehmood Family`);
-
-  const p2: BanquetProposal = {
-    id: 'bqt-prop-2',
-    proposalNumber: 'BQT-2026-002',
-    clientName: 'Dr. Tariq Mehmood Family',
-    clientPhone: '+923214455667',
-    clientEmail: 'tariq.mehmood@example.pk',
-    eventTitle: 'Walima Reception — 250 Guests',
-    eventDate: isoDateOffset(28),
-    venueName: 'Emerald Banquet Lawn',
-    guestCount: 250,
-    items: p2Items,
-    subtotalPaisa: p2Subtotal,
-    taxRatePct: 0,
-    taxPaisa: 0,
-    grandTotalPaisa: p2Subtotal,
-    taxSuppressed: true,
-    status: 'SENT',
-    contentHash: p2Hash,
-    proposalToken: 'tok_bqt_2026_002',
-    sentAt: new Date(Date.now() - 1 * 86_400_000).toISOString(),
-    createdAt: nowIso,
-  };
-
-  const milestones: MilestoneInvoice[] = [
-    {
-      id: 'bqt-ms-1',
-      invoiceNumber: 'BQT-INV-001-M1',
-      proposalId: p1.id,
-      proposalNumber: p1.proposalNumber,
-      clientName: p1.clientName,
-      eventTitle: p1.eventTitle,
-      sequence: 1,
-      label: '30% Booking Advance',
-      pct: 30,
-      amountPaisa: 18_000_000,
-      paidPaisa: 18_000_000,
-      balancePaisa: 0,
-      dueDate: isoDateOffset(-2),
-      status: 'PAID',
-      isFinalSettlement: false,
-      paymentMethod: 'IBFT',
-      paymentRef: 'IBFT-HBL-994821',
-      paidAt: new Date(Date.now() - 2 * 86_400_000).toISOString(),
-    },
-    {
-      id: 'bqt-ms-2',
-      invoiceNumber: 'BQT-INV-001-M2',
-      proposalId: p1.id,
-      proposalNumber: p1.proposalNumber,
-      clientName: p1.clientName,
-      eventTitle: p1.eventTitle,
-      sequence: 2,
-      label: '40% Pre-Event Confirmation',
-      pct: 40,
-      amountPaisa: 24_000_000,
-      paidPaisa: 0,
-      balancePaisa: 24_000_000,
-      dueDate: isoDateOffset(7),
-      status: 'ISSUED',
-      isFinalSettlement: false,
-    },
-    {
-      id: 'bqt-ms-3',
-      invoiceNumber: 'BQT-INV-001-M3',
-      proposalId: p1.id,
-      proposalNumber: p1.proposalNumber,
-      clientName: p1.clientName,
-      eventTitle: p1.eventTitle,
-      sequence: 3,
-      label: '30% Final Settlement',
-      pct: 30,
-      amountPaisa: 18_000_000,
-      paidPaisa: 0,
-      balancePaisa: 18_000_000,
-      dueDate: p1.eventDate,
-      status: 'PENDING',
-      isFinalSettlement: true,
-    },
-    {
-      id: 'bqt-ms-4',
-      invoiceNumber: 'BQT-INV-002-M1',
-      proposalId: p2.id,
-      proposalNumber: p2.proposalNumber,
-      clientName: p2.clientName,
-      eventTitle: p2.eventTitle,
-      sequence: 1,
-      label: '30% Booking Advance',
-      pct: 30,
-      amountPaisa: 22_500_000,
-      paidPaisa: 0,
-      balancePaisa: 22_500_000,
-      dueDate: isoDateOffset(3),
-      status: 'PENDING',
-      isFinalSettlement: false,
-    },
-    {
-      id: 'bqt-ms-5',
-      invoiceNumber: 'BQT-INV-002-M2',
-      proposalId: p2.id,
-      proposalNumber: p2.proposalNumber,
-      clientName: p2.clientName,
-      eventTitle: p2.eventTitle,
-      sequence: 2,
-      label: '40% Pre-Event Confirmation',
-      pct: 40,
-      amountPaisa: 30_000_000,
-      paidPaisa: 0,
-      balancePaisa: 30_000_000,
-      dueDate: isoDateOffset(21),
-      status: 'PENDING',
-      isFinalSettlement: false,
-    },
-    {
-      id: 'bqt-ms-6',
-      invoiceNumber: 'BQT-INV-002-M3',
-      proposalId: p2.id,
-      proposalNumber: p2.proposalNumber,
-      clientName: p2.clientName,
-      eventTitle: p2.eventTitle,
-      sequence: 3,
-      label: '30% Final Settlement',
-      pct: 30,
-      amountPaisa: 22_500_000,
-      paidPaisa: 0,
-      balancePaisa: 22_500_000,
-      dueDate: p2.eventDate,
-      status: 'PENDING',
-      isFinalSettlement: true,
-    },
-  ];
-
-  return { proposals: [p1, p2], milestones };
+  // Phase A trust fix: a new tenant starts with no proposals. Invented
+  // clients, signed proposals and paid milestones must never appear.
+  return { proposals: [], milestones: [] };
 }
 
 export function getTenantBanquetProposalState(tenantId: string): TenantBanquetProposalState {
   const existing = tenantStates.get(tenantId);
-  if (existing) return existing;
+  if (existing) {
+    const proposals = existing.proposals.filter((p) => !SEEDED_PROPOSAL_IDS.has(p.id));
+    const milestones = existing.milestones.filter(
+      (m) => !SEEDED_MILESTONE_IDS.has(m.id) && !SEEDED_PROPOSAL_IDS.has(m.proposalId)
+    );
+    if (proposals.length !== existing.proposals.length || milestones.length !== existing.milestones.length) {
+      existing.proposals = proposals;
+      existing.milestones = milestones;
+      tenantStates.set(tenantId, existing);
+    }
+    return existing;
+  }
   const fresh = buildSeedState();
   tenantStates.set(tenantId, fresh);
   return tenantStates.get(tenantId)!;
@@ -529,7 +369,47 @@ export function collectMilestonePayment(
 
   // Post balanced Double-Entry GL Journal
   const journalId = `jrn-bqt-${crypto.randomUUID().slice(0, 8)}`;
-  const creditAccountCode = ms.isFinalSettlement ? '4000' : '2100';
+  const creditAccountCode = ms.isFinalSettlement ? '4010' : '2301';
+  // GL-2: Post banquet milestone advance or final settlement relief into normalized Accounting GL Engine
+  const glTenantId = getRequestScopeOrNull()?.tenantId || 'default';
+  try {
+    const debitAcct = method === 'CASH' ? '1001' : '1010';
+    if (ms.isFinalSettlement) {
+      const priorAdvances = state.milestones
+        .filter((m) => m.proposalId === ms.proposalId && !m.isFinalSettlement)
+        .reduce((sum, m) => sum + m.paidPaisa, 0);
+      postBanquetAdvanceReliefJournal(glTenantId, {
+        proposalId: `${ms.proposalId}:${ms.id}`,
+        customerId: ms.clientName,
+        advanceRelievedPaisa: priorAdvances,
+        balanceReceivablePaisa: amountPaisa,
+        revenuePaisa: priorAdvances + amountPaisa,
+        taxPaisa: 0,
+        branchId: db.branchName || 'HQ',
+        actor: payload.actorName || 'BanquetManager',
+      });
+    } else {
+      postNormalizedGlJournal(glTenantId, {
+        ref: ms.invoiceNumber,
+        branchId: db.branchName || 'HQ',
+        sourceModule: 'BANQUET_PROPOSALS_MILESTONES',
+        sourceDocId: `${ms.id}:${paymentRef}`,
+        description: `${ms.proposalNumber} ${ms.label} advance via ${method} (${paymentRef}) — ${ms.clientName}`,
+        createdBy: payload.actorName || 'BanquetManager',
+        lines: [
+          { accountCode: debitAcct, debitPaisa: amountPaisa, creditPaisa: 0 },
+          { accountCode: '2301', debitPaisa: 0, creditPaisa: amountPaisa, partyType: 'CUSTOMER', partyId: ms.clientName },
+        ],
+      });
+    }
+  } catch (glErr) {
+    recordGlPostingFailure(glTenantId, {
+      ref: ms.invoiceNumber,
+      sourceModule: 'BANQUET_PROPOSALS_MILESTONES',
+      sourceDocId: ms.id,
+      errorMessage: glErr instanceof Error ? glErr.message : String(glErr),
+    });
+  }
   const creditAccountName = ms.isFinalSettlement ? 'Banquet & Catering Revenue' : 'Customer Banquet Advance Liability';
 
   db.journals.unshift({

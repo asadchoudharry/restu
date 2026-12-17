@@ -1,3 +1,4 @@
+import { postJournal as postNormalizedGlJournal } from './accounting-gl-engine.ts';
 import type { CorporateAccount } from '../../src/types/rektrs.ts';
 
 export interface CorporatePerkCalculation {
@@ -106,4 +107,92 @@ export function computeCorporateInvoiceBreakdown(
     whtPaisa,
     netReceivablePaisa,
   };
+}
+
+
+// GL-2: Post Corporate B2B Invoice (Dr 1101 AR / Cr 4001 Revenue + Cr 2201 Tax)
+export function postCorporateInvoiceGl(
+  tenantId: string,
+  input: {
+    invoiceId: string;
+    corporateId: string;
+    netAmountPaisa: number;
+    taxPaisa?: number;
+    dueDate?: string;
+    branchId?: string;
+    createdBy?: string;
+  }
+) {
+  const taxPaisa = Math.max(0, Math.round(input.taxPaisa || 0));
+  const netPaisa = Math.round(input.netAmountPaisa);
+  const grossPaisa = netPaisa + taxPaisa;
+  const lines: Array<{
+    accountCode: string;
+    debitPaisa: number;
+    creditPaisa: number;
+    partyType?: 'CUSTOMER';
+    partyId?: string;
+    invoiceId?: string;
+    dueDate?: string;
+  }> = [
+    {
+      accountCode: '1101',
+      debitPaisa: grossPaisa,
+      creditPaisa: 0,
+      partyType: 'CUSTOMER',
+      partyId: input.corporateId,
+      invoiceId: input.invoiceId,
+      dueDate: input.dueDate,
+    },
+    { accountCode: '4001', debitPaisa: 0, creditPaisa: netPaisa },
+  ];
+  if (taxPaisa > 0) {
+    lines.push({ accountCode: '2201', debitPaisa: 0, creditPaisa: taxPaisa });
+  }
+  return postNormalizedGlJournal(tenantId, {
+    ref: `CORP-INV-${input.invoiceId}`,
+    branchId: input.branchId || 'HQ',
+    sourceModule: 'CorporateB2B',
+    sourceDocId: input.invoiceId,
+    eventType: 'INVOICE',
+    description: `Corporate B2B invoice ${input.invoiceId} for ${input.corporateId}`,
+    createdBy: input.createdBy || 'Accountant',
+    lines,
+  });
+}
+
+// GL-2: Post Corporate B2B Settlement (Dr 1010 Bank / Cr 1101 AR)
+export function postCorporateSettlementGl(
+  tenantId: string,
+  input: {
+    settlementId: string;
+    corporateId: string;
+    invoiceId?: string;
+    amountPaisa: number;
+    via?: 'BANK' | 'CASH';
+    branchId?: string;
+    createdBy?: string;
+  }
+) {
+  const amt = Math.round(input.amountPaisa);
+  return postNormalizedGlJournal(tenantId, {
+    ref: `CORP-PAY-${input.settlementId}`,
+    branchId: input.branchId || 'HQ',
+    sourceModule: 'CorporateB2B',
+    sourceDocId: input.settlementId,
+    eventType: 'SETTLE',
+    description: `Corporate B2B settlement ${input.settlementId} from ${input.corporateId}`,
+    createdBy: input.createdBy || 'Accountant',
+    lines: [
+      { accountCode: input.via === 'CASH' ? '1001' : '1010', debitPaisa: amt, creditPaisa: 0 },
+      {
+        accountCode: '1101',
+        debitPaisa: 0,
+        creditPaisa: amt,
+        partyType: 'CUSTOMER',
+        partyId: input.corporateId,
+        invoiceId: input.invoiceId,
+      },
+    ],
+  });
 }

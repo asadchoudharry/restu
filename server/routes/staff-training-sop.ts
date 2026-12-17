@@ -2,6 +2,7 @@ import express, { type Request, type RequestHandler, type Response } from 'expre
 import { getRequestScope } from '../context.ts';
 import {
   buildStaffTrainingSopOverview,
+  getCertificationDocument,
   getTenantStaffTrainingSopState,
   signOffSopChecklistRun,
   startSopChecklistRun,
@@ -30,6 +31,17 @@ export function createStaffTrainingSopRouter(deps: {
     const result = upsertStaffCertification(state, scope.db, req.body || {});
     if (!result.ok) {
       res.status(400).json(result);
+      return;
+    }
+    res.json(result);
+  });
+
+  router.get('/certifications/:id/document', deps.adminOnly, (req: Request, res: Response) => {
+    const scope = getRequestScope();
+    const state = getTenantStaffTrainingSopState(scope.tenantId);
+    const result = getCertificationDocument(state, String(req.params.id || ''));
+    if (!result.ok) {
+      res.status(404).json(result);
       return;
     }
     res.json(result);

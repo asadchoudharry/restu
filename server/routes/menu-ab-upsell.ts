@@ -6,8 +6,6 @@ import {
   getTenantMenuAbUpsellState,
   getUpsellSuggestionsForCart,
   promoteAbWinnerToMenu,
-  recordAbExperimentEvent,
-  recordUpsellConversion,
   upsertUpsellRule,
 } from '../services/menu-ab-upsell-engine.ts';
 
@@ -37,24 +35,14 @@ export function createMenuAbUpsellRouter(deps: {
     res.status(201).json(result);
   });
 
-  router.post('/experiments/:id/event', deps.tillRoles, (req: Request, res: Response) => {
-    const scope = getRequestScope();
-    const state = getTenantMenuAbUpsellState(scope.tenantId);
-    const variant = String(req.body?.variant || '').toUpperCase() as 'A' | 'B';
-    const eventType = String(req.body?.eventType || '').toUpperCase() as 'IMPRESSION' | 'ORDER';
-    const count = Number(req.body?.count ?? 1);
-    const result = recordAbExperimentEvent(
-      state,
-      String(req.params.id || ''),
-      variant,
-      eventType,
-      count
-    );
-    if (!result.ok) {
-      res.status(400).json(result);
-      return;
-    }
-    res.json(result);
+  // Manual impression/order counters are disabled (Phase A trust fix):
+  // experiment numbers must come from real guest ordering events only.
+  router.post('/experiments/:id/event', deps.tillRoles, (_req: Request, res: Response) => {
+    res.status(410).json({
+      ok: false,
+      error: 'MANUAL_COUNTER_DISABLED',
+      message: 'Experiment views and orders are recorded automatically from real orders. Manual counters are disabled.',
+    });
   });
 
   router.patch('/experiments/:id/promote', deps.adminOnly, (req: Request, res: Response) => {
@@ -82,19 +70,14 @@ export function createMenuAbUpsellRouter(deps: {
     res.status(201).json(result);
   });
 
-  router.post('/upsell-rules/:id/conversion', deps.tillRoles, (req: Request, res: Response) => {
-    const scope = getRequestScope();
-    const state = getTenantMenuAbUpsellState(scope.tenantId);
-    const result = recordUpsellConversion(
-      state,
-      String(req.params.id || ''),
-      Boolean(req.body?.accepted)
-    );
-    if (!result.ok) {
-      res.status(404).json(result);
-      return;
-    }
-    res.json(result);
+  // Manual accepted/declined counters are disabled (Phase A trust fix):
+  // attach rates must come from real prompts on POS/QR only.
+  router.post('/upsell-rules/:id/conversion', deps.tillRoles, (_req: Request, res: Response) => {
+    res.status(410).json({
+      ok: false,
+      error: 'MANUAL_COUNTER_DISABLED',
+      message: 'Upsell results are recorded automatically from real prompts. Manual counters are disabled.',
+    });
   });
 
   router.post('/cart-suggestions', deps.tillRoles, (req: Request, res: Response) => {

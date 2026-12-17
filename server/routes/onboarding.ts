@@ -19,6 +19,7 @@ import {
   type OnboardingStaffInput,
 } from '../services/onboarding.ts';
 import { replaceScopedDb, setScopedUser } from '../context.ts';
+import { canAddBranch, getTenantFeatureModulesState } from '../services/feature-modules-engine.ts';
 
 export interface OnboardingRouterDeps {
   tenantCache: Map<string, RektrsDatabase>;
@@ -50,6 +51,22 @@ export function createOnboardingRouter(deps: OnboardingRouterDeps): Router {
         res.status(403).json({
           error: 'FORBIDDEN',
           message: 'Only branch Owners or Platform Admins can provision a new production branch.',
+        });
+        return;
+      }
+      // Plan gating (server-side): an existing tenant may add a branch
+      // only on an entitled plan / Multi-Branch add-on. Growth
+      // (Rs 12,000, single branch) is blocked; Platform Admin exempt.
+      // Lock-screen self-service signup (no session) is a new tenant,
+      // not a branch add, and stays open below.
+      if (
+        req.sessionUser.role !== 'PLATFORM_ADMIN' &&
+        req.sessionUser.tenantId &&
+        !canAddBranch(getTenantFeatureModulesState(req.sessionUser.tenantId))
+      ) {
+        res.status(403).json({
+          error: 'BRANCH_NOT_ENTITLED',
+          message: 'Adding a branch is not included in your current plan. Upgrade to Pro or activate the Multi-Branch add-on to add branches.',
         });
         return;
       }
@@ -89,21 +106,23 @@ export function createOnboardingRouter(deps: OnboardingRouterDeps): Router {
     };
 
     const restaurantName = (body.restaurantName || body.tenantName || '').trim();
-    const branchName = (body.branchName || '').trim();
-    const ownerName = (body.ownerName || req.sessionUser?.name || '').trim();
+    const branchName = (body.branchName || '').trim() || 'Main Branch';
+    const ownerName = (body.ownerName || req.sessionUser?.name || '').trim() || 'Owner';
     const ownerPin = (body.ownerPin || '').trim();
 
-    if (!restaurantName || !branchName) {
+    // Business details only: branch, tables and staff PINs are set up later
+    // from inside the workspace, so provisioning never asks for them.
+    if (!restaurantName) {
       res.status(400).json({
-        error: 'INVALID_BRANCH_INFO',
-        message: 'Restaurant name and branch name are required.',
+        error: 'INVALID_BUSINESS_INFO',
+        message: 'Restaurant name is required.',
       });
       return;
     }
-    if (!ownerName || !/^\d{4,6}$/.test(ownerPin)) {
+    if (ownerPin && !/^\d{4,6}$/.test(ownerPin)) {
       res.status(400).json({
         error: 'INVALID_OWNER_PIN',
-        message: 'Owner name and a custom 4 to 6 digit override PIN are required.',
+        message: 'Owner PIN must be 4 to 6 numeric digits.',
       });
       return;
     }
@@ -120,14 +139,7 @@ export function createOnboardingRouter(deps: OnboardingRouterDeps): Router {
     for (const s of rawStaff) {
       const name = (s.name || '').trim();
       const pin = (s.pin || '').trim();
-      if (!name && !pin) continue;
-      if (!name || !/^\d{4,6}$/.test(pin)) {
-        res.status(400).json({
-          error: 'INVALID_STAFF_PIN',
-          message: `Staff member "${name || 'Unnamed'}" needs a 4 to 6 digit numeric PIN.`,
-        });
-        return;
-      }
+      if (!name || !/^\d{4,6}$/.test(pin)) continue;
       staffList.push({ name, role: normalizeRole(s.role), pin });
     }
 
@@ -153,7 +165,7 @@ export function createOnboardingRouter(deps: OnboardingRouterDeps): Router {
       packageTier: body.packageTier || 'GROWTH',
       ownerName,
       ownerEmail: body.ownerEmail || req.sessionUser?.email,
-      ownerPin,
+      ownerPin: ownerPin || undefined,
       staff: staffList,
       menuItems: combinedMenu,
       printerIp: (body.printerIp || body.printerHost || '').trim() || undefined,

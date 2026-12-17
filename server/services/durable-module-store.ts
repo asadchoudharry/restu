@@ -14,8 +14,17 @@ export class ModuleStateConflictError extends Error {
 
 interface StoredRecord<T> {
   version: number;
+  schemaVersion?: number;
   data: T;
   updatedAt: string;
+}
+
+export interface DurablePersistFailure {
+  tenantId: string;
+  moduleKey: string;
+  error: string;
+  failedAt: string;
+  attempts: number;
 }
 
 const RAW_TARGET = Symbol('durable_raw_target');
@@ -110,6 +119,7 @@ function writeLocalSync<T>(tenantId: string, moduleKey: string, data: T, expecte
   const nextVersion = existing ? existing.version + 1 : 1;
   const record: StoredRecord<T> = {
     version: nextVersion,
+    schemaVersion: 1,
     data: unwrapRaw(data),
     updatedAt: new Date().toISOString(),
   };
@@ -161,7 +171,7 @@ export async function saveDurableModuleState<T>(
     const version = writeLocalSync(tenantId, moduleKey, cleanData, expectedVersion);
     return { version };
   }
-  return sqlDb.transaction(async (tx) => {
+  const result = await sqlDb.transaction(async (tx) => {
     await tx.execute(sql`SELECT set_config('app.current_tenant_id', ${tenantId}, true)`);
     await tx.execute(sql`SELECT set_config('app.bypass_tenant_rls', '', true)`);
     const jsonPayload = JSON.stringify(cleanData);
@@ -188,6 +198,15 @@ export async function saveDurableModuleState<T>(
     const rows = (upserted as unknown as { rows?: Array<{ version: number }> }).rows || [];
     return { version: Number(rows[0]?.version ?? 1) };
   });
+  // SQL write-through (flag-gated per phase; JSONB above stays governing).
+  // Dynamic import avoids store -> engine -> store cycles. Never throws.
+  try {
+    const { dispatchSqlWriteThrough } = await import('./sql-write-through.ts');
+    await dispatchSqlWriteThrough(tenantId, moduleKey, cleanData);
+  } catch (err) {
+    console.error(`[DurableTenantStore:${moduleKey}] write-through dispatch failed for ${tenantId}:`, err);
+  }
+  return result;
 }
 
 export async function deleteDurableModuleState(tenantId: string, moduleKey: string): Promise<void> {
@@ -248,16 +267,72 @@ export async function flushAllDurableStores(): Promise<void> {
  */
 export class DurableTenantStore<T> {
   private readonly cache = new Map<string, T>();
+  private readonly versions = new Map<string, number>();
   private readonly pendingSqlWrites = new Map<string, Promise<void>>();
   private readonly dirtySqlKeys = new Set<string>();
   private readonly hydratedTenants = new Set<string>();
+  private readonly retryQueue = new Map<string, DurablePersistFailure>();
   private readonly maxEntries: number;
   private readonly moduleKey: string;
+  private readonly schemaVersion: number;
 
-  constructor(moduleKey: string, maxEntries = 500) {
+  constructor(moduleKey: string, maxEntries = 500, schemaVersion = 1) {
     this.moduleKey = moduleKey;
     this.maxEntries = maxEntries;
+    this.schemaVersion = schemaVersion;
     DURABLE_STORE_REGISTRY.set(moduleKey, this as unknown as DurableTenantStore<unknown>);
+  }
+
+  getVersion(tenantId: string): number {
+    return this.versions.get(tenantId) ?? 0;
+  }
+
+  getSchemaVersion(): number {
+    return this.schemaVersion;
+  }
+
+  getFailedWrites(): DurablePersistFailure[] {
+    return Array.from(this.retryQueue.values());
+  }
+
+  /**
+   * Phase 0 Durability & CAS: Awaits durable commit with optional optimistic concurrency version check.
+   * Throws ModuleStateConflictError on CAS mismatch instead of silent lost-update overwrite.
+   */
+  async setAndAwait(tenantId: string, value: T, expectedVersion?: number): Promise<{ version: number; schemaVersion: number }> {
+    const raw = unwrapRaw(value);
+    const { version } = await saveDurableModuleState(tenantId, this.moduleKey, raw, expectedVersion);
+    this.putCache(tenantId, raw);
+    this.versions.set(tenantId, version);
+    this.retryQueue.delete(tenantId);
+    return { version, schemaVersion: this.schemaVersion };
+  }
+
+  async retryFailedWrites(): Promise<{ retried: number; succeeded: number; remaining: number }> {
+    let retried = 0;
+    let succeeded = 0;
+    for (const [tenantId, fail] of Array.from(this.retryQueue.entries())) {
+      const latest = this.cache.get(tenantId);
+      if (!latest) {
+        this.retryQueue.delete(tenantId);
+        continue;
+      }
+      retried++;
+      try {
+        const { version } = await saveDurableModuleState(tenantId, this.moduleKey, latest);
+        this.versions.set(tenantId, version);
+        this.retryQueue.delete(tenantId);
+        succeeded++;
+      } catch (err) {
+        this.retryQueue.set(tenantId, {
+          ...fail,
+          attempts: fail.attempts + 1,
+          error: err instanceof Error ? err.message : String(err),
+          failedAt: new Date().toISOString(),
+        });
+      }
+    }
+    return { retried, succeeded, remaining: this.retryQueue.size };
   }
 
   get moduleName(): string {
@@ -301,6 +376,7 @@ export class DurableTenantStore<T> {
       const rec = readLocalSync<T>(tenantId, this.moduleKey);
       if (rec) {
         this.putCache(tenantId, rec.data);
+        this.versions.set(tenantId, rec.version);
         return this.wrapForTenant(tenantId, rec.data);
       }
     }
@@ -359,6 +435,7 @@ export class DurableTenantStore<T> {
     this.hydratedTenants.add(tenantId);
     if (!loaded) return undefined;
     this.putCache(tenantId, loaded.data);
+    this.versions.set(tenantId, loaded.version);
     return this.wrapForTenant(tenantId, loaded.data);
   }
 
@@ -400,7 +477,8 @@ export class DurableTenantStore<T> {
 
   private persistNow(tenantId: string, raw: T): void {
     if (!isSqlConfigured()) {
-      writeLocalSync(tenantId, this.moduleKey, raw);
+      const nextVer = writeLocalSync(tenantId, this.moduleKey, raw);
+      this.versions.set(tenantId, nextVer);
       return;
     }
     // Coalesce rapid synchronous mutations in the same microtask into a single PostgreSQL UPSERT
@@ -410,9 +488,20 @@ export class DurableTenantStore<T> {
       this.dirtySqlKeys.delete(tenantId);
       const latest = this.cache.get(tenantId) ?? raw;
       try {
-        await saveDurableModuleState(tenantId, this.moduleKey, latest);
+        const expected = this.versions.get(tenantId);
+        const { version } = await saveDurableModuleState(tenantId, this.moduleKey, latest, expected);
+        this.versions.set(tenantId, version);
+        this.retryQueue.delete(tenantId);
       } catch (err) {
-        console.error(`[DurableTenantStore:${this.moduleKey}] Async SQL persist failed for ${tenantId}:`, err);
+        const prev = this.retryQueue.get(tenantId);
+        this.retryQueue.set(tenantId, {
+          tenantId,
+          moduleKey: this.moduleKey,
+          error: err instanceof Error ? err.message : String(err),
+          failedAt: new Date().toISOString(),
+          attempts: (prev?.attempts ?? 0) + 1,
+        });
+        console.error(`[DurableTenantStore:${this.moduleKey}] Persist failed for ${tenantId} (queued for retry):`, err);
       }
     });
     this.pendingSqlWrites.set(tenantId, p);

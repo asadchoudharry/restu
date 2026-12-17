@@ -1431,6 +1431,8 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
   async function ensureLiveTenantSynced(bundle: StoredTenantBundle, rawPinForSeed?: string): Promise<void> {
     if (!posBridge || provisionedLiveSlugs.has(bundle.tenant.slug)) return;
     provisionedLiveSlugs.add(bundle.tenant.slug);
+    // No PIN was set during onboarding -> seed no PIN at all. Staff PINs are
+    // configured later from setup; never fall back to a known default PIN.
     const defaultPin =
       rawPinForSeed ||
       (bundle.tenant.slug === 'rektrs'
@@ -1439,7 +1441,7 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
           ? '2468'
           : bundle.tenant.slug === 'sample-roast-collective'
             ? '4321'
-            : '1234');
+            : '');
     const isAllowed =
       bundle.tenant.status === 'provisioned' &&
       (bundle.subscription.status === 'trial' || bundle.subscription.status === 'active');
@@ -2278,7 +2280,7 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     const plan = getPlan(String(b.plan || ''));
     const ob = b.onboarding || {};
     const ownerName = String(ob.owner_name || session.name || '').trim();
-    const branchName = String(ob.branch_name || '').trim();
+    const branchName = String(ob.branch_name || '').trim() || 'Main Branch';
     const tablesCount = Number(ob.tables_count ?? 0);
     const staffPin = String(ob.staff_pin || '').trim();
 
@@ -2290,15 +2292,14 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       res.status(400).json({ error: 'Invalid plan selected. Choose starter, growth, or pro.' });
       return;
     }
-    if (!branchName) {
-      res.status(400).json({ error: 'Primary branch name is required.' });
-      return;
-    }
     if (!Number.isInteger(tablesCount) || tablesCount < 0 || tablesCount > 500) {
       res.status(400).json({ error: 'Tables count must be a whole number between 0 and 500.' });
       return;
     }
-    if (!/^\d{4,6}$/.test(staffPin)) {
+    // Tables, floors, menu and Staff PIN are configured later from setup.
+    // Onboarding only needs the account and business details; a PIN is
+    // accepted here only when an admin flow explicitly provides one.
+    if (staffPin && !/^\d{4,6}$/.test(staffPin)) {
       res.status(400).json({ error: 'Staff PIN must be 4 to 6 digits.' });
       return;
     }
@@ -2343,9 +2344,9 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
         branch_name: branchName,
         tables_count: tablesCount,
         menu_items: menuItems,
-        staff_pin_set: true,
+        staff_pin_set: Boolean(staffPin),
       },
-      staffPinHash: hashSecretScrypt(staffPin),
+      staffPinHash: staffPin ? hashSecretScrypt(staffPin) : null,
       subscription: {
         id: `sub_${crypto.randomBytes(5).toString('hex')}`,
         status: 'trial',
@@ -3084,9 +3085,9 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     const ownerEmail = String(b.owner_email || '').trim().toLowerCase();
     const ownerName = String(b.owner_name || '').trim() || `${restaurantName} Owner`;
     const ownerPassword = String(b.owner_password || 'Welcome@1234');
-    const branchName = String(b.branch_name || 'Main Branch').trim();
+    const branchName = String(b.branch_name || '').trim() || 'Main Branch';
     const plan = getPlan(String(b.plan_id || b.plan || 'growth'));
-    const tablesCount = Number(b.tables_count ?? 12);
+    const tablesCount = Number(b.tables_count ?? 0);
     const staffPin = String(b.staff_pin || '').trim();
     const activateImmediately = Boolean(b.activate_immediately);
 
@@ -3102,10 +3103,6 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       res.status(409).json({ error: 'An account with this owner email already has a provisioned tenant.' });
       return;
     }
-    if (!branchName) {
-      res.status(400).json({ error: 'Branch name is required.' });
-      return;
-    }
     if (!plan) {
       res.status(400).json({ error: 'Plan must be starter, growth, or pro.' });
       return;
@@ -3114,7 +3111,11 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       res.status(400).json({ error: 'Tables count must be an integer between 0 and 500.' });
       return;
     }
-    if (!/^\d{4,6}$/.test(staffPin)) {
+    // Branch, tables, menu and Staff PIN are set up later from inside the
+    // workspace. Provisioning needs only restaurant + owner details; a PIN
+    // is accepted only when an older client explicitly provides one, and
+    // no default PIN is ever seeded.
+    if (staffPin && !/^\d{4,6}$/.test(staffPin)) {
       res.status(400).json({ error: 'Staff PIN must be 4 to 6 digits.' });
       return;
     }
@@ -3192,9 +3193,9 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
         branch_name: branchName,
         tables_count: tablesCount,
         menu_items: menuItems,
-        staff_pin_set: true,
+        staff_pin_set: Boolean(staffPin),
       },
-      staffPinHash: hashSecretScrypt(staffPin),
+      staffPinHash: staffPin ? hashSecretScrypt(staffPin) : null,
       subscription: {
         id: `sub_${crypto.randomBytes(5).toString('hex')}`,
         status: activateImmediately ? 'active' : 'trial',
@@ -3231,7 +3232,7 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       active: true,
       created_at: now.toISOString(),
     });
-    await ensureLiveTenantSynced(bundle, staffPin);
+    await ensureLiveTenantSynced(bundle, staffPin || undefined);
     auditAdminAction(req, 'TENANT_PROVISIONED', 'tenant', slug, `Provisioned ${restaurantName} (${plan.name})`);
     persistControlState();
     res.status(201).json({ tenant: store.toAdminTenantView(bundle) });
@@ -3587,7 +3588,7 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
     }
     const planId = (String((req.body as { plan_id?: string })?.plan_id || 'growth').toLowerCase()) as PlanId;
     const plan = getPlan(planId) || PLANS[1];
-    const staffPin = String((req.body as { staff_pin?: string })?.staff_pin || '1234');
+    const staffPin = String((req.body as { staff_pin?: string })?.staff_pin || '').trim();
     let slug = slugifyRestaurant(item.restaurant_name);
     if (store.bundlesBySlug.has(slug)) {
       slug = `${slug}-${crypto.randomBytes(2).toString('hex')}`;
@@ -3622,16 +3623,12 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
         account_id: authUser.id,
         slug,
         status: 'provisioned',
-        branch_name: `${item.restaurant_name} Main Branch`,
-        tables_count: 12,
-        menu_items: [
-          { name: 'Signature Platter', price_paisa: 185000 },
-          { name: 'House Burger', price_paisa: 89000 },
-          { name: 'Fresh Mint Lemonade', price_paisa: 35000 },
-        ],
-        staff_pin_set: true,
+        branch_name: 'Main Branch',
+        tables_count: 0,
+        menu_items: [],
+        staff_pin_set: Boolean(staffPin),
       },
-      staffPinHash: hashSecretScrypt(staffPin),
+      staffPinHash: staffPin ? hashSecretScrypt(staffPin) : null,
       subscription: {
         id: `sub_${crypto.randomBytes(5).toString('hex')}`,
         status: 'trial',
@@ -3660,7 +3657,7 @@ export function createZillBillGateway(posBridge?: ZillBillPosBridge): Router {
       ...(store.demoCrmById[item.id] || {}),
       provisioned_tenant_slug: slug,
     };
-    await ensureLiveTenantSynced(bundle, staffPin);
+    await ensureLiveTenantSynced(bundle, staffPin || undefined);
     auditAdminAction(req, 'DEMO_PROVISIONED_TO_TENANT', 'tenant', slug, `Provisioned trial tenant from demo request ${item.id}`);
     persistControlState();
     res.status(201).json({

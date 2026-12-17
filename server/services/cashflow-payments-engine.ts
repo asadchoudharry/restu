@@ -1,4 +1,6 @@
+import { getRequestScopeOrNull } from '../context.ts';
 import { DurableTenantStore } from './durable-module-store.ts';
+import { postJournal as postNormalizedGlJournal, recordGlPostingFailure } from './accounting-gl-engine.ts';
 import crypto from 'crypto';
 import type { RektrsDatabase } from '../seed.ts';
 
@@ -6,10 +8,22 @@ export type PayoutCategory = 'VENDOR_AP' | 'RENT_UTILITY' | 'PAYROLL' | 'TAX_REG
 export type PayoutMethod = 'IBFT' | 'CHEQUE' | 'RAAST' | 'CASH_VAULT';
 export type PayoutStatus = 'PENDING_APPROVAL' | 'APPROVED' | 'BATCH_DISBURSED' | 'REJECTED';
 
+export type PayoutSourceType = 'CASH_IN_HAND' | 'BANK';
+
 export interface VendorPaymentQueueItem {
   id: string;
   paymentRef: string;
   payeeName: string;
+  contactId?: string;
+  contactKind?: 'SUPPLIER' | 'CUSTOMER' | 'UTILITY' | 'OTHER';
+  sourceType: PayoutSourceType;
+  sourceAccountId?: string;
+  sourceAccountLabel: string;
+  destinationBankName?: string;
+  destinationAccountTitle?: string;
+  destinationIban?: string;
+  ledgerAllocatedPaisa?: number;
+  ledgerUnallocatedPaisa?: number;
   category: PayoutCategory;
   paymentMethod: PayoutMethod;
   ibanOrChequeNo: string;
@@ -46,6 +60,8 @@ export interface CashflowDayProjection {
 
 export interface TenantCashflowPaymentsState {
   openingCashAndBankPaisa: number;
+  cashInHandPaisa?: number;
+  cashInBankPaisa?: number;
   minSafetyBufferPaisa: number;
   dailyExpectedInflowPaisa: number;
   queue: VendorPaymentQueueItem[];
@@ -56,11 +72,29 @@ const tenantStates = new DurableTenantStore<TenantCashflowPaymentsState>('cashfl
 
 export function getTenantCashflowPaymentsState(tenantId: string): TenantCashflowPaymentsState {
   let state = tenantStates.get(tenantId);
+  if (
+    state &&
+    state.openingCashAndBankPaisa === 245_000_000 &&
+    state.cashInBankPaisa === 245_000_000 &&
+    state.queue.length === 0 &&
+    state.batches.length === 0
+  ) {
+    // Untouched seeded balance from before the Phase A trust fix.
+    state.openingCashAndBankPaisa = 0;
+    state.cashInBankPaisa = 0;
+    state.minSafetyBufferPaisa = 0;
+    state.dailyExpectedInflowPaisa = 0;
+    tenantStates.set(tenantId, state);
+  }
   if (!state) {
+    // Phase A trust fix: balances start at zero until the owner enters
+    // real opening balances; no invented cash, buffer or daily inflow.
     state = {
-      openingCashAndBankPaisa: 245_000_000, // PKR 2,450,000
-      minSafetyBufferPaisa: 50_000_000, // PKR 500,000 safety floor
-      dailyExpectedInflowPaisa: 18_500_000, // PKR 185,000/day baseline
+      openingCashAndBankPaisa: 0,
+      cashInHandPaisa: 0,
+      cashInBankPaisa: 0,
+      minSafetyBufferPaisa: 0,
+      dailyExpectedInflowPaisa: 0,
       queue: [],
       batches: [],
     };
@@ -70,19 +104,44 @@ export function getTenantCashflowPaymentsState(tenantId: string): TenantCashflow
   return state;
 }
 
+/** Cash in Hand (1000) and Cash in Bank (1010) are tracked separately, as in standard accounting. */
+export function normalizeCashBalances(state: TenantCashflowPaymentsState) {
+  if (state.cashInHandPaisa === undefined && state.cashInBankPaisa === undefined) {
+    state.cashInHandPaisa = 0;
+    state.cashInBankPaisa = state.openingCashAndBankPaisa;
+  }
+  state.cashInHandPaisa = Math.max(0, Math.round(state.cashInHandPaisa || 0));
+  state.cashInBankPaisa = Math.max(0, Math.round(state.cashInBankPaisa || 0));
+  state.openingCashAndBankPaisa = state.cashInHandPaisa + state.cashInBankPaisa;
+  return state;
+}
+
 export function updateLiquidityConfig(
   state: TenantCashflowPaymentsState,
   input: {
     openingCashAndBankPaisa?: number;
+    cashInHandPaisa?: number;
+    cashInBankPaisa?: number;
     minSafetyBufferPaisa?: number;
     dailyExpectedInflowPaisa?: number;
   }
 ): { ok: true; state: TenantCashflowPaymentsState } | { ok: false; error: string } {
-  if (input.openingCashAndBankPaisa !== undefined) {
+  normalizeCashBalances(state);
+  if (input.cashInHandPaisa !== undefined || input.cashInBankPaisa !== undefined) {
+    const hand = input.cashInHandPaisa === undefined ? state.cashInHandPaisa! : Math.round(Number(input.cashInHandPaisa));
+    const bank = input.cashInBankPaisa === undefined ? state.cashInBankPaisa! : Math.round(Number(input.cashInBankPaisa));
+    if (!Number.isFinite(hand) || hand < 0 || !Number.isFinite(bank) || bank < 0) {
+      return { ok: false, error: 'Cash in Hand and Cash in Bank must be >= 0.' };
+    }
+    state.cashInHandPaisa = hand;
+    state.cashInBankPaisa = bank;
+  } else if (input.openingCashAndBankPaisa !== undefined) {
     const v = Math.round(Number(input.openingCashAndBankPaisa));
     if (!Number.isFinite(v) || v < 0) return { ok: false, error: 'openingCashAndBankPaisa must be >= 0.' };
-    state.openingCashAndBankPaisa = v;
+    state.cashInBankPaisa = v;
+    state.cashInHandPaisa = 0;
   }
+  normalizeCashBalances(state);
   if (input.minSafetyBufferPaisa !== undefined) {
     const v = Math.round(Number(input.minSafetyBufferPaisa));
     if (!Number.isFinite(v) || v < 0) return { ok: false, error: 'minSafetyBufferPaisa must be >= 0.' };
@@ -100,8 +159,16 @@ export function queueVendorPayment(
   state: TenantCashflowPaymentsState,
   input: {
     payeeName?: string;
+    contactId?: string;
+    contactKind?: VendorPaymentQueueItem['contactKind'];
     category?: PayoutCategory;
     paymentMethod?: PayoutMethod;
+    sourceType?: PayoutSourceType;
+    sourceAccountId?: string;
+    sourceAccountLabel?: string;
+    destinationBankName?: string;
+    destinationAccountTitle?: string;
+    destinationIban?: string;
     ibanOrChequeNo?: string;
     amountPaisa?: number;
     dueDate?: string;
@@ -124,6 +191,20 @@ export function queueVendorPayment(
     ? (input.paymentMethod as PayoutMethod)
     : 'IBFT';
 
+  const sourceType: PayoutSourceType =
+    paymentMethod === 'CASH_VAULT' ? 'CASH_IN_HAND' : input.sourceType === 'CASH_IN_HAND' ? 'CASH_IN_HAND' : 'BANK';
+  const sourceAccountLabel =
+    sourceType === 'CASH_IN_HAND'
+      ? 'Cash in Hand'
+      : String(input.sourceAccountLabel || '').trim();
+  if (sourceType === 'BANK' && !sourceAccountLabel) {
+    return { ok: false, error: 'Select the bank account this payment will be paid from.' };
+  }
+  const destinationIban = String(input.destinationIban || input.ibanOrChequeNo || '').replace(/\s+/g, '').toUpperCase();
+  if ((paymentMethod === 'IBFT' || paymentMethod === 'RAAST') && !destinationIban) {
+    return { ok: false, error: 'Destination IBAN / account number is required for IBFT/Raast.' };
+  }
+
   const now = new Date();
   const dueDate = String(input.dueDate || now.toISOString().slice(0, 10)).slice(0, 10);
   const paymentRef = `PAY-${now.toISOString().slice(2, 10).replace(/-/g, '')}-${String(
@@ -134,9 +215,17 @@ export function queueVendorPayment(
     id: `pay-${crypto.randomUUID().slice(0, 8)}`,
     paymentRef,
     payeeName,
+    contactId: String(input.contactId || '').trim() || undefined,
+    contactKind: input.contactKind,
     category,
     paymentMethod,
-    ibanOrChequeNo: String(input.ibanOrChequeNo || 'PK00MEZN0000000000000000').trim(),
+    sourceType,
+    sourceAccountId: sourceType === 'BANK' ? String(input.sourceAccountId || '').trim() || undefined : undefined,
+    sourceAccountLabel,
+    destinationBankName: String(input.destinationBankName || '').trim() || undefined,
+    destinationAccountTitle: String(input.destinationAccountTitle || '').trim() || payeeName,
+    destinationIban: destinationIban || undefined,
+    ibanOrChequeNo: destinationIban || String(input.ibanOrChequeNo || '').trim(),
     amountPaisa,
     dueDate,
     status: 'PENDING_APPROVAL',
@@ -179,7 +268,7 @@ export function disburseApprovedPaymentBatch(
   db: RektrsDatabase,
   input?: { paymentIds?: string[] }
 ):
-  | { ok: true; batch: PaymentDisbursementBatch; remainingLiquidityPaisa: number }
+  | { ok: true; batch: PaymentDisbursementBatch; items: VendorPaymentQueueItem[]; remainingLiquidityPaisa: number }
   | { ok: false; code: 'NO_APPROVED_ITEMS' | 'INSUFFICIENT_LIQUIDITY'; error: string } {
   const idFilter =
     Array.isArray(input?.paymentIds) && input!.paymentIds.length > 0
@@ -193,12 +282,18 @@ export function disburseApprovedPaymentBatch(
     return { ok: false, code: 'NO_APPROVED_ITEMS', error: 'No APPROVED payment items ready for batch disbursement.' };
   }
 
+  normalizeCashBalances(state);
   const totalAmountPaisa = eligible.reduce((s, q) => s + q.amountPaisa, 0);
-  if (totalAmountPaisa > state.openingCashAndBankPaisa) {
+  const cashTotal = eligible.filter((q) => (q.sourceType || 'BANK') === 'CASH_IN_HAND').reduce((s, q) => s + q.amountPaisa, 0);
+  const bankTotal = totalAmountPaisa - cashTotal;
+  if (cashTotal > state.cashInHandPaisa! || bankTotal > state.cashInBankPaisa!) {
     return {
       ok: false,
       code: 'INSUFFICIENT_LIQUIDITY',
-      error: 'Approved batch exceeds available Cash & Bank liquidity.',
+      error:
+        cashTotal > state.cashInHandPaisa!
+          ? 'Approved cash payouts exceed Cash in Hand balance.'
+          : 'Approved bank payouts exceed Cash in Bank balance.',
     };
   }
 
@@ -224,16 +319,54 @@ export function disburseApprovedPaymentBatch(
         debitPaisa: totalAmountPaisa,
         creditPaisa: 0,
       },
-      {
-        accountCode: '1010',
-        accountName: 'Bank / Treasury Operating Account',
-        debitPaisa: 0,
-        creditPaisa: totalAmountPaisa,
-      },
+      ...Array.from(
+        eligible.reduce((map, q) => {
+          const isCash = (q.sourceType || 'BANK') === 'CASH_IN_HAND';
+          const label = isCash ? 'Cash in Hand' : q.sourceAccountLabel || 'Bank Account';
+          const key = `${isCash ? '1000' : '1010'}|${label}`;
+          map.set(key, (map.get(key) || 0) + q.amountPaisa);
+          return map;
+        }, new Map<string, number>())
+      ).map(([key, amt]) => {
+        const [code, label] = key.split('|');
+        return {
+          accountCode: code!,
+          accountName: code === '1000' ? 'Cash in Hand' : `Cash in Bank — ${label}`,
+          debitPaisa: 0,
+          creditPaisa: amt,
+        };
+      }),
     ],
   });
 
-  state.openingCashAndBankPaisa -= totalAmountPaisa;
+  // GL-2: Post Treasury Disbursement Batch into normalized Accounting GL Engine
+  try {
+    const glLines: Array<{ accountCode: string; debitPaisa: number; creditPaisa: number }> = [
+      { accountCode: '2001', debitPaisa: totalAmountPaisa, creditPaisa: 0 },
+    ];
+    if (cashTotal > 0) glLines.push({ accountCode: '1001', debitPaisa: 0, creditPaisa: cashTotal });
+    if (bankTotal > 0) glLines.push({ accountCode: '1010', debitPaisa: 0, creditPaisa: bankTotal });
+    const glTenantId = getRequestScopeOrNull()?.tenantId || 'default';
+    postNormalizedGlJournal(glTenantId, {
+      ref: batchNumber,
+      branchId: db.branchName || 'HQ',
+      sourceModule: 'TREASURY_PAYMENT_BATCH',
+      sourceDocId: batchNumber,
+      description: `Treasury ${channel} Payment Batch (${eligible.length} payouts)`,
+      createdBy: 'TreasuryBatch',
+      lines: glLines,
+    });
+  } catch (glErr) {
+    recordGlPostingFailure(getRequestScopeOrNull()?.tenantId || 'default', {
+      ref: batchNumber,
+      sourceModule: 'TREASURY_PAYMENT_BATCH',
+      sourceDocId: batchNumber,
+      errorMessage: glErr instanceof Error ? glErr.message : String(glErr),
+    });
+  }
+  state.cashInHandPaisa! -= cashTotal;
+  state.cashInBankPaisa! -= bankTotal;
+  normalizeCashBalances(state);
   const batchId = `bch-${crypto.randomUUID().slice(0, 8)}`;
 
   for (const item of eligible) {
@@ -255,13 +388,14 @@ export function disburseApprovedPaymentBatch(
   };
   state.batches.unshift(batch);
 
-  return { ok: true, batch, remainingLiquidityPaisa: state.openingCashAndBankPaisa };
+  return { ok: true, batch, items: eligible, remainingLiquidityPaisa: state.openingCashAndBankPaisa };
 }
 
 export function buildCashflowPaymentsOverview(
   state: TenantCashflowPaymentsState,
   db: RektrsDatabase
 ) {
+  normalizeCashBalances(state);
   const today = new Date();
   const forecast: CashflowDayProjection[] = [];
   let running = state.openingCashAndBankPaisa;
@@ -307,6 +441,8 @@ export function buildCashflowPaymentsOverview(
   return {
     kpis: {
       openingCashAndBankPaisa: state.openingCashAndBankPaisa,
+      cashInHandPaisa: state.cashInHandPaisa!,
+      cashInBankPaisa: state.cashInBankPaisa!,
       minSafetyBufferPaisa: state.minSafetyBufferPaisa,
       projected14DayClosingPaisa: forecast[forecast.length - 1]?.closingPaisa ?? state.openingCashAndBankPaisa,
       pendingApprovalPaisa,
@@ -317,5 +453,25 @@ export function buildCashflowPaymentsOverview(
     forecast,
     queue: state.queue,
     batches: state.batches,
+    accountLedger: state.queue
+      .filter((q) => q.status === 'BATCH_DISBURSED')
+      .map((q) => ({
+        id: q.id,
+        date: q.disbursedAt || q.createdAt,
+        paymentRef: q.paymentRef,
+        contactId: q.contactId,
+        payeeName: q.payeeName,
+        category: q.category,
+        method: q.paymentMethod,
+        sourceType: q.sourceType || 'BANK',
+        sourceAccountLabel: q.sourceAccountLabel || 'Bank Account',
+        destinationBankName: q.destinationBankName,
+        destinationAccountTitle: q.destinationAccountTitle,
+        destinationIban: q.destinationIban || q.ibanOrChequeNo,
+        amountPaisa: q.amountPaisa,
+        journalId: q.journalId,
+        ledgerAllocatedPaisa: q.ledgerAllocatedPaisa,
+        ledgerUnallocatedPaisa: q.ledgerUnallocatedPaisa,
+      })),
   };
 }

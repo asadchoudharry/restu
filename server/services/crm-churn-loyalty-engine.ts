@@ -160,50 +160,16 @@ export function getTenantCrmChurnState(tenantId: string): TenantCrmChurnState {
   return state;
 }
 
-function deterministicBaseline(customerId: string, index: number): CustomerTelemetryBaseline {
-  // Deterministic realistic RFM profiles across seeded customers so radar immediately surfaces
-  // Active Loyal, At-Risk, and Critical Churn VIP segments.
-  const presets: Array<Omit<CustomerTelemetryBaseline, 'customerId'>> = [
-    {
-      historicalVisits: 22,
-      historicalSpendPaisa: 10_400_000, // PKR 104,000 (VIP Platinum)
-      daysSinceLastVisit: 52,
-      expectedCycleDays: 10,
-      favoriteCategory: 'BBQ & Grill',
-    },
-    {
-      historicalVisits: 12,
-      historicalSpendPaisa: 4_850_000, // PKR 48,500 (Gold)
-      daysSinceLastVisit: 29,
-      expectedCycleDays: 12,
-      favoriteCategory: 'Karahi & Handi',
-    },
-    {
-      historicalVisits: 6,
-      historicalSpendPaisa: 2_100_000, // PKR 21,000 (Silver)
-      daysSinceLastVisit: 7,
-      expectedCycleDays: 14,
-      favoriteCategory: 'Burgers & Steaks',
-    },
-    {
-      historicalVisits: 19,
-      historicalSpendPaisa: 9_100_000, // PKR 91,000 (VIP Platinum)
-      daysSinceLastVisit: 38,
-      expectedCycleDays: 11,
-      favoriteCategory: 'Biryani & Rice',
-    },
-    {
-      historicalVisits: 3,
-      historicalSpendPaisa: 850_000, // PKR 8,500 (Bronze)
-      daysSinceLastVisit: 49,
-      expectedCycleDays: 15,
-      favoriteCategory: 'Beverages & Desserts',
-    },
-  ];
-  const preset = presets[index % presets.length]!;
+function deterministicBaseline(customerId: string, _index: number): CustomerTelemetryBaseline {
+  // Phase A trust fix: no invented visit/spend history. Churn radar is
+  // computed from the tenant's real paid orders only.
   return {
     customerId,
-    ...preset,
+    historicalVisits: 0,
+    historicalSpendPaisa: 0,
+    daysSinceLastVisit: 0,
+    expectedCycleDays: 14,
+    favoriteCategory: '',
   };
 }
 
@@ -242,9 +208,14 @@ export function buildCustomerChurnRadar(
   const paidOrders = db.orders.filter((o) => o.status === 'PAID' || o.status === 'SETTLED_EXTERNAL');
 
   const rows: CustomerChurnRadarRow[] = db.customers.map((cust, idx) => {
-    const baseline =
-      state.baselines[cust.id] ||
-      (state.baselines[cust.id] = deterministicBaseline(cust.id, idx));
+    const stored = state.baselines[cust.id];
+    const isSeededPreset =
+      stored &&
+      [10400000, 4850000, 2100000, 9100000, 850000].includes(stored.historicalSpendPaisa) &&
+      [22, 12, 6, 19, 3].includes(stored.historicalVisits);
+    const baseline = isSeededPreset || !stored
+      ? (state.baselines[cust.id] = deterministicBaseline(cust.id, idx))
+      : stored;
 
     const custOrders = paidOrders.filter((o) => o.customerId === cust.id);
     const liveSpendPaisa = custOrders.reduce((sum, o) => sum + o.totalPaisa, 0);

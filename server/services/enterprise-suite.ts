@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { publicGiftCard } from './gift-card-security.ts';
 import type {
   BusinessProfileConfig,
   EventBooking,
@@ -12,21 +13,21 @@ import type {
 
 export function buildDefaultBusinessProfile(branchName: string): BusinessProfileConfig {
   return {
-    legalName: `${branchName} Hospitality Pvt Ltd`,
-    brandName: 'Zill Bill Kitchen',
-    branchAddress: `${branchName}, Main Boulevard`,
-    phone: '+92-300-0000000',
-    email: 'billing@zillbill.local',
-    taxMode: 'GST_DUAL',
-    taxRegistered: true,
-    taxAuthority: 'PRA',
-    ntnNumber: 'NTN-4210000-1',
-    strnNumber: 'STRN-3277876123456',
-    receiptTemplate: 'STANDARD_80MM',
+    legalName: branchName,
+    brandName: branchName,
+    branchAddress: '',
+    phone: '',
+    email: '',
+    taxMode: 'NONE',
+    taxRegistered: false,
+    taxAuthority: 'NONE',
+    ntnNumber: '',
+    strnNumber: '',
+    receiptTemplate: 'NO_TAX_CLEAN_80MM',
     receiptHeader: 'Freshly Prepared · Quality Guaranteed',
     receiptFooter: 'Thank you for dining with us!',
-    showQrOnReceipt: true,
-    showTaxBreakdown: true,
+    showQrOnReceipt: false,
+    showTaxBreakdown: false,
     showWaiterName: true,
     showTableName: true,
   };
@@ -223,8 +224,8 @@ export function createEventBookingRecord(params: {
   | { ok: false; status: number; error: string; message: string } {
   const { existing, clientName, clientPhone, eventType, venueHall, eventDate, startTime, endTime, guestCount, pricePerHeadPaisa, advancePaidPaisa = 0, menuNotes } = params;
 
-  if (!clientName.trim() || !venueHall.trim() || !/^\d{4}-\d{2}-\d{2}$/.test(eventDate) || startTime >= endTime || guestCount < 1) {
-    return { ok: false, status: 400, error: 'INVALID_EVENT_BOOKING', message: 'Client name, venue hall, valid date/time range, and guest count are required.' };
+  if (!clientName.trim() || !clientPhone.trim() || !venueHall.trim() || !/^\d{4}-\d{2}-\d{2}$/.test(eventDate) || startTime >= endTime || guestCount < 1) {
+    return { ok: false, status: 400, error: 'INVALID_EVENT_BOOKING', message: 'Client name, client phone, venue hall, valid date/time range, and guest count are required.' };
   }
 
   const overlap = existing.find(
@@ -250,7 +251,7 @@ export function createEventBookingRecord(params: {
     id: `evt-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
     eventNumber: `EVT-${1001 + existing.length}`,
     clientName: clientName.trim(),
-    clientPhone: clientPhone.trim() || '+92-300-0000000',
+    clientPhone: clientPhone.trim(),
     eventType,
     venueHall: venueHall.trim(),
     eventDate,
@@ -316,7 +317,7 @@ export function computeGiftCardLiabilityRegistry(cards: GiftCard[]): {
     totalIssuedPaisa,
     totalRedeemedPaisa,
     outstandingLiabilityPaisa,
-    cards,
+    cards: cards.map(publicGiftCard),
   };
 }
 
