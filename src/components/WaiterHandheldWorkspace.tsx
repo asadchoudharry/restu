@@ -55,6 +55,8 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
   const [search, setSearch] = useState('');
   const [selectedCat, setSelectedCat] = useState<string>('All');
   const [busy, setBusy] = useState(false);
+  const sendingRef = useRef(false);
+  const submissionRef = useRef<{ signature: string; key: string } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [orderViewOpen, setOrderViewOpen] = useState(false);
   const [editingNoteLineId, setEditingNoteLineId] = useState<string | null>(null);
@@ -275,12 +277,19 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
       showToast('Tap menu items to add to order.');
       return;
     }
+    if (sendingRef.current) return;
+    sendingRef.current = true;
+    const signature = `${selectedTable.id}|${cart.map((c) => `${c.itemId}:${c.qty}:${c.courseNo || 1}:${c.seatNo || 1}:${c.note || ''}`).sort().join('|')}`;
+    if (submissionRef.current?.signature !== signature) {
+      submissionRef.current = { signature, key: `waiter-${Date.now()}-${Math.random().toString(36).slice(2, 9)}` };
+    }
     setBusy(true);
     try {
       const res = await fetch('/api/v1/orders', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          idempotencyKey: submissionRef.current.key,
           channel: 'DINE_IN',
           tableId: selectedTable.id,
           guestsCount: persons,
@@ -296,6 +305,11 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
       }
       playOrderBell();
       onContextUpdate(data.context);
+      if (data.duplicate || data.idempotentHit) {
+        setCart([]);
+        showToast('Order already sent — duplicate blocked, KOT not printed again.');
+        return;
+      }
       // No KDS screen = paper KOT kitchen: auto-print the KOT for this order.
       const kdsModuleActive = ctx.modules.some((m) => m.id === 'M-01' && m.active);
       {
@@ -324,6 +338,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
           : `Fired ${data.order.orderNumber} to kitchen for ${selectedTable.name}.`
       );
     } finally {
+      sendingRef.current = false;
       setBusy(false);
     }
   };
@@ -998,12 +1013,13 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => adjustQty(line.lineId, -1)}
+                                    onClick={() => adjustQty(line.lineId, line.qty > 1 ? -1 : -0.5)}
                                     className="w-7 h-7 rounded-lg border border-slate-200 flex items-center justify-center cursor-pointer"
                                   >
                                     <Minus className="w-3 h-3" />
                                   </button>
-                                  <span className="w-5 text-center font-mono text-xs font-black">{line.qty}</span>
+                                  <input key={line.qty} type="number" inputMode="decimal" step="0.5" min="0" defaultValue={line.qty} title="Quantity — type 0.5 for half" aria-label="Quantity" onBlur={(e) => { const v = Math.round((parseFloat(e.target.value) || 0) * 100) / 100; setCart((prev) => prev.map((l) => (l.lineId === line.lineId ? { ...l, qty: v } : l)).filter((l) => l.qty > 0)); }} onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} className="w-14 h-7 text-center font-mono text-xs font-black border border-slate-200 rounded-lg bg-white" />
+                                  <button type="button" title="Half portion (0.5)" onClick={() => setCart((prev) => prev.map((l) => (l.lineId === line.lineId ? { ...l, qty: 0.5 } : l)))} className="h-7 px-1.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-800 text-[10px] font-black cursor-pointer">½</button>
                                   <button
                                     type="button"
                                     onClick={() => adjustQty(line.lineId, 1)}

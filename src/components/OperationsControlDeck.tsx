@@ -167,7 +167,7 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
         body: JSON.stringify({
           ingredientId: batchIngId,
           lotNumber: batchLot,
-          qty: Number(batchQty) || 1,
+          qty: Number(batchQty) || 0,
           expiryDate: batchExpiry,
         }),
       });
@@ -189,7 +189,7 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
       const r = await fetch('/api/v1/inventory/batches/allocate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ingredientId: batchIngId, qtyNeeded: Number(allocQty) || 1 }),
+        body: JSON.stringify({ ingredientId: batchIngId, qtyNeeded: Number(allocQty) || 0 }),
       });
       const data = await r.json();
       if (!r.ok) notify('err', data.message || data.error);

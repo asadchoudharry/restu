@@ -114,7 +114,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
   // Wastage / Staff Meal state (M-04)
   const [wasteType, setWasteType] = useState<'WASTAGE' | 'STAFF_MEAL'>('WASTAGE');
   const [wasteIngId, setWasteIngId] = useState(ctx.ingredients[0]?.id || '');
-  const [wasteQty, setWasteQty] = useState('1');
+  const [wasteQty, setWasteQty] = useState('');
   const [wasteReason, setWasteReason] = useState('Burnt on Grill');
   const [wastePin, setWastePin] = useState('');
 

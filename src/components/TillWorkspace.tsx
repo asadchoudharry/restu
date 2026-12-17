@@ -58,7 +58,7 @@ import type {
 import { computeDualTax, isTenantTaxConfigured, taxRatePctLabel, formatPKR, generateZatcaTlvBase64, isDigitalTender, splitNWayPaisa } from '../utils/money.ts';
 import { computeServiceChargePaisa, formatServiceChargePct, resolveServiceChargeSettings, serviceChargeBpsForChannel } from '../utils/service-charge.ts';
 import { playBeep } from '../utils/sound.ts';
-import { hardwareHub } from '../lib/hardware-hub.ts';
+import { hardwareHub, resolvePrintFields } from '../lib/hardware-hub.ts';
 import { broadcastPoleDisplayState, mapCartItemsForPole } from '../lib/pole-display-channel.ts';
 import { DailyZReportModal } from './DailyZReportModal.tsx';
 import { OrderViewModal } from './OrderViewModal.tsx';
@@ -215,6 +215,8 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
     giftCardPin.trim() ? `${tenderRef.trim()}:${giftCardPin.trim()}` : tenderRef.trim();
   const [qrWaiting, setQrWaiting] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
+  const submissionRef = useRef<{ signature: string; key: string } | null>(null);
   const [applyTillCashback, setApplyTillCashback] = useState(false);
   const [checkoutTipMode, setCheckoutTipMode] = useState<'NONE' | '5PCT' | '10PCT' | '100PKR'>('NONE');
   const [fxRates, setFxRates] = useState<Record<string, number> | null>(null);
@@ -304,6 +306,15 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const [billViewOrder, setBillViewOrder] = useState<Order | null>(null);
   const [receiptPrintState, setReceiptPrintState] = useState<'idle' | 'printing' | 'printed' | 'failed'>('idle');
   const [receiptWidth, setReceiptWidth] = useState<'80mm' | '58mm'>('80mm');
+  // Receipt preview must show the SAVED Print Centre template + fields,
+  // and fiscal (PRA/FBR/ZATCA) QR only when tax is actually configured
+  // and a real fiscal invoice exists — never on a non-tax bill.
+  const receiptPf = resolvePrintFields({ printFields: ctx.businessProfile?.printFields || {} });
+  const receiptTemplate = ctx.businessProfile?.receiptTemplateDesign || 'CENTERED';
+  const showFiscalQr = Boolean(
+    taxConfigured && receiptOrder && receiptOrder.taxPaisa > 0 &&
+    (zatcaActive || receiptOrder.fiscalInvoiceNo)
+  );
   const [zPreviewOpen, setZPreviewOpen] = useState(false);
   const [barcodeScannerOpen, setBarcodeScannerOpen] = useState(false);
   const [customerDisplayOpen, setCustomerDisplayOpen] = useState(false);
@@ -650,7 +661,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const baseNetSubtotalPaisa = Math.max(
     0,
     cartSubtotalPaisa -
-      (activeHeldOrder ? activeHeldOrder.discountPaisa : billDiscountPaisa) -
+      billDiscountPaisa -
       (appliedCoupon?.discountPaisa || 0)
   );
   const activeCheckoutCustomer = ctx.customers.find((c) => c.id === selectedCustomerId);
@@ -672,7 +683,9 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const svcSettings = resolveServiceChargeSettings(ctx.businessProfile);
   const configuredSvcBps = serviceChargeBpsForChannel(svcSettings, channel);
   const rawServiceChargePaisa = activeHeldOrder
-    ? activeHeldOrder.serviceChargePaisa || 0
+    ? netSubtotalPaisa === 0
+      ? 0
+      : activeHeldOrder.serviceChargePaisa || 0
     : serviceChargeWaived
       ? 0
       : configuredSvcBps > 0
@@ -760,7 +773,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       mode,
       items: mapCartItemsForPole(activeCartItems),
       subtotalPaisa: cartSubtotalPaisa,
-      discountPaisa: (activeHeldOrder ? activeHeldOrder.discountPaisa : billDiscountPaisa) + appliedCashbackPaisa,
+      discountPaisa: billDiscountPaisa + appliedCashbackPaisa,
       cashTaxPaisa: cashTaxCompare,
       digitalTaxPaisa,
       cashTaxBps: taxConfigured ? ctx.taxConfig?.cashTaxBps || 0 : 0,
@@ -814,11 +827,21 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
 
   // Submit Order (HOLD / FIRE / PAY)
   const submitOrder = async (mode: 'HOLD' | 'FIRE' | 'PAY', overrideTenders?: TenderLine[]) => {
-    if (activeCartItems.length === 0) return;
+    if (activeCartItems.length === 0 || submittingRef.current) return;
+    if (activeHeldOrder && mode === 'FIRE' && activeHeldOrder.status === 'FIRED') {
+      showToast('ok', 'Order already sent to kitchen — no change, KOT not printed again.');
+      return;
+    }
+    submittingRef.current = true;
+    const signature = `${mode}|${channel}|${selectedTableId || ''}|${billDiscountPaisa}|${checkoutTotalPaisa}|${activeCartItems.map((c) => `${c.itemId}:${c.qty}:${c.courseNo || 1}:${c.seatNo || 1}:${c.note || ''}`).sort().join('|')}`;
+    if (submissionRef.current?.signature !== signature) {
+      submissionRef.current = { signature, key: `idk-${Date.now()}-${Math.random().toString(36).slice(2, 9)}` };
+    }
     setSubmitting(true);
 
     const payload = {
-      idempotencyKey: `idk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      idempotencyKey: submissionRef.current.key,
+      heldOrderId: activeHeldOrder?.id || undefined,
       channel,
       tableId: channel === 'DINE_IN' ? selectedTableId : undefined,
       customerId: selectedCustomerId || undefined,
@@ -882,16 +905,36 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       setCheckoutTipMode('NONE');
       setCheckoutOpen(false);
       setActiveHeldOrder(null);
+      submittingRef.current = false;
       setSubmitting(false);
       showToast('ok', reason);
     };
 
-    // Offline Edge Bridge execution (Section 6 of PRD + EDGE-01 / CORE-05 buffer cap)
+    // Stale offline flag (deploy/restart/health-probe miss) must never queue
+    // a bill the server can take right now — probe first, queue only if the
+    // server is genuinely unreachable.
+    let serverReachable = !offlineMode;
     if (offlineMode) {
+      try {
+        const probeAbort = new AbortController();
+        const probeTimer = window.setTimeout(() => probeAbort.abort(), 6000);
+        const probe = await fetch('/api/v1/health', { signal: probeAbort.signal, cache: 'no-store' });
+        window.clearTimeout(probeTimer);
+        serverReachable = probe.ok;
+      } catch {
+        serverReachable = false;
+      }
+      if (serverReachable) {
+        window.dispatchEvent(new CustomEvent('zillbill:server-reachable'));
+      }
+    }
+    // Offline Edge Bridge execution (Section 6 of PRD + EDGE-01 / CORE-05 buffer cap)
+    if (offlineMode && !serverReachable) {
       const hasOnlineOnly = (overrideTenders || tenderLines).some(
         (t) => (t.method === 'JAZZCASH' || t.method === 'EASYPAISA' || t.method === 'RAAST') && !t.reference
       );
       if (hasOnlineOnly) {
+        submittingRef.current = false;
         setSubmitting(false);
         showToast('err', 'Offline Guardrail: Online wallet push disabled offline unless manual reference ID is entered.');
         return;
@@ -901,6 +944,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         .filter((t) => t.method === 'UDHAAR')
         .reduce((s, t) => s + t.amountPaisa, 0);
       if (udhaarAmt > offlineCap) {
+        submittingRef.current = false;
         setSubmitting(false);
         showToast('err', `Offline Credit Buffer Cap (${formatPKR(offlineCap)}) exceeded while offline.`);
         return;
@@ -921,7 +965,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       // plain fetch hangs — screen stuck, no order, no KOT. Hard timeout:
       // unreachable server = offline queue + local printer, never a hang.
       const abort = new AbortController();
-      const abortTimer = window.setTimeout(() => abort.abort(), 8000);
+      const abortTimer = window.setTimeout(() => abort.abort(), 25000);
       let res: Response;
       try {
         res = await fetch(endpoint, {
@@ -932,6 +976,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
           activeHeldOrder && mode === 'PAY'
             ? {
                 tenders: overrideTenders || tenderLines,
+                discountPaisa: billDiscountPaisa,
                 tipPaisa: checkoutTipPaisa,
                 loyaltyRedeemPaisa: appliedCashbackPaisa,
                 serviceChargePaisa,
@@ -969,6 +1014,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             ? `Backend server unreachable (HTTP ${res.status}). Check VPS/Docker service.`
             : `Order request failed (HTTP ${res.status || 'ERR'}).`);
         showToast('err', errMsg);
+        submittingRef.current = false;
         setSubmitting(false);
         return;
       }
@@ -990,7 +1036,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       setCheckoutOpen(false);
       setActiveHeldOrder(null);
       playBeep(1120, 120);
-      if (mode === 'PAY') {
+      if (mode === 'PAY' && !data.duplicate && !data.idempotentHit) {
         setReceiptOrder(data.order);
         setReceiptPrintState('idle');
         const hwState = hardwareHub.getState();
@@ -1025,7 +1071,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       // No KDS screen (module off or display off) = paper KOT kitchen:
       // the KOT auto-prints on Fire, and also on direct Pay so a paid
       // counter order still reaches the kitchen printer.
-      if (mode === 'FIRE' || (mode === 'PAY' && !activeHeldOrder)) {
+      if (!data.duplicate && !data.idempotentHit && (mode === 'FIRE' || (mode === 'PAY' && !activeHeldOrder))) {
         void hardwareHub.printOrderKots(
           {
             orderNumber: data.order.orderNumber,
@@ -1050,6 +1096,25 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
           : `Paid ${data.order.orderNumber} · ${data.order.fiscalInvoiceNo || 'Receipt Ready'}`
       );
     } catch (err) {
+      // A slow/failed request is not proof the server is down. If the server
+      // answers health, do NOT queue an offline copy of a bill it may already
+      // have taken — keep the cart and let the cashier retry (same
+      // idempotency key, so a retry cannot double-post).
+      let reachable = false;
+      try {
+        const probeAbort = new AbortController();
+        const probeTimer = window.setTimeout(() => probeAbort.abort(), 6000);
+        const probe = await fetch('/api/v1/health', { signal: probeAbort.signal, cache: 'no-store' });
+        window.clearTimeout(probeTimer);
+        reachable = probe.ok;
+      } catch {
+        reachable = false;
+      }
+      if (reachable) {
+        window.dispatchEvent(new CustomEvent('zillbill:server-reachable'));
+        showToast('err', 'Server is reachable but the request did not complete. Press Complete again — it will not double-post.');
+        return;
+      }
       // Internet went down mid-order (router LAN may still be up): do not lose
       // the order — queue it for auto-sync and print the KOT locally.
       window.dispatchEvent(new CustomEvent('zillbill:server-unreachable'));
@@ -1058,6 +1123,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       );
       return;
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -1431,6 +1497,22 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 </div>
                 <button
                   type="button"
+                  onClick={async () => {
+                    const res = await fetch('/api/v1/orders/dedupe-cleanup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+                    const d = await res.json().catch(() => null);
+                    if (res.ok && d) {
+                      onRefresh(d.context);
+                      showToast('ok', d.voided.length ? `Duplicate cleanup: kept ${d.kept.join(', ')}, voided ${d.voided.join(', ')}` : 'No duplicate bills found.');
+                    } else {
+                      showToast('err', d?.message || 'Duplicate cleanup needs Manager or Owner login.');
+                    }
+                  }}
+                  className="px-4 py-2 bg-amber-50 border border-amber-300 rounded-lg text-sm font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                >
+                  Clean Duplicate Bills
+                </button>
+                <button
+                  type="button"
                   onClick={() => setActiveSubPanel('TILL')}
                   className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
                 >
@@ -1588,6 +1670,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                           type="button"
                           onClick={() => {
                             setActiveHeldOrder(ord);
+                            setBillDiscountPaisa(ord.discountPaisa || 0);
                             setTenderLines([]);
                             setCheckoutOpen(true);
                           }}
@@ -3184,7 +3267,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                             onClick={() =>
                               setCart((prev) =>
                                 prev
-                                  .map((p) => (p.lineId === line.lineId ? { ...p, qty: p.qty - 1 } : p))
+                                  .map((p) => (p.lineId === line.lineId ? { ...p, qty: Math.round((p.qty - (p.qty > 1 ? 1 : 0.5)) * 100) / 100 } : p))
                                   .filter((p) => p.qty > 0)
                               )
                             }
@@ -3192,7 +3275,8 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                           >
                             <Minus className="w-3.5 h-3.5" />
                           </button>
-                          <span className="w-7 text-center text-sm font-semibold tabular-nums">{line.qty}</span>
+                          <input key={line.qty} type="number" inputMode="decimal" step="0.5" min="0" defaultValue={line.qty} title="Quantity — type 0.5 for half" aria-label="Quantity" onBlur={(e) => { const v = Math.round((parseFloat(e.target.value) || 0) * 100) / 100; setCart((prev) => prev.map((p) => (p.lineId === line.lineId ? { ...p, qty: v } : p)).filter((p) => p.qty > 0)); }} onKeyDown={(e) => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }} className="w-14 h-8 text-center text-sm font-semibold tabular-nums border border-slate-200 rounded-md bg-white" />
+                          <button type="button" title="Half portion (0.5)" onClick={() => setCart((prev) => prev.map((p) => (p.lineId === line.lineId ? { ...p, qty: 0.5 } : p)))} className="h-8 px-2 bg-amber-50 border border-amber-300 text-amber-800 rounded-md text-xs font-bold hover:bg-amber-100 cursor-pointer">½ Half</button>
                           <button
                             type="button"
                             onClick={() =>
@@ -3442,7 +3526,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                     </div>
 
                     {/* Discount, Service Charge & Tax-Exempt Popover Bar */}
-                    {billDiscOpen && cart.length > 0 && (
+                    {billDiscOpen && activeCartItems.length > 0 && (
                       <div className="p-2.5 bg-white border border-slate-200 rounded-lg space-y-2.5">
                         <div className="flex flex-wrap gap-1.5">
                           {[
@@ -3451,6 +3535,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                             { label: '10%', val: Math.round(cartSubtotalPaisa * 0.1) },
                             { label: '15%', val: Math.round(cartSubtotalPaisa * 0.15) },
                             { label: 'Rs 200', val: Math.min(cartSubtotalPaisa, 20000) },
+                            { label: '100%', val: cartSubtotalPaisa },
                           ].map((opt) => (
                             <button
                               key={opt.label}
@@ -4907,14 +4992,16 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                     disabled={submitting || (tenderLines.length > 0 && remainingDuePaisa > 0)}
                     onClick={() => {
                       const finalTenders =
-                        tenderLines.length > 0
-                          ? tenderLines
-                          : [{ id: `t-${Date.now()}`, method: selectedMethod, amountPaisa: checkoutTotalPaisa, reference: selectedMethod === 'GIFT_CARD' ? giftCardReference() || undefined : tenderRef || undefined }];
+                        checkoutTotalPaisa === 0
+                          ? []
+                          : tenderLines.length > 0
+                            ? tenderLines
+                            : [{ id: `t-${Date.now()}`, method: selectedMethod, amountPaisa: checkoutTotalPaisa, reference: selectedMethod === 'GIFT_CARD' ? giftCardReference() || undefined : tenderRef || undefined }];
                       void submitOrder('PAY', finalTenders);
                     }}
                     className="min-h-[56px] px-6 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-bold rounded-lg text-sm cursor-pointer"
                   >
-                    {submitting ? 'Posting...' : 'Complete & Print Receipt'}
+                    {submitting ? 'Posting...' : checkoutTotalPaisa === 0 ? 'Complete — Complimentary (Rs 0)' : 'Complete & Print Receipt'}
                   </button>
                 </div>
               </div>
@@ -5025,7 +5112,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
               </div>
               <div className="px-5 py-3.5 border-t border-slate-200 flex gap-2">
                 <button type="button" onClick={() => void printPreBill(billViewOrder)} className="flex-1 px-4 py-2.5 text-sm font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg cursor-pointer">Print Pre-Bill</button>
-                <button type="button" onClick={() => { setActiveHeldOrder(billViewOrder); setBillViewOrder(null); setTenderLines([]); setCheckoutOpen(true); }} className="flex-1 px-4 py-2.5 text-sm font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer">Recall &amp; Pay</button>
+                <button type="button" onClick={() => { setActiveHeldOrder(billViewOrder); setBillDiscountPaisa(billViewOrder.discountPaisa || 0); setBillViewOrder(null); setTenderLines([]); setCheckoutOpen(true); }} className="flex-1 px-4 py-2.5 text-sm font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer">Recall &amp; Pay</button>
               </div>
             </div>
           </div>
@@ -5066,26 +5153,37 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   receiptWidth === '58mm' ? 'w-[260px]' : 'w-[330px]'
                 }`}
               >
-                <div className="text-center border-b border-dashed border-slate-300 pb-3 space-y-0.5">
-                  {(ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl) && (
+                <div className={`${receiptTemplate === 'MINIMAL' ? 'text-left' : 'text-center'} ${receiptTemplate === 'CLASSIC' ? 'border-y-2 border-slate-800 py-2' : 'border-b border-dashed border-slate-300 pb-3'} space-y-0.5`}>
+                  {receiptPf.logo && (ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl) && (
                     <img
                       src={ctx.businessProfile?.logoDataUrl || ctx.enterpriseProfile?.logoUrl}
                       alt="Restaurant Logo"
-                      className="h-12 max-w-[150px] object-contain mx-auto mb-1.5"
+                      className={`h-12 max-w-[150px] object-contain mb-1.5 ${receiptTemplate === 'MINIMAL' ? '' : 'mx-auto'}`}
                     />
                   )}
+                  {receiptPf.businessName && (
                   <p className="font-sans text-base font-extrabold tracking-tight">
                     {receiptOrder.virtualBrand && receiptOrder.virtualBrand !== 'REKTRS_MAIN'
                       ? receiptOrder.virtualBrand.replace('_', ' ')
                       : (ctx.businessProfile?.businessName || ctx.enterpriseProfile?.legalName || ctx.branchName || 'REKTRS KITCHEN')}
                   </p>
-                  <p className="text-[11px] text-slate-500">{ctx.branchName}</p>
-                  {!(ctx.enterpriseProfile?.taxMode === 'NONE' || ctx.businessProfile?.taxAuthority === 'NONE') && (
+                  )}
+                  {(ctx.businessProfile?.receiptHeader || ctx.enterpriseProfile?.receiptHeader) && (
+                    <p className="text-[11px] text-slate-500 whitespace-pre-line">{ctx.businessProfile?.receiptHeader || ctx.enterpriseProfile?.receiptHeader}</p>
+                  )}
+                  {receiptPf.branch && <p className="text-[11px] text-slate-500">{ctx.branchName}</p>}
+                  {receiptPf.address && ctx.businessProfile?.address && (
+                    <p className="text-[11px] text-slate-500">{ctx.businessProfile.address}</p>
+                  )}
+                  {receiptPf.phone && ctx.businessProfile?.phone && (
+                    <p className="text-[11px] text-slate-500">{ctx.businessProfile.phone}</p>
+                  )}
+                  {taxConfigured && (receiptPf.ntn || receiptPf.strn || receiptPf.fiscalProvider) && (
                     <p className="text-[11px] text-slate-500">
                       {[
-                        ctx.businessProfile?.ntn ? `NTN: ${ctx.businessProfile.ntn}` : '',
-                        ctx.businessProfile?.strn ? `STRN: ${ctx.businessProfile.strn}` : '',
-                        receiptOrder.fiscalProvider || 'PRA e-IMS',
+                        receiptPf.ntn && ctx.businessProfile?.ntn ? `NTN: ${ctx.businessProfile.ntn}` : '',
+                        receiptPf.strn && ctx.businessProfile?.strn ? `STRN: ${ctx.businessProfile.strn}` : '',
+                        receiptPf.fiscalProvider && receiptOrder.taxPaisa > 0 ? (receiptOrder.fiscalProvider || '') : '',
                       ]
                         .filter(Boolean)
                         .join(' · ')}
@@ -5094,9 +5192,15 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 </div>
 
                 <div className="flex justify-between text-[11px] text-slate-600">
-                  <span>Order: {receiptOrder.orderNumber}</span>
-                  <span>{receiptOrder.channel}{receiptOrder.tableName ? ` (${receiptOrder.tableName})` : ''}</span>
+                  <span>{receiptPf.orderNumber ? `Order: ${receiptOrder.orderNumber}` : ''}</span>
+                  <span>{receiptPf.channel ? receiptOrder.channel : ''}{receiptPf.table && receiptOrder.tableName ? ` (${receiptOrder.tableName})` : ''}</span>
                 </div>
+                {receiptPf.dateTime && (
+                <div className="flex justify-between text-[11px] text-slate-600">
+                  <span>{new Date(receiptOrder.paidAt || receiptOrder.createdAt).toLocaleString()}</span>
+                  <span>{receiptPf.guest && receiptOrder.customerName ? receiptOrder.customerName : ''}</span>
+                </div>
+                )}
 
                 <div className="border-t border-b border-dashed border-slate-300 py-2.5 space-y-2">
                   {receiptOrder.items.map((it) => (
@@ -5108,7 +5212,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                       {it.urduName && (
                         <p className="font-urdu text-right text-xs text-slate-500">{it.urduName}</p>
                       )}
-                      {it.modifiers.length > 0 && (
+                      {receiptPf.itemModifiers && it.modifiers.length > 0 && (
                         <p className="text-[10px] text-slate-500 pl-2">
                           + {it.modifiers.map((m) => m.label).join(', ')}
                         </p>
@@ -5118,29 +5222,29 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 </div>
 
                 <div className="space-y-1 text-[11px]">
-                  <div className="flex justify-between">
+                  {receiptPf.subtotal && (<div className="flex justify-between">
                     <span>Subtotal</span>
                     <span>{formatPKR(receiptOrder.subtotalPaisa)}</span>
-                  </div>
-                  {receiptOrder.discountPaisa > 0 && (
+                  </div>)}
+                  {receiptPf.discount && receiptOrder.discountPaisa > 0 && (
                     <div className="flex justify-between text-emerald-700">
                       <span>Discount</span>
                       <span>-{formatPKR(receiptOrder.discountPaisa)}</span>
                     </div>
                   )}
-                  {(receiptOrder.serviceChargePaisa || 0) > 0 && (
+                  {receiptPf.serviceCharge && (receiptOrder.serviceChargePaisa || 0) > 0 && (
                     <div className="flex justify-between">
                       <span>Service Charge</span>
                       <span>{formatPKR(receiptOrder.serviceChargePaisa || 0)}</span>
                     </div>
                   )}
-                  {receiptOrder.deliveryFeePaisa > 0 && (
+                  {receiptPf.deliveryFee && receiptOrder.deliveryFeePaisa > 0 && (
                     <div className="flex justify-between">
                       <span>Delivery Fee</span>
                       <span>{formatPKR(receiptOrder.deliveryFeePaisa)}</span>
                     </div>
                   )}
-                  {receiptOrder.taxPaisa > 0 && (
+                  {receiptPf.tax && taxConfigured && receiptOrder.taxPaisa > 0 && (
                   <div className="flex justify-between">
                     <span>Tax{receiptOrder.taxRateLabel ? ` (${receiptOrder.taxRateLabel})` : ''}</span>
                     <span>{formatPKR(receiptOrder.taxPaisa)}</span>
@@ -5150,13 +5254,13 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                     <span>TOTAL</span>
                     <span>{formatPKR(receiptOrder.totalPaisa)}</span>
                   </div>
-                  {receiptOrder.tenders.map((t) => (
+                  {(receiptPf.tenders ? receiptOrder.tenders : []).map((t) => (
                     <div key={t.id} className="flex justify-between text-slate-600">
                       <span>Tender: {t.method}</span>
                       <span>{formatPKR(t.amountPaisa)}</span>
                     </div>
                   ))}
-                  {receiptOrder.changeDuePaisa > 0 && (
+                  {receiptPf.change && receiptOrder.changeDuePaisa > 0 && (
                     <div className="flex justify-between font-semibold">
                       <span>Change Due</span>
                       <span>{formatPKR(receiptOrder.changeDuePaisa)}</span>
@@ -5170,39 +5274,33 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 </div>
 
                 <div className="border-t border-dashed border-slate-300 pt-3 flex flex-col items-center gap-1.5 text-center">
+                  {showFiscalQr && (
+                  <>
                   <div className="border border-slate-200 p-1 bg-white rounded">
                     <QrCodeCanvas
                       value={
-                        zatcaActive || receiptOrder.fiscalProvider?.includes('ZATCA')
+                        zatcaActive
                           ? generateZatcaTlvBase64(
-                              'Rektrs Kitchen',
-                              '310982341200003',
+                              ctx.businessProfile?.businessName || 'Restaurant',
+                              ctx.businessProfile?.strn || '',
                               receiptOrder.paidAt || receiptOrder.createdAt,
                               receiptOrder.totalPaisa,
                               receiptOrder.taxPaisa
                             )
-                          : `REKTRS-FISCAL|INV:${receiptOrder.fiscalInvoiceNo || receiptOrder.orderNumber}|TOTAL:${(receiptOrder.totalPaisa / 100).toFixed(2)} ${ctx.currency}|TAX:${(receiptOrder.taxPaisa / 100).toFixed(2)}`
+                          : `${receiptOrder.fiscalProvider || 'FISCAL'}|INV:${receiptOrder.fiscalInvoiceNo}|TOTAL:${(receiptOrder.totalPaisa / 100).toFixed(2)} ${ctx.currency}|TAX:${(receiptOrder.taxPaisa / 100).toFixed(2)}`
                       }
                       size={80}
                       label="Fiscal Verification QR"
                     />
                   </div>
-                  <p className="text-[10px] font-bold">
-                    {receiptOrder.fiscalInvoiceNo || `POS-INV-${receiptOrder.orderNumber.replace('#', '')}`}
-                  </p>
-                  {(zatcaActive || receiptOrder.fiscalProvider?.includes('ZATCA')) && (
-                    <div className="w-full p-1.5 bg-slate-50 border border-slate-200 rounded text-[9px] text-slate-600 break-all">
-                      <span className="font-bold text-slate-800">ZATCA TLV: </span>
-                      {generateZatcaTlvBase64(
-                        'Rektrs Kitchen',
-                        '310982341200003',
-                        receiptOrder.paidAt || receiptOrder.createdAt,
-                        receiptOrder.totalPaisa,
-                        receiptOrder.taxPaisa
-                      )}
-                    </div>
+                  {receiptPf.fiscalInvoice && receiptOrder.fiscalInvoiceNo && (
+                  <p className="text-[10px] font-bold">{receiptOrder.fiscalInvoiceNo}</p>
                   )}
-                  <p className="text-[10px] text-slate-400">Thank you! Powered by Zill Bill</p>
+                  </>
+                  )}
+                  {receiptPf.footer && (
+                  <p className="text-[10px] text-slate-500 whitespace-pre-line">{ctx.businessProfile?.receiptFooter || ctx.enterpriseProfile?.receiptFooter || 'Thank you for dining with us!'}</p>
+                  )}
                 </div>
               </div>
             </div>
@@ -5221,23 +5319,55 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 <button
                   type="button"
                   onClick={async () => {
+                    // WhatsApp bill = same saved template fields + tax gate
+                    // as the printed receipt. Non-tax: no tax/fiscal lines.
+                    const phone = (ctx.customers.find((c) => c.id === receiptOrder.customerId)?.phone
+                      || ctx.customers.find((c) => c.name === receiptOrder.customerName)?.phone
+                      || customerPhoneQuery || '').trim();
+                    if (!phone) {
+                      showToast('err', 'Customer phone number required for WhatsApp bill — add the guest phone first.');
+                      return;
+                    }
+                    const pf = receiptPf;
+                    const lines = [
+                      ...(pf.businessName ? [ctx.businessProfile?.businessName || ctx.branchName] : []),
+                      ...(ctx.businessProfile?.receiptHeader ? [ctx.businessProfile.receiptHeader] : []),
+                      ...(pf.branch ? [ctx.branchName] : []),
+                      ...(pf.address && ctx.businessProfile?.address ? [ctx.businessProfile.address] : []),
+                      ...(pf.phone && ctx.businessProfile?.phone ? [ctx.businessProfile.phone] : []),
+                      ...(taxConfigured && pf.ntn && ctx.businessProfile?.ntn ? [`NTN: ${ctx.businessProfile.ntn}`] : []),
+                      ...(taxConfigured && pf.strn && ctx.businessProfile?.strn ? [`STRN: ${ctx.businessProfile.strn}`] : []),
+                      ...(pf.orderNumber ? [`Order: ${receiptOrder.orderNumber}`] : []),
+                      ...receiptOrder.items.map((it) => `${it.qty}x ${it.name} — ${formatPKR(it.unitPricePaisa * it.qty)}`),
+                      ...(pf.subtotal ? [`Subtotal: ${formatPKR(receiptOrder.subtotalPaisa)}`] : []),
+                      ...(pf.discount && receiptOrder.discountPaisa > 0 ? [`Discount: -${formatPKR(receiptOrder.discountPaisa)}`] : []),
+                      ...(pf.serviceCharge && (receiptOrder.serviceChargePaisa || 0) > 0 ? [`Service Charge: ${formatPKR(receiptOrder.serviceChargePaisa || 0)}`] : []),
+                      ...(pf.deliveryFee && receiptOrder.deliveryFeePaisa > 0 ? [`Delivery Fee: ${formatPKR(receiptOrder.deliveryFeePaisa)}`] : []),
+                      ...(pf.tax && taxConfigured && receiptOrder.taxPaisa > 0 ? [`Tax${receiptOrder.taxRateLabel ? ` (${receiptOrder.taxRateLabel})` : ''}: ${formatPKR(receiptOrder.taxPaisa)}`] : []),
+                      `TOTAL: ${formatPKR(receiptOrder.totalPaisa)}`,
+                      ...(pf.tenders ? receiptOrder.tenders.map((t) => `Paid (${t.method}): ${formatPKR(t.amountPaisa)}`) : []),
+                      ...(pf.fiscalInvoice && taxConfigured && receiptOrder.fiscalInvoiceNo && receiptOrder.taxPaisa > 0 ? [`Fiscal Inv: ${receiptOrder.fiscalInvoiceNo}`] : []),
+                      ...(pf.footer ? [ctx.businessProfile?.receiptFooter || 'Thank you for dining with us!'] : []),
+                    ];
                     const res = await fetch('/api/v1/comms/sendqon', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({
-                        recipient: receiptOrder.customerName || 'Walk-In Guest',
+                        recipient: receiptOrder.customerName || 'Guest',
+                        phone,
                         template: 'RECEIPT',
-                        summary: `${receiptOrder.orderNumber} (${formatPKR(receiptOrder.totalPaisa)})`,
+                        summary: lines.join('\n'),
                       }),
                     });
-                    if (res.ok) {
-                      const d = await res.json();
-                      if (d.context) onRefresh(d.context);
+                    const d = await res.json().catch(() => ({}));
+                    if (res.ok && d.context) onRefresh(d.context);
+                    if (res.ok && d.status === 'SENT') {
+                      showToast('ok', `WhatsApp bill ${receiptOrder.orderNumber} sent.`);
+                      setReceiptOrder(null);
+                    } else {
+                      showToast('err', d.message || 'WhatsApp bill not sent — check WhatsApp/Sendqon settings.');
                     }
-                    showToast('ok', `Digital receipt ${receiptOrder.orderNumber} sent via Sendqon WhatsApp`);
-                    setReceiptOrder(null);
                   }}
-                  className="flex-1 min-h-[44px] px-3 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                 >
                   <MessageSquare className="w-4 h-4" />
                   <span>WhatsApp Bill</span>

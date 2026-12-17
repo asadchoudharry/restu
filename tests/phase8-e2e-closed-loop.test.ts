@@ -10,7 +10,7 @@ import {
 } from '../server/services/enterprise-suite.ts';
 
 describe('Phase 8 — Closed-Loop Kitchen Warehouse, SHA-256 Backup/Restore & POS UI Upgrades', () => {
-  it('auto-deducts from wh-kitchen on POS sale and restores on pre-cook void without negative stock', () => {
+  it('auto-deducts from wh-kitchen on POS sale and restores on pre-cook void allowing negative stock', () => {
     const balances: WarehouseStockBalance[] = [
       {
         warehouseId: 'wh-main',
@@ -53,7 +53,7 @@ describe('Phase 8 — Closed-Loop Kitchen Warehouse, SHA-256 Backup/Restore & PO
     });
     assert.equal(afterVoid.qtyOnHand, 12);
 
-    // Over-deduction clamps safely at 0
+    // Served without stock goes negative; replenishment settles it
     const clamped = applyKitchenWarehouseDelta({
       balances,
       ingredientId: 'ing-chicken',
@@ -61,7 +61,7 @@ describe('Phase 8 — Closed-Loop Kitchen Warehouse, SHA-256 Backup/Restore & PO
       avgCostPaisa: 75000,
       reorderPoint: 5,
     });
-    assert.equal(clamped.qtyOnHand, 0);
+    assert.equal(clamped.qtyOnHand, -87);
   });
 
   it('exports SHA-256 signed backup envelope, strips staff PINs, and rejects tampered snapshots', () => {

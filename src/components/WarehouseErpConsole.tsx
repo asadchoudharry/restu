@@ -15,6 +15,8 @@ import {
   Sparkles,
   Truck,
   Warehouse,
+  BarChart3,
+  Download,
 } from 'lucide-react';
 import type { StockMovement, SystemContextPayload, WarehouseLocation, WarehouseStockBalance, WarehouseTransferOrder } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
@@ -94,10 +96,13 @@ interface WarehouseErpConsoleProps {
 }
 
 export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, onRefresh, embedded = false }) => {
-  const [tab, setTab] = useState<'OVERVIEW' | 'AUTO_PO' | 'GRN' | 'TRANSFERS' | 'BLIND_COUNT'>('OVERVIEW');
+  const [tab, setTab] = useState<'OVERVIEW' | 'REPORTS' | 'AUTO_PO' | 'GRN' | 'TRANSFERS' | 'BLIND_COUNT'>('OVERVIEW');
   const [overview, setOverview] = useState<WarehouseOverviewPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [reportWarehouseId, setReportWarehouseId] = useState('ALL');
+  const [reportSearch, setReportSearch] = useState('');
+  const [reportOnlyNegative, setReportOnlyNegative] = useState(false);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
 
   // Add Warehouse form
@@ -128,7 +133,7 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
   const [trfFromId, setTrfFromId] = useState('wh-main');
   const [trfToId, setTrfToId] = useState('wh-kitchen');
   const [trfLines, setTrfLines] = useState<Array<{ ingredientId: string; qty: string }>>([
-    { ingredientId: ctx.ingredients[0]?.id || '', qty: '5' },
+    { ingredientId: ctx.ingredients[0]?.id || '', qty: '' },
   ]);
 
   // Blind Stock Count state
@@ -303,7 +308,7 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
       const data = await res.json();
       if (!res.ok) return notify('err', data.message || 'Transfer creation failed');
       notify('ok', `${stockMovementTypeLabel(trfKind)} ${data.transfer?.transferNo || ''} requested!`);
-      setTrfLines([{ ingredientId: ctx.ingredients[0]?.id || '', qty: '5' }]);
+      setTrfLines([{ ingredientId: ctx.ingredients[0]?.id || '', qty: '' }]);
       await loadOverview();
     } finally {
       setBusy(false);
@@ -482,6 +487,7 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
         <div className="flex flex-wrap gap-1.5 bg-slate-200/70 p-1 rounded-xl w-fit">
           {[
             { id: 'OVERVIEW', label: 'Warehouses & Par Alerts', icon: Building2 },
+            { id: 'REPORTS', label: 'Inventory Reports', icon: BarChart3 },
             { id: 'AUTO_PO', label: 'Auto-Reorder POs', icon: ShoppingCart },
             { id: 'GRN', label: 'Receive GRN (Tax + Batch)', icon: PackagePlus },
             { id: 'TRANSFERS', label: 'Stock Issue / Return / Transfer', icon: ArrowRightLeft },
@@ -701,6 +707,62 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
         )}
 
         {/* TAB 2: AUTO-REORDER POs */}
+
+        {tab === 'REPORTS' && (() => {
+          const warehouses = overview?.warehouses || [];
+          const rows = ctx.ingredients.flatMap((ing) => {
+            const whs = reportWarehouseId === 'ALL' ? warehouses : warehouses.filter((w) => w.id === reportWarehouseId);
+            return whs.map((wh) => {
+              const bal = overview?.balances.find((b) => b.warehouseId === wh.id && b.ingredientId === ing.id);
+              const qty = bal?.qtyOnHand ?? 0;
+              const avg = bal?.avgCostPaisa || ing.avgCostPaisa || 0;
+              return { ing, wh, qty, avg, value: Math.round(qty * avg), reorder: bal?.reorderPoint ?? ing.reorderLevel };
+            });
+          }).filter((r) => (!reportOnlyNegative || r.qty < 0) && (!reportSearch.trim() || r.ing.name.toLowerCase().includes(reportSearch.trim().toLowerCase())));
+          const negativeRows = rows.filter((r) => r.qty < 0);
+          const downloadCsv = () => {
+            const csv = ['Warehouse,Item,Unit,Quantity,Avg Cost (PKR),Stock Value (PKR),Status',
+              ...rows.map((r) => [r.wh.name, `"${r.ing.name.replace(/"/g, '""')}"`, r.ing.unit, r.qty, (r.avg / 100).toFixed(2), (r.value / 100).toFixed(2), r.qty < 0 ? 'NEGATIVE - REPLENISH' : r.qty <= r.reorder ? 'LOW' : 'OK'].join(','))].join('\n');
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+            a.download = 'inventory-report.csv'; a.click(); URL.revokeObjectURL(a.href);
+          };
+          return (
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Inventory Reports — Warehouse Quantities</h3>
+                  <p className="text-xs text-slate-500">Open any warehouse to see every item quantity. Negative quantity means the dish was served before stock reached that warehouse; replenish/transfer stock and it will settle.</p>
+                </div>
+                <button type="button" onClick={downloadCsv} className="px-3 py-2 bg-indigo-600 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5"><Download className="w-3.5 h-3.5" /> Download Report (CSV)</button>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button type="button" onClick={() => setReportWarehouseId('ALL')} className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${reportWarehouseId === 'ALL' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700'}`}>All Warehouses</button>
+                {warehouses.map((wh) => (
+                  <button key={wh.id} type="button" onClick={() => setReportWarehouseId(wh.id)} className={`px-3 py-1.5 rounded-lg text-xs font-semibold ${reportWarehouseId === wh.id ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700'}`}>{wh.name}</button>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <input value={reportSearch} onChange={(e) => setReportSearch(e.target.value)} placeholder="Search item…" className="border border-slate-300 rounded-lg px-3 py-2 text-xs w-56" />
+                <label className="text-xs font-semibold text-rose-700 inline-flex items-center gap-1.5"><input type="checkbox" checked={reportOnlyNegative} onChange={(e) => setReportOnlyNegative(e.target.checked)} /> Negative stock only ({negativeRows.length})</label>
+                <span className="text-xs text-slate-500">{rows.length} rows · Value {formatPKR(rows.reduce((sum, r) => sum + r.value, 0))}</span>
+              </div>
+              <div className="max-h-[32rem] overflow-auto border border-slate-100 rounded-lg">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-50 sticky top-0"><tr><th className="text-left p-2">Warehouse</th><th className="text-left p-2">Item</th><th className="text-left p-2">Unit</th><th className="text-right p-2">Quantity</th><th className="text-right p-2">Avg Cost</th><th className="text-right p-2">Stock Value</th><th className="text-left p-2">Status</th></tr></thead>
+                  <tbody>{rows.map((r) => (
+                    <tr key={`${r.wh.id}-${r.ing.id}`} className={`border-t border-slate-100 ${r.qty < 0 ? 'bg-rose-50' : ''}`}>
+                      <td className="p-2">{r.wh.name}</td><td className="p-2 font-medium">{r.ing.name}</td><td className="p-2">{r.ing.unit}</td>
+                      <td className={`p-2 text-right font-mono-tabular font-bold ${r.qty < 0 ? 'text-rose-700' : ''}`}>{r.qty}</td>
+                      <td className="p-2 text-right">{formatPKR(r.avg)}</td><td className="p-2 text-right font-mono-tabular">{formatPKR(r.value)}</td>
+                      <td className="p-2">{r.qty < 0 ? <span className="text-rose-700 font-bold">Negative — replenish</span> : r.qty <= r.reorder ? <span className="text-amber-700 font-semibold">Low</span> : 'OK'}</td>
+                    </tr>))}</tbody>
+                </table>
+              </div>
+            </div>
+          );
+        })()}
+
         {tab === 'AUTO_PO' && (
           <div className="space-y-4">
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
@@ -1071,7 +1133,7 @@ export const WarehouseErpConsole: React.FC<WarehouseErpConsoleProps> = ({ ctx, o
                 <button
                   type="button"
                   onClick={() =>
-                    setTrfLines((prev) => [...prev, { ingredientId: ctx.ingredients[0]?.id || '', qty: '1' }])
+                    setTrfLines((prev) => [...prev, { ingredientId: ctx.ingredients[0]?.id || '', qty: '' }])
                   }
                   className="h-10 px-4 bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 text-xs font-semibold rounded-lg cursor-pointer"
                 >

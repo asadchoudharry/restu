@@ -67,7 +67,7 @@ export function recomputeOrderItemsServerSide(params: {
   const sanitizedItems: OrderItem[] = [];
 
   for (const line of items) {
-    const qty = Number(line.qty);
+    const qty = Math.round(Number(line.qty) * 100) / 100; // half/decimal portions (0.5) allowed, price prorata
     if (!Number.isFinite(qty) || qty <= 0 || qty > 500) {
       return {
         ok: false,

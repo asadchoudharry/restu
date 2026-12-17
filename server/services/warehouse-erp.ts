@@ -610,7 +610,9 @@ export function applyKitchenWarehouseDelta(params: {
     };
     balances.push(kitchenBal);
   }
-  kitchenBal.qtyOnHand = Math.max(0, Number((kitchenBal.qtyOnHand + deltaQty).toFixed(3)));
+  // Negative allowed: dish served without kitchen stock must show minus;
+  // replenishment/transfer adds back and settles the negative balance.
+  kitchenBal.qtyOnHand = Number((kitchenBal.qtyOnHand + deltaQty).toFixed(3));
   kitchenBal.avgCostPaisa = avgCostPaisa;
   kitchenBal.updatedAt = nowIso;
   return kitchenBal;

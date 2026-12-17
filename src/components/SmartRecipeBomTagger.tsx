@@ -238,7 +238,7 @@ export const SmartRecipeBomTagger: React.FC<SmartRecipeBomTaggerProps> = ({ ctx,
   // --- Sub-Recipe Batch Creator State ---
   const [subCode, setSubCode] = useState(`SUB-${String(subRecipes.length + 1).padStart(3, '0')}`);
   const [subName, setSubName] = useState('');
-  const [subOutputQty, setSubOutputQty] = useState('5');
+  const [subOutputQty, setSubOutputQty] = useState('');
   const [subOutputUnit, setSubOutputUnit] = useState<'kg' | 'ltr' | 'pcs'>('kg');
   const [subComponents, setSubComponents] = useState<
     Array<{ ingredientId: string; displayQty: number; usageUnit: RecipeUsageUnit; trimLossPct: number }>
@@ -259,7 +259,7 @@ export const SmartRecipeBomTagger: React.FC<SmartRecipeBomTaggerProps> = ({ ctx,
         body: JSON.stringify({
           code: subCode,
           name: subName,
-          batchOutputQty: Number(subOutputQty) || 1,
+          batchOutputQty: Number(subOutputQty) || 0,
           batchUnit: subOutputUnit,
           components: subComponents,
         }),

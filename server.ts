@@ -16,6 +16,7 @@ import { getTenantFiscalConfig } from './server/services/fiscal-zatca-engine.ts'
 import { listPaymentGatewayTxns, parseGatewaySecret, type PaymentGatewayProvider } from './server/services/payment-gateways.ts';
 import { appendTenantDeltaEvent, queryTenantDeltaEvents } from './server/services/distributed-coordination.ts';
 import { createIdempotencyMiddleware } from './server/services/idempotency-service.ts';
+import { findRecentDuplicateOrder } from './server/services/order-dedupe.ts';
 import { recordNormalizedPosTransaction, UnbalancedJournalError } from './server/services/pos-transaction-ledger.ts';
 import { SnapshotConflictError } from './src/db/repository.ts';
 import { ModuleStateConflictError } from './server/services/durable-module-store.ts';
@@ -4081,17 +4082,32 @@ async function startServer() {
       const ing = db.ingredients.find((i) => i.id === ingredientId);
       if (!ing || deductQty <= 0) return;
       const nextStock = Number((ing.stockQty - deductQty).toFixed(4));
-      if (isOfflineReplay && nextStock < 0) {
-        conflicts.push(`${ing.name} went negative (${nextStock} ${ing.unit}) on offline sync`);
+      // Served dish always consumes recipe stock, even when kitchen stock
+      // was zero: balance goes negative and replenishment settles it.
+      if (nextStock < 0) {
+        conflicts.push(`${ing.name} went negative (${nextStock} ${ing.unit}) on order ${orderNumber}`);
         addAudit(
-          'Offline Edge Sync',
+          isOfflineReplay ? 'Offline Edge Sync' : 'Recipe Consumption',
           'SYSTEM',
-          'OFFLINE_NEGATIVE_STOCK',
-          `Offline replay for ${orderNumber} drove ${ing.name} below zero (${nextStock} ${ing.unit}). Verify stock variance.`,
+          'NEGATIVE_STOCK',
+          `Order ${orderNumber} (${channel}) drove ${ing.name} below zero (${nextStock} ${ing.unit}). Replenish kitchen warehouse to settle.`,
           'CRITICAL'
         );
       }
-      ing.stockQty = Math.max(0, Number(nextStock.toFixed(3)));
+      ing.stockQty = Number(nextStock.toFixed(3));
+      db.stockLogs.unshift({
+        id: `sl-recipe-${Date.now()}-${Math.floor(Math.random() * 100000)}`,
+        type: 'RECIPE_DEPLETION',
+        ingredientId: ing.id,
+        warehouseId: 'wh-kitchen',
+        ingredientName: ing.name,
+        qtyDelta: -Number(deductQty.toFixed(3)),
+        unit: ing.unit,
+        costPaisa: Math.round(deductQty * ing.avgCostPaisa),
+        reason: `Recipe consumption ${channel} ${orderNumber}; balance after ${ing.stockQty} ${ing.unit}`,
+        authorizedBy: 'Recipe Consumption',
+        createdAt: new Date().toISOString(),
+      });
       if (!Array.isArray(db.warehouseBalances)) db.warehouseBalances = [];
       applyKitchenWarehouseDelta({
         balances: db.warehouseBalances,
@@ -4136,7 +4152,7 @@ async function startServer() {
         if (mod.optionId.includes('cheese') || mod.label.toLowerCase().includes('cheese')) {
           const cheese = db.ingredients.find((i) => i.id === 'ing-cheese');
           if (cheese) {
-            cheese.stockQty = Math.max(0, Number((cheese.stockQty - 0.05 * line.qty).toFixed(2)));
+            cheese.stockQty = Number((cheese.stockQty - 0.05 * line.qty).toFixed(2));
           }
         }
       }
@@ -4154,7 +4170,7 @@ async function startServer() {
       const pkg = db.ingredients.find((i) => i.id === 'ing-pkg');
       const pkgQty = orderItems.reduce((s, l) => s + l.qty, 0);
       if (pkg && pkgQty > 0) {
-        pkg.stockQty = Math.max(0, Number((pkg.stockQty - pkgQty).toFixed(2)));
+        pkg.stockQty = Number((pkg.stockQty - pkgQty).toFixed(2));
         db.stockLogs.unshift({
           id: `sl-pkg-${Date.now()}-${Math.floor(Math.random() * 100)}`,
           type: 'RECIPE_DEPLETION',
@@ -4395,7 +4411,7 @@ async function startServer() {
     if (idempotencyKey) {
       const existing = db.orders.find((o) => o.idempotencyKey === idempotencyKey);
       if (existing) {
-        res.json({ order: existing, context: getPublicContext(), idempotentHit: true, syncConflicts: [] });
+        res.json({ order: existing, context: getPublicContext(), idempotentHit: true, duplicate: true, kotItems: [], syncConflicts: [] });
         return;
       }
       const sqlHit = await getIdempotencyRecordFromSql(activeTid, idempotencyKey);
@@ -4409,6 +4425,11 @@ async function startServer() {
       }
     }
 
+    const recentDuplicate = findRecentDuplicateOrder(db.orders, { channel, tableId, mode, items });
+    if (recentDuplicate) {
+      res.json({ order: recentDuplicate, context: getPublicContext(), idempotentHit: true, duplicate: true, kotItems: [], syncConflicts: [] });
+      return;
+    }
     const seatTable = tableId ? db.tables.find((t) => t.id === tableId) : undefined;
     let seatSelection: ReturnType<typeof validateSeatSelection> | undefined;
     if (seatTable && (guestsCount != null || occupiedSeatNos != null)) {
@@ -4513,9 +4534,11 @@ async function startServer() {
     const effectiveDiscount =
       cleanDiscountPaisa + appliedLoyalty + appliedCouponDiscountPaisa + appliedCorpDiscountPaisa;
     const netSubtotal = Math.max(0, subtotalPaisa - effectiveDiscount);
-    const cleanServiceChargePaisa = corpPerks && corpPerks.eligible
-      ? corpPerks.effectiveServiceChargePaisa
-      : rawServiceChargePaisa;
+    const cleanServiceChargePaisa = netSubtotal === 0
+      ? 0
+      : corpPerks && corpPerks.eligible
+        ? corpPerks.effectiveServiceChargePaisa
+        : rawServiceChargePaisa;
     const cleanDeliveryFeePaisa = corpPerks && corpPerks.eligible
       ? corpPerks.effectiveDeliveryFeePaisa
       : rawDeliveryFeePaisa;
@@ -4857,7 +4880,11 @@ async function startServer() {
           journalLines.push({ accountCode: '2210-DIGITAL', accountName: 'Output Tax Payable (Digital)', debitPaisa: 0, creditPaisa: digitalTaxPaisa });
         }
       }
-      addBalancedJournal(`ORD-${orderNumber}`, 'Core POS + Fiscal', `${channel} Order ${orderNumber} (${taxRateLabel})`, journalLines);
+      if (totalPaisa > 0) {
+        addBalancedJournal(`ORD-${orderNumber}`, 'Core POS + Fiscal', `${channel} Order ${orderNumber} (${taxRateLabel})`, journalLines);
+      } else {
+        addAudit(getCurrentUser()?.name || 'Till', getCurrentUser()?.role || 'CASHIER', 'COMPLIMENTARY_ORDER', `Order ${orderNumber} closed complimentary (100% discount, Rs 0 payable).`, 'WARNING');
+      }
       postOrderRecipeCogsToGl(orderNumber, channel, sanitizedItems);
 
       if (cust && (isModuleActive('E-07') || channel === 'WEBSTORE' || channel === 'QR_GUEST')) {
@@ -4951,12 +4978,18 @@ async function startServer() {
       res.status(404).json({ error: 'ORDER_NOT_FOUND' });
       return;
     }
-    if (order.status === 'PAID' || order.status === 'VOIDED' || order.status === 'REFUNDED') {
+    if (order.status === 'PAID') {
+      // Idempotent retry/replay of a settled bill: return it, never re-post.
+      res.json({ order, context: getPublicContext(), duplicate: true, idempotentHit: true });
+      return;
+    }
+    if (order.status === 'VOIDED' || order.status === 'REFUNDED') {
       res.status(409).json({ error: 'ORDER_NOT_PAYABLE', message: `Order ${order.orderNumber} is already ${order.status}.` });
       return;
     }
     const {
       tenders,
+      discountPaisa: bodyDiscountPaisa,
       tipPaisa = 0,
       loyaltyRedeemPaisa = 0,
       serviceChargePaisa,
@@ -4967,6 +5000,7 @@ async function startServer() {
       corporateEmployeeId,
     } = req.body as {
       tenders: TenderLine[];
+      discountPaisa?: number;
       tipPaisa?: number;
       loyaltyRedeemPaisa?: number;
       serviceChargePaisa?: number;
@@ -4979,12 +5013,31 @@ async function startServer() {
 
     const wasHeld = order.status === 'HELD';
     const appliedLoyalty = Math.max(0, Math.round(loyaltyRedeemPaisa || 0));
-    const effectiveDiscount = order.discountPaisa + appliedLoyalty;
+    // Checkout discount (incl. 100% complimentary) must settle the held bill —
+    // previously pay-held ignored it, so a Rs 0 checkout still owed full total.
+    const checkoutDiscount = typeof bodyDiscountPaisa === 'number'
+      ? Math.max(0, Math.round(bodyDiscountPaisa))
+      : order.discountPaisa;
+    const discountAuth = validateOrderAuthorizations({
+      actorRole: getCurrentUser()?.role,
+      hasValidManagerPin: Boolean(verifyManagerOrOwnerPin(managerPin)),
+      taxExempt: false,
+      subtotalPaisa: order.subtotalPaisa,
+      discountPaisa: Math.min(checkoutDiscount, order.subtotalPaisa),
+      taxConfigured: false,
+    });
+    if (!discountAuth.ok) {
+      res.status(discountAuth.status).json({ error: discountAuth.error, message: discountAuth.message });
+      return;
+    }
+    const effectiveDiscount = Math.min(order.subtotalPaisa, checkoutDiscount + appliedLoyalty);
     const netSubtotal = Math.max(0, order.subtotalPaisa - effectiveDiscount);
-    const effServiceChargePaisa = Math.max(
-      0,
-      Math.round(typeof serviceChargePaisa === 'number' ? serviceChargePaisa : order.serviceChargePaisa || 0)
-    );
+    const effServiceChargePaisa = netSubtotal === 0
+      ? 0
+      : Math.max(
+          0,
+          Math.round(typeof serviceChargePaisa === 'number' ? serviceChargePaisa : order.serviceChargePaisa || 0)
+        );
     const effTipPaisa = Math.max(0, Math.round(tipPaisa || 0));
     const zatcaActiveHeld = isModuleActive('P-09');
     const dualActiveHeld = isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03');
@@ -5141,7 +5194,11 @@ async function startServer() {
         journalLines.push({ accountCode: '2210-DIGITAL', accountName: 'Output Tax Payable (Digital)', debitPaisa: 0, creditPaisa: heldDigitalTaxPaisa });
       }
     }
-    addBalancedJournal(`ORD-${order.orderNumber}`, 'Core POS Settlement', `Settled ${order.orderNumber} (${taxRateLabel})`, journalLines);
+    if (totalPaisa > 0) {
+      addBalancedJournal(`ORD-${order.orderNumber}`, 'Core POS Settlement', `Settled ${order.orderNumber} (${taxRateLabel})`, journalLines);
+    } else {
+      addAudit(getCurrentUser()?.name || 'Till', getCurrentUser()?.role || 'CASHIER', 'COMPLIMENTARY_ORDER', `Order ${order.orderNumber} closed complimentary (100% discount, Rs 0 payable).`, 'WARNING');
+    }
     postOrderRecipeCogsToGl(order.orderNumber, order.channel, order.items);
 
     const custForLoyalty = effCustomerId ? db.customers.find((c) => c.id === effCustomerId) : undefined;
@@ -5164,6 +5221,68 @@ async function startServer() {
 
     await withTenantLock(getActiveTenantId(), () => saveDbAsync('ORDER_PAID_HELD'));
     res.json({ order, context: getPublicContext() });
+  });
+
+  // Duplicate-bill cleanup: one canonical bill survives (earliest PAID),
+  // identical held/paid copies are voided with audit + GL reversal so the
+  // same bill never counts or prints twice.
+  app.post('/api/v1/orders/dedupe-cleanup', requireRoles('MANAGER', 'OWNER', 'PLATFORM_ADMIN'), async (req, res) => {
+    const sig = (o: any) => [o.tableId || '', o.channel, o.totalPaisa,
+      (o.items || []).map((i: any) => `${i.itemId}:${i.qty}:${i.unitPricePaisa}`).sort().join('|')].join('::');
+    const groups = new Map<string, any[]>();
+    for (const o of db.orders) {
+      if (!['HELD', 'FIRED', 'PAID'].includes(o.status)) continue;
+      const k = sig(o);
+      groups.set(k, [...(groups.get(k) || []), o]);
+    }
+    const voided: string[] = [];
+    const kept: string[] = [];
+    for (const group of groups.values()) {
+      if (group.length < 2 || !group.some((o) => o.status === 'PAID')) continue;
+      const sorted = [...group].sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)));
+      const canonical = sorted.find((o) => o.status === 'PAID')!;
+      kept.push(canonical.orderNumber);
+      for (const dup of sorted) {
+        if (dup.id === canonical.id) continue;
+        const wasPaid = dup.status === 'PAID';
+        dup.status = 'VOIDED';
+        dup.voidReason = `Duplicate of ${canonical.orderNumber} (same bill) — dedupe cleanup`;
+        dup.voidReasonCode = 'DUPLICATE';
+        db.kdsTickets = db.kdsTickets.filter((k) => k.orderId !== dup.id);
+        if (dup.tableId) {
+          const tbl = db.tables.find((t) => t.id === dup.tableId);
+          if (tbl && tbl.activeOrderId === dup.id) {
+            tbl.status = 'FREE'; tbl.activeOrderId = undefined; tbl.billPaisa = undefined;
+            tbl.guestsCount = undefined; tbl.occupiedSeatNos = undefined; tbl.seatedMinutes = undefined;
+          }
+        }
+        if (wasPaid) {
+          try {
+            const tid = getActiveTenantId();
+            const glState = getGlAccountingState(tid);
+            for (const orig of glState.entries.filter((e) => e.status === 'POSTED' && !e.reversedById &&
+              (e.ref === `ORD-${dup.orderNumber}` || e.ref === `COGS-${dup.orderNumber}`))) {
+              reverseGlJournal(tid, orig.id, getCurrentUser()?.name || 'Manager',
+                `Duplicate ${dup.orderNumber} voided, canonical ${canonical.orderNumber}`);
+            }
+            db.journals = db.journals.filter((j) => j.ref !== `ORD-${dup.orderNumber}`);
+          } catch (glErr) {
+            recordGlPostingFailure(getActiveTenantId(), {
+              ref: `VOID-${dup.orderNumber}`, sourceModule: 'DuplicateCleanup',
+              sourceDocId: dup.id,
+              errorMessage: glErr instanceof Error ? glErr.message : String(glErr),
+            });
+          }
+        }
+        voided.push(dup.orderNumber);
+        addAudit(getCurrentUser()?.name || 'Manager', getCurrentUser()?.role || 'MANAGER',
+          'DUPLICATE_ORDER_VOIDED',
+          `${dup.orderNumber} voided as duplicate of canonical paid ${canonical.orderNumber} (Rs ${Math.round(dup.totalPaisa / 100)}).`,
+          'WARNING');
+      }
+    }
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('DUPLICATE_CLEANUP'));
+    res.json({ kept, voided, context: getPublicContext() });
   });
 
   app.post('/api/v1/orders/:id/void', tillRoles, async (req, res) => {
@@ -10007,7 +10126,7 @@ async function startServer() {
       email?: string;
       role: UserRole;
       pin?: string;
-      baseSalaryPaisa: number;
+      baseSalaryPaisa?: number;
       shiftBlock?: string;
       status?: 'ACTIVE' | 'DISABLED';
       systemAccess?: boolean;
@@ -10051,7 +10170,7 @@ async function startServer() {
       if (status === 'DISABLED') {
         revokeSessionsForStaff(getActiveTenantId(), existing.id, getCurrentUser()?.name ?? 'System');
       }
-      existing.baseSalaryPaisa = Math.max(0, Math.round(baseSalaryPaisa || 0));
+      if (baseSalaryPaisa !== undefined) existing.baseSalaryPaisa = Math.max(0, Math.round(baseSalaryPaisa || 0));
       if (shiftBlock) existing.shiftBlock = shiftBlock;
       addAudit(
         getCurrentUser()?.name ?? 'System',
@@ -10077,7 +10196,7 @@ async function startServer() {
         lockedUntil: null,
         branch: db.branchName,
         assignedBranchIds: Array.isArray(assignedBranchIds) && assignedBranchIds.length > 0 ? assignedBranchIds : [db.branchName],
-        baseSalaryPaisa: Math.max(0, Math.round(baseSalaryPaisa || 3500000)),
+        baseSalaryPaisa: Math.max(0, Math.round(baseSalaryPaisa || 0)),
         overtimePaisa: 0,
         tipPoolPaisa: 0,
         lateFinesPaisa: 0,

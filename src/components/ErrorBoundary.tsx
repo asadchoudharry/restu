@@ -25,7 +25,7 @@ export class ErrorBoundary extends React.Component<
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
     console.error('[Rektrs ErrorBoundary]', error, info.componentStack);
-    if (isChunkLoadError(error)) void recoverFromStaleChunk();
+    if (isChunkLoadError(error)) { this.setState({ errorMessage: 'Updating to the latest version…' }); void recoverFromStaleChunk(); }
   }
 
   handleReload = () => {

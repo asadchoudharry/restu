@@ -85,7 +85,7 @@ export function WasteSustainabilityHub({ ctx }: { ctx: SystemContextPayload }) {
 
   // Waste form
   const [ingredientId, setIngredientId] = useState('');
-  const [wasteQty, setWasteQty] = useState('1.5');
+  const [wasteQty, setWasteQty] = useState('');
   const [reasonCode, setReasonCode] = useState<FoodWasteRecord['reasonCode']>('EXPIRED_SPOILAGE');
   const [stationName, setStationName] = useState('Prep & Cold Storage');
   const [wasteNotes, setWasteNotes] = useState('');

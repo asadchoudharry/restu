@@ -268,6 +268,10 @@ export interface HardwareHubState {
   kotPrinterTransport: KotPrinterTransport;
   bluetoothPrinterName: string;
   bluetoothPrinterConnected: boolean;
+  usbPrinterName: string;
+  usbPrinterConnected: boolean;
+  // Every Bluetooth printer ever paired on this terminal, with live status.
+  bluetoothPrinters: Array<{ name: string; connected: boolean }>;
   // This terminal is the Cashier Print Station (claims server KOT jobs).
   printStationTerminal: boolean;
   failedKotQueue: FailedKotRecord[];
@@ -344,6 +348,11 @@ function scopedKey(base: string): string {
 }
 const STORAGE_KEY = 'rektrs_hardware_hub_v2';
 const FAILED_KOT_KEY = 'rektrs_failed_kot_queue_v1';
+const BLE_PRINTERS_KEY = 'rektrs_bluetooth_printers_v1';
+function loadSavedBlePrinterNames(): string[] {
+  if (typeof window === 'undefined') return [];
+  try { const v = JSON.parse(localStorage.getItem(scopedKey(BLE_PRINTERS_KEY)) || '[]'); return Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x) : []; } catch { return []; }
+}
 
 const ESC = 0x1b;
 const GS = 0x1d;
@@ -663,7 +672,7 @@ export function buildEscPosPreBill(
     padRow('Time', new Date().toLocaleString(), cols),
     rule,
     ...params.items.flatMap((it) => [
-      padRow(`${it.qty}x ${it.name}`, formatPKR(it.unitPricePaisa * it.qty), cols),
+      padRow(`${it.qty}x ${it.name}${it.qty % 1 === 0.5 ? ' (Half)' : ''}`, formatPKR(Math.round(it.unitPricePaisa * it.qty)), cols),
       ...(pf.itemModifiers && it.modifiers.length > 0
         ? [`   + ${it.modifiers.map((m) => m.label).join(', ')}`.slice(0, cols)] : []),
       ...(pf.itemNotes && it.note ? [`   * Note: ${it.note}`.slice(0, cols)] : []),
@@ -676,7 +685,7 @@ export function buildEscPosPreBill(
     padRow(params.dualTaxActive?'Cash Total':'Total', formatPKR(params.cashTotalPaisa), cols),
     ...(params.dualTaxActive ? [padRow('Card / Digital Total', formatPKR(params.digitalTotalPaisa), cols)] : []),
     rule,
-    centerLine('NOT A TAX RECEIPT - PRE-BILL', cols),
+    centerLine(params.cashTaxPaisa > 0 || params.digitalTaxPaisa > 0 ? 'NOT A TAX RECEIPT - PRE-BILL' : 'PRE-BILL', cols),
     ...buildReceiptFooterLines(branding, cols),
   ];
   const textPreview = lines.join('\n');
@@ -728,7 +737,7 @@ export function buildEscPosReceipt(
   lines.push(rule);
 
   for (const item of order.items) {
-    lines.push(padRow(`${item.qty}x ${item.name}`, formatPKR(item.unitPricePaisa * item.qty), cols));
+    lines.push(padRow(`${item.qty}x ${item.name}${item.qty % 1 === 0.5 ? ' (Half)' : ''}`, formatPKR(Math.round(item.unitPricePaisa * item.qty)), cols));
     if (pf.itemModifiers && item.modifiers.length > 0) {
       lines.push(`   + ${item.modifiers.map((m) => m.label).join(', ')}`.slice(0, cols));
     }
@@ -745,7 +754,8 @@ export function buildEscPosReceipt(
   if (pf.serviceCharge && (order.serviceChargePaisa || 0) > 0) {
     lines.push(padRow('Service Charge', formatPKR(order.serviceChargePaisa || 0), cols));
   }
-  if (pf.tax) lines.push(padRow(order.taxRateLabel || 'Tax', formatPKR(order.taxPaisa), cols));
+  // Non-tax business: no tax row at all (never "Tax Rs 0").
+  if (pf.tax && order.taxPaisa > 0) lines.push(padRow(order.taxRateLabel || 'Tax', formatPKR(order.taxPaisa), cols));
   if (pf.deliveryFee && order.deliveryFeePaisa > 0) {
     lines.push(padRow('Delivery Fee', formatPKR(order.deliveryFeePaisa), cols));
   }
@@ -761,7 +771,7 @@ export function buildEscPosReceipt(
     lines.push(padRow('Change Returned', formatPKR(order.changeDuePaisa), cols));
   }
   lines.push(rule);
-  if (pf.fiscalInvoice && order.fiscalInvoiceNo) {
+  if (pf.fiscalInvoice && order.fiscalInvoiceNo && order.taxPaisa > 0) {
     lines.push(centerLine(`Fiscal Inv: ${order.fiscalInvoiceNo}`, cols));
   }
   lines.push(...buildReceiptFooterLines(branding, cols));
@@ -834,7 +844,7 @@ export function buildEscPosKot(
     rule,
   ];
   for (const it of ticket.items) {
-    lines.push(padRow(`${it.qty}x ${it.name}`, `[${it.station}]`, cols));
+    lines.push(padRow(`${it.qty}x ${it.name}${it.qty % 1 === 0.5 ? ' (Half)' : ''}`, `[${it.station}]`, cols));
     if ((it.courseNo || 1) > 1) {
       lines.push(`   COURSE ${it.courseNo}${it.seatNo ? ` · SEAT ${it.seatNo}` : ''}`);
     } else if (it.seatNo) {
@@ -1210,6 +1220,7 @@ class HardwareHubController {
   private serialScale: SerialPortLike | null = null;
   private blePrinter: BleDeviceLike | null = null;
   private bleWriteChar: BleCharacteristicLike | null = null;
+  private bleDevices = new Map<string, { device: BleDeviceLike; writeChar: BleCharacteristicLike | null }>();
   private bleListenerDevices = new WeakSet<object>();
   private bleReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private bleReconnectAttempts = 0;
@@ -1219,15 +1230,19 @@ class HardwareHubController {
   constructor() {
     const saved = loadPersistedSettings();
     const initialTransport: PrinterTransport =
-      saved.printerTransport === 'NETWORK_IP'
-        ? 'NETWORK_IP'
-        : saved.printerTransport === 'BLUETOOTH' && saved.bluetoothPrinterName
-          ? 'BLUETOOTH'
-          : 'OS_PRINT';
+      saved.printerTransport === 'USB'
+        ? 'USB'
+        : saved.printerTransport === 'NETWORK_IP'
+          ? 'NETWORK_IP'
+          : saved.printerTransport === 'BLUETOOTH' && saved.bluetoothPrinterName
+            ? 'BLUETOOTH'
+            : 'OS_PRINT';
     this.state = {
       printerTransport: initialTransport,
       printerDeviceName:
-        initialTransport === 'NETWORK_IP' && saved.networkPrinterIp
+        initialTransport === 'USB'
+          ? `USB Printer (${saved.usbPrinterName || 'connect in Hardware settings'})`
+          : initialTransport === 'NETWORK_IP' && saved.networkPrinterIp
           ? `LAN Thermal (${saved.networkPrinterIp}:${saved.networkPrinterPort || 9100})`
           : initialTransport === 'BLUETOOTH'
             ? `Bluetooth Printer (${saved.bluetoothPrinterName})`
@@ -1247,6 +1262,9 @@ class HardwareHubController {
           : 'BLUETOOTH',
       bluetoothPrinterName: saved.bluetoothPrinterName || '',
       bluetoothPrinterConnected: false,
+      usbPrinterName: saved.usbPrinterName || '',
+      usbPrinterConnected: false,
+      bluetoothPrinters: [...new Set([...(saved.bluetoothPrinterName ? [saved.bluetoothPrinterName] : []), ...loadSavedBlePrinterNames()])].map((name) => ({ name, connected: false })),
       printStationTerminal: saved.printStationTerminal === true,
       failedKotQueue: loadFailedKotQueue(),
       drawerAutoKickOnCash: saved.drawerAutoKickOnCash !== false,
@@ -1262,8 +1280,20 @@ class HardwareHubController {
     };
     // Paired Bluetooth printer: reconnect silently on load so the first
     // print does not report "not connected" after a page refresh.
-    if (this.state.bluetoothPrinterName && typeof window !== 'undefined') {
-      setTimeout(() => void this.reconnectBluetoothPrinter(), 800);
+    if (typeof window !== 'undefined') {
+      // Saved printers reconnect on their own: page load, internet back,
+      // tab visible again, window focus, laptop wake (pageshow), and a
+      // slow background retry while any saved printer is disconnected.
+      const kick = () => void this.reconnectAllBluetoothPrinters();
+      setTimeout(kick, 800);
+      window.addEventListener('online', kick);
+      window.addEventListener('focus', kick);
+      window.addEventListener('pageshow', kick);
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) kick(); });
+      setInterval(() => { if (this.state.bluetoothPrinters.some((b) => !b.connected)) kick(); }, 45000);
+    }
+    if (this.state.printerTransport === 'USB' && typeof window !== 'undefined') {
+      setTimeout(() => void this.reconnectUsbPrinter(), 600);
     }
   }
 
@@ -1283,9 +1313,8 @@ class HardwareHubController {
           scopedKey(STORAGE_KEY),
           JSON.stringify({
             printerTransport:
-              this.state.printerTransport === 'USB' || this.state.printerTransport === 'SERIAL'
-                ? 'OS_PRINT'
-                : this.state.printerTransport,
+              this.state.printerTransport === 'SERIAL' ? 'OS_PRINT' : this.state.printerTransport,
+            usbPrinterName: this.state.usbPrinterName,
             printerPaperWidth: this.state.printerPaperWidth,
             networkPrinterIp: this.state.networkPrinterIp,
             networkPrinterPort: this.state.networkPrinterPort,
@@ -1304,6 +1333,7 @@ class HardwareHubController {
       } catch {
         // ignore storage quota
       }
+      try { localStorage.setItem(scopedKey(BLE_PRINTERS_KEY), JSON.stringify(this.state.bluetoothPrinters.map((b) => b.name))); } catch { /* ignore */ }
       try {
         localStorage.setItem(scopedKey(FAILED_KOT_KEY), JSON.stringify(this.state.failedKotQueue));
       } catch {
@@ -1362,20 +1392,6 @@ class HardwareHubController {
     return !kdsModuleActive || !this.state.kdsDisplayEnabled || this.state.autoPrintKot;
   }
 
-  private registeredBluetoothPrinterNames = new Set<string>();
-
-  /** Register saved Bluetooth printers so they auto-reconnect without re-pairing. */
-  public registerBluetoothPrinters(names: string[]): void {
-    for (const n of names) if (n?.trim()) this.registeredBluetoothPrinterNames.add(n.trim());
-    if (this.registeredBluetoothPrinterNames.size > 0 && typeof window !== 'undefined') {
-      setTimeout(() => void this.reconnectBluetoothPrinter(), 600);
-    }
-  }
-
-  public bluetoothPrinterStatus(name: string): boolean {
-    return Boolean(name && this.state.bluetoothPrinterName === name && this.state.bluetoothPrinterConnected);
-  }
-
   public isWebBluetoothSupported(): boolean {
     return typeof navigator !== 'undefined' && 'bluetooth' in navigator;
   }
@@ -1398,28 +1414,39 @@ class HardwareHubController {
       }
     }
     if (!writeChar) throw new Error('No writable BLE characteristic found on this printer.');
+    const bleName = device.name || 'Bluetooth Kitchen Printer';
+    this.bleDevices.set(bleName, { device, writeChar });
     this.blePrinter = device;
     this.bleWriteChar = writeChar;
     this.bleReconnectAttempts = 0;
     if (!this.bleListenerDevices.has(device)) {
       this.bleListenerDevices.add(device);
       device.addEventListener?.('gattserverdisconnected', () => {
-        if (this.blePrinter !== device) return;
-        this.bleWriteChar = null;
-        this.patch({ bluetoothPrinterConnected: false });
+        const entry = this.bleDevices.get(bleName);
+        if (entry) entry.writeChar = null;
+        if (this.blePrinter === device) this.bleWriteChar = null;
+        this.patch({
+          bluetoothPrinterConnected: this.state.bluetoothPrinterName === bleName ? false : this.state.bluetoothPrinterConnected,
+          bluetoothPrinters: this.state.bluetoothPrinters.map((b) => (b.name === bleName ? { ...b, connected: false } : b)),
+        });
         // Thermal printers drop BLE when idle/asleep: reconnect on our own
         // instead of leaving the terminal "unconnected" until a manual pair.
         this.scheduleBleReconnect();
       });
     }
     this.patch({
-      bluetoothPrinterName: device.name || 'Bluetooth Kitchen Printer',
+      bluetoothPrinterName: bleName,
       bluetoothPrinterConnected: true,
+      bluetoothPrinters: [...this.state.bluetoothPrinters.filter((b) => b.name !== bleName), { name: bleName, connected: true }],
       kotPrinterTransport: 'BLUETOOTH',
-      // Paired Bluetooth printer is the direct print target for receipts,
-      // test slips and KOTs — never the OS/PDF dialog by default.
-      printerTransport: 'BLUETOOTH',
-      printerDeviceName: `Bluetooth Printer (${device.name || 'BLE printer'})`,
+      // Pairing kitchen Bluetooth must NOT steal POS receipt routing
+      // from a selected USB/LAN receipt printer.
+      ...(this.state.printerTransport === 'USB' || this.state.printerTransport === 'NETWORK_IP'
+        ? {}
+        : {
+            printerTransport: 'BLUETOOTH' as PrinterTransport,
+            printerDeviceName: `Bluetooth Printer (${device.name || 'BLE printer'})`,
+          }),
     });
   }
 
@@ -1451,28 +1478,51 @@ class HardwareHubController {
   }
 
   private scheduleBleReconnect() {
-    if (this.bleReconnectTimer || !this.state.bluetoothPrinterName) return;
+    if (this.bleReconnectTimer || this.state.bluetoothPrinters.length === 0) return;
     const delays = [1500, 4000, 10000, 30000, 60000];
     const delay = delays[Math.min(this.bleReconnectAttempts, delays.length - 1)];
     this.bleReconnectAttempts += 1;
     this.bleReconnectTimer = setTimeout(() => {
       this.bleReconnectTimer = null;
-      void this.reconnectBluetoothPrinter().then((ok) => {
-        if (!ok && this.bleReconnectAttempts < 8) this.scheduleBleReconnect();
+      void this.reconnectAllBluetoothPrinters().then(() => {
+        if (this.state.bluetoothPrinters.some((b) => !b.connected)) this.scheduleBleReconnect();
       });
     }, delay);
   }
 
-  /** Reconnect a previously paired BLE printer without a picker, when the browser allows it. */
-  public async reconnectBluetoothPrinter(): Promise<boolean> {
-    if (this.bleWriteChar && this.blePrinter?.gatt?.connected) return true;
-    if (this.blePrinter) {
-      try {
-        await this.attachBlePrinter(this.blePrinter);
-        return true;
-      } catch {
-        this.bleWriteChar = null;
-      }
+  /** Remember registry Bluetooth printers so they auto-reconnect too. */
+  public registerBluetoothPrinters(names: string[]) {
+    const clean = [...new Set(names.filter(Boolean))];
+    const merged = [...this.state.bluetoothPrinters];
+    for (const name of clean) if (!merged.some((b) => b.name === name)) merged.push({ name, connected: false });
+    if (merged.length !== this.state.bluetoothPrinters.length) this.patch({ bluetoothPrinters: merged });
+    void this.reconnectAllBluetoothPrinters();
+  }
+
+  public bluetoothPrinterStatus(name?: string): boolean {
+    if (!name) return this.state.bluetoothPrinterConnected;
+    return this.state.bluetoothPrinters.find((b) => b.name === name)?.connected === true;
+  }
+
+  /** Reconnect every saved Bluetooth printer the browser still permits. */
+  public async reconnectAllBluetoothPrinters(): Promise<boolean> {
+    const names = this.state.bluetoothPrinters.map((b) => b.name);
+    if (names.length === 0) return false;
+    let any = false;
+    for (const name of names) {
+      if (await this.reconnectBluetoothPrinter(name)) any = true;
+    }
+    return any;
+  }
+
+  /** Reconnect one previously paired BLE printer without a picker, when the browser allows it. */
+  public async reconnectBluetoothPrinter(name?: string): Promise<boolean> {
+    const target = name || this.state.bluetoothPrinterName;
+    if (!target) return false;
+    const known = this.bleDevices.get(target);
+    if (known?.writeChar && known.device.gatt?.connected) return true;
+    if (known) {
+      try { await this.attachBlePrinter(known.device); return true; } catch { known.writeChar = null; }
     }
     const nav = navigator as unknown as {
       bluetooth?: { getDevices?: () => Promise<BleDeviceLike[]> };
@@ -1480,8 +1530,8 @@ class HardwareHubController {
     if (!nav.bluetooth?.getDevices) return false;
     try {
       const devices = await nav.bluetooth.getDevices();
-      const match =
-        devices.find((d) => d.name && d.name === this.state.bluetoothPrinterName) || devices[0];
+      // Exact saved name only: never grab a different printer.
+      const match = devices.find((d) => d.name && d.name === target);
       if (!match) return false;
       await this.attachBlePrinter(match);
       return true;
@@ -1512,39 +1562,47 @@ class HardwareHubController {
   }
 
   private async writeBleEscPosNow(bytes: Uint8Array, printerName?: string): Promise<void> {
-    if (printerName && this.state.bluetoothPrinterName !== printerName) {
-      this.bleWriteChar = null;
-      this.patch({ bluetoothPrinterName: printerName, bluetoothPrinterConnected: false });
+    const targetName = printerName || this.state.bluetoothPrinterName;
+    if (targetName && !this.state.bluetoothPrinters.some((b) => b.name === targetName)) {
+      this.patch({ bluetoothPrinters: [...this.state.bluetoothPrinters, { name: targetName, connected: false }] });
     }
     let lastErr: unknown = null;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        if (!this.bleWriteChar || !this.blePrinter?.gatt?.connected) {
-          const ok = await this.reconnectBluetoothPrinter();
-          if (!ok || !this.bleWriteChar) throw new Error('Bluetooth printer is not connected.');
+        let entry = targetName ? this.bleDevices.get(targetName) : undefined;
+        if (!entry?.writeChar || !entry.device.gatt?.connected) {
+          const ok = await this.reconnectBluetoothPrinter(targetName || undefined);
+          entry = targetName ? this.bleDevices.get(targetName) : undefined;
+          if (!ok || !entry?.writeChar) throw new Error('Bluetooth printer is not connected.');
         }
+        const writeChar = entry.writeChar;
         const CHUNK = 180;
         for (let i = 0; i < bytes.length; i += CHUNK) {
           const chunk = bytes.slice(i, i + CHUNK);
-          if (this.bleWriteChar.writeValueWithoutResponse) {
-            await this.bleWriteChar.writeValueWithoutResponse(chunk);
+          if (writeChar.writeValueWithoutResponse) {
+            await writeChar.writeValueWithoutResponse(chunk);
           } else {
-            await this.bleWriteChar.writeValue(chunk);
+            await writeChar.writeValue(chunk);
           }
           // Small pacing delay: BLE thermal printers drop bytes on back-to-back writes.
           await new Promise((r) => setTimeout(r, 12));
         }
-        if (!this.state.bluetoothPrinterConnected) {
-          this.patch({ bluetoothPrinterConnected: true });
-        }
+        this.patch({
+          bluetoothPrinterConnected: this.state.bluetoothPrinterName === targetName ? true : this.state.bluetoothPrinterConnected,
+          bluetoothPrinters: this.state.bluetoothPrinters.map((b) => (b.name === targetName ? { ...b, connected: true } : b)),
+        });
         return;
       } catch (err) {
         lastErr = err;
-        this.bleWriteChar = null;
+        const failed = targetName ? this.bleDevices.get(targetName) : undefined;
+        if (failed) failed.writeChar = null;
         if (attempt < 2) await new Promise((r) => setTimeout(r, 700));
       }
     }
-    this.patch({ bluetoothPrinterConnected: false });
+    this.patch({
+      bluetoothPrinterConnected: this.state.bluetoothPrinterName === targetName ? false : this.state.bluetoothPrinterConnected,
+      bluetoothPrinters: this.state.bluetoothPrinters.map((b) => (b.name === targetName ? { ...b, connected: false } : b)),
+    });
     this.scheduleBleReconnect();
     throw lastErr instanceof Error ? lastErr : new Error('Bluetooth printer is not connected.');
   }
@@ -1588,30 +1646,61 @@ class HardwareHubController {
     return typeof navigator !== 'undefined' && 'serial' in navigator;
   }
 
+  private async openUsbDevice(device: UsbDeviceLike): Promise<void> {
+    if (!device.opened) await device.open();
+    await device.selectConfiguration(1);
+    const iface = device.configuration?.interfaces?.find((i) =>
+      i.alternates?.some((a) => a.endpoints?.some((ep) => ep.direction === 'out'))
+    ) || device.configuration?.interfaces?.[0];
+    const ifaceNum = iface?.interfaceNumber ?? 0;
+    await device.claimInterface(ifaceNum);
+    const outEp = iface?.alternates?.flatMap((a) => a.endpoints || []).find((ep) => ep.direction === 'out');
+    this.usbOutEndpoint = outEp?.endpointNumber ?? 1;
+    this.usbPrinter = device;
+    this.serialPrinter = null;
+    const name = device.productName || 'USB ESC/POS Thermal Printer';
+    this.patch({
+      printerTransport: 'USB',
+      printerDeviceName: `USB Printer (${name})`,
+      usbPrinterName: name,
+      usbPrinterConnected: true,
+    });
+  }
+
+  /** POS Receipt routing selected a USB printer: USB wins, no BT fallback. */
+  public selectUsbReceiptPrinter(name?: string): void {
+    this.patch({
+      printerTransport: 'USB',
+      printerDeviceName: `USB Printer (${name || this.state.usbPrinterName || 'connect in Hardware settings'})`,
+      ...(name ? { usbPrinterName: name } : {}),
+    });
+    void this.reconnectUsbPrinter();
+  }
+
+  public async reconnectUsbPrinter(): Promise<boolean> {
+    const nav = navigator as unknown as { usb?: { getDevices(): Promise<UsbDeviceLike[]> } };
+    if (!nav.usb?.getDevices) return false;
+    try {
+      const devices = await nav.usb.getDevices();
+      const device = this.state.usbPrinterName ? devices.find((d) => d.productName && d.productName === this.state.usbPrinterName) : devices[0];
+      if (!device) { this.patch({ usbPrinterConnected: false }); return false; }
+      await this.openUsbDevice(device);
+      return true;
+    } catch {
+      this.patch({ usbPrinterConnected: false });
+      return false;
+    }
+  }
+
   public async connectUsbPrinter(): Promise<{ ok: boolean; message: string }> {
     const nav = navigator as unknown as { usb?: { requestDevice(opts: { filters: unknown[] }): Promise<UsbDeviceLike> } };
     if (!nav.usb) {
-      return {
-        ok: false,
-        message: 'WebUSB requires Chromium over HTTPS/localhost. OS Print Spooler & LAN IP remain active.',
-      };
+      return { ok: false, message: 'WebUSB requires Chrome/Edge over HTTPS. Connect the USB printer and use Chrome/Edge on this terminal.' };
     }
     try {
       const device = await nav.usb.requestDevice({ filters: [] });
-      if (!device.opened) await device.open();
-      await device.selectConfiguration(1);
-      const iface = device.configuration?.interfaces?.[0];
-      const ifaceNum = iface?.interfaceNumber ?? 0;
-      await device.claimInterface(ifaceNum);
-      const outEp = iface?.alternates?.[0]?.endpoints?.find((ep) => ep.direction === 'out');
-      this.usbOutEndpoint = outEp?.endpointNumber ?? 1;
-      this.usbPrinter = device;
-      this.serialPrinter = null;
-      this.patch({
-        printerTransport: 'USB',
-        printerDeviceName: device.productName || 'USB ESC/POS Thermal Printer',
-      });
-      return { ok: true, message: `Connected USB printer: ${this.state.printerDeviceName}` };
+      await this.openUsbDevice(device);
+      return { ok: true, message: `USB receipt printer connected: ${this.state.usbPrinterName}. POS bills will print on USB, not Bluetooth.` };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'USB pairing cancelled.';
       return { ok: false, message: msg };
@@ -1670,6 +1759,25 @@ class HardwareHubController {
         }
         overrideHost = routed.ip.trim();
       }
+      if (routed.transport === 'USB') {
+        // Selected USB receipt printer is authoritative: never fall back
+        // to a paired Bluetooth printer for POS bills.
+        if (!this.usbPrinter) await this.reconnectUsbPrinter();
+        if (!this.usbPrinter) {
+          return { transport: 'USB', ok: false, statusMessage: `${routed.name} (USB) is not connected on this terminal — job queued for retry. Connect USB printer in Hardware settings; Bluetooth fallback is off for POS bills` };
+        }
+        try {
+          await this.usbPrinter.transferOut(this.usbOutEndpoint, bytes);
+          this.patch({ printerTransport: 'USB', usbPrinterConnected: true });
+          return { transport: 'USB', ok: true, statusMessage: `Printed directly on ${routed.name} via USB (${this.state.usbPrinterName || 'USB printer'})` };
+        } catch {
+          this.patch({ usbPrinterConnected: false });
+          return { transport: 'USB', ok: false, statusMessage: `${routed.name} (USB) failed — job queued for retry; Bluetooth fallback is off for POS bills` };
+        }
+      }
+      if (routed.transport === 'SERIAL') {
+        return { transport: 'SERIAL', ok: false, statusMessage: `${routed.name} (Serial) is selected — job queued until serial printer is connected; Bluetooth fallback is off` };
+      }
       if (routed.transport === 'BLUETOOTH') {
         try {
           await this.writeBleEscPos(bytes, routed.bluetoothPrinterName || undefined);
@@ -1703,10 +1811,11 @@ class HardwareHubController {
     // receipts/test slips/KOTs itself, not the OS Save-as-PDF dialog.
     // Explicit LAN override (kitchen IP) still wins for that kitchen.
     const bluetoothPaired =
-      this.state.printerTransport === 'BLUETOOTH' ||
+      this.state.printerTransport !== 'USB' &&
+      (this.state.printerTransport === 'BLUETOOTH' ||
       (this.state.printerTransport === 'OS_PRINT' &&
         this.state.kotPrinterTransport === 'BLUETOOTH' &&
-        Boolean(this.state.bluetoothPrinterName));
+        Boolean(this.state.bluetoothPrinterName)));
     if (!overrideHost && (bluetoothPaired || opts?.interactivePairing)) {
       try {
         await this.writeBleEscPos(bytes);
@@ -2353,12 +2462,12 @@ class HardwareHubController {
     openingFloatPaisa: number;
     payInPaisa: number;
     payOutPaisa: number;
-    expectedCashPaisa: number;
-    countedCashPaisa: number | null;
-    variancePaisa: number | null;
     cashDropPaisa?: number;
     retainedFloatPaisa?: number;
     denominations?: Record<string, number>;
+    expectedCashPaisa: number;
+    countedCashPaisa: number | null;
+    variancePaisa: number | null;
     taxSlabs: Array<{ label: string; rateLabel: string; billCount: number; taxableBasePaisa: number; taxPaisa: number }>;
   }): Promise<EscPosJob> {
     const width: '80mm' | 'A4' = params.layout === 'THERMAL' ? '80mm' : 'A4';
@@ -2384,11 +2493,11 @@ class HardwareHubController {
       padRow('Cash In', formatPKR(params.payInPaisa), cols),
       padRow('Cash Out', `-${formatPKR(params.payOutPaisa)}`, cols),
       padRow('Expected Drawer', formatPKR(params.expectedCashPaisa), cols),
-      ...(params.countedCashPaisa !== null ? [padRow('Counted Cash', formatPKR(params.countedCashPaisa || 0), cols)] : []),
-      ...(params.variancePaisa !== null ? [padRow('Variance', formatPKR(params.variancePaisa || 0), cols)] : []),
       ...(params.cashDropPaisa ? [padRow('Safe/Bank Drop', formatPKR(params.cashDropPaisa), cols)] : []),
       ...(params.retainedFloatPaisa ? [padRow('Till Bakaya Next Open', formatPKR(params.retainedFloatPaisa), cols)] : []),
       ...(params.denominations ? Object.entries(params.denominations).sort((a,b)=>Number(b[0])-Number(a[0])).map(([v,c])=>padRow(`Rs ${Number(v).toLocaleString()} x ${c}`, formatPKR(Number(v)*c*100), cols)) : []),
+      ...(params.countedCashPaisa !== null ? [padRow('Counted Cash', formatPKR(params.countedCashPaisa || 0), cols)] : []),
+      ...(params.variancePaisa !== null ? [padRow('Variance', formatPKR(params.variancePaisa || 0), cols)] : []),
       rule,
     ].join('\n');
 

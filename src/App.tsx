@@ -19,6 +19,8 @@ import {
   Monitor,
   MessageSquare,
   MessageSquareHeart,
+  Maximize,
+  Minimize,
   Moon,
   PauseCircle,
   PlusCircle,
@@ -247,11 +249,13 @@ export default function App(props: LivePosEmbedProps = {}) {
   // Feature-module switches drive sidebar visibility: a department whose
   // features are all switched off disappears from the menu entirely.
   const [enabledFeatureIds, setEnabledFeatureIds] = useState<string[] | null>(null);
+  // Fullscreen hooks MUST stay before every early return (React #310).
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  useEffect(() => { const f=()=>setIsFullscreen(Boolean(document.fullscreenElement)); document.addEventListener('fullscreenchange',f); return ()=>document.removeEventListener('fullscreenchange',f); },[]);
   // Hooks must run before every early return below (loading / lock
   // screen): declaring them after those returns changed the hook count
   // when the session loaded and crashed the terminal (React #310).
   useEffect(() => {
-    if (!ctx?.user) return;
     let alive = true;
     fetch('/api/v1/feature-modules/overview', { credentials: 'include' })
       .then((r) => (r.ok ? r.json() : null))
@@ -422,13 +426,14 @@ export default function App(props: LivePosEmbedProps = {}) {
     const onOffline = () => setOfflineMode(true);
     const onOnline = () => { void probeServer(); };
     const onUnreachable = () => setOfflineMode(true);
+    const onReachable = () => setOfflineMode(false);
     let probing = false;
     const probeServer = async () => {
       if (probing) return;
       probing = true;
       try {
         const abort = new AbortController();
-        const t = window.setTimeout(() => abort.abort(), 5000);
+        const t = window.setTimeout(() => abort.abort(), 8000);
         const res = await fetch('/api/v1/health', { signal: abort.signal, cache: 'no-store' });
         window.clearTimeout(t);
         if (res.ok) {
@@ -448,11 +453,13 @@ export default function App(props: LivePosEmbedProps = {}) {
     window.addEventListener('offline', onOffline);
     window.addEventListener('online', onOnline);
     window.addEventListener('zillbill:server-unreachable', onUnreachable);
-    const iv = window.setInterval(() => { void probeServer(); }, 20000);
+    window.addEventListener('zillbill:server-reachable', onReachable);
+    const iv = window.setInterval(() => { void probeServer(); }, 10000);
     return () => {
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('zillbill:server-unreachable', onUnreachable);
+      window.removeEventListener('zillbill:server-reachable', onReachable);
       window.clearInterval(iv);
     };
   }, []);
@@ -479,7 +486,36 @@ export default function App(props: LivePosEmbedProps = {}) {
       for (const payload of offlineOutbox) {
         try {
           const replayToken = ctx?.offlineReplayToken;
-          const res = await fetch('/api/v1/orders', {
+          // A queued payment for a held bill must settle THAT bill — posting
+          // it as a new order leaves the held order standing and double-prints.
+          // Old queued payloads have no heldOrderId: match the open held order
+          // on the same table with identical items.
+          const sig = (items: unknown) => Array.isArray(items)
+            ? items.map((i: any) => `${i.itemId}:${i.qty}`).sort().join('|') : '';
+          const heldMatch = (payload as any).mode === 'PAY'
+            ? ctx?.orders.find((o) =>
+                (o.status === 'HELD' || o.status === 'FIRED') &&
+                (((payload as any).heldOrderId && o.id === (payload as any).heldOrderId) ||
+                  ((payload as any).tableId && o.tableId === (payload as any).tableId &&
+                    sig(o.items) === sig((payload as any).items))))
+            : undefined;
+          const res = heldMatch
+            ? await fetch(`/api/v1/orders/${heldMatch.id}/pay-held`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  tenders: (payload as any).tenders || [],
+                  discountPaisa: (payload as any).discountPaisa || 0,
+                  tipPaisa: (payload as any).tipPaisa || 0,
+                  loyaltyRedeemPaisa: (payload as any).loyaltyRedeemPaisa || 0,
+                  serviceChargePaisa: (payload as any).serviceChargePaisa || 0,
+                  serviceChargeWaived: (payload as any).serviceChargeWaived,
+                  taxExempt: (payload as any).taxExempt,
+                  customerId: (payload as any).customerId,
+                  corporateId: (payload as any).corporateId,
+                }),
+              })
+            : await fetch('/api/v1/orders', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -491,6 +527,11 @@ export default function App(props: LivePosEmbedProps = {}) {
               ...(replayToken ? { offlineReplayToken: replayToken } : {}),
             }),
           });
+          if (res.status === 409) {
+            // Already settled on the server — clear it, never re-post/print.
+            syncedCount++;
+            continue;
+          }
           if (res.ok) {
             const d = await res.json();
             if (Array.isArray(d.syncConflicts) && d.syncConflicts.length > 0) {
@@ -776,7 +817,7 @@ export default function App(props: LivePosEmbedProps = {}) {
   const canUseKds = kdsActive && hardwareState.kdsDisplayEnabled && (role === 'OWNER' || role === 'MANAGER' || role === 'KITCHEN' || role === 'PLATFORM_ADMIN');
   const canUseAdmin = role === 'OWNER' || role === 'MANAGER' || role === 'ACCOUNTANT' || role === 'PLATFORM_ADMIN';
   const canUsePlatform = !isEmbedded && (role === 'OWNER' || role === 'PLATFORM_ADMIN');
-  const canUseGuest = role !== 'KITCHEN' && role !== 'ACCOUNTANT';
+  const canUseGuest = role === 'OWNER' || role === 'MANAGER' || role === 'PLATFORM_ADMIN';
 
   const activeSurface: TopSurface =
     role === 'ACCOUNTANT'
@@ -801,6 +842,8 @@ export default function App(props: LivePosEmbedProps = {}) {
               : 'KDS'
             : surface;
 
+  const isTerminalRole = role === 'WAITER' || role === 'KITCHEN' || role === 'CASHIER';
+  const toggleFullscreen = () => { if (document.fullscreenElement) void document.exitFullscreen().catch(()=>{}); else void document.documentElement.requestFullscreen?.().catch(()=>{}); };
   const isDarkSurface = activeSurface === 'KDS' || (activeSurface === 'GUEST' && guestRoute === 'MENU_TV');
   const effectiveDark = isDarkSurface || nightShift;
 
@@ -814,7 +857,7 @@ export default function App(props: LivePosEmbedProps = {}) {
           : 'bg-[#F8F9FB] text-[#111827]'
       }`}
     >
-      {isEmbedded && (
+      {isEmbedded && !isTerminalRole && (
         <div className="h-10 px-4 bg-[#101820] text-[#F7F8F3] border-b border-white/10 flex items-center justify-between gap-3 shrink-0 text-xs">
           <div className="flex items-center gap-3 min-w-0">
             <img
@@ -869,6 +912,15 @@ export default function App(props: LivePosEmbedProps = {}) {
         </div>
       )}
 
+      {isTerminalRole ? (
+        <div className={`h-11 px-3 border-b flex items-center justify-between gap-2 shrink-0 ${effectiveDark ? 'bg-[#111827] border-slate-800 text-white' : 'bg-white border-slate-200 text-slate-900'}`}>
+          <span className="text-sm font-bold truncate">{activeSurface === 'WAITER' ? 'Waiter' : activeSurface === 'KDS' ? 'Kitchen' : 'POS Till'} · {ctx.user.name}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            <button type="button" onClick={toggleFullscreen} aria-label="Full Screen" className="h-8 px-3 rounded-md bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer">{isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}<span>Full Screen</span></button>
+            <button type="button" onClick={async () => { await fetch('/api/v1/auth/lock', { method: 'POST' }); setMemorySessionToken(null); try { await logOutFirebase(); } catch {} setCtx((prev) => (prev ? { ...prev, user: null } : prev)); if (onSessionLocked) onSessionLocked(); }} className="h-8 px-3 rounded-md border border-slate-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"><Lock className="w-3.5 h-3.5" /><span>Lock</span></button>
+          </div>
+        </div>
+      ) : (<>
       {/* Persistent Top System Bar */}
       <header
         className={`h-14 px-4 border-b flex items-center justify-between gap-4 shrink-0 ${
@@ -1116,6 +1168,7 @@ export default function App(props: LivePosEmbedProps = {}) {
           </button>
         </div>
       </header>
+      </>)}
 
       {ctx.isSandbox && (
         <div className="px-4 py-1.5 bg-amber-400 text-slate-950 text-xs font-semibold flex flex-wrap items-center justify-between gap-2 shrink-0 border-b border-amber-500">

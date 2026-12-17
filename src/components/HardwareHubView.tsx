@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Printer,
@@ -66,12 +66,18 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
     try {
       const receiptPrinter = printers.find((p) => p.id === printRouting.receiptPrinterId);
       const kotPrinter = printers.find((p) => p.id === printRouting.defaultKotPrinterId);
-      hardwareHub.setNetworkPrinterConfig(
-        receiptPrinter?.transport === 'LAN' ? receiptPrinter.ip || '' : '',
-        receiptPrinter?.port || 9100,
-        kotPrinter?.transport === 'LAN' ? kotPrinter.ip || '' : '',
-        receiptPrinter?.transport === 'LAN'
-      );
+      if (receiptPrinter?.transport === 'USB') {
+        // POS Receipt = USB: authoritative, Bluetooth kitchen pairing
+        // must never route POS bills to Bluetooth.
+        hardwareHub.selectUsbReceiptPrinter(receiptPrinter.name);
+      } else {
+        hardwareHub.setNetworkPrinterConfig(
+          receiptPrinter?.transport === 'LAN' ? receiptPrinter.ip || '' : '',
+          receiptPrinter?.port || 9100,
+          kotPrinter?.transport === 'LAN' ? kotPrinter.ip || '' : '',
+          receiptPrinter?.transport === 'LAN'
+        );
+      }
       const res = await fetch('/api/v1/enterprise/business-profile', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -96,6 +102,13 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
     }
   };
 
+
+  useEffect(() => {
+    hardwareHub.registerBluetoothPrinters(
+      printers.filter((p) => p.transport === 'BLUETOOTH' && p.bluetoothPrinterName).map((p) => p.bluetoothPrinterName as string)
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [printers.map((p) => p.bluetoothPrinterName || '').join('|')]);
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -319,38 +332,6 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                       <span>This terminal is the Print Station</span>
                     </label>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-<span className="text-[11px] font-bold uppercase text-slate-500">Bluetooth Kitchen Printer</span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const res = await hardwareHub.connectBluetoothPrinter();
-                        notify(res.message);
-                      }}
-                      className="h-8 px-2.5 bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold rounded-lg cursor-pointer"
-                    >
-                      Pair Bluetooth Kitchen Printer
-                    </button>
-                    {hw.bluetoothPrinterName && !hw.bluetoothPrinterConnected && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const ok = await hardwareHub.ensureBluetoothPrinterInteractive();
-                          notify(ok ? `Bluetooth printer connected: ${hardwareHub.getState().bluetoothPrinterName}` : 'Bluetooth printer unreachable. Switch the printer on and try again.');
-                        }}
-                        className="h-8 px-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold rounded-lg cursor-pointer"
-                      >
-                        Reconnect Printer
-                      </button>
-                    )}
-                    <span className="text-[11px] text-slate-500">
-                      {hw.bluetoothPrinterName
-                        ? `${hw.bluetoothPrinterName} · ${hw.bluetoothPrinterConnected ? 'Connected' : 'Paired — reconnects automatically'}`
-                        : hardwareHub.isWebBluetoothSupported()
-                          ? 'No Bluetooth printer paired yet'
-                          : 'Web Bluetooth unavailable in this browser'}
-                    </span>
-                  </div>
                   {/* Printer registry: add every physical printer once, then assign by dropdown */}
                   <div className="space-y-2 pt-1">
                     <div className="flex items-center justify-between">
@@ -371,9 +352,16 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                           <input value={printer.ip || ''} onChange={(e) => updatePrinter(printer.id, { ip: e.target.value })} placeholder="Printer IP" className="w-28 h-7 px-2 border border-slate-300 rounded text-xs" aria-label="Printer IP" />
                           <input type="number" value={printer.port || 9100} onChange={(e) => updatePrinter(printer.id, { port: Number(e.target.value) || 9100 })} className="w-16 h-7 px-2 border border-slate-300 rounded text-xs" aria-label="Printer port" />
                         </>)}
-                        {printer.transport === 'BLUETOOTH' && (
-                          <button type="button" onClick={async () => { const res = await hardwareHub.connectBluetoothPrinter(); if (res.ok) updatePrinter(printer.id, { bluetoothPrinterName: hardwareHub.getState().bluetoothPrinterName }); notify(res.message); }} className="h-7 px-2.5 bg-slate-900 text-white text-[11px] font-semibold rounded cursor-pointer">Pair {printer.bluetoothPrinterName || ''}</button>
+                        {printer.transport === 'USB' && (
+                          <span className="inline-flex items-center gap-1.5">
+                            <button type="button" onClick={async () => { const res = await hardwareHub.connectUsbPrinter(); notify(res.message); }} className="h-7 px-2.5 bg-emerald-700 text-white text-[11px] font-semibold rounded cursor-pointer">Connect USB Printer</button>
+                            <span className="text-[11px] font-semibold text-slate-500">{hw.usbPrinterConnected ? `USB Connected: ${hw.usbPrinterName}` : 'USB not connected — POS bill Bluetooth par nahi jayega'}</span>
+                          </span>
                         )}
+                        {printer.transport === 'BLUETOOTH' && (<>
+                          <button type="button" onClick={async () => { const res = await hardwareHub.connectBluetoothPrinter(); if (res.ok) updatePrinter(printer.id, { bluetoothPrinterName: hardwareHub.getState().bluetoothPrinterName }); notify(res.message); }} className="h-7 px-2.5 bg-slate-900 text-white text-[11px] font-semibold rounded cursor-pointer">{printer.bluetoothPrinterName ? `Pair again: ${printer.bluetoothPrinterName}` : printer.kind === 'KOT' ? 'Pair Bluetooth Kitchen Printer (KOT only)' : 'Pair Bluetooth Printer'}</button>
+                          <span className="text-[11px] font-semibold text-slate-500">{printer.bluetoothPrinterName ? (hardwareHub.bluetoothPrinterStatus(printer.bluetoothPrinterName) ? 'Connected' : 'Paired — reconnects automatically') : hardwareHub.isWebBluetoothSupported() ? 'Not paired yet' : 'Web Bluetooth unavailable in this browser'}</span>
+                        </>)}
                         <select value={printer.paperWidth || '80mm'} onChange={(e) => updatePrinter(printer.id, { paperWidth: e.target.value as PrinterProfile['paperWidth'] })} className="h-7 px-1.5 border border-slate-300 rounded text-xs font-semibold" aria-label="Paper width">
                           <option value="80mm">80mm</option><option value="72mm">72mm</option><option value="58mm">58mm</option>
                         </select>

@@ -213,6 +213,7 @@ export const HrPayrollHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx }) =
   const [empFilter, setEmpFilter] = useState<'ALL' | 'WITHOUT_PIN' | 'WITH_PIN' | 'LEFT'>('ALL');
   const [empImportText, setEmpImportText] = useState('');
   const [pinGrant, setPinGrant] = useState<Record<string, { role: string; pin: string }>>({});
+  const [salaryEdit, setSalaryEdit] = useState<Record<string, string>>({});
   const [bulkDate, setBulkDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [bulkMarks, setBulkMarks] = useState<Record<string, DayStatus>>({});
 
@@ -513,6 +514,24 @@ export const HrPayrollHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx }) =
     finally { setBusy(false); }
   };
 
+  const handleSaveSalary = async (emp: EmployeeRow) => {
+    const raw = salaryEdit[emp.id];
+    if (raw === undefined || raw.trim() === '') { setError('Enter salary amount first.'); return; }
+    setBusy(true); setError(null); setToast(null);
+    try {
+      const paisa = Math.round(Number(raw || 0) * 100);
+      const res = await fetch(`/api/v1/hr-payroll/employees/${encodeURIComponent(emp.id)}`, {
+        method: 'PATCH', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(emp.salaryType === 'DAILY' ? { dailyRatePaisa: paisa } : { baseSalaryPaisa: paisa }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.message || data.error || 'Salary update failed.');
+      setToast(`Salary updated for ${emp.name}.`);
+      await loadOverview();
+    } catch (err) { setError(err instanceof Error ? err.message : 'Salary update failed.'); }
+    finally { setBusy(false); }
+  };
+
   const handleGrantPin = async (emp: EmployeeRow) => {
     const grant = pinGrant[emp.id] || { role: 'WAITER', pin: '' };
     if (!/^\d{4,6}$/.test(grant.pin)) { setError('PIN must be 4 to 6 digits.'); return; }
@@ -754,6 +773,10 @@ export const HrPayrollHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx }) =
                               <button disabled={busy} type="button" onClick={() => void handleGrantPin(e)} className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold cursor-pointer disabled:opacity-50">Give PIN Access</button>
                             </>
                           )}
+                          <input value={salaryEdit[e.id] ?? String(Math.round((e.salaryType === 'DAILY' ? e.dailyRatePaisa : e.baseSalaryPaisa) / 100))} inputMode="numeric" placeholder={e.salaryType === 'DAILY' ? 'Daily rate PKR' : 'Monthly salary PKR'}
+                            onChange={(ev) => setSalaryEdit((g) => ({ ...g, [e.id]: ev.target.value }))}
+                            className="w-36 rounded-lg border border-slate-300 px-2 py-1.5 text-xs" />
+                          <button disabled={busy} type="button" onClick={() => void handleSaveSalary(e)} className="px-2.5 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold cursor-pointer disabled:opacity-50">Save Salary</button>
                           <button disabled={busy} type="button" onClick={() => void handleEmployeeLeft(e)} className="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-white text-xs font-bold text-rose-700 cursor-pointer disabled:opacity-50">Mark Left</button>
                         </div>
                       )}

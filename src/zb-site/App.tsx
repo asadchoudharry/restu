@@ -5,7 +5,7 @@ import { FeedbackProvider } from '@zb/components/ui/FeedbackProvider';
 import { PreviewModeBar } from '@zb/components/ui/PreviewModeBar';
 import { AuthProvider } from '@zb/context/AuthContext';
 import { useHostContext } from '@zb/lib/host';
-import HomePage from '@zb/pages/HomePage';
+const HomePage = lazy(() => import('@zb/pages/HomePage'));
 
 /* ── Marketing Website Pages (zillbill.com / www.zillbill.com) ── */
 const PlatformPage = lazy(() => import('@zb/pages/PlatformPage'));

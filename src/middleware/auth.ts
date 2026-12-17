@@ -129,7 +129,7 @@ function base64UrlDecode(input: string): string {
   return Buffer.from(input.replace(/-/g, '+').replace(/_/g, '/') + pad, 'base64').toString('utf8');
 }
 
-export function signSessionToken(payload: Omit<SessionPayload, 'iat' | 'exp'>, ttlSeconds = 12 * 3600): string {
+export function signSessionToken(payload: Omit<SessionPayload, 'iat' | 'exp'>, ttlSeconds = 24 * 3600): string {
   const now = Math.floor(Date.now() / 1000);
   const full: SessionPayload = {
     ...payload,
@@ -315,7 +315,7 @@ export function setSessionCookies(req: Request, res: Response, token: string, te
       : isSecure
       ? 'SameSite=Lax; Secure'
       : 'SameSite=Lax';
-  const maxAge = 12 * 3600;
+  const maxAge = 24 * 3600;
   res.setHeader('Set-Cookie', [
     `rektrs_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Max-Age=${maxAge}; ${sameSite}`,
     `rektrs_tenant=${encodeURIComponent(tenantId)}; Path=/; Max-Age=${maxAge}; ${sameSite}`,
@@ -534,7 +534,7 @@ export function issueOfflineReplayToken(
   tenantId: string,
   userId: string,
   role: string,
-  ttlSeconds = 12 * 3600
+  ttlSeconds = 24 * 3600
 ): string {
   const nowSec = Math.floor(Date.now() / 1000);
   const payload: OfflineReplayTokenPayload = {

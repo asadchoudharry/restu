@@ -7,7 +7,7 @@ const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), 'u
 test('Bluetooth transport refresh ke baad restore hota hai (unconnected bug)', () => {
   const hub = read('src/lib/hardware-hub.ts');
   assert.ok(hub.includes("saved.printerTransport === 'BLUETOOTH' && saved.bluetoothPrinterName"));
-  assert.ok(hub.includes('void this.reconnectBluetoothPrinter()'), 'load par silent reconnect');
+  assert.ok(hub.includes('reconnectAllBluetoothPrinters'), 'load par silent reconnect');
 });
 
 test('POS receipt auto-print default ON, sirf explicit OFF band karta hai', () => {
@@ -33,5 +33,5 @@ test('Manual Print tap direct print: silent reconnect, warna one-time pairing, d
   const till = read('src/components/TillWorkspace.tsx');
   assert.ok((till.match(/interactivePairing: true/g) || []).length >= 2, 'receipt + KOT dono direct');
   const hw = read('src/components/HardwareHubView.tsx');
-  assert.ok(hw.includes('Reconnect Printer'));
+  assert.ok(hw.includes('reconnects automatically'), 'registry status auto-reconnect');
 });

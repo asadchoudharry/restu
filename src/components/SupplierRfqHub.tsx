@@ -80,14 +80,14 @@ export function SupplierRfqHub({ ctx }: { ctx: SystemContextPayload }) {
 
   // RFQ creation form
   const [ingredientId, setIngredientId] = useState('');
-  const [requiredQty, setRequiredQty] = useState('50');
+  const [requiredQty, setRequiredQty] = useState('');
   const [targetRatePkr, setTargetRatePkr] = useState('650');
 
   // Bid submission state
   const [activeBidRfqId, setActiveBidRfqId] = useState<string | null>(null);
   const [vendorName, setVendorName] = useState('Bismillah Wholesale Mandi');
   const [bidRatePkr, setBidRatePkr] = useState('610');
-  const [leadDays, setLeadDays] = useState('1');
+  const [leadDays, setLeadDays] = useState('');
   const [paymentTerms, setPaymentTerms] = useState<'COD' | 'NET_7' | 'NET_15' | 'NET_30'>('NET_7');
   const [qualityRating, setQualityRating] = useState('4.5');
 

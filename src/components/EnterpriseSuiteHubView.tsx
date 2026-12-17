@@ -490,7 +490,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
           eventDate: evtDate,
           startTime: evtStart,
           endTime: evtEnd,
-          guestCount: Number(evtGuests) || 1,
+          guestCount: Number(evtGuests) || 0,
           pricePerHeadPaisa: Math.round((Number(evtPriceHeadPkr) || 0) * 100),
           advancePaidPaisa: Math.round((Number(evtAdvancePkr) || 0) * 100),
           menuNotes: evtNotes,
@@ -697,7 +697,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
           fromWarehouseId: trfFromWh,
           toWarehouseId: trfToWh,
           kind: 'KITCHEN_REQUISITION',
-          lines: [{ ingredientId: trfIngId, requestedQty: Number(trfQty) || 1 }],
+          lines: [{ ingredientId: trfIngId, requestedQty: Number(trfQty) || 0 }],
         }),
       });
       const data = await r.json();
@@ -742,8 +742,8 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           outputName: prodOutputName,
-          inputs: [{ ingredientId: prodIngId, qtyUsed: Number(prodInputQty) || 1 }],
-          outputQty: Number(prodOutputQty) || 1,
+          inputs: [{ ingredientId: prodIngId, qtyUsed: Number(prodInputQty) || 0 }],
+          outputQty: Number(prodOutputQty) || 0,
           outputUnit: 'kg',
         }),
       });
@@ -771,7 +771,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
           supplierName: rtvSupplier,
           warehouseId: trfFromWh || 'wh-main',
           ingredientId: rtvIngId,
-          qty: Number(rtvQty) || 1,
+          qty: Number(rtvQty) || 0,
           reason: rtvReason,
         }),
       });

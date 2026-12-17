@@ -145,7 +145,6 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
   const [staffName, setStaffName] = useState('');
   const [staffRole, setStaffRole] = useState<UserRole>('CASHIER');
   const [staffPin, setStaffPin] = useState('');
-  const [staffSalaryPkr, setStaffSalaryPkr] = useState('');
   const [staffShiftBlock, setStaffShiftBlock] = useState('');
 
   // Enterprise Catering, Voice AI & Commissary state
@@ -2510,15 +2509,6 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                     className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
                   />
                 </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-slate-500 mb-1">Base Salary (PKR)</label>
-                  <input
-                    type="number"
-                    value={staffSalaryPkr}
-                    onChange={(e) => setStaffSalaryPkr(e.target.value)}
-                    className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
-                  />
-                </div>
               </div>
               <input
                 type="text"
@@ -2538,8 +2528,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                       name: staffName,
                       role: staffRole,
                       pin: staffPin || undefined,
-                      baseSalaryPaisa: Math.round(Number(staffSalaryPkr || 0) * 100),
-                      shiftBlock: staffShiftBlock,
+                                  shiftBlock: staffShiftBlock,
                     }),
                   });
                   const data = await res.json();
@@ -2565,8 +2554,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                       <th className="text-left px-4 py-3 font-semibold">Team Member</th>
                       <th className="text-left px-4 py-3 font-semibold">Role &amp; PIN Status</th>
                       <th className="text-left px-4 py-3 font-semibold">Shift Block</th>
-                      <th className="text-right px-4 py-3 font-semibold">Base Salary</th>
-                      <th className="text-right px-4 py-3 font-semibold">Edit</th>
+                        <th className="text-right px-4 py-3 font-semibold">Edit</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -2581,9 +2569,6 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                           <span className="ml-2 text-emerald-700 font-mono-tabular">PIN ••••</span>
                         </td>
                         <td className="px-4 py-3 text-xs text-slate-600">{st.shiftBlock}</td>
-                        <td className="px-4 py-3 text-right font-mono-tabular text-xs font-semibold">
-                          {st.baseSalaryPaisa > 0 ? formatPKR(st.baseSalaryPaisa) : 'Owner Equity'}
-                        </td>
                         <td className="px-4 py-3 text-right">
                           <button
                             type="button"
@@ -2592,7 +2577,6 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                               setStaffName(st.name);
                               setStaffRole(st.role);
                               setStaffPin('');
-                              setStaffSalaryPkr(String(Math.round(st.baseSalaryPaisa / 100)));
                               setStaffShiftBlock(st.shiftBlock);
                             }}
                             className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold rounded cursor-pointer"

@@ -1,7 +1,7 @@
 const KEY = 'zillbill-chunk-reload-at';
 export function isChunkLoadError(error: unknown): boolean {
   const msg = String((error as Error)?.message || error || '');
-  return /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|ChunkLoadError|Loading chunk .* failed/i.test(msg);
+  return /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|ChunkLoadError|Loading chunk .* failed|Minified React error #310|Rendered more hooks than during the previous render|Rendered fewer hooks than expected/i.test(msg);
 }
 export async function recoverFromStaleChunk(): Promise<boolean> {
   try {

@@ -197,7 +197,7 @@ export const FranchiseBoardroomHub: React.FC<{ ctx: SystemContextPayload }> = ({
           fromBranchCode: fromBranch,
           toBranchCode: toBranch,
           ingredientId: ingId,
-          qty: Number(rebQty) || 1,
+          qty: Number(rebQty) || 0,
           reason: rebReason,
         }),
       });

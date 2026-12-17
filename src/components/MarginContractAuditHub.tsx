@@ -106,7 +106,7 @@ export const MarginContractAuditHub: React.FC<{ ctx: SystemContextPayload }> = (
   const [auditContractId, setAuditContractId] = useState('');
   const [invoiceRef, setInvoiceRef] = useState('INV-8841');
   const [invoicedRatePkr, setInvoicedRatePkr] = useState('820');
-  const [invoicedQty, setInvoicedQty] = useState('50');
+  const [invoicedQty, setInvoicedQty] = useState('');
 
   // Re-Pricing Simulator Form
   const [simMenuId, setSimMenuId] = useState(ctx.catalog[0]?.id || '');
@@ -184,7 +184,7 @@ export const MarginContractAuditHub: React.FC<{ ctx: SystemContextPayload }> = (
           contractId: auditContractId,
           invoiceRef,
           invoicedRatePaisa: Math.round(Number(invoicedRatePkr) * 100),
-          invoicedQty: Number(invoicedQty) || 1,
+          invoicedQty: Number(invoicedQty) || 0,
         }),
       });
       const json = await res.json();
