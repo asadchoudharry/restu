@@ -91,7 +91,7 @@ export const SendqonApiSetupPanel: React.FC<Props> = ({ tenantId, onNotify, onSt
 
   const [testResult, setTestResult] = useState<SendqonTestResult | null>(null);
 
-  const [livePhone, setLivePhone] = useState('03001234567');
+  const [livePhone, setLivePhone] = useState('');
   const [liveChannel, setLiveChannel] = useState<SendqonChannel>('whatsapp');
   const [liveMessage, setLiveMessage] = useState('Assalam-o-Alaikum! Live test message from Zill Bill POS via Sendqon API v1.');
   const [lastDispatchResult, setLastDispatchResult] = useState<{
@@ -537,7 +537,7 @@ export const SendqonApiSetupPanel: React.FC<Props> = ({ tenantId, onNotify, onSt
                   type="text"
                   value={livePhone}
                   onChange={(e) => setLivePhone(e.target.value)}
-                  placeholder="03001234567 or +923001234567"
+                  placeholder="Recipient phone number"
                   className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg"
                   required
                 />

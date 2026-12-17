@@ -11,7 +11,6 @@ import {
 } from 'lucide-react';
 import type { Rider, SystemContextPayload } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
-import { resolveOrderCoords } from './DeliveryDispatchMap.tsx';
 
 interface RiderHandheldViewProps {
   ctx: SystemContextPayload;
@@ -42,27 +41,28 @@ export const RiderHandheldView: React.FC<RiderHandheldViewProps> = ({
 
   const pushStage = async (
     orderId: string,
-    stage: 'PICKED_UP' | 'ARRIVED' | 'DELIVERED',
-    fallbackCoords: [number, number]
+    stage: 'PICKED_UP' | 'ARRIVED' | 'DELIVERED'
   ) => {
     if (!rider) return;
     setBusyOrderId(orderId);
 
-    const getCoords = (): Promise<[number, number]> =>
+    // Only a real device location is sent. If permission is denied or GPS
+    // times out, the stage still updates with no coordinates attached.
+    const getCoords = (): Promise<[number, number] | null> =>
       new Promise((resolve) => {
         if (typeof navigator !== 'undefined' && navigator.geolocation) {
           navigator.geolocation.getCurrentPosition(
             (pos) => resolve([pos.coords.latitude, pos.coords.longitude]),
-            () => resolve(fallbackCoords),
-            { timeout: 1500 }
+            () => resolve(null),
+            { timeout: 3000 }
           );
         } else {
-          resolve(fallbackCoords);
+          resolve(null);
         }
       });
 
     try {
-      const [lat, lng] = await getCoords();
+      const coords = await getCoords();
       const res = await fetch('/api/v1/delivery/rider-progress', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -70,8 +70,7 @@ export const RiderHandheldView: React.FC<RiderHandheldViewProps> = ({
           riderId: rider.id,
           orderId,
           stage,
-          lat,
-          lng,
+          ...(coords ? { lat: coords[0], lng: coords[1] } : {}),
         }),
       });
       if (res.ok) {
@@ -106,7 +105,7 @@ export const RiderHandheldView: React.FC<RiderHandheldViewProps> = ({
             <Smartphone className="w-5 h-5 text-emerald-400" />
             <div>
               <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-400">
-                Rider Handheld Mode (M-06)
+                Rider Handheld
               </p>
               <h3 className="text-base font-extrabold">{ctx.branchName}</h3>
             </div>
@@ -178,10 +177,12 @@ export const RiderHandheldView: React.FC<RiderHandheldViewProps> = ({
             </p>
           </div>
         ) : (
-          myOrders.map((ord, idx) => {
+          myOrders.map((ord) => {
             const customer = ctx.customers.find((c) => c.id === ord.customerId);
-            const dropCoords = resolveOrderCoords(ord, idx);
-            const osmDirectionsUrl = `https://www.openstreetmap.org/directions?engine=fossgis_osrm_car&route=31.5102%2C74.3441%3B${dropCoords[0]}%2C${dropCoords[1]}`;
+            const addressText = customer?.address || ord.deliveryZone || '';
+            const osmDirectionsUrl = addressText
+              ? `https://www.openstreetmap.org/search?query=${encodeURIComponent(addressText)}`
+              : '';
             const isDelivered = !rider.assignedOrderIds.includes(ord.id) && rider.deliveryStage === 'DELIVERED';
             const busy = busyOrderId === ord.id;
 
@@ -212,7 +213,7 @@ export const RiderHandheldView: React.FC<RiderHandheldViewProps> = ({
                 <div className="p-2.5 bg-slate-50 rounded-xl text-xs text-slate-600 space-y-1">
                   <p className="flex items-center gap-1.5 font-medium text-slate-800">
                     <MapPin className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                    <span>{customer?.address || ord.deliveryZone || 'Gulberg / DHA Lahore'}</span>
+                    <span>{addressText || 'Delivery address not entered'}</span>
                   </p>
                   <p className="text-[11px] text-slate-500">
                     Bag: {ord.items.map((i) => `${i.qty}× ${i.name}`).join(', ')}
@@ -228,15 +229,22 @@ export const RiderHandheldView: React.FC<RiderHandheldViewProps> = ({
                     <Phone className="w-3.5 h-3.5 text-emerald-700" />
                     <span>Call Customer</span>
                   </a>
-                  <a
-                    href={osmDirectionsUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="min-h-[44px] rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-800 flex items-center justify-center gap-1.5"
-                  >
-                    <Navigation className="w-3.5 h-3.5 text-blue-600" />
-                    <span>OSM Route</span>
-                  </a>
+                  {osmDirectionsUrl ? (
+                    <a
+                      href={osmDirectionsUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="min-h-[44px] rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-800 flex items-center justify-center gap-1.5"
+                    >
+                      <Navigation className="w-3.5 h-3.5 text-blue-600" />
+                      <span>Open Map</span>
+                    </a>
+                  ) : (
+                    <span className="min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-400 flex items-center justify-center gap-1.5">
+                      <Navigation className="w-3.5 h-3.5" />
+                      <span>No Address</span>
+                    </span>
+                  )}
                 </div>
 
                 {/* 1-Tap Progression Controls */}
@@ -250,7 +258,7 @@ export const RiderHandheldView: React.FC<RiderHandheldViewProps> = ({
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => void pushStage(ord.id, 'PICKED_UP', [31.5102, 74.3441])}
+                      onClick={() => void pushStage(ord.id, 'PICKED_UP')}
                       className={`min-h-[46px] px-2 rounded-xl text-[11px] font-bold cursor-pointer transition-colors ${
                         rider.deliveryStage === 'PICKED_UP'
                           ? 'bg-blue-600 text-white'
@@ -262,7 +270,7 @@ export const RiderHandheldView: React.FC<RiderHandheldViewProps> = ({
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => void pushStage(ord.id, 'ARRIVED', dropCoords)}
+                      onClick={() => void pushStage(ord.id, 'ARRIVED')}
                       className={`min-h-[46px] px-2 rounded-xl text-[11px] font-bold cursor-pointer transition-colors ${
                         rider.deliveryStage === 'ARRIVED'
                           ? 'bg-amber-500 text-slate-950'
@@ -274,7 +282,7 @@ export const RiderHandheldView: React.FC<RiderHandheldViewProps> = ({
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => void pushStage(ord.id, 'DELIVERED', dropCoords)}
+                      onClick={() => void pushStage(ord.id, 'DELIVERED')}
                       className="min-h-[46px] px-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer"
                     >
                       <PackageCheck className="w-3.5 h-3.5" />

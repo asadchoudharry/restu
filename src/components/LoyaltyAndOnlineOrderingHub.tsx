@@ -135,17 +135,19 @@ export const LoyaltyAndOnlineOrderingHub: React.FC<{ ctx: SystemContextPayload }
 
   // Loyalty form state
   const [earnCustomerId, setEarnCustomerId] = useState('');
-  const [earnOrderRs, setEarnOrderRs] = useState('2500');
-  const [redeemPts, setRedeemPts] = useState('50');
+  const [earnOrderRs, setEarnOrderRs] = useState('');
+  const [redeemPts, setRedeemPts] = useState('');
 
   // Wallet form state
   const [walletCustomerId, setWalletCustomerId] = useState('');
   const [walletCustomerName, setWalletCustomerName] = useState('');
-  const [walletPhone, setWalletPhone] = useState('+923001234567');
-  const [walletAmountRs, setWalletAmountRs] = useState('1000');
+  const [walletPhone, setWalletPhone] = useState('');
+  const [walletAmountRs, setWalletAmountRs] = useState('');
 
   // Feedback reply state
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const isDemoTenant =
+    ctx.isSandbox || /\bdemo\b|sandbox/i.test(`${ctx.tenantName} ${ctx.branchName} ${ctx.tenantId}`);
 
   async function loadOverview() {
     setLoading(true);
@@ -199,7 +201,7 @@ export const LoyaltyAndOnlineOrderingHub: React.FC<{ ctx: SystemContextPayload }
       body: JSON.stringify({
         customerId: earnCustomerId || `cust-${Date.now().toString(36)}`,
         customerName: acc?.customerName || 'Walk-in Member',
-        phone: acc?.phone || '+923001112233',
+        phone: acc?.phone || '',
         orderTotalPaisa: Math.round(Number(earnOrderRs || 0) * 100),
       }),
     });
@@ -220,7 +222,7 @@ export const LoyaltyAndOnlineOrderingHub: React.FC<{ ctx: SystemContextPayload }
       body: JSON.stringify({
         customerId: earnCustomerId,
         pointsToRedeem: Number(redeemPts || 0),
-        billTotalPaisa: Math.round(Number(earnOrderRs || 2500) * 100),
+        billTotalPaisa: Math.round(Number(earnOrderRs || 0) * 100),
       }),
     });
     const json = await res.json();
@@ -280,6 +282,10 @@ export const LoyaltyAndOnlineOrderingHub: React.FC<{ ctx: SystemContextPayload }
   }
 
   async function placeSampleDirectOrder() {
+    if (!isDemoTenant) {
+      setError('Test checkout is only available on the demo tenant.');
+      return;
+    }
     const firstItem = ctx.catalog.find((m) => !m.soldOut86);
     if (!firstItem) {
       setError('No active menu item available to test checkout.');
@@ -728,12 +734,14 @@ export const LoyaltyAndOnlineOrderingHub: React.FC<{ ctx: SystemContextPayload }
                 >
                   <Save className="h-3.5 w-3.5" /> Save Storefront
                 </button>
+                {isDemoTenant && (
                 <button
                   onClick={() => void placeSampleDirectOrder()}
                   className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 font-semibold text-white hover:bg-indigo-700"
                 >
                   <Plus className="h-3.5 w-3.5" /> Test Public Checkout
                 </button>
+                )}
               </div>
             </div>
           </div>

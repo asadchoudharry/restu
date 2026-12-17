@@ -130,14 +130,14 @@ export const PaymentGatewaysStudio: React.FC<Props> = ({ apiFetch, onContextUpda
   const [securedKey, setSecuredKey] = useState('');
   const [raastAlias, setRaastAlias] = useState('');
   const [merchantName, setMerchantName] = useState('');
-  const [merchantCity, setMerchantCity] = useState('LAHORE');
+  const [merchantCity, setMerchantCity] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [ipnSecret, setIpnSecret] = useState('');
 
   // Live Tester state
   const [testMode, setTestMode] = useState<InitMode>('MWALLET');
   const [testAmountPkr, setTestAmountPkr] = useState('1500');
-  const [testPhone, setTestPhone] = useState('03123456789');
+  const [testPhone, setTestPhone] = useState('');
   const [testCnicLast6, setTestCnicLast6] = useState('345678');
   const [testEmail, setTestEmail] = useState('guest@zillbill.com');
   const [executeLive, setExecuteLive] = useState(false);
@@ -157,7 +157,7 @@ export const PaymentGatewaysStudio: React.FC<Props> = ({ apiFetch, onContextUpda
     setUsername(row.username || '');
     setRaastAlias(row.raastAlias || '');
     setMerchantName(row.merchantName || '');
-    setMerchantCity(row.merchantCity || 'LAHORE');
+    setMerchantCity(row.merchantCity || '');
     setPassword('');
     setIntegritySalt('');
     setSecuredKey('');
@@ -523,7 +523,7 @@ export const PaymentGatewaysStudio: React.FC<Props> = ({ apiFetch, onContextUpda
                   <input
                     value={merchantCity}
                     onChange={(e) => setMerchantCity(e.target.value)}
-                    placeholder="LAHORE"
+                    placeholder="Merchant city"
                     className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
                   />
                 </label>

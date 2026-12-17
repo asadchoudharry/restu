@@ -157,7 +157,7 @@ export function KitchenSlaThrottleHub({ ctx }: { ctx: SystemContextPayload }) {
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          actionTaken: 'Added prep runner & extended online delivery ETA buffer',
+          actionTaken: 'Marked mitigated from the Kitchen SLA hub',
         }),
       });
       const json = await res.json();
@@ -259,7 +259,7 @@ export function KitchenSlaThrottleHub({ ctx }: { ctx: SystemContextPayload }) {
         <div>
           <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-orange-400">
             <Flame className="h-4 w-4" />
-            Phase 37 • Kitchen SLA Forecasting & Delivery Throttling
+            Kitchen Operations • Prep Times & Delivery
           </div>
           <h2 className="mt-1 text-xl font-bold text-white">
             Prep-Time SLA Radar, Peak Bottlenecks & Dynamic ETA Throttling
@@ -310,10 +310,10 @@ export function KitchenSlaThrottleHub({ ctx }: { ctx: SystemContextPayload }) {
             <Timer className="h-4 w-4 text-sky-400" />
           </div>
           <div className="mt-2 text-2xl font-bold text-white">
-            {data?.kpis.avgPrepMinutes ?? 0}m
+            {data ? `${data.kpis.avgPrepMinutes}m` : '—'}
           </div>
           <div className="mt-0.5 text-[11px] text-slate-400">
-            SLA Compliance: {data?.kpis.slaCompliancePct ?? 100}%
+            SLA Compliance: {data ? `${data.kpis.slaCompliancePct}%` : 'not loaded yet'}
           </div>
         </div>
         <div className="rounded-xl border border-orange-900/50 bg-orange-950/20 p-4">
@@ -322,10 +322,10 @@ export function KitchenSlaThrottleHub({ ctx }: { ctx: SystemContextPayload }) {
             <Clock className="h-4 w-4 text-orange-400" />
           </div>
           <div className="mt-2 text-2xl font-bold text-orange-300">
-            {data?.kpis.recommendedDeliveryEtaMinutes ?? 35}m
+            {data ? `${data.kpis.recommendedDeliveryEtaMinutes}m` : '—'}
           </div>
           <div className="mt-0.5 text-[11px] text-orange-300/70">
-            Dine-In Wait: {data?.kpis.recommendedDineInWaitMinutes ?? 15}m
+            Dine-In Wait: {data ? `${data.kpis.recommendedDineInWaitMinutes}m` : '—'}
           </div>
         </div>
         <div className="rounded-xl border border-rose-900/50 bg-rose-950/20 p-4">
@@ -334,7 +334,7 @@ export function KitchenSlaThrottleHub({ ctx }: { ctx: SystemContextPayload }) {
             <Flame className="h-4 w-4 text-rose-400" />
           </div>
           <div className="mt-2 text-2xl font-bold text-rose-300">
-            {data?.kpis.bottleneckStationsCount ?? 0}
+            {data ? data.kpis.bottleneckStationsCount : '—'}
           </div>
           <div className="mt-0.5 text-[11px] text-rose-300/70">Warning or Critical load</div>
         </div>
@@ -344,7 +344,7 @@ export function KitchenSlaThrottleHub({ ctx }: { ctx: SystemContextPayload }) {
             <AlertTriangle className="h-4 w-4 text-amber-400" />
           </div>
           <div className="mt-2 text-2xl font-bold text-amber-300">
-            {data?.kpis.activeAlertsCount ?? 0}
+            {data ? data.kpis.activeAlertsCount : '—'}
           </div>
           <div className="mt-0.5 text-[11px] text-amber-300/70">Pending kitchen mitigation</div>
         </div>
@@ -354,7 +354,7 @@ export function KitchenSlaThrottleHub({ ctx }: { ctx: SystemContextPayload }) {
             <Gauge className="h-4 w-4 text-indigo-400" />
           </div>
           <div className="mt-2 text-2xl font-bold text-white">
-            {data?.kpis.throttledChannelsCount ?? 0}
+            {data ? data.kpis.throttledChannelsCount : '—'}
           </div>
           <div className="mt-0.5 text-[11px] text-slate-400">Extended ETA or Busy-Paused</div>
         </div>
@@ -393,6 +393,12 @@ export function KitchenSlaThrottleHub({ ctx }: { ctx: SystemContextPayload }) {
       {subTab === 'LIVE_FORECAST' && (
         <div className="grid gap-6 lg:grid-cols-12">
           <div className="space-y-3 lg:col-span-7">
+            {data && data.stationForecasts.length === 0 && (
+              <div className="rounded-2xl border border-dashed border-slate-800 p-6 text-center text-xs text-slate-500">
+                No kitchen stations configured yet. Add stations and menu items so live station
+                load can be measured from real KDS tickets.
+              </div>
+            )}
             {(data?.stationForecasts || []).map((st) => (
               <div
                 key={st.stationCode}
@@ -506,6 +512,12 @@ export function KitchenSlaThrottleHub({ ctx }: { ctx: SystemContextPayload }) {
       {/* TAB 2: DELIVERY THROTTLING */}
       {subTab === 'DELIVERY_THROTTLE' && (
         <div className="space-y-6">
+          {data && data.throttleChannels.length === 0 && (
+            <div className="rounded-2xl border border-dashed border-slate-800 p-6 text-center text-xs text-slate-500">
+              No delivery channels configured yet. Connect direct delivery or an aggregator to
+              manage ETA throttling here.
+            </div>
+          )}
           <div className="grid gap-4 md:grid-cols-2">
             {(data?.throttleChannels || []).map((ch) => (
               <div
@@ -578,6 +590,12 @@ export function KitchenSlaThrottleHub({ ctx }: { ctx: SystemContextPayload }) {
             ))}
           </div>
 
+          {data && data.throttleLogs.length === 0 && data.throttleChannels.length > 0 && (
+            <p className="text-xs text-slate-500">
+              No throttle changes recorded yet — the audit trail fills in when an ETA buffer or
+              busy-pause is applied.
+            </p>
+          )}
           {(data?.throttleLogs || []).length > 0 && (
             <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
               <h3 className="mb-3 text-xs font-bold uppercase tracking-wider text-slate-400">
@@ -609,6 +627,12 @@ export function KitchenSlaThrottleHub({ ctx }: { ctx: SystemContextPayload }) {
       {/* TAB 3: STATION CAPACITY PROFILES */}
       {subTab === 'STATION_PROFILES' && (
         <div className="grid gap-4 md:grid-cols-2">
+          {data && data.stationProfiles.length === 0 && (
+            <div className="rounded-2xl border border-dashed border-slate-800 p-6 text-center text-xs text-slate-500 md:col-span-2">
+              No station SLA profiles yet. Profiles appear once kitchen stations are set up for
+              this branch.
+            </div>
+          )}
           {(data?.stationProfiles || []).map((st) => {
             const draft = stationDrafts[st.stationCode] || st;
             const updateDraft = (patch: Partial<KitchenStationSlaProfile>) =>

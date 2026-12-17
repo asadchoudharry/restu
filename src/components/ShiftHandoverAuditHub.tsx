@@ -114,33 +114,33 @@ export const ShiftHandoverAuditHub: React.FC<{ ctx: SystemContextPayload }> = ({
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   // Blind Count Form
-  const [branchCode, setBranchCode] = useState('LHR-DHA');
-  const [terminalLabel, setTerminalLabel] = useState('POS Till #1');
+  const [branchCode, setBranchCode] = useState('');
+  const [terminalLabel, setTerminalLabel] = useState('');
   const [shiftLabel, setShiftLabel] = useState<'MORNING' | 'EVENING' | 'NIGHT'>('EVENING');
-  const [outgoingStaff, setOutgoingStaff] = useState('Bilal Ahmed');
-  const [incomingStaff, setIncomingStaff] = useState('Usman Tariq');
-  const [expectedPkr, setExpectedPkr] = useState('45000');
-  const [n5000, setN5000] = useState('6');
-  const [n1000, setN1000] = useState('10');
-  const [n500, setN500] = useState('7');
-  const [n100, setN100] = useState('5');
-  const [n50, setN50] = useState('0');
-  const [n20, setN20] = useState('0');
-  const [n10, setN10] = useState('0');
+  const [outgoingStaff, setOutgoingStaff] = useState(ctx.user?.name || '');
+  const [incomingStaff, setIncomingStaff] = useState('');
+  const [expectedPkr, setExpectedPkr] = useState('');
+  const [n5000, setN5000] = useState('');
+  const [n1000, setN1000] = useState('');
+  const [n500, setN500] = useState('');
+  const [n100, setN100] = useState('');
+  const [n50, setN50] = useState('');
+  const [n20, setN20] = useState('');
+  const [n10, setN10] = useState('');
   const [handoverNotes, setHandoverNotes] = useState('');
   const [printHandover, setPrintHandover] = useState<ShiftHandoverRecord | null>(null);
   const printRef = useRef<HTMLDivElement | null>(null);
 
   // Manual Loss-Prevention Alert Form
-  const [alertBranch, setAlertBranch] = useState('LHR-DHA');
+  const [alertBranch, setAlertBranch] = useState('');
   const [alertCategory, setAlertCategory] = useState<LossAlertCategory>('EXCESSIVE_VOIDS');
   const [alertSeverity, setAlertSeverity] = useState<LossAlertSeverity>('HIGH');
-  const [alertStaff, setAlertStaff] = useState('Cashier #2');
-  const [alertRiskPkr, setAlertRiskPkr] = useState('3200');
-  const [alertDetail, setAlertDetail] = useState('4 post-KOT voids in 35 minutes during dinner peak.');
+  const [alertStaff, setAlertStaff] = useState('');
+  const [alertRiskPkr, setAlertRiskPkr] = useState('');
+  const [alertDetail, setAlertDetail] = useState('');
 
   // WhatsApp Digest Dispatch Form
-  const [ownerPhone, setOwnerPhone] = useState('+923001234567');
+  const [ownerPhone, setOwnerPhone] = useState('');
 
   const notify = (kind: 'ok' | 'err', text: string) => {
     setToast({ kind, text });
@@ -690,7 +690,7 @@ export const ShiftHandoverAuditHub: React.FC<{ ctx: SystemContextPayload }> = ({
               <input
                 value={ownerPhone}
                 onChange={(e) => setOwnerPhone(e.target.value)}
-                placeholder="+923001234567"
+                placeholder="Owner WhatsApp number"
                 className="flex-1 min-w-[180px] rounded-lg border border-slate-200 px-3 py-2 text-xs"
                 required
               />

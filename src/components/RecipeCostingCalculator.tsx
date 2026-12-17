@@ -1,3 +1,4 @@
+import { sectionTabNames } from '../lib/menu-sections.ts';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -23,6 +24,8 @@ import type {
   SystemContextPayload,
 } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
+import { printRecipeCardA4, printRecipeCardThermal } from '../utils/recipePrint.ts';
+import { receiptPrinterFor } from '../utils/transferPrint.ts';
 import { SmartRecipeBomTagger } from './SmartRecipeBomTagger.tsx';
 import {
   clampTrimLossPct,
@@ -176,7 +179,7 @@ export const RecipeCostingCalculator: React.FC<RecipeCostingCalculatorProps> = (
   notify,
 }) => {
   // Filters
-  const [categoryFilter, setCategoryFilter] = useState<'All' | MenuItem['category']>('All');
+  const [categoryFilter, setCategoryFilter] = useState<string>('All');
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'OVER_TARGET' | 'DRIFTED'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -406,6 +409,23 @@ export const RecipeCostingCalculator: React.FC<RecipeCostingCalculatorProps> = (
 
   // Summary KPIs
   const mappedRows = allDishBreakdowns.filter((r) => r.breakdown.hasRecipe);
+
+  const handlePrintRecipeThermal = async (item: MenuItem, breakdown: DishCostingBreakdown) => {
+    if (!breakdown.hasRecipe) {
+      notify(`No recipe mapped for ${item.name} yet — add ingredients before printing a recipe card.`);
+      return;
+    }
+    const job = await printRecipeCardThermal(item, breakdown, ctx.branchName, receiptPrinterFor(ctx));
+    notify(job.statusMessage);
+  };
+
+  const handlePrintRecipeA4 = (item: MenuItem, breakdown: DishCostingBreakdown) => {
+    if (!breakdown.hasRecipe) {
+      notify(`No recipe mapped for ${item.name} yet — add ingredients before printing a recipe card.`);
+      return;
+    }
+    printRecipeCardA4(item, breakdown, ctx.branchName);
+  };
   const avgFoodCostPct =
     mappedRows.length > 0
       ? Number((mappedRows.reduce((s, r) => s + r.breakdown.foodCostPct, 0) / mappedRows.length).toFixed(1))
@@ -958,7 +978,7 @@ export const RecipeCostingCalculator: React.FC<RecipeCostingCalculatorProps> = (
             </div>
 
             <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
-              {(['All', 'Burgers', 'BBQ', 'Karahi', 'Deals', 'Sides', 'Drinks'] as const).map((cat) => (
+              {['All', ...sectionTabNames(ctx.catalog, ctx.menuSections, { onlyWithItems: true })].map((cat) => (
                 <button
                   key={cat}
                   type="button"
@@ -984,13 +1004,14 @@ export const RecipeCostingCalculator: React.FC<RecipeCostingCalculatorProps> = (
                   <th className="text-right px-3 py-3 font-semibold">COGS / Unit</th>
                   <th className="text-right px-3 py-3 font-semibold">Food Cost %</th>
                   <th className="text-right px-3 py-3 font-semibold">Direct Margin</th>
-                  <th className="text-right px-4 py-3 font-semibold">Foodpanda Net</th>
+                  <th className="text-right px-3 py-3 font-semibold">Foodpanda Net</th>
+                  <th className="text-right px-4 py-3 font-semibold">Recipe</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filteredRows.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-4 py-10 text-center text-sm text-slate-500">
+                    <td colSpan={7} className="px-4 py-10 text-center text-sm text-slate-500">
                       No dishes match your active filter. Clear search or status filter to view all menu items.
                     </td>
                   </tr>
@@ -1072,7 +1093,7 @@ export const RecipeCostingCalculator: React.FC<RecipeCostingCalculatorProps> = (
                             <span className="text-xs text-slate-400">—</span>
                           )}
                         </td>
-                        <td className="px-4 py-3 text-right font-mono-tabular">
+                        <td className="px-3 py-3 text-right font-mono-tabular">
                           {breakdown.hasRecipe ? (
                             <span
                               className={`font-semibold text-xs ${
@@ -1084,6 +1105,21 @@ export const RecipeCostingCalculator: React.FC<RecipeCostingCalculatorProps> = (
                           ) : (
                             <span className="text-xs text-slate-400">—</span>
                           )}
+                        </td>
+                        <td className="px-4 py-3 text-right">
+                          <button
+                            type="button"
+                            disabled={!breakdown.hasRecipe}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handlePrintRecipeThermal(item, breakdown);
+                            }}
+                            className="h-8 px-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                            title={breakdown.hasRecipe ? `Print ${item.name} recipe card on the POS printer` : 'No recipe mapped yet'}
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            <span>Print Recipe</span>
+                          </button>
                         </td>
                       </tr>
                     );
@@ -1117,6 +1153,27 @@ export const RecipeCostingCalculator: React.FC<RecipeCostingCalculatorProps> = (
                       {selectedItem.category} · Station {selectedItem.station} · Prep {selectedItem.prepMinutes}m
                     </p>
                   </div>
+                  <div className="flex flex-wrap gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={workbenchBreakdown.lines.length === 0}
+                    onClick={() => void handlePrintRecipeThermal(selectedItem, workbenchBreakdown)}
+                    className="h-8 px-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    title="Print recipe card on the POS receipt printer (no dialog)"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Print Recipe</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={workbenchBreakdown.lines.length === 0}
+                    onClick={() => handlePrintRecipeA4(selectedItem, workbenchBreakdown)}
+                    className="h-8 px-2.5 border border-slate-200 hover:bg-slate-50 disabled:opacity-40 text-slate-700 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    title="Print recipe card A4 (Print Centre template)"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Recipe A4</span>
+                  </button>
                   <button
                     type="button"
                     disabled={workbenchBreakdown.lines.length === 0}
@@ -1127,6 +1184,7 @@ export const RecipeCostingCalculator: React.FC<RecipeCostingCalculatorProps> = (
                     <Printer className="w-3.5 h-3.5" />
                     <span>Prep Sheet</span>
                   </button>
+                  </div>
                 </div>
 
                 {/* Recipe Yield & Proportional Batch Sizing Panel */}

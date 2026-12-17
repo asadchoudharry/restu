@@ -1,3 +1,4 @@
+import { sectionTabNames } from '../lib/menu-sections.ts';
 import React, { useMemo, useState } from 'react';
 import {
   CheckCircle2,
@@ -18,7 +19,7 @@ import type {
   OrderItem,
   SystemContextPayload,
 } from '../types/rektrs.ts';
-import { computeDualTax, formatPKR } from '../utils/money.ts';
+import { computeDualTax, formatPKR, isTenantTaxConfigured, taxRatePctLabel } from '../utils/money.ts';
 import { playBeep } from '../utils/sound.ts';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 
@@ -27,19 +28,11 @@ interface SelfServiceKioskViewProps {
   onRefresh: (next: SystemContextPayload) => void;
 }
 
-const KIOSK_CATEGORIES: Array<'All' | MenuItem['category']> = [
-  'All',
-  'Deals',
-  'Burgers',
-  'BBQ',
-  'Karahi',
-  'Sides',
-  'Drinks',
-];
+
 
 export const SelfServiceKioskView: React.FC<SelfServiceKioskViewProps> = ({ ctx, onRefresh }) => {
   const [orderType, setOrderType] = useState<'DINE_IN' | 'TAKEAWAY'>('TAKEAWAY');
-  const [category, setCategory] = useState<'All' | MenuItem['category']>('All');
+  const [category, setCategory] = useState<string>('All');
   const [guestName, setGuestName] = useState('');
   const [cart, setCart] = useState<OrderItem[]>([]);
   const [payChoice, setPayChoice] = useState<'DIGITAL_NOW' | 'COUNTER'>('DIGITAL_NOW');
@@ -61,8 +54,11 @@ export const SelfServiceKioskView: React.FC<SelfServiceKioskViewProps> = ({ ctx,
     Record<string, { itemId: string; name: string; upchargePaisa: number }>
   >({});
 
-  const dualTaxActive = ctx.modules.some((m) => ['P-01', 'P-02', 'P-03'].includes(m.id) && m.active);
-  const zatcaActive = ctx.modules.some((m) => m.id === 'P-09' && m.active);
+  const taxConfigured = isTenantTaxConfigured(ctx.taxConfig, ctx.enterpriseProfile);
+  const dualTaxActive = taxConfigured && ctx.modules.some((m) => ['P-01', 'P-02', 'P-03'].includes(m.id) && m.active);
+  const zatcaActive = taxConfigured && ctx.modules.some((m) => m.id === 'P-09' && m.active);
+  const cashTaxRateLabel = taxConfigured ? taxRatePctLabel(ctx.taxConfig?.cashTaxBps) : '';
+  const digitalTaxRateLabel = taxConfigured ? taxRatePctLabel(ctx.taxConfig?.digitalTaxBps) : '';
 
   const visibleItems = useMemo(() => {
     return ctx.catalog.filter((it) => {
@@ -83,9 +79,11 @@ export const SelfServiceKioskView: React.FC<SelfServiceKioskViewProps> = ({ ctx,
       subtotalPaisa,
       [{ method, amountPaisa: subtotalPaisa }],
       dualTaxActive,
-      zatcaActive
+      zatcaActive,
+      false,
+      ctx.taxConfig
     );
-  }, [subtotalPaisa, payChoice, dualTaxActive, zatcaActive]);
+  }, [subtotalPaisa, payChoice, dualTaxActive, zatcaActive, ctx.taxConfig]);
 
   const cashTaxCompare = useMemo(
     () =>
@@ -93,9 +91,11 @@ export const SelfServiceKioskView: React.FC<SelfServiceKioskViewProps> = ({ ctx,
         subtotalPaisa,
         [{ method: 'CASH', amountPaisa: subtotalPaisa }],
         dualTaxActive,
-        zatcaActive
+        zatcaActive,
+        false,
+        ctx.taxConfig
       ).taxPaisa,
-    [subtotalPaisa, dualTaxActive, zatcaActive]
+    [subtotalPaisa, dualTaxActive, zatcaActive, ctx.taxConfig]
   );
 
   const digitalSavingsPaisa = Math.max(0, cashTaxCompare - taxPreview.taxPaisa);
@@ -364,7 +364,7 @@ export const SelfServiceKioskView: React.FC<SelfServiceKioskViewProps> = ({ ctx,
 
         {/* Large Touch Category Bar */}
         <div className="px-6 py-3 bg-white border-b border-slate-200 flex items-center gap-2 overflow-x-auto shrink-0">
-          {KIOSK_CATEGORIES.map((cat) => (
+          {['All',...sectionTabNames(ctx.catalog, ctx.menuSections, { onlyWithItems: true })].map((cat) => (
             <button
               key={cat}
               type="button"
@@ -556,7 +556,7 @@ export const SelfServiceKioskView: React.FC<SelfServiceKioskViewProps> = ({ ctx,
                 <CreditCard className="w-3.5 h-3.5" />
                 Raast / Card Now
               </span>
-              <span className="text-[10px] opacity-85">Lower 8% Digital Tax</span>
+              <span className="text-[10px] opacity-85">{digitalTaxRateLabel ? `Lower ${digitalTaxRateLabel} Digital Tax` : 'Pay now'}</span>
             </button>
             <button
               type="button"
@@ -571,7 +571,7 @@ export const SelfServiceKioskView: React.FC<SelfServiceKioskViewProps> = ({ ctx,
                 <Store className="w-3.5 h-3.5" />
                 Pay at Counter
               </span>
-              <span className="text-[10px] opacity-85">Cash 16% Standard Tax</span>
+              <span className="text-[10px] opacity-85">{cashTaxRateLabel ? `Cash ${cashTaxRateLabel} Standard Tax` : 'Cash at counter'}</span>
             </button>
           </div>
 
@@ -580,10 +580,12 @@ export const SelfServiceKioskView: React.FC<SelfServiceKioskViewProps> = ({ ctx,
               <span>Subtotal</span>
               <span>{formatPKR(subtotalPaisa)}</span>
             </div>
+            {taxPreview.taxPaisa > 0 && (
             <div className="flex justify-between text-slate-600">
-              <span>Tax ({taxPreview.taxRateLabel})</span>
+              <span>Tax{taxPreview.taxRateLabel ? ` (${taxPreview.taxRateLabel})` : ''}</span>
               <span>{formatPKR(taxPreview.taxPaisa)}</span>
             </div>
+            )}
             {payChoice === 'DIGITAL_NOW' && digitalSavingsPaisa > 0 && (
               <div className="flex justify-between text-emerald-700 font-semibold">
                 <span>Digital Tax Savings</span>
@@ -753,18 +755,18 @@ export const SelfServiceKioskView: React.FC<SelfServiceKioskViewProps> = ({ ctx,
 
             <div className="inline-block p-3 bg-white border-2 border-emerald-500/40 rounded-2xl">
               <QrCodeCanvas
-                value={`RAAST://PK36MEZN0002110104892114?amt=${(grandTotalPaisa / 100).toFixed(2)}&curr=${ctx.currency}&ref=${raastRef}`}
+                value={`RAAST-CONFIGURE-IN-SETTINGS?amt=${(grandTotalPaisa / 100).toFixed(2)}&curr=${ctx.currency}&ref=${raastRef}`}
                 size={196}
                 label="Kiosk Raast QR"
               />
             </div>
 
             <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 space-y-1">
-              <p className="text-xs text-slate-500">Total Amount (8% Digital Tax Applied)</p>
+              <p className="text-xs text-slate-500">Total Amount{digitalTaxRateLabel && taxPreview.taxPaisa > 0 ? ` (${digitalTaxRateLabel} Digital Tax Applied)` : ''}</p>
               <p className="text-3xl font-black text-slate-900 font-mono-tabular">{formatPKR(grandTotalPaisa)}</p>
               {digitalSavingsPaisa > 0 && (
                 <p className="text-xs font-bold text-emerald-700">
-                  You saved {formatPKR(digitalSavingsPaisa)} vs Cash 16% rate
+                  You saved {formatPKR(digitalSavingsPaisa)}{cashTaxRateLabel ? ` vs Cash ${cashTaxRateLabel} rate` : ''}
                 </p>
               )}
               <p className="text-[11px] font-mono-tabular text-slate-400">Ref: {raastRef}</p>

@@ -1,3 +1,4 @@
+import { sectionTabNames } from '../lib/menu-sections.ts';
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -78,7 +79,7 @@ const QUADRANT_META: Record<
 };
 
 export const MenuEngineeringView: React.FC<MenuEngineeringViewProps> = ({ ctx, onRefresh }) => {
-  const [categoryFilter, setCategoryFilter] = useState<'All' | MenuItem['category']>('All');
+  const [categoryFilter, setCategoryFilter] = useState<string>('All');
   const [quadrantFilter, setQuadrantFilter] = useState<'ALL' | BcgQuadrant>('ALL');
   const [sortBy, setSortBy] = useState<'contribution' | 'margin' | 'foodCost' | 'units'>('contribution');
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
@@ -117,7 +118,7 @@ export const MenuEngineeringView: React.FC<MenuEngineeringViewProps> = ({ ctx, o
 
   const scatterData = useMemo(
     () =>
-      visibleItems.map((item) => ({
+      visibleItems.filter((item) => item.hasRecipe).map((item) => ({
         ...item,
         xPopularity: item.popularitySharePct,
         yMarginMajor: Math.round(item.unitMarginPaisa / 100),
@@ -206,7 +207,7 @@ export const MenuEngineeringView: React.FC<MenuEngineeringViewProps> = ({ ctx, o
 
           <div className="flex items-center gap-2.5">
             <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg overflow-x-auto">
-              {(['All', 'Burgers', 'BBQ', 'Karahi', 'Deals', 'Sides', 'Drinks'] as const).map((cat) => (
+              {['All', ...sectionTabNames(ctx.catalog, ctx.menuSections, { onlyWithItems: true })].map((cat) => (
                 <button
                   key={cat}
                   type="button"
@@ -222,6 +223,31 @@ export const MenuEngineeringView: React.FC<MenuEngineeringViewProps> = ({ ctx, o
           </div>
         </div>
 
+        {ctx.catalog.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-300 bg-white p-8 text-center space-y-2">
+            <p className="text-sm font-bold text-slate-900">No menu items yet</p>
+            <p className="text-xs text-slate-500 max-w-md mx-auto">
+              Add your menu in Menu Studio — dish name, price, category and recipe — and Menu
+              Intelligence will rank profitability from your actual items and sales. Nothing is
+              shown here until real menu data exists.
+            </p>
+          </div>
+        ) : (
+          <>
+        {report.totalUnitsSold === 0 && (
+          <p className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+            No dish sales recorded yet, so popularity is zero for every item. Margins below come
+            from your real menu prices and recipes; quadrants settle once orders come in.
+          </p>
+        )}
+        {report.missingRecipeCount > 0 && (
+          <p className="rounded-lg border border-slate-200 bg-white px-4 py-3 text-xs text-slate-600">
+            {report.missingRecipeCount} of {report.items.length} dishes have no recipe set, so
+            their food cost is unknown — they are excluded from margin figures instead of being
+            estimated. Add recipes in Menu Studio to cost them.
+          </p>
+        )}
+
         {/* Top 4-KPI Summary Strip */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white border border-slate-200 rounded-xl p-5">
@@ -234,10 +260,12 @@ export const MenuEngineeringView: React.FC<MenuEngineeringViewProps> = ({ ctx, o
                 report.weightedFoodCostPct > 35 ? 'text-amber-700' : 'text-slate-900'
               }`}
             >
-              {report.weightedFoodCostPct}%
+              {report.weightedFoodCostPct > 0 ? `${report.weightedFoodCostPct}%` : '—'}
             </p>
             <p className="text-xs text-slate-500 mt-1">
-              Target QSR range: 28%–34%
+              {report.weightedFoodCostPct > 0
+                ? 'From costed dishes actually sold'
+                : 'Needs recipe-costed dishes with sales'}
             </p>
           </div>
 
@@ -276,7 +304,7 @@ export const MenuEngineeringView: React.FC<MenuEngineeringViewProps> = ({ ctx, o
               {report.quadrantCounts.DOG} Dishes
             </p>
             <p className="text-xs text-slate-500 mt-1">
-              {report.quadrantCounts.PLOWHORSE} Plowhorses · {report.missingRecipeCount} est. COGS
+              {report.quadrantCounts.PLOWHORSE} Plowhorses · {report.missingRecipeCount} without recipe
             </p>
           </div>
         </div>
@@ -391,7 +419,7 @@ export const MenuEngineeringView: React.FC<MenuEngineeringViewProps> = ({ ctx, o
                             <span className="text-slate-400">Price</span>
                             <span className="text-right font-semibold">{formatPKR(d.sellingPricePaisa)}</span>
                             <span className="text-slate-400">Recipe COGS</span>
-                            <span className="text-right">{formatPKR(d.recipeCostPaisa)}{!d.hasRecipe ? ' (est)' : ''}</span>
+                            <span className="text-right">{formatPKR(d.recipeCostPaisa)}</span>
                             <span className="text-slate-400">Unit Margin</span>
                             <span className="text-right text-emerald-400 font-bold">{formatPKR(d.unitMarginPaisa)}</span>
                             <span className="text-slate-400">Food Cost %</span>
@@ -677,6 +705,13 @@ export const MenuEngineeringView: React.FC<MenuEngineeringViewProps> = ({ ctx, o
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
+                {visibleItems.length === 0 && (
+                  <tr>
+                    <td colSpan={8} className="px-5 py-6 text-center text-xs text-slate-500">
+                      No dishes match this filter.
+                    </td>
+                  </tr>
+                )}
                 {visibleItems.map((row) => {
                   const qMeta = QUADRANT_META[row.quadrant];
                   const isHighlighted = selectedItemId === row.itemId;
@@ -695,34 +730,42 @@ export const MenuEngineeringView: React.FC<MenuEngineeringViewProps> = ({ ctx, o
                         </p>
                         <p className="text-xs text-slate-500">
                           {row.category} · {row.station}
-                          {!row.hasRecipe && <span className="text-amber-700"> · Est. 34% COGS</span>}
+                          {!row.hasRecipe && <span className="text-amber-700"> · Recipe not set</span>}
                         </p>
                       </td>
                       <td className="px-4 py-3">
-                        <span className={`inline-flex items-center gap-1.5 text-xs font-bold ${qMeta.textClass}`}>
-                          <span className={`w-2 h-2 rounded-full ${qMeta.dotClass}`} />
-                          {qMeta.label}
-                        </span>
+                        {row.hasRecipe ? (
+                          <span className={`inline-flex items-center gap-1.5 text-xs font-bold ${qMeta.textClass}`}>
+                            <span className={`w-2 h-2 rounded-full ${qMeta.dotClass}`} />
+                            {qMeta.label}
+                          </span>
+                        ) : (
+                          <span className="text-xs font-semibold text-slate-400">Uncosted</span>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-right font-mono-tabular font-semibold text-slate-900">
                         {formatPKR(row.sellingPricePaisa)}
                       </td>
                       <td className="px-4 py-3 text-right font-mono-tabular text-slate-600">
-                        {formatPKR(row.recipeCostPaisa)}
+                        {row.hasRecipe ? formatPKR(row.recipeCostPaisa) : '—'}
                       </td>
                       <td className="px-4 py-3 text-right font-mono-tabular font-bold text-emerald-700">
-                        {formatPKR(row.unitMarginPaisa)}
+                        {row.hasRecipe ? formatPKR(row.unitMarginPaisa) : '—'}
                       </td>
                       <td className="px-4 py-3 text-right font-mono-tabular">
-                        <span className={`font-semibold ${row.foodCostPct > 38 ? 'text-rose-700' : 'text-slate-700'}`}>
-                          {row.foodCostPct}%
-                        </span>
+                        {row.hasRecipe ? (
+                          <span className={`font-semibold ${row.foodCostPct > 38 ? 'text-rose-700' : 'text-slate-700'}`}>
+                            {row.foodCostPct}%
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
                       </td>
                       <td className="px-4 py-3 text-right font-mono-tabular text-slate-700">
                         {row.unitsSold} <span className="text-slate-400">({row.popularitySharePct}%)</span>
                       </td>
                       <td className="px-5 py-3 text-right font-mono-tabular font-bold text-slate-900">
-                        {formatPKR(row.totalContributionPaisa)}
+                        {row.hasRecipe ? formatPKR(row.totalContributionPaisa) : '—'}
                       </td>
                     </tr>
                   );
@@ -731,6 +774,8 @@ export const MenuEngineeringView: React.FC<MenuEngineeringViewProps> = ({ ctx, o
             </table>
           </div>
         </div>
+          </>
+        )}
       </div>
     </div>
   );

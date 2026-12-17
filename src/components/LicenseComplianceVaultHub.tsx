@@ -7,7 +7,9 @@ import {
   AlertTriangle,
   ShieldCheck,
   CreditCard,
+  Printer,
 } from 'lucide-react';
+import { printA4TableDocument } from '../utils/printDocument.ts';
 import type { SystemContextPayload } from '../types/rektrs.ts';
 
 type RegulatoryAuthority = 'PFA' | 'PRA_FBR' | 'CIVIL_DEFENCE_FIRE' | 'MUNICIPAL_TRADE' | 'BOILER_GAS';
@@ -194,6 +196,19 @@ export const LicenseComplianceVaultHub: React.FC<{ ctx: SystemContextPayload }> 
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => printA4TableDocument({
+              title: 'Licence & Compliance Register',
+              subtitle: data ? `${data.kpis.activeCount} active · ${data.kpis.expiringSoonCount} expiring soon · ${data.kpis.expiredCount} expired` : '',
+              orientation: 'LANDSCAPE',
+              columns: [{ label: 'Licence' }, { label: 'Authority' }, { label: 'Number' }, { label: 'Branch' }, { label: 'Issued' }, { label: 'Expiry' }, { label: 'Status' }, { label: 'Renewal Fee', align: 'right' }],
+              rows: (data?.licenses || []).map((l) => [l.licenseTitle, AUTHORITIES.find((a) => a.code === l.authority)?.label || l.authority, l.licenseNumber, l.branchName, l.issuedDate, l.expiryDate, `${l.status.replace(/_/g, ' ')} (${l.daysRemaining} days)`, formatPkr(l.renewalFeePaisa)]),
+              emptyText: 'No licences recorded yet.',
+            })}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-slate-900 text-white hover:bg-slate-800 cursor-pointer"
+          >
+            <Printer className="w-3.5 h-3.5" /> Print A4 Register
+          </button>
           <button
             onClick={() => setShowAdd((v) => !v)}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"

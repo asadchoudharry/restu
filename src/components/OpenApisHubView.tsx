@@ -45,7 +45,7 @@ interface BarcodeData {
   productName: string;
   brand: string;
   quantity: string;
-  categoryHint: 'Drinks' | 'Sides' | 'Burgers' | 'BBQ' | 'Karahi' | 'Deals';
+  categoryHint: string;
   allergens: string[];
   ingredientsText: string;
   nutriscore: string;
@@ -87,7 +87,7 @@ interface WeatherData {
 interface DemoDish {
   id: string;
   name: string;
-  category: 'Burgers' | 'BBQ' | 'Karahi' | 'Sides' | 'Drinks';
+  category: string;
   station: 'Grill' | 'Tandoor' | 'Fryer' | 'Drinks' | 'Karahi';
   pricePaisa: number;
   prepMinutes: number;
@@ -380,7 +380,7 @@ export const OpenApisHubView: React.FC<OpenApisHubViewProps> = ({ ctx, onRefresh
               Free &amp; Unlimited Open APIs Hub
             </h1>
             <p className="mt-1 text-xs text-slate-500">
-              Zero API keys · Zero self-hosting · Two-tier Memory + PostgreSQL cache across FX, Barcode Allergens, Weather, Holidays, GeoIP, and Offline QR.
+              Zero API keys · Zero self-hosting · Shared cache across FX, Barcode Allergens, Weather, Holidays, GeoIP, and Offline QR.
             </p>
           </div>
           <div className="flex items-center gap-3 text-xs font-medium text-slate-600 font-mono-tabular">
@@ -876,12 +876,12 @@ export const OpenApisHubView: React.FC<OpenApisHubViewProps> = ({ ctx, onRefresh
                   Native Zero-Quota QR &amp; Visual Pulse Cards
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Generates real scannable Raast payment, Table QR, and FBR/PRA fiscal QR codes 100% locally offline (zero monthly quota), plus rich Cash vs Digital chart cards inside Sendqon WhatsApp Outbox.
+                  Create Raast payment, table and fiscal QR codes, and send a cash vs digital sales summary on WhatsApp.
                 </p>
               </div>
               <div className="shrink-0 text-center">
                 <QrCodeCanvas
-                  value={`RAAST://PK36REKT0000001123456702?branch=${encodeURIComponent(ctx.branchName)}`}
+                  value={`RAAST-CONFIGURE-IN-SETTINGS?branch=${encodeURIComponent(ctx.branchName)}`}
                   size={84}
                   label="Raast Payment QR"
                 />
@@ -891,7 +891,7 @@ export const OpenApisHubView: React.FC<OpenApisHubViewProps> = ({ ctx, onRefresh
 
             <div className="flex items-center justify-between border-t border-slate-100 pt-3">
               <span className="text-xs text-slate-500">
-                Dispatches Cash vs Digital &amp; Top Items card to Sendqon Outbox
+                Send cash vs digital and top items summary on WhatsApp
               </span>
               <button
                 type="button"

@@ -12,6 +12,7 @@ import {
 import type { SystemContextPayload } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
 import { printElementInIsolation } from '../utils/printDocument.ts';
+import { UnifiedFranchisePricingPanel } from './UnifiedFranchisePricingPanel.tsx';
 
 type PriceBookChannel = 'DINE_IN' | 'TAKEAWAY' | 'DELIVERY' | 'AGGREGATOR' | 'VIP_LOUNGE';
 
@@ -92,7 +93,7 @@ interface PricePreviewResult {
 const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
 export const PriceBookPromoHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx }) => {
-  const [subTab, setSubTab] = useState<'PRICEBOOKS' | 'PROMOS' | 'COMBOS' | 'SHEET'>('PRICEBOOKS');
+  const [subTab, setSubTab] = useState<'UNIFIED' | 'PRICEBOOKS' | 'PROMOS' | 'COMBOS' | 'SHEET'>('UNIFIED');
   const [data, setData] = useState<PriceBookOverview | null>(null);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -101,8 +102,8 @@ export const PriceBookPromoHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx
   // Price Book form
   const [pbName, setPbName] = useState('');
   const [pbChannel, setPbChannel] = useState<PriceBookChannel>('AGGREGATOR');
-  const [pbBranches, setPbBranches] = useState('LHR-DHA, ISB-F7');
-  const [pbAdjPct, setPbAdjPct] = useState('15');
+  const [pbBranches, setPbBranches] = useState('');
+  const [pbAdjPct, setPbAdjPct] = useState('');
 
   // Price Preview simulator
   const [simItemId, setSimItemId] = useState(ctx.catalog[0]?.id || '');
@@ -111,10 +112,10 @@ export const PriceBookPromoHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx
 
   // Promo Schedule form
   const [promoName, setPromoName] = useState('');
-  const [promoCode, setPromoCode] = useState('HAPPY20');
+  const [promoCode, setPromoCode] = useState('');
   const [promoType, setPromoType] = useState<'PERCENT' | 'FLAT_PAISA'>('PERCENT');
-  const [promoVal, setPromoVal] = useState('20');
-  const [promoMaxPkr, setPromoMaxPkr] = useState('1500');
+  const [promoVal, setPromoVal] = useState('');
+  const [promoMaxPkr, setPromoMaxPkr] = useState('');
   const [promoDays, setPromoDays] = useState<number[]>([1, 2, 3, 4, 5]);
   const [promoStart, setPromoStart] = useState('15:00');
   const [promoEnd, setPromoEnd] = useState('18:00');
@@ -314,11 +315,8 @@ export const PriceBookPromoHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx
           <div>
             <h2 className="text-lg font-extrabold text-slate-900 flex items-center gap-2">
               <Tag className="w-5 h-5 text-emerald-600" />
-              Multi-Branch Price-Books, Happy-Hour Scheduler & Combo Meal Builder
+              Branch Price Books, Happy Hour & Combo Deals
             </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Publish channel-specific price books across branches, schedule automated Happy Hours, and build discounted meal combos.
-            </p>
           </div>
           <button
             onClick={() => void loadOverview()}
@@ -342,7 +340,7 @@ export const PriceBookPromoHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx
 
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
           <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5">
-            <div className="text-[11px] font-bold uppercase text-slate-500">Branch Price-Books</div>
+            <div className="text-[11px] font-bold uppercase text-slate-500">Branch Price Books</div>
             <div className="text-2xl font-black text-slate-900 mt-1">{data?.kpis.priceBooksCount ?? 0}</div>
             <div className="text-[11px] text-slate-600 font-semibold mt-0.5">
               {data?.kpis.totalBranchSyncs ?? 0} Branch Syncs Published
@@ -356,14 +354,14 @@ export const PriceBookPromoHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx
             </div>
           </div>
           <div className="rounded-xl bg-amber-50 border border-amber-200 p-3.5">
-            <div className="text-[11px] font-bold uppercase text-amber-800">Active Combo Bundles</div>
+            <div className="text-[11px] font-bold uppercase text-amber-800">Active Combo Deals</div>
             <div className="text-2xl font-black text-amber-900 mt-1">{data?.kpis.activeCombosCount ?? 0}</div>
             <div className="text-[11px] text-amber-700 font-semibold mt-0.5">Auto-Savings Verified</div>
           </div>
           <div className="rounded-xl bg-indigo-50 border border-indigo-200 p-3.5">
             <div className="text-[11px] font-bold uppercase text-indigo-800">Catalog Items</div>
             <div className="text-2xl font-black text-indigo-900 mt-1">{ctx.catalog.length}</div>
-            <div className="text-[11px] text-indigo-700 font-semibold mt-0.5">Synced to Price-Books</div>
+            <div className="text-[11px] text-indigo-700 font-semibold mt-0.5">In price books</div>
           </div>
         </div>
       </div>
@@ -371,10 +369,11 @@ export const PriceBookPromoHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx
       {/* Sub-Tabs */}
       <div className="flex flex-wrap gap-2">
         {[
-          { id: 'PRICEBOOKS', label: 'Branch Price-Books & Sync', icon: Layers },
-          { id: 'PROMOS', label: 'Happy-Hour & Seasonal Promos', icon: CalendarClock },
-          { id: 'COMBOS', label: 'Combo Meal Builder', icon: Package },
-          { id: 'SHEET', label: 'Printable Price Sheet (A4)', icon: Printer },
+          { id: 'UNIFIED', label: 'Unified Pricing & Approvals', icon: Sparkles },
+          { id: 'PRICEBOOKS', label: 'Branch Price Books', icon: Layers },
+          { id: 'PROMOS', label: 'Happy Hour & Promos', icon: CalendarClock },
+          { id: 'COMBOS', label: 'Combo Deals', icon: Package },
+          { id: 'SHEET', label: 'Printable Price Sheet', icon: Printer },
         ].map((t) => {
           const Icon = t.icon;
           const active = subTab === t.id;
@@ -393,6 +392,9 @@ export const PriceBookPromoHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx
           );
         })}
       </div>
+
+      {/* SUB-TAB 0: UNIFIED FRANCHISE & BRANCH PRICING */}
+      {subTab === 'UNIFIED' && <UnifiedFranchisePricingPanel ctx={ctx} />}
 
       {/* SUB-TAB 1: PRICE BOOKS & SYNC */}
       {subTab === 'PRICEBOOKS' && (
@@ -825,13 +827,13 @@ export const PriceBookPromoHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx
               <thead>
                 <tr className="border-b border-slate-200 text-[11px] text-slate-500 uppercase">
                   <th className="py-2">Menu Item</th>
-                  <th className="py-2">Category</th>
+                  <th className="py-2">Menu Section</th>
                   <th className="py-2 text-right">Base Price</th>
                   <th className="py-2 text-right">Effective Book Price</th>
                 </tr>
               </thead>
               <tbody>
-                {ctx.catalog.slice(0, 30).map((item) => {
+                {[...ctx.catalog].sort((a,b)=>((ctx.menuSections||[]).find(s=>s.name===a.category)?.sortOrder??999)-((ctx.menuSections||[]).find(s=>s.name===b.category)?.sortOrder??999)||a.name.localeCompare(b.name)).map((item) => {
                   const bookPrice = selectedSheetPb
                     ? selectedSheetPb.overrides[item.id] ??
                       Math.max(100, Math.round(item.pricePaisa * (1 + selectedSheetPb.adjustmentPct / 100)))

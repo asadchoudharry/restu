@@ -30,8 +30,8 @@ export const StaffAndDevicesPanel: React.FC<StaffAndDevicesPanelProps> = ({
   const [staffName, setStaffName] = useState('');
   const [staffRole, setStaffRole] = useState<UserRole>('CASHIER');
   const [staffPin, setStaffPin] = useState('');
-  const [staffSalaryPkr, setStaffSalaryPkr] = useState('45000');
-  const [staffShiftBlock, setStaffShiftBlock] = useState('Evening 4PM–12AM');
+  const [staffSalaryPkr, setStaffSalaryPkr] = useState('');
+  const [staffShiftBlock, setStaffShiftBlock] = useState('');
   const [savingStaff, setSavingStaff] = useState(false);
 
   const [sessions, setSessions] = useState<DeviceSessionRecord[]>([]);

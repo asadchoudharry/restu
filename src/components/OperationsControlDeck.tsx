@@ -17,6 +17,9 @@ import {
 } from 'lucide-react';
 import type { SystemContextPayload } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
+import { TenantWorkspacesOnboardingPanel } from './TenantWorkspacesOnboardingPanel.tsx';
+import { OperationalIntelligencePanel } from './OperationalIntelligencePanel.tsx';
+import { GatedDifferentiatorsPanel } from './GatedDifferentiatorsPanel.tsx';
 
 interface OperationsControlDeckProps {
   ctx: SystemContextPayload;
@@ -26,6 +29,7 @@ interface OperationsControlDeckProps {
 export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ctx, onRefresh }) => {
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [deckTab, setDeckTab] = useState<'OPERATIONS' | 'WORKSPACES' | 'INTELLIGENCE' | 'GATED'>('OPERATIONS');
 
   // Accounting Period Lock & Journal Reversal
   const [lockDate, setLockDate] = useState(ctx.accountingPeriodLockDate || new Date().toISOString().slice(0, 10));
@@ -36,24 +40,27 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
   const [fefoAlerts, setFefoAlerts] = useState<{ id: string; ingredientName: string; lotNumber: string; remainingQty: number; expiryDate: string }[]>([]);
   const [batchIngId, setBatchIngId] = useState(ctx.ingredients[0]?.id || '');
   const [batchLot, setBatchLot] = useState(`LOT-${Date.now().toString().slice(-4)}`);
-  const [batchQty, setBatchQty] = useState('10');
+  const [batchQty, setBatchQty] = useState('');
   const [batchExpiry, setBatchExpiry] = useState(new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10));
-  const [allocQty, setAllocQty] = useState('2');
+  const [allocQty, setAllocQty] = useState('');
   const [poReceiveId, setPoReceiveId] = useState('');
 
   // Warehouse Kitchen Variance & Vendor Contracts
   const [varIngId, setVarIngId] = useState(ctx.ingredients[0]?.id || '');
-  const [varTheoretical, setVarTheoretical] = useState('10');
-  const [varClosing, setVarClosing] = useState('8');
+  const [varOpening, setVarOpening] = useState('');
+  const [varIssued, setVarIssued] = useState('');
+  const [varWastage, setVarWastage] = useState('');
+  const [varTheoretical, setVarTheoretical] = useState('');
+  const [varClosing, setVarClosing] = useState('');
   const [varianceResult, setVarianceResult] = useState<{ totalUnexplainedVariancePaisa: number; rows: { ingredientName: string; unexplainedVarianceQty: number; varianceValuePaisa: number }[] } | null>(null);
-  const [vcSupplier, setVcSupplier] = useState('Al-Makkah Fresh Meat Traders');
+  const [vcSupplier, setVcSupplier] = useState('');
   const [vcIngId, setVcIngId] = useState(ctx.ingredients[0]?.id || '');
-  const [vcRatePkr, setVcRatePkr] = useState('950');
+  const [vcRatePkr, setVcRatePkr] = useState('');
   const [vcValidUntil, setVcValidUntil] = useState(new Date(Date.now() + 60 * 86_400_000).toISOString().slice(0, 10));
 
   // Hardware Print Spooler, Scale/EAN-13 Parser & Diagnostics
   const [printJobs, setPrintJobs] = useState<{ id: string; printerTarget: string; jobType: string; status: string; retryCount: number; lastError?: string }[]>([]);
-  const [scaleRawInput, setScaleRawInput] = useState('ST,GS,+  1.250kg');
+  const [scaleRawInput, setScaleRawInput] = useState('');
   const [scaleResult, setScaleResult] = useState<string>('');
   const [hwDiag, setHwDiag] = useState<{ status: string; spoolerFailedJobs?: number; activePrinters?: number } | null>(null);
 
@@ -228,10 +235,10 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
           rows: [
             {
               ingredientId: varIngId,
-              openingQty: 15,
-              issuedFromMainQty: 5,
+              openingQty: Number(varOpening) || 0,
+              issuedFromMainQty: Number(varIssued) || 0,
               closingCountQty: Number(varClosing) || 0,
-              loggedWastageQty: 0.5,
+              loggedWastageQty: Number(varWastage) || 0,
               theoreticalPosQty: Number(varTheoretical) || 0,
             },
           ],
@@ -439,6 +446,53 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
 
   return (
     <div className="space-y-5">
+      <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
+        <button
+          type="button"
+          onClick={() => setDeckTab('OPERATIONS')}
+          className={`rounded-lg px-4 py-2 text-xs font-bold transition ${
+            deckTab === 'OPERATIONS' ? 'bg-[#101820] text-[#C8F546]' : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          Operations Controls
+        </button>
+        <button
+          type="button"
+          onClick={() => setDeckTab('WORKSPACES')}
+          className={`rounded-lg px-4 py-2 text-xs font-bold transition ${
+            deckTab === 'WORKSPACES' ? 'bg-[#101820] text-[#C8F546]' : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          Role Workspaces & Onboarding
+        </button>
+        <button
+          type="button"
+          onClick={() => setDeckTab('INTELLIGENCE')}
+          className={`rounded-lg px-4 py-2 text-xs font-bold transition ${
+            deckTab === 'INTELLIGENCE' ? 'bg-[#101820] text-[#C8F546]' : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          Operational Intelligence
+        </button>
+        <button
+          type="button"
+          onClick={() => setDeckTab('GATED')}
+          className={`rounded-lg px-4 py-2 text-xs font-bold transition ${
+            deckTab === 'GATED' ? 'bg-[#101820] text-[#C8F546]' : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          Optional Capabilities
+        </button>
+      </div>
+
+      {deckTab === 'WORKSPACES' ? (
+        <TenantWorkspacesOnboardingPanel />
+      ) : deckTab === 'INTELLIGENCE' ? (
+        <OperationalIntelligencePanel ctx={ctx} />
+      ) : deckTab === 'GATED' ? (
+        <GatedDifferentiatorsPanel />
+      ) : (
+        <>
       {toast && (
         <div className={`px-4 py-3 rounded-xl text-xs font-semibold flex items-center gap-2 border ${toast.kind === 'ok' ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-rose-50 border-rose-200 text-rose-900'}`}>
           {toast.kind === 'ok' ? <CheckCircle2 className="w-4 h-4 text-emerald-600" /> : <AlertTriangle className="w-4 h-4 text-rose-600" />}
@@ -465,6 +519,9 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
             </button>
           </form>
           <div className="space-y-2 max-h-48 overflow-y-auto">
+            {ctx.journals.length === 0 && (
+              <p className="text-xs text-slate-500">No journal entries recorded yet.</p>
+            )}
             {ctx.journals.slice(0, 6).map((j) => (
               <div key={j.id} className="p-2.5 rounded-xl border border-slate-200 flex items-center justify-between gap-2 text-xs">
                 <div className="min-w-0">
@@ -487,6 +544,9 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
             <h2 className="text-sm font-bold text-slate-900">Audited Duplicate Receipt Reprint (Recent Orders)</h2>
           </div>
           <div className="space-y-2 max-h-64 overflow-y-auto">
+            {ctx.orders.length === 0 && (
+              <p className="text-xs text-slate-500">No orders yet — recent bills will appear here for duplicate reprint.</p>
+            )}
             {ctx.orders.slice(0, 6).map((o) => (
               <div key={o.id} className="p-2.5 rounded-xl border border-slate-200 flex items-center justify-between gap-2 text-xs">
                 <div>
@@ -510,6 +570,7 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
             <h2 className="text-sm font-bold text-slate-900">FEFO Expiry Batches</h2>
           </div>
           <select value={batchIngId} onChange={(e) => setBatchIngId(e.target.value)} className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
+            {ctx.ingredients.length === 0 && <option value="">No ingredients yet — add inventory first</option>}
             {ctx.ingredients.map((i) => <option key={i.id} value={i.id}>{i.name} ({i.unit})</option>)}
           </select>
           <div className="grid grid-cols-2 gap-2">
@@ -531,12 +592,16 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
             <h2 className="text-sm font-bold text-slate-900">PO GRN Receive &amp; Low-Stock Alerts</h2>
           </div>
           <form onSubmit={handleReceivePoGrn} className="flex gap-2">
-            <input value={poReceiveId} onChange={(e) => setPoReceiveId(e.target.value)} placeholder="PO ID (e.g. po-101)" className="flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs" />
+            <input value={poReceiveId} onChange={(e) => setPoReceiveId(e.target.value)} placeholder="Purchase order ID" className="flex-1 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs" />
             <button disabled={busy} type="submit" className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold cursor-pointer">Receive GRN</button>
           </form>
           <div className="space-y-1.5 max-h-36 overflow-y-auto">
             {lowStockAlerts.length === 0 ? (
-              <p className="text-xs text-slate-500">All ingredients above reorder threshold.</p>
+              <p className="text-xs text-slate-500">
+                {ctx.ingredients.length === 0
+                  ? 'No ingredients on record yet — low-stock alerts appear once inventory is added.'
+                  : 'All ingredients above reorder threshold.'}
+              </p>
             ) : (
               lowStockAlerts.slice(0, 5).map((a) => (
                 <div key={a.ingredientId} className="text-xs px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 flex justify-between">
@@ -557,9 +622,12 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
             <select value={varIngId} onChange={(e) => setVarIngId(e.target.value)} className="col-span-3 rounded-lg border border-slate-300 px-2 py-1 text-xs bg-white">
               {ctx.ingredients.map((i) => <option key={i.id} value={i.id}>{i.name}</option>)}
             </select>
-            <input type="number" value={varTheoretical} onChange={(e) => setVarTheoretical(e.target.value)} placeholder="POS Theo" className="rounded-lg border border-slate-300 px-2 py-1 text-xs" />
-            <input type="number" value={varClosing} onChange={(e) => setVarClosing(e.target.value)} placeholder="Closing" className="rounded-lg border border-slate-300 px-2 py-1 text-xs" />
-            <button disabled={busy} type="submit" className="rounded-lg bg-slate-900 text-white text-xs font-bold cursor-pointer">Audit</button>
+            <input type="number" value={varOpening} onChange={(e) => setVarOpening(e.target.value)} placeholder="Opening qty" className="rounded-lg border border-slate-300 px-2 py-1 text-xs" />
+            <input type="number" value={varIssued} onChange={(e) => setVarIssued(e.target.value)} placeholder="Issued from main" className="rounded-lg border border-slate-300 px-2 py-1 text-xs" />
+            <input type="number" value={varWastage} onChange={(e) => setVarWastage(e.target.value)} placeholder="Logged wastage" className="rounded-lg border border-slate-300 px-2 py-1 text-xs" />
+            <input type="number" value={varTheoretical} onChange={(e) => setVarTheoretical(e.target.value)} placeholder="POS theoretical" className="rounded-lg border border-slate-300 px-2 py-1 text-xs" />
+            <input type="number" value={varClosing} onChange={(e) => setVarClosing(e.target.value)} placeholder="Closing count" className="rounded-lg border border-slate-300 px-2 py-1 text-xs" />
+            <button disabled={busy || !varIngId} type="submit" className="rounded-lg bg-slate-900 text-white text-xs font-bold cursor-pointer disabled:opacity-50">Audit</button>
           </form>
           {varianceResult && (
             <p className="text-[11px] font-semibold text-rose-700">
@@ -567,11 +635,11 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
             </p>
           )}
           <form onSubmit={handleSaveVendorContract} className="grid grid-cols-2 gap-1.5 pt-2 border-t border-slate-100">
-            <input value={vcSupplier} onChange={(e) => setVcSupplier(e.target.value)} placeholder="Supplier" className="col-span-2 rounded-lg border border-slate-300 px-2 py-1 text-xs" />
+            <input value={vcSupplier} onChange={(e) => setVcSupplier(e.target.value)} placeholder="Supplier name" className="col-span-2 rounded-lg border border-slate-300 px-2 py-1 text-xs" />
             <select value={vcIngId} onChange={(e) => setVcIngId(e.target.value)} className="rounded-lg border border-slate-300 px-2 py-1 text-xs bg-white">
               {ctx.ingredients.map((i) => <option key={i.id} value={i.id}>{i.name}</option>)}
             </select>
-            <input type="number" value={vcRatePkr} onChange={(e) => setVcRatePkr(e.target.value)} placeholder="Rate PKR" className="rounded-lg border border-slate-300 px-2 py-1 text-xs" />
+            <input type="number" value={vcRatePkr} onChange={(e) => setVcRatePkr(e.target.value)} placeholder="Contracted rate (PKR)" className="rounded-lg border border-slate-300 px-2 py-1 text-xs" />
             <input type="date" value={vcValidUntil} onChange={(e) => setVcValidUntil(e.target.value)} className="rounded-lg border border-slate-300 px-2 py-1 text-xs" />
             <button disabled={busy} type="submit" className="rounded-lg bg-emerald-600 text-white text-xs font-bold cursor-pointer">Lock Rate</button>
           </form>
@@ -596,6 +664,9 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
             </p>
           )}
           <div className="space-y-2 max-h-40 overflow-y-auto">
+            {printJobs.length === 0 && (
+              <p className="text-xs text-slate-500">No print spooler jobs recorded yet.</p>
+            )}
             {printJobs.map((job) => (
               <div key={job.id} className="p-2.5 rounded-xl border border-slate-200 flex items-center justify-between text-xs">
                 <div>
@@ -619,7 +690,7 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
           </div>
           <p className="text-xs text-slate-500">Test live serial scale frames (e.g. <code>ST,GS,+  1.250kg</code>) or variable-weight EAN-13 barcodes.</p>
           <div className="flex gap-2">
-            <input value={scaleRawInput} onChange={(e) => setScaleRawInput(e.target.value)} className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-mono" />
+            <input value={scaleRawInput} onChange={(e) => setScaleRawInput(e.target.value)} placeholder="Paste a scale frame or scan a barcode" className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-mono" />
             <button disabled={busy} type="submit" className="px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold cursor-pointer">Parse</button>
           </div>
           {scaleResult && (
@@ -687,6 +758,8 @@ export const OperationsControlDeck: React.FC<OperationsControlDeckProps> = ({ ct
           )}
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 };

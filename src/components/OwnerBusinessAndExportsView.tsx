@@ -14,9 +14,8 @@ import {
   WifiOff,
 } from 'lucide-react';
 import type { BusinessBrandingProfile, SystemContextPayload } from '../types/rektrs.ts';
-import { printElementInIsolation } from '../utils/printDocument.ts';
+import { DEFAULT_PRINT_FIELDS, hardwareHub } from '../lib/hardware-hub.ts';
 import { OdooTaxEnginePanel } from './OdooTaxEnginePanel.tsx';
-import { FinancialReconciliationPanel } from './FinancialReconciliationPanel.tsx';
 
 interface OwnerBusinessAndExportsViewProps {
   mode: 'BUSINESS_PROFILE' | 'EXPORT_CENTER';
@@ -67,15 +66,21 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
   const initial: BusinessBrandingProfile = ctx.businessProfile || {
     businessName: ctx.branchName,
     logoDataUrl: '',
-    ntn: '42101-7845123-1',
-    strn: '3277876123456',
-    posRegistrationId: 'PRA-POS-LHR-88412',
+    ntn: '',
+    strn: '',
+    posRegistrationId: '',
+    receiptHeader: ctx.enterpriseProfile?.receiptHeader || '',
     receiptFooter: 'Thank you for dining with us! Powered by Zill Bill.',
     invoicePrefix: 'ZB',
     bilingualUrdu: true,
     cashTaxBps: ctx.taxConfig?.cashTaxBps ?? 1600,
     digitalTaxBps: ctx.taxConfig?.digitalTaxBps ?? 500,
     taxAuthority: ctx.taxConfig?.taxAuthority ?? 'PRA Punjab',
+    serviceChargeEnabled: false,
+    serviceChargeBps: 1000,
+    serviceChargeApplyDineIn: true,
+    serviceChargeApplyTakeaway: false,
+    serviceChargeApplyDelivery: false,
     updatedAt: new Date().toISOString(),
   };
 
@@ -164,7 +169,7 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
       const data = await res.json();
       if (!res.ok) return notify(data.message || data.error || 'Could not save business profile.');
       if (data.context) onRefresh(data.context);
-      notify('Business profile, tax IDs & 80mm receipt branding saved.');
+      notify('Business profile, service charges, tax IDs & receipt branding saved.');
     } finally {
       setSaving(false);
     }
@@ -395,7 +400,7 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
                   disabled={isReadOnly}
                   value={profile.ntn}
                   onChange={(e) => setProfile({ ...profile, ntn: e.target.value })}
-                  placeholder="42101-7845123-1"
+                  placeholder="Enter NTN if registered"
                   className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
                 />
               </div>
@@ -430,6 +435,20 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
                   className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
                 />
               </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Public Review Link (Google)</label>
+                <input
+                  type="url"
+                  disabled={isReadOnly}
+                  value={profile.googleReviewUrl || ''}
+                  onChange={(e) => setProfile({ ...profile, googleReviewUrl: e.target.value })}
+                  placeholder="https://g.page/r/your-restaurant/review"
+                  className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Shown to every guest after feedback, whatever their rating.
+                </p>
+              </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Sales Tax Rule (Tax Engine)</label>
                 <select
@@ -443,7 +462,7 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
                     <option key={r.id} value={r.code}>{r.name} — {(r.rateBps / 100).toFixed(2)}% ({r.code})</option>
                   ))}
                 </select>
-                <p className="text-[11px] text-slate-500 mt-1">Rule select karte hi Business Settings aur POS par apply ho jata hai. No Tax = 0%.</p>
+                <p className="text-[11px] text-slate-500 mt-1">Selecting a rule applies it to Business Settings and POS. No Tax means 0%.</p>
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Tax Authority</label>
@@ -483,15 +502,63 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
                   />
                 </div>
               </div>
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-semibold text-slate-700 mb-1">80mm Receipt Footer Message</label>
-                <textarea
-                  rows={2}
-                  disabled={isReadOnly}
-                  value={profile.receiptFooter}
-                  onChange={(e) => setProfile({ ...profile, receiptFooter: e.target.value })}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm"
-                />
+
+              {/* Service Charges */}
+              <div className="sm:col-span-2 p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="text-sm font-bold text-slate-900">Service Charges</div>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      When on, the service charge is added automatically on POS, waiter and QR orders for the selected order types. The cashier can waive it on a single bill.
+                    </p>
+                  </div>
+                  <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={isReadOnly}
+                      checked={profile.serviceChargeEnabled === true}
+                      onChange={(e) => setProfile({ ...profile, serviceChargeEnabled: e.target.checked })}
+                      className="w-4 h-4 accent-emerald-600"
+                    />
+                    <span>{profile.serviceChargeEnabled ? 'Service charge ON' : 'Service charge OFF'}</span>
+                  </label>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Service Charge (%)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={30}
+                      step={0.5}
+                      disabled={isReadOnly || !profile.serviceChargeEnabled}
+                      value={((profile.serviceChargeBps ?? 1000) / 100)}
+                      onChange={(e) => setProfile({ ...profile, serviceChargeBps: Math.max(0, Math.min(3000, Math.round(Number(e.target.value || 0) * 100))) })}
+                      className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular bg-white disabled:opacity-50"
+                    />
+                  </div>
+                  {([
+                    ['serviceChargeApplyDineIn', 'Dine-in'],
+                    ['serviceChargeApplyTakeaway', 'Takeaway'],
+                    ['serviceChargeApplyDelivery', 'Delivery'],
+                  ] as const).map(([key, label]) => (
+                    <label key={key} className="flex items-end gap-2 pb-2.5 text-xs font-semibold text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={isReadOnly || !profile.serviceChargeEnabled}
+                        checked={key === 'serviceChargeApplyDineIn' ? profile.serviceChargeApplyDineIn !== false : profile[key] === true}
+                        onChange={(e) => setProfile({ ...profile, [key]: e.target.checked })}
+                        className="w-4 h-4 accent-emerald-600"
+                      />
+                      <span>Apply on {label}</span>
+                    </label>
+                  ))}
+                </div>
+                {profile.serviceChargeEnabled && (
+                  <p className="text-xs font-semibold text-emerald-700">
+                    {((profile.serviceChargeBps ?? 0) / 100)}% service charge will appear as a separate line on the bill and receipt.
+                  </p>
+                )}
               </div>
               <label className="sm:col-span-2 flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
                 <input
@@ -528,7 +595,7 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
               </div>
               <button
                 type="button"
-                onClick={() => printElementInIsolation(receiptPreviewRef.current, { title: `${profile.businessName} - 80mm Receipt`, pageSize: '80mm' })}
+                onClick={async () => { const job = await hardwareHub.printTestSlip(ctx.branchName, false); notify(job.statusMessage); }}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold cursor-pointer"
               >
                 <Printer className="w-3 h-3" />
@@ -537,17 +604,27 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
             </div>
             <div ref={receiptPreviewRef} className="bg-slate-50 border border-dashed border-slate-300 rounded-lg p-4 font-mono-tabular text-[11px] text-slate-800 space-y-2">
               <div className="text-center space-y-0.5">
-                {profile.logoDataUrl && (
+                {(() => { const pf = { ...DEFAULT_PRINT_FIELDS, ...(profile.printFields || {}) }; return (<>
+                {pf.logo && profile.logoDataUrl && (
                   <img
                     src={profile.logoDataUrl}
                     alt="Receipt Logo"
                     className="h-12 max-w-[140px] object-contain mx-auto mb-1"
                   />
                 )}
-                <div className="font-bold text-sm">{profile.businessName}</div>
+                {({ ...DEFAULT_PRINT_FIELDS, ...(profile.printFields || {}) }).businessName && (
+                  <div className="font-bold text-sm">{profile.businessName}</div>
+                )}
+                {profile.receiptHeader && <div className="whitespace-pre-line">{profile.receiptHeader}</div>}
                 {profile.bilingualUrdu && <div className="text-xs">خوش آمدید — ذائقہ اور معیار</div>}
-                <div>NTN: {profile.ntn || '—'} · STRN: {profile.strn || '—'}</div>
-                <div>POS ID: {profile.posRegistrationId || '—'}</div>
+                {(profile.customHeaderFields || []).map((f) => (
+                  <div key={f.id}>{f.showLabel && f.label ? `${f.label}: ${f.value}` : f.value}</div>
+                ))}
+                {pf.address && profile.address && <div>{profile.address}</div>}
+                {pf.phone && profile.phone && <div>{profile.phone}</div>}
+                {(pf.ntn || pf.strn) && <div>{[pf.ntn ? `NTN: ${profile.ntn || '—'}` : '', pf.strn ? `STRN: ${profile.strn || '—'}` : ''].filter(Boolean).join(' · ')}</div>}
+                {pf.posId && <div>POS ID: {profile.posRegistrationId || '—'}</div>}
+                </>); })()}
               </div>
               <div className="border-t border-dashed border-slate-300 pt-2 flex justify-between">
                 <span>INV: {profile.invoicePrefix}-1042</span>
@@ -564,6 +641,12 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
                 </div>
               </div>
               <div className="border-t border-dashed border-slate-300 pt-2 space-y-0.5">
+                {profile.serviceChargeEnabled && (profile.serviceChargeBps ?? 0) > 0 && (
+                  <div className="flex justify-between">
+                    <span>Service Charge ({((profile.serviceChargeBps ?? 0) / 100)}%)</span>
+                    <span>Rs {Math.round((2730 * (profile.serviceChargeBps ?? 0)) / 10000)}</span>
+                  </div>
+                )}
                 <div className="flex justify-between">
                   <span>Cash GST ({(profile.cashTaxBps / 100).toFixed(1)}%)</span>
                   <span>Rs {Math.round((2730 * profile.cashTaxBps) / 10000)}</span>
@@ -574,7 +657,10 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
                 </div>
               </div>
               <div className="border-t border-dashed border-slate-300 pt-2 text-center text-[10px] text-slate-600">
-                <div>{profile.receiptFooter}</div>
+                {(profile.customFooterFields || []).map((f) => (
+                  <div key={f.id}>{f.showLabel && f.label ? `${f.label}: ${f.value}` : f.value}</div>
+                ))}
+                {({ ...DEFAULT_PRINT_FIELDS, ...(profile.printFields || {}) }).footer && <div>{profile.receiptFooter}</div>}
                 {profile.bilingualUrdu && <div className="mt-0.5">تشریف آوری کا شکریہ!</div>}
               </div>
             </div>
@@ -589,12 +675,6 @@ export const OwnerBusinessAndExportsView: React.FC<OwnerBusinessAndExportsViewPr
           notify={notify}
         />
 
-        {/* Phase 6 & 7: Financial Reconciliation & Honest Provider Verification */}
-        <FinancialReconciliationPanel
-          tenantId={ctx.tenantId}
-          isReadOnly={isReadOnly}
-          notify={notify}
-        />
       </div>
     </div>
   );

@@ -4,6 +4,7 @@ import {
   Award,
   CheckCircle2,
   ClipboardCheck,
+  FileUp,
   GraduationCap,
   RefreshCw,
   ShieldAlert,
@@ -18,13 +19,38 @@ interface StaffCertView {
   staffId: string;
   staffName: string;
   staffRole: string;
-  certType: 'FOOD_HANDLER_PFA' | 'FIRE_SAFETY' | 'ALLERGEN_AWARENESS' | 'POS_CASH_CONTROL' | 'HYGIENE_HACCP';
+  certType: 'MEDICAL_FITNESS' | 'FOOD_HANDLER_PFA' | 'FIRE_SAFETY' | 'ALLERGEN_AWARENESS' | 'POS_CASH_CONTROL' | 'HYGIENE_HACCP' | 'FIRST_AID' | 'POLICE_CHARACTER' | 'PFA_FOOD_BUSINESS_LICENCE' | 'TRADE_LICENCE' | 'FIRE_NOC';
   certNumber: string;
   issuedDate: string;
   expiryDate: string;
   daysToExpiry: number;
   status: 'VALID' | 'EXPIRING_SOON' | 'EXPIRED';
+  documentName?: string;
+  hasDocument?: boolean;
+  feePaisa?: number;
+  invoiceNumber?: string;
+  renewalNotifyDays?: number;
 }
+
+const CERT_LABELS: Record<StaffCertView['certType'], string> = {
+  MEDICAL_FITNESS: 'Medical Fitness Certificate',
+  FOOD_HANDLER_PFA: 'PFA Food Handler Card',
+  FIRE_SAFETY: 'Fire & Kitchen Safety',
+  HYGIENE_HACCP: 'HACCP Hygiene Certified',
+  ALLERGEN_AWARENESS: 'Allergen Awareness',
+  FIRST_AID: 'First Aid',
+  POLICE_CHARACTER: 'Police Character Certificate',
+  POS_CASH_CONTROL: 'POS Cash Control',
+  PFA_FOOD_BUSINESS_LICENCE: 'Punjab Food Authority Food Business Licence',
+  TRADE_LICENCE: 'Trade Licence',
+  FIRE_NOC: 'Fire Safety NOC',
+};
+
+const BUSINESS_LICENCE_TYPES: Array<StaffCertView['certType']> = [
+  'PFA_FOOD_BUSINESS_LICENCE',
+  'TRADE_LICENCE',
+  'FIRE_NOC',
+];
 
 interface SopChecklistItem {
   id: string;
@@ -54,7 +80,28 @@ interface StaffTrainingOverview {
     expiredCertsCount: number;
     sopSignedOffCount: number;
     avgSopCompliancePct: number;
+    missingRequiredCount?: number;
+    renewalAlertCount?: number;
   };
+  missingBusinessLicences?: Array<{ certType: StaffCertView['certType']; label: string }>;
+  renewalAlerts?: Array<{
+    id: string;
+    staffName: string;
+    certType: StaffCertView['certType'];
+    certNumber: string;
+    expiryDate: string;
+    daysToExpiry: number;
+    status: 'VALID' | 'EXPIRING_SOON' | 'EXPIRED';
+    feePaisa?: number;
+    invoiceNumber?: string;
+  }>;
+  requiredCertificates?: Array<{
+    certType: StaffCertView['certType'];
+    label: string;
+    required: boolean;
+    note: string;
+  }>;
+  missingRequired?: Array<{ staffId: string; staffName: string; certType: StaffCertView['certType'] }>;
   certifications: StaffCertView[];
   sopRuns: SopChecklistRun[];
   templates: Array<{ templateCode: string; title: string; itemCount: number }>;
@@ -69,7 +116,12 @@ export function StaffTrainingSopHub({ ctx }: { ctx: SystemContextPayload }) {
 
   // Cert form
   const [staffId, setStaffId] = useState('');
-  const [certType, setCertType] = useState<StaffCertView['certType']>('FOOD_HANDLER_PFA');
+  const [certType, setCertType] = useState<StaffCertView['certType']>('MEDICAL_FITNESS');
+  const [documentName, setDocumentName] = useState('');
+  const [documentDataUrl, setDocumentDataUrl] = useState('');
+  const [feePkr, setFeePkr] = useState('');
+  const [invoiceNumber, setInvoiceNumber] = useState('');
+  const [renewalNotifyDays, setRenewalNotifyDays] = useState('30');
   const [certNumber, setCertNumber] = useState('');
   const [expiryDate, setExpiryDate] = useState(
     new Date(Date.now() + 180 * 24 * 3600 * 1000).toISOString().slice(0, 10)
@@ -118,6 +170,11 @@ export function StaffTrainingSopHub({ ctx }: { ctx: SystemContextPayload }) {
           certType,
           certNumber: certNumber || undefined,
           expiryDate,
+          documentName: documentName || undefined,
+          documentDataUrl: documentDataUrl || undefined,
+          feePaisa: feePkr ? Math.round(Number(feePkr) * 100) : undefined,
+          invoiceNumber: invoiceNumber || undefined,
+          renewalNotifyDays: Number(renewalNotifyDays || 30),
         }),
       });
       const json = await res.json();
@@ -130,7 +187,53 @@ export function StaffTrainingSopHub({ ctx }: { ctx: SystemContextPayload }) {
         msg: `Saved ${json.certification.certType} (${json.certification.certNumber}) for ${json.certification.staffName}.`,
       });
       setCertNumber('');
+      setDocumentName('');
+      setDocumentDataUrl('');
+      setFeePkr('');
+      setInvoiceNumber('');
       await loadOverview();
+    } catch (err) {
+      setBanner({ kind: 'err', msg: String(err) });
+    }
+  };
+
+  const handleDocumentFile = (file: File | undefined) => {
+    setBanner(null);
+    if (!file) return;
+    if (!/^(image\/(png|jpeg|webp)|application\/pdf)$/.test(file.type)) {
+      setBanner({ kind: 'err', msg: 'Upload a PNG, JPG, WebP image or a PDF.' });
+      return;
+    }
+    if (file.size > 3 * 1024 * 1024) {
+      setBanner({ kind: 'err', msg: 'Certificate file is too large. Upload a file under 3 MB.' });
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      setDocumentName(file.name);
+      setDocumentDataUrl(String(reader.result || ''));
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleViewDocument = async (cert: StaffCertView) => {
+    try {
+      const res = await fetch(
+        `/api/v1/staff-training-sop/certifications/${encodeURIComponent(cert.id)}/document`,
+        { credentials: 'include' }
+      );
+      const json = await res.json();
+      if (!res.ok || !json.ok) {
+        setBanner({ kind: 'err', msg: json.error || 'Could not open the uploaded document.' });
+        return;
+      }
+      const win = window.open();
+      if (win) {
+        win.document.write(
+          `<title>${json.documentName}</title><iframe src="${json.documentDataUrl}" style="border:0;width:100%;height:100vh"></iframe>`
+        );
+        win.document.close();
+      }
     } catch (err) {
       setBanner({ kind: 'err', msg: String(err) });
     }
@@ -211,24 +314,24 @@ export function StaffTrainingSopHub({ ctx }: { ctx: SystemContextPayload }) {
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-800 bg-slate-900/80 p-5">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div>
-          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-teal-400">
+          <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-emerald-700">
             <GraduationCap className="h-4 w-4" />
-            Phase 43 • HR & Shift Loss-Prevention Module • Staff Training & SOP Compliance
+            Human Resources • Training & SOP Compliance
           </div>
-          <h2 className="mt-1 text-xl font-bold text-white">
-            Food-Safety Certifications, Expiry Alerts & Daily SOP Checklists
+          <h2 className="mt-1 text-xl font-bold text-slate-900">
+            Staff Certifications & Daily SOP Checklists
           </h2>
-          <p className="mt-0.5 text-xs text-slate-400">
-            Branch: <span className="text-slate-200">{ctx.branchName}</span> • Track PFA food-handler & fire-safety certificate expiries and enforce critical opening/closing SOP sign-offs.
+          <p className="mt-0.5 text-xs text-slate-500">
+            Branch: <span className="text-slate-700">{ctx.branchName}</span> • Track food-handler and fire-safety certificate expiry dates, and complete opening and closing checklists with manager sign-off.
           </p>
         </div>
         <button
           type="button"
           onClick={() => void loadOverview()}
           disabled={loading}
-          className="inline-flex items-center gap-2 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+          className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           Refresh
@@ -239,8 +342,8 @@ export function StaffTrainingSopHub({ ctx }: { ctx: SystemContextPayload }) {
         <div
           className={`flex items-center gap-2 rounded-xl border px-4 py-3 text-xs font-medium ${
             banner.kind === 'ok'
-              ? 'border-emerald-700/60 bg-emerald-950/60 text-emerald-200'
-              : 'border-rose-700/60 bg-rose-950/60 text-rose-200'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : 'border-rose-200 bg-rose-50 text-rose-800'
           }`}
         >
           {banner.kind === 'ok' ? <CheckCircle2 className="h-4 w-4" /> : <AlertTriangle className="h-4 w-4" />}
@@ -250,62 +353,62 @@ export function StaffTrainingSopHub({ ctx }: { ctx: SystemContextPayload }) {
 
       {/* 5-Card KPI Strip */}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
-            <span>Staff Certs</span>
-            <Award className="h-4 w-4 text-teal-400" />
+        <div className="rounded-xl border border-slate-200 bg-white shadow-sm p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
+            <span>Staff Certificates</span>
+            <Award className="h-4 w-4 text-emerald-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-white">
+          <div className="mt-2 text-2xl font-bold text-slate-900">
             {data?.kpis.totalCertifications ?? 0}
           </div>
-          <div className="mt-0.5 text-[11px] text-emerald-300">
+          <div className="mt-0.5 text-[11px] text-emerald-700">
             {data?.kpis.validCertsCount ?? 0} valid
           </div>
         </div>
-        <div className="rounded-xl border border-amber-900/50 bg-amber-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-amber-300">
-            <span>Expiring ≤ 30d</span>
-            <AlertTriangle className="h-4 w-4 text-amber-400" />
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
+          <div className="flex items-center justify-between text-xs text-amber-800">
+            <span>Expiring in 30 Days</span>
+            <AlertTriangle className="h-4 w-4 text-amber-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-amber-300">
+          <div className="mt-2 text-2xl font-bold text-amber-800">
             {data?.kpis.expiringSoonCount ?? 0}
           </div>
-          <div className="mt-0.5 text-[11px] text-amber-300/70">Renewal required soon</div>
+          <div className="mt-0.5 text-[11px] text-amber-700">Renewal required soon</div>
         </div>
-        <div className="rounded-xl border border-rose-900/50 bg-rose-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-rose-300">
-            <span>Expired Certs</span>
-            <ShieldAlert className="h-4 w-4 text-rose-400" />
+        <div className="rounded-xl border border-rose-200 bg-rose-50 p-4">
+          <div className="flex items-center justify-between text-xs text-rose-700">
+            <span>Expired Certificates</span>
+            <ShieldAlert className="h-4 w-4 text-rose-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-rose-300">
+          <div className="mt-2 text-2xl font-bold text-rose-700">
             {data?.kpis.expiredCertsCount ?? 0}
           </div>
-          <div className="mt-0.5 text-[11px] text-rose-300/70">Immediate PFA/safety risk</div>
+          <div className="mt-0.5 text-[11px] text-rose-600">Renew immediately</div>
         </div>
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
+        <div className="rounded-xl border border-slate-200 bg-white shadow-sm p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500">
             <span>SOP Signed Off</span>
-            <ClipboardCheck className="h-4 w-4 text-sky-400" />
+            <ClipboardCheck className="h-4 w-4 text-sky-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-white">
+          <div className="mt-2 text-2xl font-bold text-slate-900">
             {data?.kpis.sopSignedOffCount ?? 0}
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-400">Verified shift audits</div>
+          <div className="mt-0.5 text-[11px] text-slate-500">Verified shift audits</div>
         </div>
-        <div className="rounded-xl border border-emerald-900/50 bg-emerald-950/20 p-4">
-          <div className="flex items-center justify-between text-xs text-emerald-300">
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
+          <div className="flex items-center justify-between text-xs text-emerald-800">
             <span>Avg SOP Compliance</span>
-            <ShieldCheck className="h-4 w-4 text-emerald-400" />
+            <ShieldCheck className="h-4 w-4 text-emerald-600" />
           </div>
-          <div className="mt-2 text-2xl font-bold text-emerald-300">
+          <div className="mt-2 text-2xl font-bold text-emerald-800">
             {data?.kpis.avgSopCompliancePct ?? 100}%
           </div>
-          <div className="mt-0.5 text-[11px] text-emerald-300/70">Across active checklists</div>
+          <div className="mt-0.5 text-[11px] text-emerald-700">Across active checklists</div>
         </div>
       </div>
 
       {/* Sub-Tabs */}
-      <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-3">
+      <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
         {(
           [
             { id: 'CERTIFICATIONS', label: 'Staff Certifications & Expiry Tracker', icon: Award },
@@ -321,8 +424,8 @@ export function StaffTrainingSopHub({ ctx }: { ctx: SystemContextPayload }) {
               onClick={() => setSubTab(tab.id)}
               className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition ${
                 active
-                  ? 'bg-teal-500 text-slate-950 shadow-sm'
-                  : 'border border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
               }`}
             >
               <Icon className="h-4 w-4" />
@@ -337,15 +440,18 @@ export function StaffTrainingSopHub({ ctx }: { ctx: SystemContextPayload }) {
         <div className="grid gap-6 lg:grid-cols-12">
           <form
             onSubmit={handleSaveCert}
-            className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-5 lg:col-span-4"
+            className="space-y-4 rounded-2xl border border-slate-200 bg-white shadow-sm p-5 lg:col-span-4"
           >
-            <h3 className="text-sm font-bold text-white">Issue / Renew Staff Certification</h3>
+            <h3 className="text-sm font-bold text-slate-900">Issue / Renew Staff Certification</h3>
             <div>
-              <label className="block text-[11px] text-slate-400">Staff Member</label>
+              <label className="block text-[11px] text-slate-500">
+                {BUSINESS_LICENCE_TYPES.includes(certType) ? 'Business Licence (no staff needed)' : 'Staff Member'}
+              </label>
               <select
                 value={staffId}
+                disabled={BUSINESS_LICENCE_TYPES.includes(certType)}
                 onChange={(e) => setStaffId(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
               >
                 {(data?.staffList || []).map((s) => (
                   <option key={s.id} value={s.id}>
@@ -355,80 +461,199 @@ export function StaffTrainingSopHub({ ctx }: { ctx: SystemContextPayload }) {
               </select>
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400">Certification Type</label>
+              <label className="block text-[11px] text-slate-500">Certification Type</label>
               <select
                 value={certType}
                 onChange={(e) => setCertType(e.target.value as StaffCertView['certType'])}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
               >
-                <option value="FOOD_HANDLER_PFA">PFA Food Handler Card</option>
-                <option value="HYGIENE_HACCP">HACCP Hygiene Certified</option>
-                <option value="FIRE_SAFETY">Fire & Kitchen Safety</option>
-                <option value="ALLERGEN_AWARENESS">Allergen Awareness</option>
-                <option value="POS_CASH_CONTROL">POS Cash Control</option>
+                <optgroup label="Required in Pakistan">
+                  <option value="MEDICAL_FITNESS">Medical Fitness Certificate</option>
+                  <option value="FOOD_HANDLER_PFA">PFA Food Handler Card</option>
+                </optgroup>
+                <optgroup label="Business Licences">
+                  <option value="PFA_FOOD_BUSINESS_LICENCE">Punjab Food Authority Food Business Licence</option>
+                  <option value="TRADE_LICENCE">Trade Licence</option>
+                  <option value="FIRE_NOC">Fire Safety NOC</option>
+                </optgroup>
+                <optgroup label="Other Certificates">
+                  <option value="HYGIENE_HACCP">HACCP Hygiene Certified</option>
+                  <option value="FIRE_SAFETY">Fire & Kitchen Safety</option>
+                  <option value="ALLERGEN_AWARENESS">Allergen Awareness</option>
+                  <option value="FIRST_AID">First Aid</option>
+                  <option value="POLICE_CHARACTER">Police Character Certificate</option>
+                  <option value="POS_CASH_CONTROL">POS Cash Control</option>
+                </optgroup>
               </select>
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400">Certificate # (Optional)</label>
+              <label className="block text-[11px] text-slate-500">Certificate # (Optional)</label>
               <input
                 value={certNumber}
                 onChange={(e) => setCertNumber(e.target.value)}
                 placeholder="PFA-2026-8812"
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
               />
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400">Expiry Date</label>
+              <label className="block text-[11px] text-slate-500">Expiry Date</label>
               <input
                 type="date"
                 value={expiryDate}
                 onChange={(e) => setExpiryDate(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
                 required
               />
             </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] text-slate-500">Fee Paid (PKR, manual)</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={feePkr}
+                  onChange={(e) => setFeePkr(e.target.value)}
+                  placeholder="e.g. 15000"
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] text-slate-500">Invoice Number</label>
+                <input
+                  value={invoiceNumber}
+                  onChange={(e) => setInvoiceNumber(e.target.value)}
+                  placeholder="Fee invoice / challan no."
+                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-500">Renewal Alert (days before expiry)</label>
+              <input
+                type="number"
+                min={0}
+                max={180}
+                value={renewalNotifyDays}
+                onChange={(e) => setRenewalNotifyDays(e.target.value)}
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-500">Certificate Upload (Photo or PDF, max 3 MB)</label>
+              <label className="mt-1 flex cursor-pointer items-center gap-2 rounded-xl border border-dashed border-slate-300 bg-slate-50 px-3 py-2.5 text-xs font-semibold text-slate-600 hover:bg-slate-100">
+                <FileUp className="h-4 w-4 text-emerald-600" />
+                {documentName || 'Choose certificate file'}
+                <input
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,application/pdf"
+                  className="hidden"
+                  onChange={(e) => handleDocumentFile(e.target.files?.[0])}
+                />
+              </label>
+            </div>
             <button
               type="submit"
-              className="w-full rounded-xl bg-teal-500 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-teal-400"
+              className="w-full rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-700"
             >
               Save Certification
             </button>
           </form>
 
           <div className="space-y-3 lg:col-span-8">
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+              <h3 className="text-sm font-bold text-slate-900">Required Certificates in Pakistan</h3>
+              <div className="mt-2 space-y-1.5">
+                {(data?.requiredCertificates || []).map((r) => (
+                  <div key={r.certType} className="flex flex-wrap items-baseline gap-x-2 text-xs">
+                    <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${r.required ? 'bg-rose-100 text-rose-700' : 'bg-slate-100 text-slate-600'}`}>
+                      {r.required ? 'REQUIRED' : 'RECOMMENDED'}
+                    </span>
+                    <span className="font-semibold text-slate-800">{r.label}</span>
+                    <span className="text-slate-500">{r.note}</span>
+                  </div>
+                ))}
+              </div>
+              {(data?.kpis.missingRequiredCount ?? 0) > 0 && (
+                <div className="mt-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-800">
+                  {data?.kpis.missingRequiredCount} required certificate(s) missing or expired:{' '}
+                  {(data?.missingRequired || [])
+                    .slice(0, 6)
+                    .map((m) => `${m.staffName} (${CERT_LABELS[m.certType]})`)
+                    .join(', ')}
+                  {(data?.missingRequired || []).length > 6 ? '…' : ''}
+                  {(data?.missingBusinessLicences || []).map((m) => ` Business licence missing: ${m.label}.`).join('')}
+                </div>
+              )}
+            </div>
+            {(data?.renewalAlerts || []).length > 0 && (
+              <div className="rounded-2xl border border-rose-200 bg-rose-50 p-4">
+                <h3 className="text-sm font-bold text-rose-900">
+                  Renewal Alerts ({data?.renewalAlerts?.length})
+                </h3>
+                <div className="mt-2 space-y-1.5">
+                  {(data?.renewalAlerts || []).map((a) => (
+                    <div key={a.id} className="flex flex-wrap items-baseline gap-x-2 text-xs text-rose-900">
+                      <span className="font-semibold">{CERT_LABELS[a.certType] || a.certType}</span>
+                      <span>{a.staffName}</span>
+                      <span>
+                        {a.daysToExpiry < 0
+                          ? `expired ${Math.abs(a.daysToExpiry)} day(s) ago`
+                          : `expires in ${a.daysToExpiry} day(s)`}{' '}
+                        ({a.expiryDate})
+                      </span>
+                      {a.feePaisa ? <span>Last fee: Rs {Math.round(a.feePaisa / 100).toLocaleString()}</span> : null}
+                      {a.invoiceNumber ? <span>Invoice: {a.invoiceNumber}</span> : null}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
             {(data?.certifications || []).length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">
-                No staff certifications logged yet. Register PFA or Fire Safety cards on the left.
+              <div className="rounded-2xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500">
+                No staff certifications logged yet. Add the medical fitness certificate and PFA food handler card from the form.
               </div>
             ) : (
               (data?.certifications || []).map((c) => (
                 <div
                   key={c.id}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white shadow-sm p-4 text-xs"
                 >
                   <div>
-                    <div className="font-bold text-white">
+                    <div className="font-bold text-slate-900">
                       {c.staffName}{' '}
-                      <span className="text-[11px] font-normal text-slate-400">({c.staffRole})</span>
+                      <span className="text-[11px] font-normal text-slate-500">({c.staffRole})</span>
                     </div>
-                    <div className="mt-0.5 text-[11px] text-slate-300">
-                      {c.certType.replace(/_/g, ' ')} • <span className="font-mono">{c.certNumber}</span>
+                    <div className="mt-0.5 text-[11px] text-slate-600">
+                      {CERT_LABELS[c.certType] || c.certType.replace(/_/g, ' ')} • <span className="font-mono">{c.certNumber}</span>
                     </div>
-                    <div className="mt-0.5 text-[11px] text-slate-400">
+                    <div className="mt-0.5 text-[11px] text-slate-500">
                       Expires: {c.expiryDate} ({c.daysToExpiry >= 0 ? `${c.daysToExpiry}d left` : `${Math.abs(c.daysToExpiry)}d overdue`})
+                      {c.feePaisa ? ` • Fee: Rs ${Math.round(c.feePaisa / 100).toLocaleString()}` : ''}
+                      {c.invoiceNumber ? ` • Invoice: ${c.invoiceNumber}` : ''}
                     </div>
                   </div>
+                  <div className="flex items-center gap-2">
+                    {c.hasDocument && (
+                      <button
+                        type="button"
+                        onClick={() => void handleViewDocument(c)}
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
+                      >
+                        View Document
+                      </button>
+                    )}
                   <span
                     className={`rounded-full px-3 py-1 text-[11px] font-bold ${
                       c.status === 'EXPIRED'
-                        ? 'bg-rose-500/20 text-rose-300'
+                        ? 'bg-rose-100 text-rose-700'
                         : c.status === 'EXPIRING_SOON'
-                          ? 'bg-amber-500/20 text-amber-300'
-                          : 'bg-emerald-500/20 text-emerald-300'
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-emerald-100 text-emerald-800'
                     }`}
                   >
                     {c.status.replace(/_/g, ' ')}
                   </span>
+                  </div>
                 </div>
               ))
             )}
@@ -441,15 +666,15 @@ export function StaffTrainingSopHub({ ctx }: { ctx: SystemContextPayload }) {
         <div className="grid gap-6 lg:grid-cols-12">
           <form
             onSubmit={handleStartSop}
-            className="space-y-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-5 lg:col-span-4"
+            className="space-y-4 rounded-2xl border border-slate-200 bg-white shadow-sm p-5 lg:col-span-4"
           >
-            <h3 className="text-sm font-bold text-white">Start Shift SOP Checklist</h3>
+            <h3 className="text-sm font-bold text-slate-900">Start Shift SOP Checklist</h3>
             <div>
-              <label className="block text-[11px] text-slate-400">SOP Template</label>
+              <label className="block text-[11px] text-slate-500">SOP Template</label>
               <select
                 value={templateCode}
                 onChange={(e) => setTemplateCode(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
               >
                 {(data?.templates || []).map((t) => (
                   <option key={t.templateCode} value={t.templateCode}>
@@ -459,11 +684,11 @@ export function StaffTrainingSopHub({ ctx }: { ctx: SystemContextPayload }) {
               </select>
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400">Assigned Staff</label>
+              <label className="block text-[11px] text-slate-500">Assigned Staff</label>
               <select
                 value={sopStaffId}
                 onChange={(e) => setSopStaffId(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
               >
                 {(data?.staffList || []).map((s) => (
                   <option key={s.id} value={s.id}>
@@ -473,42 +698,42 @@ export function StaffTrainingSopHub({ ctx }: { ctx: SystemContextPayload }) {
               </select>
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400">Shift Label</label>
+              <label className="block text-[11px] text-slate-500">Shift Label</label>
               <input
                 value={shiftLabel}
                 onChange={(e) => setShiftLabel(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900"
               />
             </div>
             <button
               type="submit"
-              className="w-full rounded-xl bg-teal-500 px-4 py-2.5 text-xs font-bold text-slate-950 hover:bg-teal-400"
+              className="w-full rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-700"
             >
-              Start SOP Checklist Run
+              Start Checklist
             </button>
           </form>
 
           <div className="space-y-4 lg:col-span-8">
             {(data?.sopRuns || []).length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-500">
-                No SOP checklists started yet. Launch an Opening, Mid-Shift, or Closing SOP on the left.
+              <div className="rounded-2xl border border-dashed border-slate-300 p-8 text-center text-xs text-slate-500">
+                No SOP checklists started yet. Start an opening, mid-shift, or closing checklist from the form.
               </div>
             ) : (
               (data?.sopRuns || []).map((run) => (
                 <div
                   key={run.id}
-                  className="space-y-3 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 text-xs"
+                  className="space-y-3 rounded-2xl border border-slate-200 bg-white shadow-sm p-4 text-xs"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div>
-                      <span className="font-mono text-[11px] text-teal-300">{run.runCode}</span>{' '}
-                      <span className="font-bold text-white">{run.templateTitle}</span>
-                      <div className="text-[11px] text-slate-400">
+                      <span className="font-mono text-[11px] text-emerald-700">{run.runCode}</span>{' '}
+                      <span className="font-bold text-slate-900">{run.templateTitle}</span>
+                      <div className="text-[11px] text-slate-500">
                         {run.shiftLabel} • Assigned: {run.assignedStaffName} • {run.completionPct}% done
                       </div>
                     </div>
                     {run.status === 'SIGNED_OFF' ? (
-                      <span className="rounded-full bg-emerald-500/20 px-3 py-1 text-[11px] font-bold text-emerald-300">
+                      <span className="rounded-full bg-emerald-100 px-3 py-1 text-[11px] font-bold text-emerald-800">
                         Signed Off ({run.signedOffBy})
                       </span>
                     ) : (
@@ -525,9 +750,9 @@ export function StaffTrainingSopHub({ ctx }: { ctx: SystemContextPayload }) {
                     {run.items.map((it) => (
                       <label
                         key={it.id}
-                        className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2"
+                        className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2"
                       >
-                        <span className="flex items-center gap-2 text-slate-200">
+                        <span className="flex items-center gap-2 text-slate-700">
                           <input
                             type="checkbox"
                             checked={it.checked}
@@ -539,7 +764,7 @@ export function StaffTrainingSopHub({ ctx }: { ctx: SystemContextPayload }) {
                           </span>
                         </span>
                         {it.critical && (
-                          <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-bold text-rose-300">
+                          <span className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-bold text-rose-700">
                             CRITICAL
                           </span>
                         )}

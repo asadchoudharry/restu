@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { CurrencyCode, SendqonMessage, SystemContextPayload } from '../types/rektrs.ts';
 import { setActiveTenantHeader, setMemorySessionToken } from '../lib/firebase.ts';
+import { EnterprisePlatformOpsPanel } from './EnterprisePlatformOpsPanel.tsx';
 
 interface PlatformProps {
   ctx: SystemContextPayload;
@@ -20,12 +21,12 @@ interface PlatformProps {
 
 export const PlatformAdminConsole: React.FC<PlatformProps> = ({ ctx, onContextUpdate }) => {
   const [name, setName] = useState('');
-  const [branchName, setBranchName] = useState('');
   const [currency, setCurrency] = useState<CurrencyCode>('PKR');
   const [packageTier, setPackageTier] = useState<'STARTER' | 'GROWTH' | 'SCALE' | 'ENTERPRISE'>('GROWTH');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [consoleView, setConsoleView] = useState<'TENANTS' | 'ENTERPRISE_OPS'>('TENANTS');
 
   const tenants = ctx.tenants || [];
   const totalMrrPkr = useMemo(
@@ -35,8 +36,8 @@ export const PlatformAdminConsole: React.FC<PlatformProps> = ({ ctx, onContextUp
 
   const provisionTenant = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !branchName.trim()) {
-      setError('Enter both a restaurant brand name and flagship branch name.');
+    if (!name.trim()) {
+      setError('Enter the restaurant name.');
       return;
     }
     setBusy(true);
@@ -46,7 +47,7 @@ export const PlatformAdminConsole: React.FC<PlatformProps> = ({ ctx, onContextUp
       const res = await fetch('/api/v1/platform/tenants', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, branchName, currency, packageTier }),
+        body: JSON.stringify({ name, currency, packageTier }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -55,7 +56,6 @@ export const PlatformAdminConsole: React.FC<PlatformProps> = ({ ctx, onContextUp
       }
       onContextUpdate(data.context);
       setName('');
-      setBranchName('');
       setNotice(`Provisioned isolated tenant "${data.tenant.name}" (${data.tenant.currency} · ${data.tenant.packageTier}).`);
     } finally {
       setBusy(false);
@@ -110,12 +110,38 @@ export const PlatformAdminConsole: React.FC<PlatformProps> = ({ ctx, onContextUp
     <div className="space-y-6">
       <div>
         <h2 className="font-display text-xl font-extrabold text-slate-900">
-          Operqon Multi-Tenant Platform Console
+          Platform Settings
         </h2>
         <p className="text-xs text-slate-500">
-          Provision isolated restaurant tenants, meter Operqon App Store MRR, and switch active tenant workspaces live.
+          Provision isolated restaurant tenants, meter module subscription revenue, and switch active tenant workspaces live.
         </p>
       </div>
+
+      <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
+        <button
+          type="button"
+          onClick={() => setConsoleView('TENANTS')}
+          className={`rounded-lg px-4 py-2 text-xs font-bold transition ${
+            consoleView === 'TENANTS' ? 'bg-[#101820] text-[#C8F546]' : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          Tenants & Provisioning
+        </button>
+        <button
+          type="button"
+          onClick={() => setConsoleView('ENTERPRISE_OPS')}
+          className={`rounded-lg px-4 py-2 text-xs font-bold transition ${
+            consoleView === 'ENTERPRISE_OPS' ? 'bg-[#101820] text-[#C8F546]' : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          Enterprise Platform Operations
+        </button>
+      </div>
+
+      {consoleView === 'ENTERPRISE_OPS' ? (
+        <EnterprisePlatformOpsPanel />
+      ) : (
+        <>
 
       {/* KPI Strip */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -163,12 +189,6 @@ export const PlatformAdminConsole: React.FC<PlatformProps> = ({ ctx, onContextUp
             onChange={(e) => setName(e.target.value)}
             placeholder="Restaurant Brand (e.g. Islamabad Tikka House)"
             className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs font-medium outline-none focus:border-emerald-500 focus:bg-white lg:col-span-2"
-          />
-          <input
-            value={branchName}
-            onChange={(e) => setBranchName(e.target.value)}
-            placeholder="Flagship Branch (e.g. F-7 Markaz)"
-            className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs font-medium outline-none focus:border-emerald-500 focus:bg-white"
           />
           <div className="grid grid-cols-2 gap-2">
             <select
@@ -281,6 +301,8 @@ export const PlatformAdminConsole: React.FC<PlatformProps> = ({ ctx, onContextUp
           );
         })}
       </div>
+        </>
+      )}
     </div>
   );
 };

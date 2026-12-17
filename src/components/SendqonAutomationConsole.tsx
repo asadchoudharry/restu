@@ -130,7 +130,7 @@ export const SendqonAutomationConsole: React.FC<Props> = ({ ctx, onNotify }) => 
   const [editSaving, setEditSaving] = useState(false);
 
   const [testWf, setTestWf] = useState<WorkflowItem | null>(null);
-  const [testPhone, setTestPhone] = useState('03001234567');
+  const [testPhone, setTestPhone] = useState('');
   const [testName, setTestName] = useState('Amina Khan');
   const [testRunning, setTestRunning] = useState(false);
 

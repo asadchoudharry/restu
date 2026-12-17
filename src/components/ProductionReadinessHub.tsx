@@ -1,25 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import {
-  ShieldCheck,
-  AlertTriangle,
-  CheckCircle2,
-  RefreshCw,
-  Landmark,
-  Plus,
-  Database,
-  Lock,
-} from 'lucide-react';
+import { RefreshCw, Landmark, Plus } from 'lucide-react';
 import type { SystemContextPayload } from '../types/rektrs.ts';
-
-interface ProductionCheckItem {
-  id: string;
-  category: string;
-  title: string;
-  severity: 'CRITICAL' | 'HIGH' | 'MEDIUM';
-  passed: boolean;
-  detail: string;
-  remediation: string;
-}
 
 interface RegisteredBankAccount {
   id: string;
@@ -31,22 +12,14 @@ interface RegisteredBankAccount {
   coaAccountCode: string;
 }
 
-interface AuditPayload {
-  scorePct: number;
-  status: 'PRODUCTION_READY' | 'ACTION_REQUIRED';
-  passedCount: number;
-  totalChecks: number;
-  criticalFails: number;
-  checks: ProductionCheckItem[];
-  dropdownCatalog: {
-    bankAccounts: RegisteredBankAccount[];
-    branches: Array<{ id: string; branchCode: string; branchName: string }>;
-    coaAccounts: Array<{ code: string; name: string; type: string }>;
-  };
+interface CatalogPayload {
+  bankAccounts: RegisteredBankAccount[];
+  branches: Array<{ id: string; branchCode: string; branchName: string }>;
+  coaAccounts: Array<{ code: string; name: string; type: string }>;
 }
 
 export const ProductionReadinessHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx }) => {
-  const [data, setData] = useState<AuditPayload | null>(null);
+  const [data, setData] = useState<CatalogPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -64,27 +37,27 @@ export const ProductionReadinessHub: React.FC<{ ctx: SystemContextPayload }> = (
     'Faysal Bank', 'Allied Bank', 'Askari Bank', 'Standard Chartered',
     'SadaPay Business', 'NayaPay Business', 'JazzCash Merchant', 'Easypaisa Merchant',
   ];
-  const branchOptions = (data?.dropdownCatalog.branches && data.dropdownCatalog.branches.length > 0)
-    ? data.dropdownCatalog.branches.map((b) => b.branchName)
+  const branchOptions = (data?.branches && data.branches.length > 0)
+    ? data.branches.map((b) => b.branchName)
     : [ctx.branchName || 'Main Branch'];
 
-  const loadAudit = async () => {
+  const loadCatalog = async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/v1/production-readiness/audit', { credentials: 'include' });
+      const res = await fetch('/api/v1/production-readiness/dropdown-catalog', { credentials: 'include' });
       const body = await res.json();
-      if (!res.ok) throw new Error(body.error || 'Failed to run production readiness audit');
+      if (!res.ok) throw new Error(body.error || 'Failed to load bank accounts');
       setData(body);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Unable to load production readiness audit');
+      setError(e instanceof Error ? e.message : 'Unable to load bank accounts');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    void loadAudit();
+    void loadCatalog();
   }, []);
 
   const handleAddBank = async (e: React.FormEvent) => {
@@ -106,7 +79,7 @@ export const ProductionReadinessHub: React.FC<{ ctx: SystemContextPayload }> = (
       setBranchName('');
       setToast(`Registered ${body.account.bankName} (****${body.account.accountLast4}) in all dropdowns.`);
       setTimeout(() => setToast(null), 4000);
-      await loadAudit();
+      await loadCatalog();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to register bank account');
     }
@@ -115,7 +88,7 @@ export const ProductionReadinessHub: React.FC<{ ctx: SystemContextPayload }> = (
   if (loading && !data) {
     return (
       <div className="p-6 text-sm text-slate-500 flex items-center gap-2">
-        <RefreshCw className="w-4 h-4 animate-spin" /> Running Production Security, Database &amp; GL Audit...
+        <RefreshCw className="w-4 h-4 animate-spin" /> Loading bank accounts...
       </div>
     );
   }
@@ -125,20 +98,20 @@ export const ProductionReadinessHub: React.FC<{ ctx: SystemContextPayload }> = (
       <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
         <div>
           <div className="flex items-center gap-2">
-            <ShieldCheck className="w-5 h-5 text-emerald-600" />
+            <Landmark className="w-5 h-5 text-emerald-600" />
             <h2 className="text-lg font-bold text-slate-900">
-              Production Readiness Audit &amp; Traceable Bank/Account Registry
+              Bank Accounts
             </h2>
           </div>
           <p className="text-xs text-slate-500 mt-1">
-            Live verification of PostgreSQL TLS, RLS migrations, HMAC/AES keys, GL Trial Balance, and central dropdown registries.
+            Bank accounts used for reconciliation, cash deposits and IBFT payouts.
           </p>
         </div>
         <button
-          onClick={() => void loadAudit()}
+          onClick={() => void loadCatalog()}
           className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl bg-slate-950 text-white hover:bg-slate-800 cursor-pointer"
         >
-          <RefreshCw className="w-3.5 h-3.5" /> Re-Run Audit
+          <RefreshCw className="w-3.5 h-3.5" /> Refresh
         </button>
       </div>
 
@@ -151,72 +124,6 @@ export const ProductionReadinessHub: React.FC<{ ctx: SystemContextPayload }> = (
 
       {data && (
         <>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-            <div className="bg-white border border-slate-200 rounded-2xl p-4">
-              <div className="text-xs text-slate-500 font-medium">Readiness Score</div>
-              <div className="text-2xl font-black text-slate-900 mt-1">{data.scorePct}%</div>
-              <div className="text-[11px] text-slate-400">{data.passedCount} / {data.totalChecks} checks passed</div>
-            </div>
-            <div className="bg-white border border-slate-200 rounded-2xl p-4">
-              <div className="text-xs text-slate-500 font-medium">Deployment Gate</div>
-              <div className={`text-sm font-bold mt-2 ${data.status === 'PRODUCTION_READY' ? 'text-emerald-700' : 'text-amber-700'}`}>
-                {data.status === 'PRODUCTION_READY' ? 'PRODUCTION READY' : 'ACTION REQUIRED'}
-              </div>
-              <div className="text-[11px] text-slate-400 mt-0.5">{data.criticalFails} critical env item(s)</div>
-            </div>
-            <div className="bg-white border border-slate-200 rounded-2xl p-4">
-              <div className="text-xs text-slate-500 font-medium">Registered Bank Accounts</div>
-              <div className="text-2xl font-bold text-slate-900 mt-1">{data.dropdownCatalog.bankAccounts.length}</div>
-              <div className="text-[11px] text-slate-400">Dropdown-synced</div>
-            </div>
-            <div className="bg-white border border-slate-200 rounded-2xl p-4">
-              <div className="text-xs text-slate-500 font-medium">COA &amp; Branches</div>
-              <div className="text-2xl font-bold text-slate-900 mt-1">
-                {data.dropdownCatalog.coaAccounts.length} / {data.dropdownCatalog.branches.length}
-              </div>
-              <div className="text-[11px] text-slate-400">Traceable selectors</div>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            {/* Security & DB Checks */}
-            <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-3 shadow-sm">
-              <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-                <Database className="w-4 h-4 text-emerald-600" /> System, Database &amp; Security Checks
-              </div>
-              <div className="space-y-2.5">
-                {data.checks.map((chk) => (
-                  <div
-                    key={chk.id}
-                    className={`p-3 rounded-xl border text-xs ${
-                      chk.passed ? 'bg-emerald-50/50 border-emerald-200' : 'bg-amber-50/70 border-amber-200'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-bold text-slate-900 flex items-center gap-1.5">
-                        {chk.passed ? (
-                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                        ) : (
-                          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                        )}
-                        {chk.title}
-                      </span>
-                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-white border border-slate-200 text-slate-600">
-                        {chk.category} · {chk.severity}
-                      </span>
-                    </div>
-                    <p className="text-slate-700 mt-1">{chk.detail}</p>
-                    {!chk.passed && (
-                      <p className="text-amber-800 font-medium mt-1 flex items-center gap-1">
-                        <Lock className="w-3 h-3" /> {chk.remediation}
-                      </p>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            {/* Registered Bank Accounts (Auto-populates Dropdowns) */}
             <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-4 shadow-sm h-fit">
               <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
                 <Landmark className="w-4 h-4 text-emerald-600" /> Registered Bank Accounts (Dropdown Master)
@@ -226,7 +133,7 @@ export const ProductionReadinessHub: React.FC<{ ctx: SystemContextPayload }> = (
               </p>
 
               <div className="space-y-2">
-                {data.dropdownCatalog.bankAccounts.map((b) => (
+                {data.bankAccounts.map((b) => (
                   <div key={b.id} className="p-3 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-2 text-xs">
                     <div>
                       <div className="font-bold text-slate-900">
@@ -285,8 +192,8 @@ export const ProductionReadinessHub: React.FC<{ ctx: SystemContextPayload }> = (
                   onChange={(e) => setCoaAccountCode(e.target.value)}
                   className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white font-semibold"
                 >
-                  {(data?.dropdownCatalog.coaAccounts && data.dropdownCatalog.coaAccounts.length > 0)
-                    ? data.dropdownCatalog.coaAccounts.map((acc) => (
+                  {(data?.coaAccounts && data.coaAccounts.length > 0)
+                    ? data.coaAccounts.map((acc) => (
                         <option key={acc.code} value={acc.code}>GL {acc.code} — {acc.name}</option>
                       ))
                     : (
@@ -310,7 +217,6 @@ export const ProductionReadinessHub: React.FC<{ ctx: SystemContextPayload }> = (
                 </button>
               </form>
             </div>
-          </div>
         </>
       )}
     </div>
