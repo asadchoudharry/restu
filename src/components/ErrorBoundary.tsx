@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RefreshCw, ShieldAlert } from 'lucide-react';
+import { isChunkLoadError, recoverFromStaleChunk } from '../lib/chunk-recovery.ts';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -24,6 +25,7 @@ export class ErrorBoundary extends React.Component<
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
     console.error('[Rektrs ErrorBoundary]', error, info.componentStack);
+    if (isChunkLoadError(error)) void recoverFromStaleChunk();
   }
 
   handleReload = () => {

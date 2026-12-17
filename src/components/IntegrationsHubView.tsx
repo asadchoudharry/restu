@@ -298,7 +298,7 @@ export const IntegrationsHubView: React.FC<Props> = ({
       setEditingProvider(null);
       setSecretKey('');
       setGeneratedSecretVisible(false);
-      onNotify(`${spec.label} credentials saved and encrypted in Cloud SQL.`, 'success');
+      onNotify(`${spec.label} credentials saved securely.`, 'success');
     } catch {
       onNotify('Network error saving integration configuration.', 'error');
     } finally {
@@ -422,7 +422,7 @@ export const IntegrationsHubView: React.FC<Props> = ({
           <div className="text-xs text-slate-500 mt-1">
             {errorCount > 0
               ? `${errorCount} adapter(s) reported errors`
-              : 'Real HTTP adapters · zero mock fallbacks'}
+              : 'Connected services'}
           </div>
         </div>
 

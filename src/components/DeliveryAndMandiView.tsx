@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bike,
@@ -17,6 +17,7 @@ import {
   MessageSquare,
   ScanBarcode,
 } from 'lucide-react';
+import { BuyerCentreView } from './BuyerCentreView.tsx';
 import type { CorporateAccount, SystemContextPayload } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
 import { printElementInIsolation } from '../utils/printDocument.ts';
@@ -31,12 +32,17 @@ interface DeliveryAndMandiViewProps {
   mode: 'DELIVERY' | 'INVENTORY' | 'CUSTOMERS';
   ctx: SystemContextPayload;
   onRefresh: (next: SystemContextPayload) => void;
+  initialInvTab?: 'STOCK' | 'MANDI' | 'MARGIN' | 'AUDIT' | 'LOGS' | 'BUYER' | 'CONTACTS';
+  /** Owner menu split: stock/waste/count/logs live in Warehouse & Inventory; Mandi buying lives in Buyer Centre (Suppliers). */
+  invScope?: 'WAREHOUSE' | 'BUYER' | 'CONTACTS' | 'ALL';
 }
 
 export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
   mode,
   ctx,
   onRefresh,
+  initialInvTab,
+  invScope = 'ALL',
 }) => {
   const [toast, setToast] = useState<string | null>(null);
 
@@ -47,9 +53,31 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
   const [newRiderName, setNewRiderName] = useState('');
   const [newRiderPhone, setNewRiderPhone] = useState('');
   const [newRiderPlate, setNewRiderPlate] = useState('');
-  const [newRiderZone, setNewRiderZone] = useState('Gulberg');
+  const [newRiderZone, setNewRiderZone] = useState('');
+  const [newRiderFloatPkr, setNewRiderFloatPkr] = useState('');
+  const [settleCountedPkr, setSettleCountedPkr] = useState<Record<string, string>>({});
+  const [settleDisposition, setSettleDisposition] = useState<Record<string, 'RETURN' | 'CARRY'>>({});
   const [callerCustId, setCallerCustId] = useState(ctx.customers[0]?.id || '');
-  const [callerZoneIdx, setCallerZoneIdx] = useState(1);
+  const [callerZoneIdx, setCallerZoneIdx] = useState(0);
+  const [tenantZones, setTenantZones] = useState<Array<{ label: string; feePaisa: number }>>([]);
+  useEffect(() => {
+    let active = true;
+    fetch('/api/v1/pipeline/delivery/config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { zones?: Array<{ zoneName?: string; feePaisa?: number; isActive?: boolean }> } | null) => {
+        if (!active || !Array.isArray(data?.zones)) return;
+        setTenantZones(
+          data.zones
+            .filter((z) => z.isActive !== false && z.zoneName)
+            .map((z) => ({ label: String(z.zoneName), feePaisa: Number(z.feePaisa) || 0 }))
+        );
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const [addrQuery, setAddrQuery] = useState('');
   const [addrBusy, setAddrBusy] = useState(false);
   const [addrResults, setAddrResults] = useState<
@@ -62,16 +90,26 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
     }>
   >([]);
   const [pickedCustomZone, setPickedCustomZone] = useState<{ label: string; feePaisa: number } | null>(null);
-  const [callerLines, setCallerLines] = useState<{ itemId: string; qty: number }[]>([
-    { itemId: ctx.catalog[0]?.id || 'item-zinger', qty: 2 },
-  ]);
+  const [callerLines, setCallerLines] = useState<{ itemId: string; qty: number }[]>([]);
   const [callerAddItemId, setCallerAddItemId] = useState(ctx.catalog[1]?.id || ctx.catalog[0]?.id || '');
 
   // Quick Mandi state (M-04)
   const [mandiIngId, setMandiIngId] = useState(ctx.ingredients[2]?.id || ctx.ingredients[0]?.id || '');
-  const [mandiQty, setMandiQty] = useState('10');
-  const [mandiCashPkr, setMandiCashPkr] = useState('1800');
+  const [mandiQty, setMandiQty] = useState('');
+  const [mandiRatePkr, setMandiRatePkr] = useState('');
+  const [mandiSupplier, setMandiSupplier] = useState('');
+  const [mandiWarehouseId, setMandiWarehouseId] = useState('');
+  const [mandiWarehouses, setMandiWarehouses] = useState<Array<{ id: string; name: string }>>([]);
+  const [mandiPayment, setMandiPayment] = useState<'TILL' | 'SAFE' | 'BANK' | 'CREDIT'>('TILL');
+  useEffect(() => { fetch('/api/v1/warehouses').then((r) => r.ok ? r.json() : null).then((d) => { if (d?.warehouses) { setMandiWarehouses(d.warehouses); setMandiWarehouseId((prev) => prev || d.warehouses[0]?.id || ''); } }).catch(() => undefined); }, []);
+  const mandiCashPkr = String(Math.round((Number(mandiQty) || 0) * (Number(mandiRatePkr) || 0)));
+  const setMandiCashPkr = (_v: string) => undefined;
   const [grnScannerOpen, setGrnScannerOpen] = useState(false);
+  const [newRawName, setNewRawName] = useState('');
+  const [newRawUnit, setNewRawUnit] = useState<'kg' | 'ltr' | 'pcs'>('kg');
+  const [newRawCategory, setNewRawCategory] = useState('');
+  const [newRawRatePkr, setNewRawRatePkr] = useState('');
+  const [newRawReorder, setNewRawReorder] = useState('');
 
   // Wastage / Staff Meal state (M-04)
   const [wasteType, setWasteType] = useState<'WASTAGE' | 'STAFF_MEAL'>('WASTAGE');
@@ -96,7 +134,10 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
   const [corpEmpDraft, setCorpEmpDraft] = useState<Record<string, { name: string; department: string; capPkr: string }>>({});
 
   // Mandi & Inventory Tab + Physical Stock Count + Mandi Impact state (M-04)
-  const [invTab, setInvTab] = useState<'STOCK' | 'MARGIN' | 'AUDIT' | 'LOGS'>('MARGIN');
+  const [invTab, setInvTab] = useState<'STOCK' | 'MANDI' | 'MARGIN' | 'AUDIT' | 'LOGS' | 'BUYER' | 'CONTACTS'>(
+    initialInvTab || (invScope === 'WAREHOUSE' ? 'STOCK' : invScope === 'BUYER' ? 'BUYER' : invScope === 'CONTACTS' ? 'CONTACTS' : 'MARGIN')
+  );
+  useEffect(() => { if (initialInvTab) setInvTab(initialInvTab); }, [initialInvTab]);
   const [lastMandiImpact, setLastMandiImpact] = useState<{
     ingredientName: string;
     oldAvgCostPaisa: number;
@@ -210,12 +251,8 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                 }}
                 className="h-10 px-3 border border-slate-300 rounded-lg text-xs font-semibold"
               >
-                {[
-                  { label: 'Gulberg III · 2.1 km', feePaisa: 0 },
-                  { label: 'DHA Phase 5 · 4.2 km', feePaisa: 15000 },
-                  { label: 'Model Town · 5.4 km', feePaisa: 15000 },
-                  { label: 'Johar Town · 7.5 km', feePaisa: 25000 },
-                ].map((z, idx) => (
+                {tenantZones.length === 0 && <option value={0}>No delivery zones configured — fee Rs 0</option>}
+                {tenantZones.map((z, idx) => (
                   <option key={z.label} value={idx}>
                     {z.label} — Fee {z.feePaisa === 0 ? 'FREE' : formatPKR(z.feePaisa)}
                   </option>
@@ -251,6 +288,12 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
               </div>
             </div>
 
+            {tenantZones.length === 0 && (
+              <p className="text-xs text-amber-700">
+                No delivery zones configured for this branch yet — delivery fee is Rs 0. Add zones in Delivery Zones settings.
+              </p>
+            )}
+
             {/* Zero-Quota Road Distance & Auto Delivery Fee Estimator */}
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
               <div className="flex flex-wrap items-center gap-2">
@@ -259,7 +302,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                   type="text"
                   value={addrQuery}
                   onChange={(e) => setAddrQuery(e.target.value)}
-                  placeholder="Lookup customer area (e.g. Liberty, DHA Phase 3, Bahria Town) for instant km & fee..."
+                  placeholder="Lookup customer area for an approximate distance and fee estimate..."
                   className="flex-1 min-w-[200px] h-9 px-3 bg-white border border-slate-200 rounded-md text-xs"
                 />
                 <button
@@ -284,7 +327,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
               </div>
               {pickedCustomZone && (
                 <p className="text-xs font-semibold text-emerald-800 font-mono-tabular">
-                  Selected Zone: {pickedCustomZone.label} · Auto Fee: {pickedCustomZone.feePaisa === 0 ? 'FREE (0–3 km)' : formatPKR(pickedCustomZone.feePaisa)}
+                  Selected Area: {pickedCustomZone.label} · Estimated Fee (verify before confirming): {pickedCustomZone.feePaisa === 0 ? 'Rs 0 (no fee estimated)' : formatPKR(pickedCustomZone.feePaisa)}
                 </p>
               )}
               {addrResults.length > 0 && (
@@ -298,7 +341,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                           label: `${r.label} · ${r.roadDistanceKm} km`,
                           feePaisa: r.deliveryFeePaisa,
                         });
-                        notify(`Applied ${r.label} (${r.roadDistanceKm} km, ETA ${r.etaMinutes}m)`);
+                        notify(`Estimate applied for ${r.label} (${r.roadDistanceKm} km approx.) — verify the fee before confirming`);
                       }}
                       className="text-left rounded-md border border-slate-200 bg-white hover:border-emerald-500 px-3 py-2 text-xs cursor-pointer"
                     >
@@ -306,7 +349,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                       <div className="text-[11px] text-slate-600 font-mono-tabular mt-0.5">
                         {r.roadDistanceKm} km · ETA {r.etaMinutes}m ·{' '}
                         <span className="font-bold text-emerald-700">
-                          {r.deliveryFeePaisa === 0 ? 'FREE' : formatPKR(r.deliveryFeePaisa)}
+                          {r.roadDistanceKm > 0 ? (r.deliveryFeePaisa === 0 ? 'FREE' : formatPKR(r.deliveryFeePaisa)) : 'Fee not estimated'}
                         </span>
                       </div>
                     </button>
@@ -339,19 +382,13 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
               <button
                 type="button"
                 onClick={async () => {
-                  const zones = [
-                    { label: 'Gulberg III · 2.1 km', feePaisa: 0 },
-                    { label: 'DHA Phase 5 · 4.2 km', feePaisa: 15000 },
-                    { label: 'Model Town · 5.4 km', feePaisa: 15000 },
-                    { label: 'Johar Town · 7.5 km', feePaisa: 25000 },
-                  ];
-                  const z = pickedCustomZone || zones[callerZoneIdx] || zones[1];
+                  const z = pickedCustomZone || tenantZones[callerZoneIdx] || { label: '', feePaisa: 0 };
                   const res = await fetch('/api/v1/delivery/call-intake', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                       customerId: callerCustId,
-                      zoneLabel: z.label,
+                      zoneLabel: z.label || 'Delivery area not entered',
                       feePaisa: z.feePaisa,
                       items: callerLines,
                     }),
@@ -380,7 +417,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                       const res = await fetch('/api/v1/delivery/auto-assign-all', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ etaMinutes: 30 }),
+                        body: JSON.stringify({}),
                       });
                       const data = await res.json();
                       if (!res.ok) return notify(data.message || 'Auto-assign failed');
@@ -412,7 +449,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                         </div>
                         <p className="text-xs text-slate-500 flex items-center gap-1.5">
                           <MapPin className="w-3.5 h-3.5" />
-                          <span>{ord.deliveryZone || 'DHA Phase 5 · 4.2 km'} · Fee {formatPKR(ord.deliveryFeePaisa)}</span>
+                          <span>{ord.deliveryZone || 'Delivery area not entered'} · Fee {formatPKR(ord.deliveryFeePaisa)}</span>
                         </p>
 
                         {assignedRider ? (
@@ -455,7 +492,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                                 const res = await fetch('/api/v1/delivery/auto-assign', {
                                   method: 'POST',
                                   headers: { 'Content-Type': 'application/json' },
-                                  body: JSON.stringify({ orderId: ord.id, etaMinutes: 30 }),
+                                  body: JSON.stringify({ orderId: ord.id }),
                                 });
                                 const data = await res.json();
                                 if (!res.ok) return notify(data.message || 'No available rider');
@@ -516,7 +553,14 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                     <input
                       value={newRiderZone}
                       onChange={(e) => setNewRiderZone(e.target.value)}
-                      placeholder="Home Zone (e.g. Gulberg)"
+                      placeholder="Home Zone"
+                      className="h-9 px-2.5 bg-white border border-slate-300 rounded-md"
+                    />
+                    <input
+                      value={newRiderFloatPkr}
+                      onChange={(e) => setNewRiderFloatPkr(e.target.value)}
+                      placeholder="Opening Float (Rs, optional)"
+                      inputMode="numeric"
                       className="h-9 px-2.5 bg-white border border-slate-300 rounded-md"
                     />
                   </div>
@@ -540,6 +584,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                             phone: newRiderPhone.trim(),
                             bikePlate: newRiderPlate.trim() || undefined,
                             zone: newRiderZone.trim() || undefined,
+                            openingFloatPkr: Number(newRiderFloatPkr) || 0,
                           }),
                         });
                         const data = await res.json();
@@ -548,6 +593,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                         setNewRiderName('');
                         setNewRiderPhone('');
                         setNewRiderPlate('');
+                        setNewRiderFloatPkr('');
                         setShowAddRider(false);
                         notify(`Added rider ${data.rider?.name}!`);
                       }}
@@ -593,20 +639,86 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex justify-end">
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <select
+                          value={settleDisposition[rider.id] || 'RETURN'}
+                          onChange={(e) =>
+                            setSettleDisposition((prev) => ({
+                              ...prev,
+                              [rider.id]: e.target.value as 'RETURN' | 'CARRY',
+                            }))
+                          }
+                          className="h-9 px-2 bg-white border border-slate-300 rounded-md text-xs"
+                          aria-label="Float disposition"
+                        >
+                          <option value="RETURN">Return float</option>
+                          <option value="CARRY">Carry float</option>
+                        </select>
+                        <input
+                          value={settleCountedPkr[rider.id] ?? ''}
+                          onChange={(e) =>
+                            setSettleCountedPkr((prev) => ({ ...prev, [rider.id]: e.target.value }))
+                          }
+                          placeholder={`Counted Rs (expected ${Math.round(
+                            ((settleDisposition[rider.id] || 'RETURN') === 'RETURN'
+                              ? expectedTotal
+                              : rider.codCollectedPaisa) / 100
+                          )})`}
+                          inputMode="numeric"
+                          className="h-9 w-44 px-2.5 bg-white border border-slate-300 rounded-md text-xs"
+                        />
                         <button
                           type="button"
-                          disabled={rider.codCollectedPaisa === 0 && rider.assignedOrderIds.length === 0}
+                          disabled={expectedTotal === 0 && rider.assignedOrderIds.length === 0}
                           onClick={async () => {
-                            const res = await fetch('/api/v1/delivery/settle-rider', {
-                              method: 'POST',
-                              headers: { 'Content-Type': 'application/json' },
-                              body: JSON.stringify({ riderId: rider.id }),
-                            });
-                            if (res.ok) {
-                              onRefresh(await res.json());
-                              notify(`Settled Rider ${rider.name} COD cash to Till & Ledger`);
+                            const disposition = settleDisposition[rider.id] || 'RETURN';
+                            const expected =
+                              disposition === 'RETURN' ? expectedTotal : rider.codCollectedPaisa;
+                            const countedRaw = (settleCountedPkr[rider.id] ?? '').trim();
+                            const countedPaisa =
+                              countedRaw === '' ? expected : Math.round(Number(countedRaw) * 100);
+                            let varianceReason: string | undefined;
+                            if (countedPaisa !== expected) {
+                              varianceReason =
+                                window.prompt(
+                                  `Counted cash differs from expected by Rs ${Math.round(
+                                    Math.abs(countedPaisa - expected) / 100
+                                  )}. Enter the variance reason:`
+                                ) || undefined;
+                              if (!varianceReason) return notify('Variance reason is required to settle');
                             }
+                            const doSettle = async (forceSettle: boolean) => {
+                              const res = await fetch('/api/v1/delivery/settle-rider', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                  riderId: rider.id,
+                                  countedCashPaisa: countedPaisa,
+                                  floatDisposition: disposition,
+                                  varianceReason,
+                                  forceSettle,
+                                }),
+                              });
+                              const data = await res.json().catch(() => ({}));
+                              return { res, data };
+                            };
+                            let { res, data } = await doSettle(false);
+                            if (!res.ok && data.error === 'RIDER_ORDERS_PENDING') {
+                              const ok = window.confirm(
+                                `${data.message}\n\nForce-settle these orders as paid?`
+                              );
+                              if (!ok) return notify(data.message);
+                              if (!varianceReason) {
+                                varianceReason =
+                                  window.prompt('Enter the force-settle reason:') || undefined;
+                                if (!varianceReason) return notify('Force-settle reason is required');
+                              }
+                              ({ res, data } = await doSettle(true));
+                            }
+                            if (!res.ok) return notify(data.message || 'Could not settle rider');
+                            onRefresh(data);
+                            setSettleCountedPkr((prev) => ({ ...prev, [rider.id]: '' }));
+                            notify(`Settled Rider ${rider.name} cash to Till & Ledger`);
                           }}
                           className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-semibold rounded-lg cursor-pointer"
                         >
@@ -650,18 +762,43 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
         <div className="max-w-7xl mx-auto space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h2 className="text-xl font-bold text-slate-900">Mandi Purchasing, Recipe Costing &amp; Margin Analytics</h2>
+              <h2 className="text-xl font-bold text-slate-900">
+                {invScope === 'WAREHOUSE'
+                  ? 'Warehouse & Inventory'
+                  : invScope === 'BUYER'
+                    ? 'Buyer Centre (Suppliers)'
+                    : invScope === 'CONTACTS'
+                      ? 'Contacts'
+                      : 'Warehouse & Inventory'}
+              </h2>
               <p className="text-sm text-slate-500">
-                Ingredient-level recipe costing that recalculates automatically whenever Mandi stock prices fluctuate
+                {invScope === 'WAREHOUSE'
+                  ? 'Stock, wastage, stock count and inventory movements'
+                  : invScope === 'BUYER'
+                    ? 'Suppliers, Mandi purchasing, purchase orders and payments'
+                    : 'Customers and suppliers'}
               </p>
             </div>
-            <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
-              {[
-                { id: 'MARGIN' as const, label: 'Recipe Costing Calculator' },
-                { id: 'STOCK' as const, label: 'Mandi Buy, Wastage & Stock' },
-                { id: 'AUDIT' as const, label: 'Stock Count & Variance' },
-                { id: 'LOGS' as const, label: 'Movement Audit Log' },
-              ].map((t) => (
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+              {(invScope === 'WAREHOUSE'
+                ? [
+                    { id: 'STOCK' as const, label: 'Stock & Wastage' },
+                    { id: 'AUDIT' as const, label: 'Stock Count & Variance' },
+                    { id: 'LOGS' as const, label: 'Movement Audit Log' },
+                  ]
+                : invScope === 'BUYER'
+                  ? [
+                      { id: 'BUYER' as const, label: 'Buyer Centre (Suppliers)' },
+                      { id: 'MANDI' as const, label: 'Mandi Purchase' },
+                    ]
+                  : invScope === 'CONTACTS'
+                    ? [{ id: 'CONTACTS' as const, label: 'Contacts' }]
+                    : [
+                        { id: 'STOCK' as const, label: 'Stock & Wastage' },
+                        { id: 'AUDIT' as const, label: 'Stock Count & Variance' },
+                        { id: 'LOGS' as const, label: 'Movement Audit Log' },
+                          ]
+              ).map((t) => (
                 <button
                   key={t.id}
                   type="button"
@@ -676,6 +813,8 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
             </div>
           </div>
 
+          {invTab === 'BUYER' && <BuyerCentreView ctx={ctx} mode="BUYER" notify={notify} />}
+          {invTab === 'CONTACTS' && <BuyerCentreView ctx={ctx} mode="CONTACTS" notify={notify} />}
           {invTab === 'MARGIN' && (
             <RecipeCostingCalculator ctx={ctx} onRefresh={onRefresh} notify={notify} />
           )}
@@ -693,14 +832,14 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                         {log.ingredientName} · <span className="text-xs text-slate-500">{log.type}</span>
                       </p>
                       <p className="text-xs text-slate-500">
-                        {log.reason} · Authorized by {log.authorizedBy}
+                        {log.reason || '—'}{log.authorizedBy ? ` · Authorized by ${log.authorizedBy}` : ''}
                       </p>
                     </div>
                     <div className="text-right font-mono-tabular">
-                      <p className={`font-bold ${log.qtyDelta >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>
-                        {log.qtyDelta >= 0 ? '+' : ''}{log.qtyDelta} {log.unit}
+                      <p className={`font-bold ${(log.qtyDelta ?? (log as { qty?: number }).qty ?? 0) >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>
+                        {(log.qtyDelta ?? (log as { qty?: number }).qty ?? 0) >= 0 ? '+' : ''}{log.qtyDelta ?? (log as { qty?: number }).qty ?? '—'} {log.unit || '—'}
                       </p>
-                      <p className="text-xs text-slate-500">{formatPKR(log.costPaisa)}</p>
+                      <p className="text-xs text-slate-500">{log.costPaisa ? formatPKR(log.costPaisa) : '—'}</p>
                     </div>
                   </div>
                 ))}
@@ -795,15 +934,72 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
             </div>
           )}
 
-          {invTab === 'STOCK' && (
+          {(invTab === 'STOCK' || invTab === 'MANDI') && (
             <>
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="grid grid-cols-1 gap-6">
+                {invTab === 'MANDI' && (
+                <>
+                {/* Add Raw Item master — stock starts at 0, purchase adds stock */}
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div className="flex items-center gap-2">
+                <Plus className="w-5 h-5 text-emerald-700" />
+                <h3 className="text-base font-bold text-slate-900">Add Raw Item</h3>
+              </div>
+              <p className="text-xs text-slate-500">Add the raw item first. Stock starts at 0 and increases only when you record a Mandi purchase or receipt below.</p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Raw Item Name</label>
+                  <input value={newRawName} onChange={(e) => setNewRawName(e.target.value)} placeholder="e.g. Chicken, Beef, Tomatoes" className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Unit</label>
+                  <select value={newRawUnit} onChange={(e) => setNewRawUnit(e.target.value as 'kg' | 'ltr' | 'pcs')} className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm">
+                    <option value="kg">kg</option>
+                    <option value="ltr">ltr</option>
+                    <option value="pcs">pcs</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Category</label>
+                  <input value={newRawCategory} onChange={(e) => setNewRawCategory(e.target.value)} placeholder="e.g. Meat, Vegetables, Dairy" className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Rate (PKR per unit)</label>
+                  <input type="number" value={newRawRatePkr} onChange={(e) => setNewRawRatePkr(e.target.value)} className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular" />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Reorder Level</label>
+                  <input type="number" value={newRawReorder} onChange={(e) => setNewRawReorder(e.target.value)} className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular" />
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await fetch('/api/v1/inventory/ingredients', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: newRawName, unit: newRawUnit, category: newRawCategory, ratePkr: Number(newRawRatePkr || 0), reorderLevel: Number(newRawReorder || 0) }),
+                  });
+                  const data = await res.json();
+                  if (!res.ok) return notify(data.message);
+                  onRefresh(data);
+                  setNewRawName(''); setNewRawCategory(''); setNewRawRatePkr(''); setNewRawReorder('');
+                  notify('Raw item added with 0 stock. Record a purchase to add stock.');
+                }}
+                className="w-full min-h-[48px] bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg cursor-pointer"
+              >
+                Add Raw Item (0 Stock)
+              </button>
+              {ctx.ingredients.length === 0 && (
+                <p className="text-xs text-slate-500">No raw items yet. Add your first raw item above.</p>
+              )}
+            </div>
                 {/* Screen 14A: Quick Mandi Petty-Cash Purchase */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <ShoppingBasket className="w-5 h-5 text-emerald-700" />
-                  <h3 className="text-base font-bold text-slate-900">Quick Mandi Petty-Cash Purchase</h3>
+                  <h3 className="text-base font-bold text-slate-900">Mandi Purchase</h3>
                 </div>
                 <button
                   type="button"
@@ -839,11 +1035,11 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                   />
                 </div>
                 <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-600 mb-1">Total Cash Paid (PKR)</label>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">Rate (PKR per unit)</label>
                   <input
                     type="number"
-                    value={mandiCashPkr}
-                    onChange={(e) => setMandiCashPkr(e.target.value)}
+                    value={mandiRatePkr}
+                    onChange={(e) => setMandiRatePkr(e.target.value)}
                     className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular"
                   />
                 </div>
@@ -869,6 +1065,12 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                   </span>
                 </div>
               )}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div><label className="block text-xs font-medium text-slate-600 mb-1">Supplier / Shop</label><input value={mandiSupplier} onChange={(e) => setMandiSupplier(e.target.value)} placeholder="Supplier name" className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm" /></div>
+                <div><label className="block text-xs font-medium text-slate-600 mb-1">Receive in Warehouse</label><select value={mandiWarehouseId} onChange={(e) => setMandiWarehouseId(e.target.value)} className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm">{mandiWarehouses.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}</select></div>
+                <div><label className="block text-xs font-medium text-slate-600 mb-1">Paid From</label><select value={mandiPayment} onChange={(e) => setMandiPayment(e.target.value as typeof mandiPayment)} className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm"><option value="TILL">Till Cash</option><option value="SAFE">Cash in Safe</option><option value="BANK">Bank</option><option value="CREDIT">Credit (Supplier Payable)</option></select></div>
+              </div>
+              <p className="text-xs text-slate-600">Total: <strong>Rs {Number(mandiCashPkr || 0).toLocaleString()}</strong> — stock, warehouse balance and ledger update together.</p>
               <button
                 type="button"
                 onClick={async () => {
@@ -878,7 +1080,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                     body: JSON.stringify({
                       ingredientId: mandiIngId,
                       qty: Number(mandiQty),
-                      totalCostPaisa: Math.round(Number(mandiCashPkr) * 100),
+                      totalCostPaisa: Math.round(Number(mandiCashPkr) * 100), supplierName: mandiSupplier, warehouseId: mandiWarehouseId, paymentSource: mandiPayment,
                     }),
                   });
                   const data = await res.json();
@@ -908,7 +1110,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                 }}
                 className="w-full min-h-[48px] bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg cursor-pointer"
               >
-                Save &amp; Deduct Till Cash
+                Save Mandi Purchase
               </button>
               {lastMandiImpact && (
                 <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -922,6 +1124,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                       {lastMandiImpact.topDishSummary ? ` · ${lastMandiImpact.topDishSummary}` : ''}
                     </p>
                   </div>
+                  {invScope !== 'BUYER' && (
                   <button
                     type="button"
                     onClick={() => setInvTab('MARGIN')}
@@ -929,10 +1132,27 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                   >
                     Inspect Costing
                   </button>
+                  )}
                 </div>
               )}
+              <div className="border-t border-slate-100 pt-3">
+                <div className="flex items-center justify-between"><h4 className="text-sm font-bold text-slate-900">Recent Mandi Purchases</h4>
+                <button type="button" onClick={() => printElementInIsolation(document.getElementById('mandi-purchase-list'), { title: 'Mandi Purchases' })} className="text-xs font-semibold text-emerald-700">Print List</button></div>
+                <div id="mandi-purchase-list" className="mt-2 space-y-1 text-xs">
+                  {ctx.stockLogs.filter((l) => l.type === 'MANDI_PURCHASE').slice(0, 20).map((l) => (
+                    <div key={l.id} className="flex flex-wrap justify-between gap-2 border-b border-slate-50 py-1">
+                      <span>{new Date(l.createdAt).toLocaleString()} · {l.ingredientName} {l.qtyDelta}{l.unit}</span>
+                      <span>{formatPKR(l.costPaisa)} · {l.reason || ''}</span>
+                    </div>
+                  ))}
+                  {ctx.stockLogs.filter((l) => l.type === 'MANDI_PURCHASE').length === 0 && <p className="text-slate-500">No mandi purchases recorded yet.</p>}
+                </div>
+              </div>
             </div>
-
+                </>
+                )}
+                {invTab === 'STOCK' && (
+            <>
             {/* Screen 14B: Wastage & Staff Meal Log */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
               <div className="flex items-center gap-2">
@@ -1038,8 +1258,12 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                 Authorize & Post Adjustment
               </button>
             </div>
+            </>
+                )}
           </div>
 
+          {invTab === 'STOCK' && (
+          <>
           {/* Live Stock Table */}
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
@@ -1112,6 +1336,8 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
               </table>
             </div>
           </div>
+          </>
+          )}
             </>
           )}
         </div>
@@ -1289,10 +1515,10 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
           <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
             <h3 className="text-base font-bold text-slate-900 flex items-center gap-2">
               <Building2 className="w-4 h-4 text-blue-600" />
-              <span>Corporate Monthly Khata Accounts (M-07)</span>
+              <span>Corporate Monthly Khata Accounts</span>
             </h3>
             {!corpActive ? (
-              <p className="text-sm text-slate-500">Module M-07 is disabled. Enable it in Operqon App Store.</p>
+              <p className="text-sm text-slate-500">This module is disabled. Enable it in Modules & Plugins.</p>
             ) : (
               <div className="space-y-4">
                 {ctx.corporates.map((corp) => (
@@ -1508,7 +1734,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                   if (!res.ok) return notify(data.message || 'Could not issue gift card');
                   onRefresh(data.context);
                   setGcRecipient('');
-                  notify(`Issued Gift Card ${data.card.code} (${formatPKR(data.card.balancePaisa)}) & posted liability journal`);
+                  notify(`Gift card issued. Code: ${data.issuedCode} · PIN: ${data.issuedPin} — share these with the recipient now; they are shown only once.`);
                 }}
                 className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg cursor-pointer"
               >
@@ -1543,7 +1769,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
             <div className="w-full max-w-lg bg-white border border-slate-200 rounded-xl p-6 space-y-4">
               <div className="flex items-center justify-between border-b border-slate-100 pb-3">
                 <div>
-                  <p className="text-xs font-semibold text-blue-700">M-07 Consolidated Corporate Statement</p>
+                  <p className="text-xs font-semibold text-blue-700">Consolidated Corporate Statement</p>
                   <h3 className="text-lg font-bold text-slate-900">{statementCorp.companyName}</h3>
                 </div>
                 <button type="button" onClick={() => setStatementCorp(null)} className="p-1.5 hover:bg-slate-100 rounded-lg cursor-pointer">
@@ -1619,7 +1845,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
                     });
                     const data = await res.json();
                     if (!res.ok) {
-                      notify(data.message || 'Enable P-07 Sendqon plugin to dispatch WhatsApp statement.');
+                      notify(data.message || 'Enable the Sendqon plugin to dispatch the WhatsApp statement.');
                       return;
                     }
                     if (data.context) onRefresh(data.context);

@@ -37,42 +37,63 @@ import type {
   SystemContextPayload,
 } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
+import {
+  printStockTransferA4,
+  printStockTransferThermal,
+  receiptPrinterFor,
+  resolveWarehouseLabel,
+  stockDirectionLabel,
+  stockMovementTypeLabel,
+  stockTransferDirection,
+  stockTransferStatusLabel,
+} from '../utils/transferPrint.ts';
 import { OperationsControlDeck } from './OperationsControlDeck.tsx';
-import { AiBusinessIntelligenceHub } from './AiBusinessIntelligenceHub.tsx';
 import { TableQrAndExpoHub } from './TableQrAndExpoHub.tsx';
 import { CateringAndCommissaryHub } from './CateringAndCommissaryHub.tsx';
 import { HrPayrollHub } from './HrPayrollHub.tsx';
-import { ProcurementAndApHub } from './ProcurementAndApHub.tsx';
 import { ReservationsWaitlistHub } from './ReservationsWaitlistHub.tsx';
 import { HaccpFoodSafetyHub } from './HaccpFoodSafetyHub.tsx';
 import { EquipmentUtilityHub } from './EquipmentUtilityHub.tsx';
 import { GuestExperienceTipsHub } from './GuestExperienceTipsHub.tsx';
-import { PriceBookPromoHub } from './PriceBookPromoHub.tsx';
 import { FranchiseBoardroomHub } from './FranchiseBoardroomHub.tsx';
 import { TreasuryReconciliationHub } from './TreasuryReconciliationHub.tsx';
 import { ShiftHandoverAuditHub } from './ShiftHandoverAuditHub.tsx';
 import { StaffPerformanceLaborHub } from './StaffPerformanceLaborHub.tsx';
-import { MarginContractAuditHub } from './MarginContractAuditHub.tsx';
 import { CrmChurnLoyaltyHub } from './CrmChurnLoyaltyHub.tsx';
 import { KitchenSlaThrottleHub } from './KitchenSlaThrottleHub.tsx';
 import { WasteSustainabilityHub } from './WasteSustainabilityHub.tsx';
-import { FeatureModulesHub } from './FeatureModulesHub.tsx';
 import { MenuAbUpsellHub } from './MenuAbUpsellHub.tsx';
-import { SupplierRfqHub } from './SupplierRfqHub.tsx';
 import { CashflowPaymentsHub } from './CashflowPaymentsHub.tsx';
 import { StaffTrainingSopHub } from './StaffTrainingSopHub.tsx';
 import { BanquetProposalsHub } from './BanquetProposalsHub.tsx';
 import { KdsRecipeGuidesHub } from './KdsRecipeGuidesHub.tsx';
 import { ProductionReadinessHub } from './ProductionReadinessHub.tsx';
 import { LicenseComplianceVaultHub } from './LicenseComplianceVaultHub.tsx';
+import { MasterOperationsSuiteHub } from './MasterOperationsSuiteHub.tsx';
 import { flushOfflineLanQueue, getLanHubConfig, getOfflineLanQueue, pingLanHub, saveLanHubConfig } from '../utils/offlineQueue.ts';
 
-type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT' | 'CRM_CHURN' | 'KITCHEN_SLA' | 'WASTE_SUSTAINABILITY' | 'MODULES_CONTROL' | 'MENU_AB_UPSELL' | 'SUPPLIER_RFQ_PORTAL' | 'CASHFLOW_PAYMENTS' | 'STAFF_TRAINING_SOP' | 'BANQUET_PROPOSALS_MILESTONES' | 'KDS_RECIPE_ALLERGEN_GUIDES' | 'PRODUCTION_READINESS_AUDIT' | 'LICENSE_COMPLIANCE_VAULT';
+type HubTab = 'FRANCHISE' | 'EVENTS' | 'BRANDING' | 'GIFT_CARDS' | 'LAN_SYNC' | 'WAREHOUSE' | 'OPS_CONTROLS' | 'AI_BI' | 'TABLE_QR_EXPO' | 'CATERING_COMMISSARY' | 'HR_PAYROLL' | 'PROCUREMENT_AP' | 'RESERVATIONS_WAITLIST' | 'HACCP_SAFETY' | 'EQUIPMENT_UTILITY' | 'GUEST_EXPERIENCE_TIPS' | 'PRICEBOOK_PROMOS' | 'FRANCHISE_BOARDROOM' | 'TREASURY_RECON' | 'SHIFT_AUDIT' | 'STAFF_PERFORMANCE' | 'MARGIN_AUDIT' | 'CRM_CHURN' | 'KITCHEN_SLA' | 'WASTE_SUSTAINABILITY' | 'MENU_AB_UPSELL' | 'SUPPLIER_RFQ_PORTAL' | 'CASHFLOW_PAYMENTS' | 'STAFF_TRAINING_SOP' | 'BANQUET_PROPOSALS_MILESTONES' | 'KDS_RECIPE_ALLERGEN_GUIDES' | 'BANK_REGISTRY' | 'LICENSE_COMPLIANCE_VAULT' | 'MASTER_OPS_SUITE';
+
+export type HubSection =
+  | 'FRANCHISE_BRANCHES'
+  | 'WAREHOUSE_STOCK'
+  | 'FINANCE_TREASURY'
+  | 'EVENTS_CATERING'
+  | 'BRAND_LOYALTY_GUEST'
+  | 'SAFETY_COMPLIANCE'
+  | 'IMPORT_EXPORT_LAN'
+  | 'BRANCH_FLOOR_OPS'
+  | 'HR_TEAM'
+  | 'MENU_INTELLIGENCE';
 
 interface EnterpriseSuiteHubViewProps {
   ctx: SystemContextPayload;
   onRefresh: (next: SystemContextPayload) => void;
   initialTab?: HubTab;
+  /** Sidebar section: when set, only that department's tabs render. */
+  section?: HubSection;
+  /** Render inside another scroll container (Warehouse ERP page). */
+  embedded?: boolean;
 }
 
 interface GiftCardRegistryPayload {
@@ -108,7 +129,13 @@ interface WarehouseSummaryPayload {
     transferNo: string;
     fromWarehouseId: string;
     toWarehouseId: string;
+    kind?: string;
     status: string;
+    requestedBy?: string;
+    approvedBy?: string;
+    issuedBy?: string;
+    receivedBy?: string;
+    createdAt?: string;
     totalValuePaisa: number;
     transitVariancePaisa: number;
     lines: { ingredientId: string; ingredientName: string; unit: string; requestedQty: number; issuedQty: number; receivedQty: number }[];
@@ -149,10 +176,25 @@ const RECEIPT_TEMPLATE_META: { id: ReceiptTemplateId; title: string; subtitle: s
   { id: 'A4_CATERING_INVOICE', title: 'A4 Catering Invoice', subtitle: 'Wide corporate & event banquet invoice' },
 ];
 
+const SECTION_META: Record<HubSection, { title: string; categories: string[]; firstTab: HubTab }> = {
+  FRANCHISE_BRANCHES: { title: 'Franchise & Branches', categories: ['FRANCHISE_DEPT'], firstTab: 'FRANCHISE' },
+  WAREHOUSE_STOCK: { title: 'Warehouse & Inventory', categories: ['WAREHOUSE_INV_DEPT'], firstTab: 'WAREHOUSE' },
+  FINANCE_TREASURY: { title: 'Finance & Treasury', categories: ['FINANCE_DEPT'], firstTab: 'BANK_REGISTRY' },
+  EVENTS_CATERING: { title: 'Events & Catering', categories: ['EVENTS_CATERING_DEPT'], firstTab: 'EVENTS' },
+  BRAND_LOYALTY_GUEST: { title: 'Brand, Loyalty & Guest', categories: ['BRAND_GUEST_DEPT'], firstTab: 'GIFT_CARDS' },
+  SAFETY_COMPLIANCE: { title: 'Safety & Compliance', categories: ['SAFETY_COMPLIANCE_DEPT'], firstTab: 'HACCP_SAFETY' },
+  IMPORT_EXPORT_LAN: { title: 'Import, Export & LAN', categories: ['IMPORT_EXPORT_LAN_DEPT'], firstTab: 'LAN_SYNC' },
+  BRANCH_FLOOR_OPS: { title: 'Branch & Floor Ops', categories: ['BRANCH_FLOOR_DEPT'], firstTab: 'TABLE_QR_EXPO' },
+  HR_TEAM: { title: 'Human Resources', categories: ['HR_DEPT'], firstTab: 'HR_PAYROLL' },
+  MENU_INTELLIGENCE: { title: 'Menu Intelligence', categories: ['AI_BI_DEPT'], firstTab: 'MENU_AB_UPSELL' },
+};
+
 export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
   ctx,
   onRefresh,
-  initialTab = 'FRANCHISE',
+  initialTab,
+  section,
+  embedded = false,
 }) => {
   type HubCategoryId =
     | 'HR_DEPT'
@@ -167,8 +209,10 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     | 'SAFETY_COMPLIANCE_DEPT'
     | 'IMPORT_EXPORT_LAN_DEPT';
 
-  const [activeTab, setActiveTab] = useState<HubTab>(initialTab);
-  const [activeCategory, setActiveCategory] = useState<HubCategoryId>('FRANCHISE_DEPT');
+  const [activeTab, setActiveTab] = useState<HubTab>(initialTab || (section ? SECTION_META[section].firstTab : 'FRANCHISE'));
+  const [activeCategory, setActiveCategory] = useState<HubCategoryId>(
+    (section ? SECTION_META[section].categories[0] : 'FRANCHISE_DEPT') as HubCategoryId,
+  );
   const [lanCfg, setLanCfg] = useState(() => getLanHubConfig());
   const [lanPingResult, setLanPingResult] = useState<{ ok: boolean; targetUrl: string; latencyMs: number; error?: string } | null>(null);
   const [enabledFeatureIds, setEnabledFeatureIds] = useState<string[] | null>(null);
@@ -188,12 +232,6 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     };
   }, []);
 
-  const handleModulesChanged = (nextIds: string[]) => {
-    setEnabledFeatureIds(nextIds);
-    if (activeTab !== 'MODULES_CONTROL' && !nextIds.includes(activeTab)) {
-      setActiveTab('MODULES_CONTROL');
-    }
-  };
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -204,33 +242,33 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
 
   // --- Franchise & Branches ---
   const [branches, setBranches] = useState<FranchiseBranchConfig[]>([]);
-  const [branchCode, setBranchCode] = useState('ISB-F7');
-  const [branchName, setBranchName] = useState('Zill Bill Islamabad F-7');
-  const [branchCity, setBranchCity] = useState('Islamabad');
+  const [branchCode, setBranchCode] = useState('');
+  const [branchName, setBranchName] = useState('');
+  const [branchCity, setBranchCity] = useState('');
   const [isFranchise, setIsFranchise] = useState(true);
-  const [franchiseeName, setFranchiseeName] = useState('Margalla Foods Pvt Ltd');
-  const [royaltyPct, setRoyaltyPct] = useState('6');
-  const [marketingFundPct, setMarketingFundPct] = useState('2');
+  const [franchiseeName, setFranchiseeName] = useState('');
+  const [royaltyPct, setRoyaltyPct] = useState('');
+  const [marketingFundPct, setMarketingFundPct] = useState('');
   const [branchTaxMode, setBranchTaxMode] = useState<'GST_DUAL' | 'VAT_FLAT' | 'NONE'>('GST_DUAL');
   const [royaltyBranchId, setRoyaltyBranchId] = useState('');
   const [royaltyPeriod, setRoyaltyPeriod] = useState(new Date().toISOString().slice(0, 7));
-  const [royaltyGrossPkr, setRoyaltyGrossPkr] = useState('2500000');
-  const [royaltyDiscountPkr, setRoyaltyDiscountPkr] = useState('120000');
+  const [royaltyGrossPkr, setRoyaltyGrossPkr] = useState('');
+  const [royaltyDiscountPkr, setRoyaltyDiscountPkr] = useState('');
   const [royaltyResult, setRoyaltyResult] = useState<RoyaltyStatementResult | null>(null);
 
   // --- Events & Banquets ---
   const [events, setEvents] = useState<EventBooking[]>([]);
   const [evtClientName, setEvtClientName] = useState('');
-  const [evtClientPhone, setEvtClientPhone] = useState('+92-300-1234567');
+  const [evtClientPhone, setEvtClientPhone] = useState('');
   const [evtType, setEvtType] = useState<EventBooking['eventType']>('WEDDING');
-  const [evtVenue, setEvtVenue] = useState('Royal Emerald Hall');
+  const [evtVenue, setEvtVenue] = useState('');
   const [evtDate, setEvtDate] = useState(new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10));
   const [evtStart, setEvtStart] = useState('19:00');
   const [evtEnd, setEvtEnd] = useState('23:00');
-  const [evtGuests, setEvtGuests] = useState('150');
-  const [evtPriceHeadPkr, setEvtPriceHeadPkr] = useState('2800');
-  const [evtAdvancePkr, setEvtAdvancePkr] = useState('100000');
-  const [evtNotes, setEvtNotes] = useState('Live BBQ + Mutton Karahi Buffet');
+  const [evtGuests, setEvtGuests] = useState('');
+  const [evtPriceHeadPkr, setEvtPriceHeadPkr] = useState('');
+  const [evtAdvancePkr, setEvtAdvancePkr] = useState('');
+  const [evtNotes, setEvtNotes] = useState('');
 
   // --- Business Profile, Tax / Without-Tax & 5 Receipt Templates ---
   const [profile, setProfile] = useState<BusinessProfileConfig | null>(null);
@@ -240,37 +278,37 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
   // --- Gift Cards & Liability Registry ---
   const [gcRegistry, setGcRegistry] = useState<GiftCardRegistryPayload | null>(null);
   const [gcRecipient, setGcRecipient] = useState('');
-  const [gcAmountPkr, setGcAmountPkr] = useState('5000');
+  const [gcAmountPkr, setGcAmountPkr] = useState('');
   const [gcMethod, setGcMethod] = useState<'CASH' | 'CARD' | 'RAAST'>('CASH');
   const [gcTheme, setGcTheme] = useState<'EMERALD_CLASSIC' | 'GOLD_VIP' | 'EID_FESTIVE' | 'CORPORATE_BLACK'>('EMERALD_CLASSIC');
-  const [gcTemplateName, setGcTemplateName] = useState('Zill Bill Signature Card');
+  const [gcTemplateName, setGcTemplateName] = useState('');
   const [gcExpiresAt, setGcExpiresAt] = useState('');
 
   // --- Offline LAN Sync ---
   const [lanStatus, setLanStatus] = useState<{ online: boolean; tenantId: string; syncedTransactionsCount: number; serverTime: string } | null>(null);
-  const [lanDeviceId, setLanDeviceId] = useState('POS-LANE-01');
+  const [lanDeviceId, setLanDeviceId] = useState('');
   const [lanEntityType, setLanEntityType] = useState<'ORDER' | 'KDS_BUMP' | 'STOCK_ADJUSTMENT'>('ORDER');
   const [lanIdempKey, setLanIdempKey] = useState(`lan-${Date.now()}`);
   const [lanOutcome, setLanOutcome] = useState<{ accepted: string[]; duplicates: string[]; rejected: { idempotencyKey: string; reason: string }[]; syncedTotal: number } | null>(null);
 
-  // --- Warehouse ERP & Fraud Radar ---
+  // --- Stock transfers ---
   const [whData, setWhData] = useState<WarehouseSummaryPayload | null>(null);
   const [fraudRadar, setFraudRadar] = useState<FraudRadarPayload | null>(null);
-  const [newWhCode, setNewWhCode] = useState('COLD-01');
-  const [newWhName, setNewWhName] = useState('Walk-In Chiller & Meat Cold Room');
+  const [newWhCode, setNewWhCode] = useState('');
+  const [newWhName, setNewWhName] = useState('');
   const [newWhType, setNewWhType] = useState<'MAIN_STORE' | 'KITCHEN_STORE' | 'CENTRAL_KITCHEN' | 'COLD_ROOM' | 'BAR'>('COLD_ROOM');
-  const [trfFromWh, setTrfFromWh] = useState('wh-main');
-  const [trfToWh, setTrfToWh] = useState('wh-kitchen');
+  const [trfFromWh, setTrfFromWh] = useState('');
+  const [trfToWh, setTrfToWh] = useState('');
   const [trfIngId, setTrfIngId] = useState(ctx.ingredients[0]?.id || '');
-  const [trfQty, setTrfQty] = useState('5');
-  const [prodOutputName, setProdOutputName] = useState('House Signature Karahi Gravy Base');
+  const [trfQty, setTrfQty] = useState('');
+  const [prodOutputName, setProdOutputName] = useState('');
   const [prodIngId, setProdIngId] = useState(ctx.ingredients[0]?.id || '');
-  const [prodInputQty, setProdInputQty] = useState('4');
-  const [prodOutputQty, setProdOutputQty] = useState('12');
-  const [rtvSupplier, setRtvSupplier] = useState('Al-Makkah Fresh Meat Traders');
+  const [prodInputQty, setProdInputQty] = useState('');
+  const [prodOutputQty, setProdOutputQty] = useState('');
+  const [rtvSupplier, setRtvSupplier] = useState('');
   const [rtvIngId, setRtvIngId] = useState(ctx.ingredients[0]?.id || '');
-  const [rtvQty, setRtvQty] = useState('2');
-  const [rtvReason, setRtvReason] = useState('Damaged packaging on delivery');
+  const [rtvQty, setRtvQty] = useState('');
+  const [rtvReason, setRtvReason] = useState('');
 
   const refreshContext = useCallback(async () => {
     try {
@@ -372,7 +410,28 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
           taxMode: branchTaxMode,
         }),
       });
-      const data = await r.json();
+      let data = await r.json();
+      if (!r.ok && data.error === 'BRANCH_ADDON_CONFIRM_REQUIRED' && window.confirm(data.message + ' Continue?')) {
+        const r2 = await fetch('/api/v1/enterprise/branches', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            branchCode, branchName, city: branchCity, isFranchise,
+            franchiseeName: isFranchise ? franchiseeName : undefined,
+            royaltyPct: Number(royaltyPct) || 0, marketingFundPct: Number(marketingFundPct) || 0,
+            taxMode: branchTaxMode, confirmExtraCharge: true,
+          }),
+        });
+        data = await r2.json();
+        if (!r2.ok) {
+          notify('err', data.message || data.error || 'Could not create branch.');
+          return;
+        }
+        setBranches(data.branches || []);
+        if (data.branch?.id) setRoyaltyBranchId(data.branch.id);
+        notify('ok', `Branch ${data.branch.branchCode} registered successfully.`);
+        return;
+      }
       if (!r.ok) {
         notify('err', data.message || data.error || 'Could not create branch.');
       } else {
@@ -543,7 +602,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
       if (!r.ok) {
         notify('err', data.message || data.error || 'Gift card issuance failed.');
       } else {
-        notify('ok', `Issued branded card ${data.card.code} to ${data.card.issuedTo}.`);
+        notify('ok', `Gift card issued to ${data.card.issuedTo}. Code: ${data.issuedCode} · PIN: ${data.issuedPin} — shown only once.`);
         setGcRecipient('');
         await loadTabData('GIFT_CARDS');
         if (data.context) onRefresh(data.context);
@@ -566,7 +625,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         notify('err', data.error || 'Status update failed.');
       } else {
         setGcRegistry(data.registry);
-        notify('ok', `Card ${code} marked ${status}.`);
+        notify('ok', `Gift card marked ${status}.`);
       }
     } finally {
       setBusy(false);
@@ -653,7 +712,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     }
   };
 
-  const handleTransferStep = async (id: string, step: 'issue' | 'receive') => {
+  const handleTransferStep = async (id: string, step: 'approve' | 'issue' | 'receive') => {
     setBusy(true);
     try {
       const r = await fetch(`/api/v1/warehouses/transfers/${id}/${step}`, {
@@ -665,7 +724,7 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
       if (!r.ok) {
         notify('err', data.message || data.error || `Transfer ${step} failed.`);
       } else {
-        notify('ok', `Transfer ${data.transfer.transferNo} ${step === 'issue' ? 'issued into transit' : 'received at destination'}.`);
+        notify('ok', `Transfer ${data.transfer.transferNo} ${step === 'approve' ? 'approved' : step === 'issue' ? 'dispatched (in transit)' : 'received at destination'}.`);
         await loadTabData('WAREHOUSE');
         if (step === 'receive') await refreshContext();
       }
@@ -733,11 +792,10 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     { id: 'FRANCHISE_DEPT', label: 'Franchise & Multi-Branch', icon: Building2 },
     { id: 'BRANCH_FLOOR_DEPT', label: 'Branch & Floor Ops', icon: Flame },
     { id: 'HR_DEPT', label: 'Human Resources (HR)', icon: GraduationCap },
-    { id: 'SUPPLIER_PROC_DEPT', label: 'Supplier & Procurement', icon: Scale },
-    { id: 'WAREHOUSE_INV_DEPT', label: 'Warehouse & Stock', icon: Factory },
+    { id: 'WAREHOUSE_INV_DEPT', label: 'Warehouse & Inventory', icon: Factory },
     { id: 'FINANCE_DEPT', label: 'Finance & Treasury', icon: Landmark },
     { id: 'EVENTS_CATERING_DEPT', label: 'Events & Catering', icon: Calendar },
-    { id: 'AI_BI_DEPT', label: 'AI Business Intelligence', icon: Activity },
+    { id: 'AI_BI_DEPT', label: 'Menu Intelligence', icon: Activity },
     { id: 'BRAND_GUEST_DEPT', label: 'Brand, Loyalty & Guest', icon: Crown },
     { id: 'SAFETY_COMPLIANCE_DEPT', label: 'Safety & Compliance', icon: ShieldAlert },
     { id: 'IMPORT_EXPORT_LAN_DEPT', label: 'Import, Export & LAN', icon: Wifi },
@@ -747,7 +805,6 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     // 1. Franchise & Multi-Branch
     { id: 'FRANCHISE', category: 'FRANCHISE_DEPT', label: 'Franchise & Branches', icon: Store },
     { id: 'FRANCHISE_BOARDROOM', category: 'FRANCHISE_DEPT', label: 'Royalty Billing & Boardroom', icon: Building2 },
-    { id: 'PRICEBOOK_PROMOS', category: 'FRANCHISE_DEPT', label: 'Price-Books & Happy-Hour', icon: Layers },
     // 2. Branch & Floor Ops
     { id: 'TABLE_QR_EXPO', category: 'BRANCH_FLOOR_DEPT', label: 'Table QR, Expo & Multi-Branch', icon: Globe },
     { id: 'RESERVATIONS_WAITLIST', category: 'BRANCH_FLOOR_DEPT', label: 'Reservations & Waitlist', icon: Store },
@@ -758,55 +815,63 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
     { id: 'STAFF_TRAINING_SOP', category: 'HR_DEPT', label: 'Staff Certs & SOP Compliance', icon: GraduationCap },
     { id: 'STAFF_PERFORMANCE', category: 'HR_DEPT', label: 'Staff Scorecards & Labor', icon: Activity },
     { id: 'SHIFT_AUDIT', category: 'HR_DEPT', label: 'Shift Handover & LP Audit', icon: ShieldAlert },
-    // 4. Supplier & Procurement
-    { id: 'SUPPLIER_RFQ_PORTAL', category: 'SUPPLIER_PROC_DEPT', label: 'Supplier Portal & RFQ Bids', icon: Scale },
-    { id: 'PROCUREMENT_AP', category: 'SUPPLIER_PROC_DEPT', label: 'POs, 3-Way Match & AP', icon: Layers },
-    { id: 'MARGIN_AUDIT', category: 'SUPPLIER_PROC_DEPT', label: 'Vendor Rate Audit & Re-Pricing', icon: AlertTriangle },
-    // 5. Warehouse & Stock
-    { id: 'WAREHOUSE', category: 'WAREHOUSE_INV_DEPT', label: 'Warehouse ERP & Fraud', icon: Factory },
-    { id: 'OPS_CONTROLS', category: 'WAREHOUSE_INV_DEPT', label: 'Period Lock, FEFO & Hardware', icon: ShieldAlert },
+    // 5. Warehouse & Inventory
+    { id: 'WAREHOUSE', category: 'WAREHOUSE_INV_DEPT', label: 'Warehouses, Transfers & Production', icon: Factory },
+    { id: 'OPS_CONTROLS', category: 'WAREHOUSE_INV_DEPT', label: 'Period Lock & FEFO', icon: ShieldAlert },
     { id: 'WASTE_SUSTAINABILITY', category: 'WAREHOUSE_INV_DEPT', label: 'Food Waste & ESG Carbon', icon: Leaf },
     // 6. Finance & Treasury
+    { id: 'BANK_REGISTRY', category: 'FINANCE_DEPT', label: 'Bank Accounts', icon: Landmark },
     { id: 'TREASURY_RECON', category: 'FINANCE_DEPT', label: 'Bank Recon, CIT & P&L', icon: CreditCard },
     { id: 'CASHFLOW_PAYMENTS', category: 'FINANCE_DEPT', label: 'Cash Flow & IBFT Batches', icon: Landmark },
-    { id: 'BRANDING', category: 'FINANCE_DEPT', label: 'Tax / Without-Tax & Receipts', icon: Printer },
     // 7. Events & Catering
     { id: 'BANQUET_PROPOSALS_MILESTONES', category: 'EVENTS_CATERING_DEPT', label: 'Banquet Proposals & E-Sign', icon: FileSignature },
     { id: 'EVENTS', category: 'EVENTS_CATERING_DEPT', label: 'Events & Banquets', icon: Calendar },
     { id: 'CATERING_COMMISSARY', category: 'EVENTS_CATERING_DEPT', label: 'Catering & Commissary', icon: Truck },
     // 8. AI Business Intelligence
-    { id: 'AI_BI', category: 'AI_BI_DEPT', label: 'AI Business Intelligence', icon: Activity },
     { id: 'MENU_AB_UPSELL', category: 'AI_BI_DEPT', label: 'Menu A/B & Upsell Engine', icon: FlaskConical },
-    { id: 'CRM_CHURN', category: 'AI_BI_DEPT', label: 'Churn Radar & VIP Loyalty', icon: Crown },
+    { id: 'CRM_CHURN', category: 'BRAND_GUEST_DEPT', label: 'Churn Radar & VIP Loyalty', icon: Crown },
     // 9. Brand, Loyalty & Guest
     { id: 'GIFT_CARDS', category: 'BRAND_GUEST_DEPT', label: 'Gift Cards & Liability', icon: Gift },
     { id: 'GUEST_EXPERIENCE_TIPS', category: 'BRAND_GUEST_DEPT', label: 'Guest Recovery & Tip-Pool', icon: Gift },
     // 10. Safety & Compliance
     { id: 'HACCP_SAFETY', category: 'SAFETY_COMPLIANCE_DEPT', label: 'HACCP Food Safety', icon: ShieldAlert },
     { id: 'EQUIPMENT_UTILITY', category: 'SAFETY_COMPLIANCE_DEPT', label: 'Equipment & Utilities', icon: Factory },
-    { id: 'PRODUCTION_READINESS_AUDIT', category: 'SAFETY_COMPLIANCE_DEPT', label: 'Production Security & Bank Registry', icon: ShieldAlert },
     { id: 'LICENSE_COMPLIANCE_VAULT', category: 'SAFETY_COMPLIANCE_DEPT', label: 'License & Compliance Vault', icon: FileCheck2 },
     // 11. Import, Export & LAN
     { id: 'LAN_SYNC', category: 'IMPORT_EXPORT_LAN_DEPT', label: 'Offline LAN Sync & Local IP', icon: Wifi },
+    { id: 'MASTER_OPS_SUITE', category: 'BRAND_GUEST_DEPT', label: 'Online Ordering, Inbox & Reviews', icon: Globe },
   ];
 
-  const isTabEnabled = (id: HubTab) =>
-    id === 'MODULES_CONTROL' || enabledFeatureIds === null || enabledFeatureIds.includes(id);
+  // Warehouse & Inventory has its own sidebar menu; do not duplicate it in Enterprise Suite.
+  const sectionCategories = section
+    ? categories.filter((c) => SECTION_META[section].categories.includes(c.id))
+    : categories.filter((c) => c.id !== 'WAREHOUSE_INV_DEPT');
+  const sectionTabs = section
+    ? tabs.filter((t) => SECTION_META[section].categories.includes(t.category))
+    : tabs.filter((t) => t.category !== 'WAREHOUSE_INV_DEPT');
 
-  const visibleCategoryTabs = tabs.filter((t) => t.category === activeCategory && isTabEnabled(t.id));
+  const isTabEnabled = (id: HubTab) =>
+    enabledFeatureIds === null ||
+    enabledFeatureIds.includes(id) ||
+    id === 'BANK_REGISTRY' ||
+    id === 'MASTER_OPS_SUITE' ||
+    // Branch registry lives in Multi-Branch; franchise tab doubles as branch list.
+    (id === 'FRANCHISE' && enabledFeatureIds.includes('BRANCH_REGISTRY'));
+
+  const visibleCategoryTabs = sectionTabs.filter((t) => t.category === activeCategory && isTabEnabled(t.id));
 
   const handleSelectCategory = (catId: HubCategoryId) => {
     setActiveCategory(catId);
     const firstMatch =
-      tabs.find((t) => t.category === catId && isTabEnabled(t.id)) ||
-      tabs.find((t) => t.category === catId);
+      sectionTabs.find((t) => t.category === catId && isTabEnabled(t.id)) ||
+      sectionTabs.find((t) => t.category === catId);
     if (firstMatch) {
       setActiveTab(firstMatch.id);
     }
   };
 
   return (
-    <div className="h-full overflow-y-auto bg-slate-50 p-5 md:p-6">
+    <div className={embedded ? 'bg-slate-50 p-5 md:p-6' : 'h-full overflow-y-auto bg-slate-50 p-5 md:p-6'}>
       <div className="max-w-7xl mx-auto space-y-4">
         {/* Zill Bill Brand Header */}
         <div className="rounded-2xl bg-slate-950 text-white p-5 border border-slate-800 shadow-sm flex flex-col md:flex-row md:items-center md:justify-between gap-4">
@@ -822,23 +887,11 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
                 <span className="text-xs text-slate-400 font-medium">{ctx.branchName}</span>
               </div>
               <h1 className="text-xl font-bold tracking-tight mt-0.5">
-                Enterprise Suite &amp; Multi-Warehouse ERP
+                {section ? SECTION_META[section].title : 'Enterprise Suite'}
               </h1>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
-            <button
-              type="button"
-              onClick={() => setActiveTab('MODULES_CONTROL')}
-              className={`px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-2 cursor-pointer border transition ${
-                activeTab === 'MODULES_CONTROL'
-                  ? 'bg-emerald-500 text-slate-950 border-emerald-400'
-                  : 'bg-slate-900 hover:bg-slate-800 text-emerald-400 border-emerald-500/30'
-              }`}
-            >
-              <Boxes className="w-3.5 h-3.5" />
-              Module Switches &amp; Pricing
-            </button>
             <button
               type="button"
               onClick={() => void loadTabData(activeTab)}
@@ -866,10 +919,11 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
 
         {/* 7-Pillar Category Navigation + Organized Sub-Tabs (AUD-ERP-003: wrap cleanly, no clipped strip) */}
         <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-2.5 space-y-2.5">
+          {sectionCategories.length > 1 && (
           <div className="flex flex-wrap items-center gap-1.5 pb-2 border-b border-slate-100">
-            {categories.map((cat) => {
+            {sectionCategories.map((cat) => {
               const Icon = cat.icon;
-              const isCatActive = activeCategory === cat.id && activeTab !== 'MODULES_CONTROL';
+              const isCatActive = activeCategory === cat.id;
               return (
                 <button
                   key={cat.id}
@@ -887,7 +941,8 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
               );
             })}
           </div>
-          {activeTab !== 'MODULES_CONTROL' && (
+          )}
+          {true && (
             <div className="flex flex-wrap gap-1.5">
               {visibleCategoryTabs.map((t) => {
                 const Icon = t.icon;
@@ -1366,17 +1421,17 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
                       </div>
                       <div className="flex gap-1.5">
                         {c.status !== 'ACTIVE' && c.status !== 'VOIDED' && (
-                          <button type="button" disabled={busy} onClick={() => void handleGiftCardStatus(c.code, 'ACTIVE')} className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-semibold cursor-pointer">
+                          <button type="button" disabled={busy} onClick={() => void handleGiftCardStatus(c.id || c.code, 'ACTIVE')} className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-[11px] font-semibold cursor-pointer">
                             Activate
                           </button>
                         )}
                         {c.status !== 'FROZEN' && c.status !== 'VOIDED' && (
-                          <button type="button" disabled={busy} onClick={() => void handleGiftCardStatus(c.code, 'FROZEN')} className="px-2.5 py-1 rounded-lg bg-amber-500 text-white text-[11px] font-semibold cursor-pointer">
+                          <button type="button" disabled={busy} onClick={() => void handleGiftCardStatus(c.id || c.code, 'FROZEN')} className="px-2.5 py-1 rounded-lg bg-amber-500 text-white text-[11px] font-semibold cursor-pointer">
                             Freeze
                           </button>
                         )}
                         {c.status !== 'VOIDED' && (
-                          <button type="button" disabled={busy} onClick={() => void handleGiftCardStatus(c.code, 'VOIDED')} className="px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-semibold cursor-pointer">
+                          <button type="button" disabled={busy} onClick={() => void handleGiftCardStatus(c.id || c.code, 'VOIDED')} className="px-2.5 py-1 rounded-lg bg-rose-600 text-white text-[11px] font-semibold cursor-pointer">
                             Void
                           </button>
                         )}
@@ -1715,16 +1770,30 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
                     {(whData?.transfers || []).map((t) => (
                       <div key={t.id} className="p-3 rounded-xl border border-slate-200 flex items-center justify-between gap-2 text-xs">
                         <div>
-                          <p className="font-bold text-slate-900">{t.transferNo} · {t.status}</p>
-                          <p className="text-slate-500">{t.fromWarehouseId} → {t.toWarehouseId} · Value: {formatPKR(t.totalValuePaisa)}</p>
+                          <p className="font-bold text-slate-900">{t.transferNo} · {stockMovementTypeLabel(t.kind)} · {stockDirectionLabel(stockTransferDirection(t))} · {stockTransferStatusLabel(t.status)}</p>
+                          <p className="text-slate-500">From: {resolveWarehouseLabel(t.fromWarehouseId, whData?.warehouses)} → To: {resolveWarehouseLabel(t.toWarehouseId, whData?.warehouses)} · Value: {formatPKR(t.totalValuePaisa)}{t.issuedBy ? ` · Issued by ${t.issuedBy}` : ''}{t.receivedBy ? ` · Received by ${t.receivedBy}` : ''}</p>
                         </div>
-                        <div className="flex gap-1.5">
+                        <div className="flex flex-wrap gap-1.5">
+                          <button type="button" onClick={() => printStockTransferA4(t, whData?.warehouses, ctx.branchName)} className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-slate-700 font-semibold cursor-pointer inline-flex items-center gap-1">
+                            <Printer className="w-3.5 h-3.5" /> Print A4
+                          </button>
+                          <button type="button" onClick={() => void printStockTransferThermal(t, whData?.warehouses, ctx.branchName, receiptPrinterFor(ctx)).then((job) => notify(job.printStatus === 'PRINTED' ? 'ok' : 'err', job.statusMessage))} className="px-2.5 py-1 rounded-lg bg-slate-900 text-white font-semibold cursor-pointer inline-flex items-center gap-1">
+                            <Printer className="w-3.5 h-3.5" /> Print Receipt
+                          </button>
+                          <button type="button" onClick={() => void printStockTransferThermal(t, whData?.warehouses, ctx.branchName, receiptPrinterFor(ctx)).then((job) => notify(job.printStatus === 'PRINTED' ? 'ok' : 'err', job.statusMessage))} className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-slate-700 font-semibold cursor-pointer inline-flex items-center gap-1">
+                            <Printer className="w-3.5 h-3.5" /> Print Thermal
+                          </button>
                           {t.status === 'REQUESTED' && (
-                            <button type="button" disabled={busy} onClick={() => void handleTransferStep(t.id, 'issue')} className="px-2.5 py-1 rounded-lg bg-slate-900 text-white font-semibold cursor-pointer">
-                              Issue SIN
+                            <button type="button" disabled={busy} onClick={() => void handleTransferStep(t.id, 'approve')} className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white font-semibold cursor-pointer">
+                              Approve
                             </button>
                           )}
-                          {t.status === 'IN_TRANSIT' && (
+                          {(t.status === 'REQUESTED' || t.status === 'APPROVED') && (
+                            <button type="button" disabled={busy} onClick={() => void handleTransferStep(t.id, 'issue')} className="px-2.5 py-1 rounded-lg bg-slate-900 text-white font-semibold cursor-pointer">
+                              Dispatch Stock
+                            </button>
+                          )}
+                          {t.status === 'ISSUED_IN_TRANSIT' && (
                             <button type="button" disabled={busy} onClick={() => void handleTransferStep(t.id, 'receive')} className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-semibold cursor-pointer">
                               Receive Kitchen
                             </button>
@@ -1767,33 +1836,28 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
         {activeTab === 'OPS_CONTROLS' && (
           <OperationsControlDeck ctx={ctx} onRefresh={onRefresh} />
         )}
-        {activeTab === 'AI_BI' && <AiBusinessIntelligenceHub />}
         {activeTab === 'TABLE_QR_EXPO' && <TableQrAndExpoHub ctx={ctx} />}
         {activeTab === 'CATERING_COMMISSARY' && <CateringAndCommissaryHub ctx={ctx} />}
         {activeTab === 'HR_PAYROLL' && <HrPayrollHub ctx={ctx} />}
-        {activeTab === 'PROCUREMENT_AP' && <ProcurementAndApHub ctx={ctx} />}
         {activeTab === 'RESERVATIONS_WAITLIST' && <ReservationsWaitlistHub ctx={ctx} />}
         {activeTab === 'HACCP_SAFETY' && <HaccpFoodSafetyHub ctx={ctx} />}
         {activeTab === 'EQUIPMENT_UTILITY' && <EquipmentUtilityHub ctx={ctx} />}
         {activeTab === 'GUEST_EXPERIENCE_TIPS' && <GuestExperienceTipsHub ctx={ctx} />}
-        {activeTab === 'PRICEBOOK_PROMOS' && <PriceBookPromoHub ctx={ctx} />}
         {activeTab === 'FRANCHISE_BOARDROOM' && <FranchiseBoardroomHub ctx={ctx} />}
         {activeTab === 'TREASURY_RECON' && <TreasuryReconciliationHub ctx={ctx} />}
         {activeTab === 'SHIFT_AUDIT' && <ShiftHandoverAuditHub ctx={ctx} />}
         {activeTab === 'STAFF_PERFORMANCE' && <StaffPerformanceLaborHub ctx={ctx} />}
-        {activeTab === 'MARGIN_AUDIT' && <MarginContractAuditHub ctx={ctx} />}
         {activeTab === 'CRM_CHURN' && <CrmChurnLoyaltyHub ctx={ctx} />}
         {activeTab === 'KITCHEN_SLA' && <KitchenSlaThrottleHub ctx={ctx} />}
         {activeTab === 'WASTE_SUSTAINABILITY' && <WasteSustainabilityHub ctx={ctx} />}
-        {activeTab === 'MODULES_CONTROL' && <FeatureModulesHub ctx={ctx} onModulesChanged={handleModulesChanged} />}
         {activeTab === 'MENU_AB_UPSELL' && <MenuAbUpsellHub ctx={ctx} />}
-        {activeTab === 'SUPPLIER_RFQ_PORTAL' && <SupplierRfqHub ctx={ctx} />}
         {activeTab === 'CASHFLOW_PAYMENTS' && <CashflowPaymentsHub ctx={ctx} />}
         {activeTab === 'STAFF_TRAINING_SOP' && <StaffTrainingSopHub ctx={ctx} />}
         {activeTab === 'BANQUET_PROPOSALS_MILESTONES' && <BanquetProposalsHub ctx={ctx} />}
         {activeTab === 'KDS_RECIPE_ALLERGEN_GUIDES' && <KdsRecipeGuidesHub ctx={ctx} />}
-        {activeTab === 'PRODUCTION_READINESS_AUDIT' && <ProductionReadinessHub ctx={ctx} />}
+        {activeTab === 'BANK_REGISTRY' && <ProductionReadinessHub ctx={ctx} />}
         {activeTab === 'LICENSE_COMPLIANCE_VAULT' && <LicenseComplianceVaultHub ctx={ctx} />}
+        {activeTab === 'MASTER_OPS_SUITE' && <MasterOperationsSuiteHub />}
       </div>
     </div>
   );

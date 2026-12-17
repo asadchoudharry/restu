@@ -407,11 +407,11 @@ export const FiscalAndZatcaStudio: React.FC<Props> = ({ apiFetch, onContextUpdat
               </div>
               <div className="space-y-1">
                 <h4 className="text-sm font-bold text-slate-900">
-                  Pakistan Non-Filer / Tax-Exempt Restaurant Mode
+                  No Tax
                 </h4>
                 <p className="text-xs text-slate-700">
-                  Jab yeh mode active ho to POS aur receipts par <strong>0% tax</strong> lagta hai. Koi bhi tax-related detail —{' '}
-                  <strong>STRN, NTN, PRA ID, FBR POSID, Fiscal USIN, Fiscal QR, ya Tax Breakdown</strong> — bill ya receipt par show nahi hoti.
+                  With this mode on, POS and receipts charge <strong>0% tax</strong> and show no tax details —{' '}
+                  <strong>STRN, NTN, PRA ID, FBR POS ID, fiscal number, fiscal QR or tax breakdown</strong>.
                 </p>
               </div>
             </div>

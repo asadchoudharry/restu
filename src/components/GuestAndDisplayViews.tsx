@@ -14,7 +14,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import type { MenuItem, OrderItem, SystemContextPayload } from '../types/rektrs.ts';
-import { computeDualTax, formatPKR } from '../utils/money.ts';
+import { computeDualTax, formatPKR, isTenantTaxConfigured, taxRatePctLabel } from '../utils/money.ts';
 import { QrCodeCanvas } from './QrCodeCanvas.tsx';
 
 interface GuestAndDisplayViewsProps {
@@ -46,7 +46,26 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
   const [qrSplitWays, setQrSplitWays] = useState(2);
   const [tipPct, setTipPct] = useState(5);
   const [payMethod, setPayMethod] = useState<'RAAST' | 'JAZZCASH' | 'EASYPAISA'>('RAAST');
-  const [guestZone, setGuestZone] = useState({ label: 'Gulberg III · Free Delivery', feePaisa: 0 });
+  const [guestZone, setGuestZone] = useState({ label: '', feePaisa: 0 });
+  const [tenantZones, setTenantZones] = useState<Array<{ label: string; feePaisa: number }>>([]);
+  useEffect(() => {
+    let active = true;
+    fetch('/api/v1/pipeline/delivery/config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { zones?: Array<{ zoneName?: string; feePaisa?: number; isActive?: boolean }> } | null) => {
+        if (!active || !Array.isArray(data?.zones)) return;
+        const mapped = data.zones
+          .filter((z) => z.isActive !== false && z.zoneName)
+          .map((z) => ({ label: String(z.zoneName), feePaisa: Number(z.feePaisa) || 0 }));
+        setTenantZones(mapped);
+        if (mapped[0]) setGuestZone((prev) => (prev.label ? prev : mapped[0]));
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const [webAddrQuery, setWebAddrQuery] = useState('');
   const [webAddrBusy, setWebAddrBusy] = useState(false);
   const [webAddrResults, setWebAddrResults] = useState<
@@ -77,11 +96,12 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
     return () => clearInterval(id);
   }, [autoDaypart]);
 
-  // Feedback Interceptor (M-14)
-  const [fbName, setFbName] = useState('Amina Bilal');
+  // Guest feedback / Review Centre
+  const [fbName, setFbName] = useState('');
+  const [fbOrder, setFbOrder] = useState('');
   const [fbRating, setFbRating] = useState<'HAPPY' | 'NEUTRAL' | 'SAD' | null>(null);
   const [fbComment, setFbComment] = useState('');
-  const [fbResult, setFbResult] = useState<{ routedTo: string; voucherIssued?: string } | null>(null);
+  const [fbResult, setFbResult] = useState<{ publicReviewUrl?: string | null } | null>(null);
 
   const selectedWebCustomer = ctx.customers.find((c) => c.id === webCustomerId) || ctx.customers[0];
 
@@ -121,9 +141,11 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
       : 0;
   const netGuestSub = Math.max(0, guestSub - loyaltyRedeemPaisa);
   const guestTip = Math.round((netGuestSub * tipPct) / 100);
-  const dualTaxOn = ctx.modules.some((m) => (m.id === 'P-01' || m.id === 'P-02' || m.id === 'P-03') && m.active);
-  const zatcaOn = ctx.modules.some((m) => m.id === 'P-09' && m.active);
-  const { taxPaisa } = computeDualTax(netGuestSub, [{ method: payMethod, amountPaisa: netGuestSub }], dualTaxOn, zatcaOn);
+  const taxConfigured = isTenantTaxConfigured(ctx.taxConfig, ctx.enterpriseProfile);
+  const dualTaxOn = taxConfigured && ctx.modules.some((m) => (m.id === 'P-01' || m.id === 'P-02' || m.id === 'P-03') && m.active);
+  const zatcaOn = taxConfigured && ctx.modules.some((m) => m.id === 'P-09' && m.active);
+  const digitalTaxRateLabel = taxConfigured ? taxRatePctLabel(ctx.taxConfig?.digitalTaxBps) : '';
+  const { taxPaisa } = computeDualTax(netGuestSub, [{ method: payMethod, amountPaisa: netGuestSub }], dualTaxOn, zatcaOn, false, ctx.taxConfig);
 
   const submitGuestCheckout = async (channel: 'QR_GUEST' | 'WEBSTORE') => {
     if (guestCart.length === 0) return;
@@ -138,7 +160,7 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
         tableId: channel === 'QR_GUEST' ? selectedTableId : undefined,
         customerId: channel === 'WEBSTORE' && selectedWebCustomer ? selectedWebCustomer.id : undefined,
         loyaltyRedeemPaisa: channel === 'WEBSTORE' ? loyaltyRedeemPaisa : 0,
-        deliveryZone: channel === 'WEBSTORE' ? guestZone.label : undefined,
+        deliveryZone: channel === 'WEBSTORE' ? guestZone.label || undefined : undefined,
         deliveryFeePaisa: fee,
         items: guestCart,
         tipPaisa: channel === 'QR_GUEST' ? guestTip : 0,
@@ -348,24 +370,6 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
                 </div>
               )}
 
-              {/* Upsell Strip */}
-              <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl flex items-center justify-between">
-                <div>
-                  <p className="text-xs font-bold text-amber-900">Complete your meal</p>
-                  <p className="text-[11px] text-amber-700">Add Fresh Mint Margarita · Rs 260</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const drink = ctx.catalog.find((c) => c.id === 'item-margarita');
-                    if (drink) addGuestItem(drink, qrSeatNo);
-                  }}
-                  className="px-3 py-1.5 bg-amber-600 text-white text-xs font-semibold rounded-lg cursor-pointer"
-                >
-                  + Add
-                </button>
-              </div>
-
               {/* Self-Checkout Controls */}
               {guestCart.length > 0 && (
                 <div className="border-t border-slate-200 pt-3 space-y-3">
@@ -431,19 +435,19 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
                           payMethod === m ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-slate-700 border-slate-200'
                         }`}
                       >
-                        {m} (8%)
+                        {m}{digitalTaxRateLabel ? ` (${digitalTaxRateLabel})` : ''}
                       </button>
                     ))}
                   </div>
                   {payMethod === 'RAAST' && (
                     <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl flex items-center gap-3">
                       <QrCodeCanvas
-                        value={`RAAST://PK36REKT0000001123456702?amount=${(qrGrandTotal / 100).toFixed(2)}&table=${encodeURIComponent(activeTable?.name || '')}`}
+                        value={`RAAST-CONFIGURE-IN-SETTINGS?amount=${(qrGrandTotal / 100).toFixed(2)}&table=${encodeURIComponent(activeTable?.name || '')}`}
                         size={68}
                         label="Raast Table Pay QR"
                       />
                       <div className="min-w-0 text-left">
-                        <p className="text-xs font-bold text-slate-900">Instant Raast QR Pay (8% Tax)</p>
+                        <p className="text-xs font-bold text-slate-900">Instant Raast QR Pay{digitalTaxRateLabel ? ` (${digitalTaxRateLabel} Tax)` : ''}</p>
                         <p className="text-[11px] text-slate-500">
                           Scan with any Pakistani banking app to settle {formatPKR(qrGrandTotal)}.
                         </p>
@@ -492,7 +496,7 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
               </p>
               <h1 className="text-2xl font-bold mt-1">{brandDisplayName} — Direct Delivery Storefront</h1>
               <p className="text-sm text-slate-300 mt-1">
-                Synced live with kitchen 86 stock · Instant 8% Digital Tax checkout &amp; 5% Loyalty Cashback
+                Synced live with kitchen 86 stock · {digitalTaxRateLabel ? `Instant ${digitalTaxRateLabel} Digital Tax checkout &amp; ` : ''}5% Loyalty Cashback
               </p>
             </div>
             <div className="bg-slate-800 border border-slate-700 rounded-xl px-4 py-3 flex items-center gap-3">
@@ -587,7 +591,7 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
                   type="text"
                   value={webAddrQuery}
                   onChange={(e) => setWebAddrQuery(e.target.value)}
-                  placeholder="Search area (e.g. Johar Town, Bahria)..."
+                  placeholder="Search delivery area..."
                   className="flex-1 h-9 px-2.5 border border-slate-300 rounded-lg text-xs"
                 />
                 <button
@@ -601,7 +605,7 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
                         const payload = (await res.json()) as { data?: typeof webAddrResults };
                         const list = payload.data || [];
                         setWebAddrResults(list);
-                        if (list[0]) {
+                        if (list[0] && list[0].roadDistanceKm > 0) {
                           setGuestZone({
                             label: `${list[0].label} · ${list[0].roadDistanceKm} km (${list[0].etaMinutes}m)`,
                             feePaisa: list[0].deliveryFeePaisa,
@@ -620,23 +624,23 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
               <select
                 value={guestZone.label}
                 onChange={(e) => {
-                  const presets = [
-                    { label: 'Gulberg III · Free Delivery', feePaisa: 0 },
-                    { label: 'DHA Phase 5 · Rs 120', feePaisa: 12000 },
-                    { label: 'Model Town · Rs 150', feePaisa: 15000 },
-                  ];
                   const dynamic = webAddrResults.map((r) => ({
                     label: `${r.label} · ${r.roadDistanceKm} km (${r.etaMinutes}m)`,
                     feePaisa: r.deliveryFeePaisa,
                   }));
-                  const f = [...presets, ...dynamic].find((x) => x.label === e.target.value);
+                  const f = [...tenantZones, ...dynamic].find((x) => x.label === e.target.value);
                   if (f) setGuestZone(f);
                 }}
                 className="w-full h-10 px-3 border border-slate-300 rounded-lg text-xs font-semibold"
               >
-                <option value="Gulberg III · Free Delivery">Gulberg III (Free)</option>
-                <option value="DHA Phase 5 · Rs 120">DHA Phase 5 (Rs 120)</option>
-                <option value="Model Town · Rs 150">Model Town (Rs 150)</option>
+                {tenantZones.length === 0 && webAddrResults.length === 0 && (
+                  <option value="">No delivery zones configured — fee Rs 0</option>
+                )}
+                {tenantZones.map((z) => (
+                  <option key={z.label} value={z.label}>
+                    {z.label} ({z.feePaisa === 0 ? 'Free' : formatPKR(z.feePaisa)})
+                  </option>
+                ))}
                 {webAddrResults.map((r) => {
                   const lbl = `${r.label} · ${r.roadDistanceKm} km (${r.etaMinutes}m)`;
                   return (
@@ -647,6 +651,12 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
                 })}
               </select>
             </div>
+
+            {tenantZones.length === 0 && (
+              <p className="text-[11px] text-amber-700">
+                No delivery zones configured for this branch yet — delivery fee is Rs 0. Add zones in Delivery Zones settings.
+              </p>
+            )}
 
             {selectedWebCustomer && selectedWebCustomer.loyaltyCashbackPaisa > 0 && (
               <label className="flex items-center justify-between p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs cursor-pointer">
@@ -686,10 +696,12 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
                     <span>Delivery Fee</span>
                     <span className="font-mono-tabular">{formatPKR(guestZone.feePaisa)}</span>
                   </div>
+                  {taxPaisa > 0 && (
                   <div className="flex justify-between">
-                    <span>Digital Tax (8%)</span>
+                    <span>Digital Tax{digitalTaxRateLabel ? ` (${digitalTaxRateLabel})` : ''}</span>
                     <span className="font-mono-tabular">{formatPKR(taxPaisa)}</span>
                   </div>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -826,19 +838,20 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
     );
   }
 
-  // Screen 19: Post-Meal Review Interceptor (M-14)
+  // Post-meal guest feedback (Review Centre)
   return (
     <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
       <div className="max-w-5xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Interactive Guest WhatsApp / Web Rating Card */}
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
           <div>
-            <p className="text-xs font-semibold text-emerald-700">Sendqon Post-Meal Trigger (M-14)</p>
+            <p className="text-xs font-semibold text-emerald-700">Guest Feedback</p>
             <h2 className="text-xl font-bold text-slate-900 mt-1">
               Shukriya! Aaj ka khana aur service kaisi rahi?
             </h2>
             <p className="text-xs text-slate-500 mt-1">
-              4–5 stars route to public Google Maps Review; 1–2 stars trigger private intercept + Manager Red Alert.
+              Every guest gets the same options: your feedback goes to the manager, and you may
+              also leave a public review.
             </p>
           </div>
 
@@ -847,6 +860,13 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
             value={fbName}
             onChange={(e) => setFbName(e.target.value)}
             placeholder="Guest Name"
+            className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm"
+          />
+          <input
+            type="text"
+            value={fbOrder}
+            onChange={(e) => setFbOrder(e.target.value)}
+            placeholder="Order Number (optional)"
             className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm"
           />
 
@@ -895,7 +915,7 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                   customerName: fbName,
-                  orderNumber: '#108',
+                  orderNumber: fbOrder.trim() || undefined,
                   rating: fbRating,
                   comment: fbComment,
                 }),
@@ -903,7 +923,7 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
               const data = await res.json();
               if (res.ok) {
                 onRefresh(data.context);
-                setFbResult({ routedTo: data.routedTo, voucherIssued: data.voucherIssued });
+                setFbResult({ publicReviewUrl: data.publicReviewUrl || null });
               }
             }}
             className="w-full min-h-[48px] bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-sm font-semibold rounded-lg cursor-pointer"
@@ -912,59 +932,52 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
           </button>
 
           {fbResult && (
-            <div
-              className={`p-4 rounded-xl border text-sm ${
-                fbResult.routedTo === 'GOOGLE_MAPS'
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                  : 'bg-amber-50 border-amber-200 text-amber-900'
-              }`}
-            >
-              {fbResult.routedTo === 'GOOGLE_MAPS' ? (
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold flex items-center gap-2">
-                    <Sparkles className="w-4 h-4 text-emerald-600" />
-                    Routed to Google Maps 5-Star Review Link!
-                  </span>
-                  <ExternalLink className="w-4 h-4" />
-                </div>
+            <div className="p-4 rounded-xl border text-sm bg-emerald-50 border-emerald-200 text-emerald-900 space-y-2">
+              <p className="font-semibold flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-emerald-600" />
+                Thank you — your feedback has been recorded for the manager.
+              </p>
+              {fbResult.publicReviewUrl ? (
+                <a
+                  href={fbResult.publicReviewUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 font-semibold underline"
+                >
+                  Leave a public review <ExternalLink className="w-4 h-4" />
+                </a>
               ) : (
-                <div className="space-y-1">
-                  <p className="font-bold flex items-center gap-1.5">
-                    <AlertCircle className="w-4 h-4 text-red-600" />
-                    Intercepted Privately! Red Alert sent to Manager Pulse.
-                  </p>
-                  <p className="text-xs">
-                    Auto-issued recovery voucher via Sendqon: <span className="font-mono-tabular font-bold">{fbResult.voucherIssued}</span>
-                  </p>
-                </div>
+                <p className="text-xs">
+                  A public review link has not been set up in Business Settings yet.
+                </p>
               )}
             </div>
           )}
         </div>
 
-        {/* Intercept Log */}
+        {/* Feedback Log */}
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-          <h3 className="text-base font-bold text-slate-900">Recent Guest Feedback & Intercepts</h3>
+          <h3 className="text-base font-bold text-slate-900">Recent Guest Feedback</h3>
           <div className="space-y-3">
             {ctx.feedbacks.map((f) => (
               <div key={f.id} className="p-4 border border-slate-200 rounded-lg space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-sm text-slate-900">
-                    {f.customerName} · {f.orderNumber}
+                    {f.customerName}{f.orderNumber ? ` · ${f.orderNumber}` : ''}
                   </span>
                   <span
                     className={`text-xs font-bold ${
-                      f.routedTo === 'GOOGLE_MAPS' ? 'text-emerald-700' : 'text-red-700'
+                      f.rating === 'HAPPY' ? 'text-emerald-700' : f.rating === 'SAD' ? 'text-red-700' : 'text-amber-700'
                     }`}
                   >
-                    {f.routedTo === 'GOOGLE_MAPS' ? '5★ Google Maps' : 'Intercepted'}
+                    {f.rating === 'HAPPY' ? 'Happy' : f.rating === 'SAD' ? 'Needs Attention' : 'Neutral'}
                   </span>
                 </div>
                 {f.comment && <p className="text-xs text-slate-600">"{f.comment}"</p>}
                 {f.voucherIssued && (
                   <p className="text-[11px] font-mono-tabular text-amber-800 flex items-center gap-1">
                     <Check className="w-3 h-3" />
-                    Recovery Voucher: {f.voucherIssued}
+                    Voucher issued earlier: {f.voucherIssued}
                   </p>
                 )}
               </div>

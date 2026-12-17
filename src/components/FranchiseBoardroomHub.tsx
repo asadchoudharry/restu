@@ -11,6 +11,8 @@ import {
 import type { SystemContextPayload } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
 import { printElementInIsolation } from '../utils/printDocument.ts';
+import { FranchiseHierarchyPanel } from './FranchiseHierarchyPanel.tsx';
+import { BranchTerminalSubscriptionsPanel } from './BranchTerminalSubscriptionsPanel.tsx';
 
 interface FranchiseInvoice {
   id: string;
@@ -75,33 +77,33 @@ interface FranchiseOverview {
 }
 
 export const FranchiseBoardroomHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx }) => {
-  const [subTab, setSubTab] = useState<'BILLING' | 'REBALANCE' | 'BOARDROOM'>('BILLING');
+  const [subTab, setSubTab] = useState<'HIERARCHY' | 'BRANCH_SUBS' | 'BILLING' | 'REBALANCE' | 'BOARDROOM'>('HIERARCHY');
   const [data, setData] = useState<FranchiseOverview | null>(null);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const boardroomRef = useRef<HTMLDivElement | null>(null);
 
   // Invoice form
-  const [branchCode, setBranchCode] = useState('ISB-F7');
-  const [branchName, setBranchName] = useState('Zill Bill Islamabad F-7');
-  const [franchiseeName, setFranchiseeName] = useState('Margalla Hospitality Pvt Ltd');
+  const [branchCode, setBranchCode] = useState('');
+  const [branchName, setBranchName] = useState('');
+  const [franchiseeName, setFranchiseeName] = useState('');
   const [periodLabel, setPeriodLabel] = useState(new Date().toISOString().slice(0, 7));
-  const [netSalesPkr, setNetSalesPkr] = useState('3200000');
-  const [royaltyPct, setRoyaltyPct] = useState('6');
-  const [marketingPct, setMarketingPct] = useState('2');
-  const [commissaryPkr, setCommissaryPkr] = useState('185000');
+  const [netSalesPkr, setNetSalesPkr] = useState('');
+  const [royaltyPct, setRoyaltyPct] = useState('');
+  const [marketingPct, setMarketingPct] = useState('');
+  const [commissaryPkr, setCommissaryPkr] = useState('');
 
   // Payment inline form
   const [payingInvId, setPayingInvId] = useState<string | null>(null);
   const [payAmountPkr, setPayAmountPkr] = useState('');
-  const [payRef, setPayRef] = useState('IBFT-BANK-REF');
+  const [payRef, setPayRef] = useState('');
 
   // Rebalance form
-  const [fromBranch, setFromBranch] = useState('LHR-DHA');
-  const [toBranch, setToBranch] = useState('ISB-F7');
+  const [fromBranch, setFromBranch] = useState('');
+  const [toBranch, setToBranch] = useState('');
   const [ingId, setIngId] = useState(ctx.ingredients[0]?.id || '');
-  const [rebQty, setRebQty] = useState('10');
-  const [rebReason, setRebReason] = useState('Weekend peak shortage balancing');
+  const [rebQty, setRebQty] = useState('');
+  const [rebReason, setRebReason] = useState('');
 
   const notify = (kind: 'ok' | 'err', text: string) => {
     setToast({ kind, text });
@@ -319,6 +321,8 @@ export const FranchiseBoardroomHub: React.FC<{ ctx: SystemContextPayload }> = ({
       {/* Sub-Tabs */}
       <div className="flex flex-wrap gap-2">
         {[
+          { id: 'HIERARCHY', label: 'Legal Hierarchy & Governance', icon: Building2 },
+          { id: 'BRANCH_SUBS', label: 'Branch & Terminal Subscriptions', icon: Building2 },
           { id: 'BILLING', label: 'Franchise Royalty & Supply Billing', icon: Receipt },
           { id: 'REBALANCE', label: 'Inter-Branch Stock Balancing', icon: ArrowRightLeft },
           { id: 'BOARDROOM', label: 'Executive Boardroom Pack (A4)', icon: FileSpreadsheet },
@@ -342,6 +346,9 @@ export const FranchiseBoardroomHub: React.FC<{ ctx: SystemContextPayload }> = ({
       </div>
 
       {/* SUB-TAB 1: FRANCHISE BILLING */}
+      {subTab === 'HIERARCHY' && <FranchiseHierarchyPanel />}
+      {subTab === 'BRANCH_SUBS' && <BranchTerminalSubscriptionsPanel />}
+
       {subTab === 'BILLING' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
           <form onSubmit={handleCreateInvoice} className="rounded-2xl bg-white border border-slate-200 p-5 space-y-3">

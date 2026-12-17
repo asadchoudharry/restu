@@ -105,7 +105,7 @@ export const FoodpandaMiddlewareConsole: React.FC<Props> = ({ apiFetch, onContex
           <Store className="h-5 w-5" />
           <div>
             <h3 className="text-sm font-bold">
-              Foodpanda / Delivery Hero POS Middleware v2 Controls (P-08)
+              Foodpanda / Delivery Hero POS Controls
             </h3>
             <p className="text-[11px] text-rose-100">
               Live Vendor Reachability PUT · Order Accept / Prepared / Reject Callbacks · Sponsorships Reconciliation

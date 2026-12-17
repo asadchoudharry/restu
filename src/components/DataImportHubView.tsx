@@ -217,7 +217,7 @@ export const DataImportHubView: React.FC<DataImportHubViewProps> = ({ ctx, onRef
         <div>
           <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 text-[11px] font-bold mb-1.5">
             <FileSpreadsheet className="w-3.5 h-3.5" />
-            Built-In Excel Template Engine · All 15 PRD Sheets
+            Built-In Excel Template Engine · All 18 Sheets
           </div>
           <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 tracking-tight">
             Excel Import, Live Export &amp; Recipe BOM Hub
@@ -266,7 +266,7 @@ export const DataImportHubView: React.FC<DataImportHubViewProps> = ({ ctx, onRef
                     idx === 0 ? 'bg-[#4338CA] text-white' : 'bg-[#C8F546] text-slate-950'
                   }`}
                 >
-                  {idx === 0 ? 'MASTER 15-SHEET WORKBOOK' : 'SMART RECIPES & COSTING'}
+                  {idx === 0 ? 'MASTER 18-SHEET WORKBOOK' : 'SMART RECIPES & COSTING'}
                 </span>
               </div>
               <h2 className="text-base font-extrabold text-slate-900">{bundle.title}</h2>
@@ -480,7 +480,7 @@ export const DataImportHubView: React.FC<DataImportHubViewProps> = ({ ctx, onRef
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Layers className="w-4 h-4 text-[#4338CA]" />
-            <h2 className="text-base font-extrabold text-slate-900">Individual Module Excel Templates (15 PRD Sheets)</h2>
+            <h2 className="text-base font-extrabold text-slate-900">Individual Module Excel Templates (18 Sheets)</h2>
           </div>
           <div className="relative w-full sm:w-72">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />

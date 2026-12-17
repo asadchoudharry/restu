@@ -935,7 +935,7 @@ export const FloorAndWaitlistView: React.FC<FloorAndWaitlistViewProps> = ({
                   className="min-h-[46px] px-4 bg-blue-50 border border-blue-200 hover:bg-blue-100 text-blue-900 text-xs font-semibold rounded-lg flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Scissors className="w-4 h-4" />
-                  <span>Split Check (M-03)</span>
+                  <span>Split Check</span>
                 </button>
               )}
               {selectedTable.status !== 'FREE' && (
@@ -954,7 +954,7 @@ export const FloorAndWaitlistView: React.FC<FloorAndWaitlistViewProps> = ({
                     });
                     const data = await res.json();
                     if (!res.ok) {
-                      setWaBillMsg(data.message || 'Enable P-07 Sendqon WhatsApp plugin in Operqon first.');
+                      setWaBillMsg(data.message || 'Enable the Sendqon WhatsApp plugin in Modules & Plugins first.');
                       return;
                     }
                     if (data.context) onRefresh(data.context);

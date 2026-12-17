@@ -93,11 +93,11 @@ interface GuestExperienceOverview {
 }
 
 const DEFAULT_AUDIT_SECTIONS = [
-  { section: 'Greeting & Seating (<2 min)', maxScore: 20, score: 18 },
-  { section: 'Order Taking & Upsell', maxScore: 20, score: 17 },
-  { section: 'Food Temp, Taste & Presentation', maxScore: 25, score: 23 },
-  { section: 'Dining Hall & Washroom Hygiene', maxScore: 20, score: 18 },
-  { section: 'Billing Speed & Accuracy', maxScore: 15, score: 14 },
+  { section: 'Greeting & Seating (<2 min)', maxScore: 20, score: 0 },
+  { section: 'Order Taking & Upsell', maxScore: 20, score: 0 },
+  { section: 'Food Temp, Taste & Presentation', maxScore: 25, score: 0 },
+  { section: 'Dining Hall & Washroom Hygiene', maxScore: 20, score: 0 },
+  { section: 'Billing Speed & Accuracy', maxScore: 15, score: 0 },
 ];
 
 export const GuestExperienceTipsHub: React.FC<{ ctx: SystemContextPayload }> = ({ ctx }) => {
@@ -109,8 +109,8 @@ export const GuestExperienceTipsHub: React.FC<{ ctx: SystemContextPayload }> = (
 
   // Feedback form
   const [fbName, setFbName] = useState('');
-  const [fbPhone, setFbPhone] = useState('+92-300-1234567');
-  const [fbOrderRef, setFbOrderRef] = useState('ORD-1042');
+  const [fbPhone, setFbPhone] = useState('');
+  const [fbOrderRef, setFbOrderRef] = useState('');
   const [fbChannel, setFbChannel] = useState<FeedbackChannel>('DINE_IN_QR');
   const [fbFood, setFbFood] = useState('4');
   const [fbService, setFbService] = useState('4');
@@ -120,15 +120,15 @@ export const GuestExperienceTipsHub: React.FC<{ ctx: SystemContextPayload }> = (
   // Recovery voucher inline form
   const [recoveringId, setRecoveringId] = useState<string | null>(null);
   const [voucherAmountPkr, setVoucherAmountPkr] = useState('1000');
-  const [recoveryNotes, setRecoveryNotes] = useState('Manager called guest & apologized');
+  const [recoveryNotes, setRecoveryNotes] = useState('');
 
   // Voucher redeem form
   const [redeemCode, setRedeemCode] = useState('');
-  const [redeemOrderRef, setRedeemOrderRef] = useState('POS-NEW');
+  const [redeemOrderRef, setRedeemOrderRef] = useState('');
 
   // Mystery Audit form
-  const [auditorAlias, setAuditorAlias] = useState('Shopper-PK-07');
-  const [auditShift, setAuditShift] = useState('Dinner Peak (8 PM)');
+  const [auditorAlias, setAuditorAlias] = useState('');
+  const [auditShift, setAuditShift] = useState('');
   const [auditSections, setAuditSections] = useState(DEFAULT_AUDIT_SECTIONS);
   const [auditHighlights, setAuditHighlights] = useState('');
   const [auditActions, setAuditActions] = useState('');

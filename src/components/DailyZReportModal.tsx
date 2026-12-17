@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import type { Order, SystemContextPayload, ZReportSnapshot } from '../types/rektrs.ts';
 import { hardwareHub } from '../lib/hardware-hub.ts';
-import { formatPKR, isDigitalTender } from '../utils/money.ts';
+import { formatPKR, isDigitalTender, isTenantTaxConfigured, taxRatePctLabel } from '../utils/money.ts';
 
 interface DailyZReportModalProps {
   ctx: SystemContextPayload;
@@ -33,7 +33,8 @@ interface TaxSlabRow {
 function computeTaxBreakdown(
   orders: Order[],
   dualTaxActive: boolean,
-  zatcaActive: boolean
+  zatcaActive: boolean,
+  taxConfig?: { cashTaxBps?: number; digitalTaxBps?: number; taxAuthority?: string } | null
 ): {
   slabs: TaxSlabRow[];
   totalTaxablePaisa: number;
@@ -101,8 +102,8 @@ function computeTaxBreakdown(
       const digitalRatio = digitalTender / totalTender;
       const dBase = Math.round(netBase * digitalRatio);
       const cBase = netBase - dBase;
-      const dTaxEst = Math.round(dBase * 0.08);
-      const cTaxEst = Math.round(cBase * 0.16);
+      const dTaxEst = Math.round((dBase * (taxConfig?.digitalTaxBps || 0)) / 10000);
+      const cTaxEst = Math.round((cBase * (taxConfig?.cashTaxBps || 0)) / 10000);
       const estSum = dTaxEst + cTaxEst;
       const dTax = estSum > 0 ? Math.round((ord.taxPaisa * dTaxEst) / estSum) : Math.round(ord.taxPaisa * digitalRatio);
       const cTax = ord.taxPaisa - dTax;
@@ -118,41 +119,49 @@ function computeTaxBreakdown(
   }
 
   const slabs: TaxSlabRow[] = [];
+  const authority = taxConfig?.taxAuthority && taxConfig.taxAuthority !== 'NONE' ? taxConfig.taxAuthority : 'Tax';
   if (zatcaActive || zatcaBills > 0) {
     slabs.push({
-      id: 'zatca-15',
+      id: 'zatca',
       label: 'ZATCA Phase-2 Standard VAT',
-      rateLabel: '15%',
+      rateLabel: taxRatePctLabel(taxConfig?.cashTaxBps),
       billCount: zatcaBills,
       taxableBasePaisa: zatcaBase,
       taxPaisa: zatcaTax,
     });
-  } else {
+  } else if (dualTaxActive) {
     slabs.push({
-      id: 'cash-16',
-      label: dualTaxActive ? 'PRA / FBR Cash & Credit Slab' : 'Standard Sales Tax',
-      rateLabel: '16%',
+      id: 'cash',
+      label: `${authority} Cash & Credit Slab`,
+      rateLabel: taxRatePctLabel(taxConfig?.cashTaxBps),
       billCount: cashBills,
       taxableBasePaisa: cashBase,
       taxPaisa: cashTax,
     });
-    if (dualTaxActive) {
-      slabs.push({
-        id: 'digital-8',
-        label: 'PRA / FBR Digital Slab (Card / Raast / Wallets)',
-        rateLabel: '8%',
-        billCount: digitalBills,
-        taxableBasePaisa: digitalBase,
-        taxPaisa: digitalTax,
-      });
-    }
+    slabs.push({
+      id: 'digital',
+      label: `${authority} Digital Slab (Card / Raast / Wallets)`,
+      rateLabel: taxRatePctLabel(taxConfig?.digitalTaxBps),
+      billCount: digitalBills,
+      taxableBasePaisa: digitalBase,
+      taxPaisa: digitalTax,
+    });
+  } else if (cashTax > 0 || cashBills > 0) {
+    slabs.push({
+      id: 'cash',
+      label: 'Standard Sales Tax',
+      rateLabel: taxRatePctLabel(taxConfig?.cashTaxBps),
+      billCount: cashBills,
+      taxableBasePaisa: cashBase,
+      taxPaisa: cashTax,
+    });
   }
 
   if (exemptBills > 0) {
     slabs.push({
       id: 'exempt-0',
       label: 'Exempt / Zero-Rated Sales',
-      rateLabel: '0%',
+      rateLabel: '',
       billCount: exemptBills,
       taxableBasePaisa: exemptBase,
       taxPaisa: 0,
@@ -183,15 +192,18 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
   const [sealing, setSealing] = useState(false);
   const [sealError, setSealError] = useState<string | null>(null);
 
-  const dualTaxActive = ctx.modules.some(
+  const taxConfigured = isTenantTaxConfigured(ctx.taxConfig, ctx.enterpriseProfile);
+  const dualTaxActive = taxConfigured && ctx.modules.some(
     (m) => (m.id === 'P-01' || m.id === 'P-02' || m.id === 'P-03') && m.active
   );
-  const zatcaActive = ctx.modules.some((m) => m.id === 'P-09' && m.active);
-  const fiscalAuthorityLabel = zatcaActive
-    ? 'ZATCA Phase-2 (15% VAT)'
+  const zatcaActive = taxConfigured && ctx.modules.some((m) => m.id === 'P-09' && m.active);
+  const fiscalAuthorityLabel = !taxConfigured
+    ? 'No Tax Configured'
+    : zatcaActive
+    ? `ZATCA Phase-2 (${taxRatePctLabel(ctx.taxConfig?.cashTaxBps)} VAT)`
     : dualTaxActive
-    ? 'PRA / FBR Dual-Tax (16% Cash / 8% Digital)'
-    : 'Standard Fiscal Tax (16%)';
+    ? `${ctx.taxConfig?.taxAuthority || 'Tax'} Dual-Tax (${taxRatePctLabel(ctx.taxConfig?.cashTaxBps)} Cash / ${taxRatePctLabel(ctx.taxConfig?.digitalTaxBps)} Digital)`
+    : `${ctx.taxConfig?.taxAuthority || 'Tax'} Fiscal Tax (${taxRatePctLabel(ctx.taxConfig?.cashTaxBps)})`;
 
   const activeSealed: ZReportSnapshot | null = useMemo(() => {
     if (selectedSource === 'LIVE') return null;
@@ -245,7 +257,7 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
     const expectedCashPaisa = openingFloatPaisa + cashSalesPaisa + payInPaisa - payOutPaisa;
     const netSalesPaisa = grossSalesPaisa - discountsPaisa - taxPaisa;
 
-    const taxBreakdown = computeTaxBreakdown(paidOrders, dualTaxActive, zatcaActive);
+    const taxBreakdown = computeTaxBreakdown(paidOrders, dualTaxActive, zatcaActive, ctx.taxConfig);
 
     return {
       shiftNumber: shift?.shiftNumber ?? (ctx.zReports[0]?.shiftNumber || 15),
@@ -272,7 +284,7 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
       expectedCashPaisa,
       taxBreakdown,
     };
-  }, [ctx.shift, ctx.orders, ctx.user?.name, ctx.zReports, dualTaxActive, zatcaActive]);
+  }, [ctx.shift, ctx.orders, ctx.user?.name, ctx.zReports, dualTaxActive, zatcaActive, ctx.taxConfig]);
 
   // Tax breakdown for a selected sealed Z-Report (computed from orders belonging to that shift, or proportional fallback)
   const sealedTaxBreakdown = useMemo(() => {
@@ -281,7 +293,7 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
       (o) => o.shiftId === `shift-${activeSealed.shiftNumber}` && o.status === 'PAID'
     );
     if (matchingOrders.length > 0) {
-      return computeTaxBreakdown(matchingOrders, dualTaxActive, zatcaActive);
+      return computeTaxBreakdown(matchingOrders, dualTaxActive, zatcaActive, ctx.taxConfig);
     }
 
     const totalTender = Math.max(
@@ -292,9 +304,9 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
       return {
         slabs: [
           {
-            id: 'zatca-15',
+            id: 'zatca',
             label: 'ZATCA Phase-2 Standard VAT',
-            rateLabel: '15%',
+            rateLabel: taxRatePctLabel(ctx.taxConfig?.cashTaxBps),
             billCount: 0,
             taxableBasePaisa: activeSealed.netSalesPaisa,
             taxPaisa: activeSealed.taxPaisa,
@@ -312,27 +324,27 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
     const digitalRatio = activeSealed.digitalSalesPaisa / totalTender;
     const digitalBase = dualTaxActive ? Math.round(activeSealed.netSalesPaisa * digitalRatio) : 0;
     const cashBase = activeSealed.netSalesPaisa - digitalBase;
-    const dTaxEst = Math.round(digitalBase * 0.08);
-    const cTaxEst = Math.round(cashBase * 0.16);
+    const dTaxEst = Math.round((digitalBase * (ctx.taxConfig?.digitalTaxBps || 0)) / 10000);
+    const cTaxEst = Math.round((cashBase * (ctx.taxConfig?.cashTaxBps || 0)) / 10000);
     const estTotal = Math.max(1, dTaxEst + cTaxEst);
     const digitalTax = dualTaxActive ? Math.round((activeSealed.taxPaisa * dTaxEst) / estTotal) : 0;
     const cashTax = activeSealed.taxPaisa - digitalTax;
 
-    const slabs: TaxSlabRow[] = [
+    const slabs: TaxSlabRow[] = taxConfigured || cashTax > 0 ? [
       {
-        id: 'cash-16',
-        label: dualTaxActive ? 'PRA / FBR Cash & Credit Slab' : 'Standard Sales Tax',
-        rateLabel: '16%',
+        id: 'cash',
+        label: dualTaxActive ? `${ctx.taxConfig?.taxAuthority || 'Tax'} Cash & Credit Slab` : 'Standard Sales Tax',
+        rateLabel: taxRatePctLabel(ctx.taxConfig?.cashTaxBps),
         billCount: 0,
         taxableBasePaisa: cashBase,
         taxPaisa: cashTax,
       },
-    ];
+    ] : [];
     if (dualTaxActive) {
       slabs.push({
-        id: 'digital-8',
-        label: 'PRA / FBR Digital Slab (Card / Raast / Wallets)',
-        rateLabel: '8%',
+        id: 'digital',
+        label: `${ctx.taxConfig?.taxAuthority || 'Tax'} Digital Slab (Card / Raast / Wallets)`,
+        rateLabel: taxRatePctLabel(ctx.taxConfig?.digitalTaxBps),
         billCount: 0,
         taxableBasePaisa: digitalBase,
         taxPaisa: digitalTax,
@@ -348,7 +360,7 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
           ? Number(((activeSealed.taxPaisa / activeSealed.netSalesPaisa) * 100).toFixed(2))
           : 0,
     };
-  }, [activeSealed, ctx.orders, dualTaxActive, zatcaActive]);
+  }, [activeSealed, ctx.orders, dualTaxActive, zatcaActive, ctx.taxConfig, taxConfigured]);
 
   const isSealedView = Boolean(activeSealed);
   const display = activeSealed
@@ -573,9 +585,11 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
                 <p className="text-lg font-bold text-blue-900 font-mono-tabular mt-0.5">
                   {formatPKR(display.taxPaisa)}
                 </p>
+                {display.taxPaisa > 0 && (
                 <p className="text-[11px] text-blue-700 font-mono-tabular">
                   {display.taxBreakdown.blendedRatePct}% blended
                 </p>
+                )}
               </div>
               <div className="p-3.5 bg-emerald-50/70 border border-emerald-200 rounded-lg">
                 <p className="text-[11px] font-medium text-emerald-800">Expected Drawer Cash</p>
@@ -633,7 +647,7 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
                   <tr>
                     <td className="px-3 py-2">Total Fiscal Tax</td>
                     <td className="px-3 py-2 text-right font-mono-tabular text-slate-600">
-                      {display.taxBreakdown.blendedRatePct}%
+                      {display.taxBreakdown.totalTaxPaisa > 0 ? `${display.taxBreakdown.blendedRatePct}%` : '—'}
                     </td>
                     <td className="px-3 py-2 text-right font-mono-tabular">
                       {formatPKR(display.taxBreakdown.totalTaxablePaisa)}

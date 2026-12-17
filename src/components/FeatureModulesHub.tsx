@@ -12,6 +12,8 @@ import {
   Sparkles,
 } from 'lucide-react';
 import type { SystemContextPayload } from '../types/rektrs.ts';
+import { UnifiedBillingEntitlementsPanel } from './UnifiedBillingEntitlementsPanel.tsx';
+import { BillingOperationsCenterPanel } from './BillingOperationsCenterPanel.tsx';
 
 type PricingPlanTier = 'STARTER' | 'GROWTH' | 'PRO' | 'ENTERPRISE';
 
@@ -52,6 +54,7 @@ interface FeatureModulesOverview {
   billingSummary: {
     planBasePricePkr: number;
     activeAddonsPkr: number;
+    branchChargesPkr?: number;
     totalMonthlyPkr: number;
     enabledModulesCount: number;
     totalModulesCount: number;
@@ -59,6 +62,18 @@ interface FeatureModulesOverview {
     totalFeaturesCount: number;
   };
   enabledFeatureIds: string[];
+  branchPricing?: {
+    includedBranches: number;
+    extraBranchPricePkr: number;
+    franchiseOutletPricePkr: number;
+    hardBranchLimit: boolean;
+    activeBranches: number;
+    franchiseOutlets: number;
+    extraBranches: number;
+    extraBranchChargePkr: number;
+    franchiseOutletChargePkr: number;
+    branchChargesPkr: number;
+  };
   modules: CommercialModuleView[];
   auditLogs: FeatureSwitchAuditLog[];
 }
@@ -72,12 +87,35 @@ export function FeatureModulesHub({
   mode?: 'TENANT' | 'SUPER_ADMIN' | 'RESTAURANT_ADMIN';
   onModulesChanged?: (enabledFeatureIds: string[]) => void;
 }) {
+  const [activeSubTab, setActiveSubTab] = useState<'PLANS' | 'BILLING_OPS' | 'MODULES'>('PLANS');
   const [data, setData] = useState<FeatureModulesOverview | null>(null);
   const [loading, setLoading] = useState(false);
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null);
   const [editingPricing, setEditingPricing] = useState<string | null>(null);
   const [pricingPlanDraft, setPricingPlanDraft] = useState<string>('GROWTH');
   const [pricingPkrDraft, setPricingPkrDraft] = useState<string>('0');
+  const [branchDraft, setBranchDraft] = useState<{ included: string; extra: string; outlet: string; hard: boolean } | null>(null);
+
+  const handleSaveBranchPricing = async () => {
+    if (!branchDraft) return;
+    setBanner(null);
+    try {
+      const res = await fetch('/api/v1/feature-modules/branch-pricing', {
+        method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          includedBranches: Number(branchDraft.included),
+          extraBranchPricePkr: Number(branchDraft.extra),
+          franchiseOutletPricePkr: Number(branchDraft.outlet),
+          hardBranchLimit: branchDraft.hard,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.ok) { setBanner({ kind: 'err', msg: json.error || 'Failed to save branch pricing.' }); return; }
+      setData(json.overview);
+      setBranchDraft(null);
+      setBanner({ kind: 'ok', msg: 'Branch & franchise outlet pricing updated.' });
+    } catch (err) { setBanner({ kind: 'err', msg: String(err) }); }
+  };
 
   const loadOverview = useCallback(async () => {
     setLoading(true);
@@ -220,12 +258,52 @@ export function FeatureModulesHub({
 
   return (
     <div className="space-y-6">
+      {/* Sub-tab switch inside existing Modules & Subscription hub (one option in one category) */}
+      <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('PLANS')}
+          className={`rounded-lg px-4 py-2 text-xs font-bold transition ${
+            activeSubTab === 'PLANS' ? 'bg-[#101820] text-[#C8F546]' : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          Subscription & Entitlements
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('BILLING_OPS')}
+          className={`rounded-lg px-4 py-2 text-xs font-bold transition ${
+            activeSubTab === 'BILLING_OPS' ? 'bg-[#101820] text-[#C8F546]' : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          Billing Operations & Wallets
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('MODULES')}
+          className={`rounded-lg px-4 py-2 text-xs font-bold transition ${
+            activeSubTab === 'MODULES' ? 'bg-[#101820] text-[#C8F546]' : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          Module Switches
+        </button>
+      </div>
+
+      {activeSubTab === 'PLANS' ? (
+        <UnifiedBillingEntitlementsPanel
+          mode={mode}
+          onEntitlementsUpdated={() => void loadOverview()}
+        />
+      ) : activeSubTab === 'BILLING_OPS' ? (
+        <BillingOperationsCenterPanel mode={mode} />
+      ) : (
+      <>
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[#101820] bg-[#101820] p-5">
         <div>
           <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#C8F546]">
             <Boxes className="h-4 w-4" />
-            Phase 39 • Modular Feature Control Plane & Pricing Entitlements
+            Modules & Pricing
           </div>
           <h2 className="mt-1 text-xl font-bold text-white">
             Modules, ON/OFF Feature Switches & Plan Coverage Manager
@@ -319,7 +397,7 @@ export function FeatureModulesHub({
           <div className="mt-2 truncate text-xl font-bold text-white">
             PKR {(data?.billingSummary.totalMonthlyPkr ?? 0).toLocaleString('en-PK')}
           </div>
-          <div className="mt-0.5 text-[11px] text-slate-300">Plan + active add-ons</div>
+          <div className="mt-0.5 text-[11px] text-slate-300">Plan + add-ons + branch charges</div>
         </div>
       </div>
 
@@ -360,7 +438,42 @@ export function FeatureModulesHub({
         </div>
       </div>
 
-      {/* 8 Modular Feature Suites Grid */}
+      {/* Branch & Franchise Outlet Pricing */}
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/80 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="text-sm font-bold text-white">Branch & Franchise Outlet Pricing</h3>
+            <p className="text-[11px] text-slate-400">
+              Included branches: {data?.branchPricing?.includedBranches ?? 1} • Active branches: {data?.branchPricing?.activeBranches ?? 1} • Franchise outlets: {data?.branchPricing?.franchiseOutlets ?? 0} • Branch charges: PKR {(data?.branchPricing?.branchChargesPkr ?? 0).toLocaleString('en-PK')}/mo
+            </p>
+          </div>
+          {!branchDraft && (
+            <button type="button" onClick={() => setBranchDraft({
+              included: String(data?.branchPricing?.includedBranches ?? 1),
+              extra: String(data?.branchPricing?.extraBranchPricePkr ?? 10000),
+              outlet: String(data?.branchPricing?.franchiseOutletPricePkr ?? 10000),
+              hard: Boolean(data?.branchPricing?.hardBranchLimit),
+            })} className="inline-flex items-center gap-1 text-xs text-sky-400 hover:text-sky-300">
+              <Sliders className="h-3 w-3" /> Edit Branch Pricing
+            </button>
+          )}
+        </div>
+        {branchDraft && (
+          <div className="mt-3 flex flex-wrap items-end gap-2 rounded-xl border border-slate-700 bg-slate-950 p-3 text-xs">
+            <div className="w-28"><label className="block text-[10px] text-slate-400">Included Branches</label>
+              <input type="number" min={0} value={branchDraft.included} onChange={(e) => setBranchDraft({ ...branchDraft, included: e.target.value })} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-white" /></div>
+            <div className="w-36"><label className="block text-[10px] text-slate-400">Extra Branch (PKR/mo)</label>
+              <input type="number" min={0} step={500} value={branchDraft.extra} onChange={(e) => setBranchDraft({ ...branchDraft, extra: e.target.value })} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-white" /></div>
+            <div className="w-40"><label className="block text-[10px] text-slate-400">Franchise Outlet (PKR/mo)</label>
+              <input type="number" min={0} step={500} value={branchDraft.outlet} onChange={(e) => setBranchDraft({ ...branchDraft, outlet: e.target.value })} className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-white" /></div>
+            <label className="flex items-center gap-1.5 text-slate-300"><input type="checkbox" checked={branchDraft.hard} onChange={(e) => setBranchDraft({ ...branchDraft, hard: e.target.checked })} /> Hard branch limit</label>
+            <button type="button" onClick={() => void handleSaveBranchPricing()} className="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500">Save</button>
+            <button type="button" onClick={() => setBranchDraft(null)} className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300">Cancel</button>
+          </div>
+        )}
+      </div>
+
+      {/* Modular Feature Suites Grid */}
       <div className="grid gap-4 lg:grid-cols-2">
         {(data?.modules || []).map((mod) => {
           const isEditing = editingPricing === mod.moduleCode;
@@ -509,6 +622,8 @@ export function FeatureModulesHub({
           );
         })}
       </div>
+      </>
+      )}
     </div>
   );
 }

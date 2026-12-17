@@ -1,68 +1,101 @@
 import React, { useMemo, useState } from 'react';
 import {
   Check,
-  Code2,
-  Cpu,
-  Globe,
-  HardDrive,
   Printer,
   RotateCcw,
   Scale,
   ScanBarcode,
-  Usb,
   Wallet,
   X,
 } from 'lucide-react';
 import type { SystemContextPayload } from '../types/rektrs.ts';
-import { ALL_KITCHEN_STATIONS, hardwareHub, resolveKitchens, useHardwareHub, type EscPosJob } from '../lib/hardware-hub.ts';
-import type { KitchenProfile } from '../types/rektrs.ts';
+import { ALL_KITCHEN_STATIONS, assignStationToKitchen, hardwareHub, kitchenWithPrinter, migrateLegacyPrinterSettings, newKitchen, newPrinter, printersForKind, resolveKitchens, resolvePrintRouting, resolvePrinters, stationRoutingRows, useHardwareHub, type EscPosJob } from '../lib/hardware-hub.ts';
+import type { KitchenProfile, PrintRoutingConfig, PrinterProfile } from '../types/rektrs.ts';
 import { BarcodeScannerModal } from './BarcodeScannerModal.tsx';
+import { PrintFieldSelectionPanel } from './PrintFieldSelectionPanel.tsx';
 import { formatPKR } from '../utils/money.ts';
+import { buildA4FooterHtml, buildA4LetterheadHtml, printA4TableDocument, sanitizeA4PrintSettings, setA4PrintSettings } from '../utils/printDocument.ts';
 
 interface HardwareHubViewProps {
   ctx: SystemContextPayload;
   onRefresh: (next: SystemContextPayload) => void;
+  /** PRINT_STATION renders the Print Centre page (templates, width, fields). */
+  mode?: 'HARDWARE' | 'PRINT_STATION';
 }
 
-export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh }) => {
+export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh, mode = 'HARDWARE' }) => {
+  const isPrintCentre = mode === 'PRINT_STATION';
   const hw = useHardwareHub();
   const [toast, setToast] = useState<string | null>(null);
   const [scannerOpen, setScannerOpen] = useState(false);
   const [scanHistory, setScanHistory] = useState<Array<{ code: string; resolved: string; at: string }>>([]);
   const [selectedJob, setSelectedJob] = useState<EscPosJob | null>(null);
-  const [inspectHex, setInspectHex] = useState(false);
   const [scaleDishId, setScaleDishId] = useState<string>(ctx.catalog[0]?.id || '');
 
   const [kitchens, setKitchens] = useState<KitchenProfile[]>(() =>
-    resolveKitchens(ctx.enterpriseProfile?.kitchens)
+    migrateLegacyPrinterSettings(
+      resolvePrinters(ctx.enterpriseProfile?.printers, ctx.enterpriseProfile?.kitchens),
+      resolveKitchens(ctx.enterpriseProfile?.kitchens),
+      { receiptIp: hardwareHub.getState().networkPrinterIp, receiptPort: hardwareHub.getState().networkPrinterPort, kotIp: hardwareHub.getState().kotPrinterIp, bluetoothPrinterName: hardwareHub.getState().bluetoothPrinterName }
+    ).kitchens
   );
+  const [menuSections, setMenuSections] = useState(() => ctx.menuSections || []);
   const [savingKitchens, setSavingKitchens] = useState(false);
   const updateKitchen = (id: string, patch: Partial<KitchenProfile>) =>
     setKitchens((prev) => prev.map((k) => (k.id === id ? { ...k, ...patch } : k)));
+  const [printers, setPrinters] = useState<PrinterProfile[]>(() =>
+    migrateLegacyPrinterSettings(
+      resolvePrinters(ctx.enterpriseProfile?.printers, ctx.enterpriseProfile?.kitchens),
+      resolveKitchens(ctx.enterpriseProfile?.kitchens),
+      { receiptIp: hardwareHub.getState().networkPrinterIp, receiptPort: hardwareHub.getState().networkPrinterPort, kotIp: hardwareHub.getState().kotPrinterIp, bluetoothPrinterName: hardwareHub.getState().bluetoothPrinterName }
+    ).printers
+  );
+  const [printRouting, setPrintRouting] = useState<PrintRoutingConfig>(() =>
+    resolvePrintRouting(
+      ctx.enterpriseProfile?.printRouting,
+      resolvePrinters(ctx.enterpriseProfile?.printers, ctx.enterpriseProfile?.kitchens)
+    )
+  );
+  const [customStation, setCustomStation] = useState<Record<string, string>>({});
+  const updatePrinter = (id: string, patch: Partial<PrinterProfile>) =>
+    setPrinters((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p)));
   const saveKitchens = async (next: KitchenProfile[]) => {
-    setKitchens(next);
+    const synced = next.map((k) => kitchenWithPrinter(k, printers));
+    setKitchens(synced);
     setSavingKitchens(true);
     try {
+      const receiptPrinter = printers.find((p) => p.id === printRouting.receiptPrinterId);
+      const kotPrinter = printers.find((p) => p.id === printRouting.defaultKotPrinterId);
+      hardwareHub.setNetworkPrinterConfig(
+        receiptPrinter?.transport === 'LAN' ? receiptPrinter.ip || '' : '',
+        receiptPrinter?.port || 9100,
+        kotPrinter?.transport === 'LAN' ? kotPrinter.ip || '' : '',
+        receiptPrinter?.transport === 'LAN'
+      );
       const res = await fetch('/api/v1/enterprise/business-profile', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ kitchens: next }),
+        body: JSON.stringify({ kitchens: synced, printers, printRouting }),
       });
+      if (res.ok && menuSections.length > 0) {
+        await fetch('/api/v1/catalog/menu-sections', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sections: menuSections }),
+        }).catch(() => null);
+      }
       notify(
         res.ok
-          ? 'Kitchen routing saved — POS, waiter and KDS screens now use these kitchens.'
-          : 'Could not save kitchen routing (admin login required).'
+          ? 'Kitchen routing saved.'
+          : 'Could not save kitchen routing. Admin sign-in is required.'
       );
     } catch {
-      notify('Could not save kitchen routing — server unreachable.');
+      notify('Could not save kitchen routing. The server could not be reached.');
     } finally {
       setSavingKitchens(false);
     }
   };
 
-  const [lanIp, setLanIp] = useState(hw.networkPrinterIp || '192.168.1.87');
-  const [lanPort, setLanPort] = useState(String(hw.networkPrinterPort || 9100));
-  const [kotIp, setKotIp] = useState(hw.kotPrinterIp || '');
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -78,8 +111,14 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
   const toleranceGrams = selectedScaleDish?.platingSpec?.toleranceGrams || 15;
   const netGrams = Math.max(0, hw.scaleRawGrams - hw.scaleTareOffsetGrams);
   const deltaGrams = netGrams - targetGrams;
-  const scaleStatus: 'IN_SPEC' | 'UNDER' | 'OVER' =
-    Math.abs(deltaGrams) <= toleranceGrams ? 'IN_SPEC' : deltaGrams < 0 ? 'UNDER' : 'OVER';
+  const scaleHasReading = hw.scaleConnected || hw.scaleRawGrams > 0;
+  const scaleStatus: 'NOT_CONNECTED' | 'IN_SPEC' | 'UNDER' | 'OVER' = !scaleHasReading
+    ? 'NOT_CONNECTED'
+    : Math.abs(deltaGrams) <= toleranceGrams
+      ? 'IN_SPEC'
+      : deltaGrams < 0
+        ? 'UNDER'
+        : 'OVER';
 
   const latestPaidOrder = useMemo(
     () => ctx.orders.find((o) => o.status === 'PAID') || ctx.orders[0] || null,
@@ -89,7 +128,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
   const activePreviewJob = selectedJob || hw.lastPreviewJob || hw.jobs[0] || null;
 
   return (
-    <div className="h-full overflow-y-auto bg-[#F8FAFC] p-6">
+    <div className="h-full overflow-y-auto overflow-x-hidden bg-[#F8FAFC] p-4 sm:p-6">
       {toast && (
         <div className="fixed bottom-5 right-5 z-50 px-4 py-3 bg-emerald-900 text-white text-xs font-semibold rounded-lg shadow-lg flex items-center gap-2">
           <Check className="w-4 h-4 text-emerald-400" />
@@ -97,30 +136,58 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
         </div>
       )}
 
-      <div className="max-w-7xl mx-auto space-y-6">
+      <div className="max-w-7xl w-full min-w-0 mx-auto space-y-6">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-xl font-bold text-slate-900 tracking-tight">
-              POS Hardware &amp; Peripheral Hub
+              {isPrintCentre ? 'Print Centre' : 'Hardware & Peripherals'}
             </h2>
             <p className="text-sm text-slate-500 mt-0.5">
-              Production OS Print Spooler, LAN TCP/IP :9100 ESC/POS, WebUSB, Web Serial &amp; Camera APIs for {ctx.branchName}
+              {isPrintCentre
+                ? `Receipt and KOT templates, bill fields and print history for ${ctx.branchName}`
+                : `Printers, kitchen displays and connected devices for ${ctx.branchName}`}
             </p>
           </div>
           <div className="flex items-center gap-3 text-xs font-mono-tabular text-slate-600">
-            <span>LAN Print: Port 9100 Ready</span>
+            <span>Network printing</span>
             <span className="opacity-35">·</span>
-            <span>WebUSB: {hardwareHub.isWebUsbSupported() ? 'Supported' : 'Unavailable'}</span>
+            <span>USB: {hardwareHub.isWebUsbSupported() ? 'Available' : 'Unavailable'}</span>
             <span className="opacity-35">·</span>
-            <span>Web Serial: {hardwareHub.isWebSerialSupported() ? 'Supported' : 'Unavailable'}</span>
+            <span>Serial: {hardwareHub.isWebSerialSupported() ? 'Available' : 'Unavailable'}</span>
           </div>
         </div>
 
-        {/* 4-Device Core Grid */}
+        {isPrintCentre && (
+          <>
+            <nav className="flex flex-wrap gap-1.5" aria-label="Print Centre">
+              {[
+                { id: 'print-templates', label: 'Templates' },
+                { id: 'print-fields', label: 'Bill Fields' },
+                { id: 'print-jobs', label: 'Recent Print Jobs' },
+              ].map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => document.getElementById(item.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                  className="px-3.5 py-2 rounded-lg bg-white border border-slate-200 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  {item.label}
+                </button>
+              ))}
+            </nav>
+            <div id="print-templates" className="scroll-mt-4">
+              <PrintTemplatesPanel ctx={ctx} onRefresh={onRefresh} notify={notify} />
+            </div>
+          </>
+        )}
+
+        {/* Device setup lives in Hardware & Peripherals only; Print Centre
+            holds templates, bill fields and print history. */}
+        {!isPrintCentre && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           {/* Device 1: ESC/POS Thermal Printer */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between space-y-4">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between space-y-4 min-w-0">
             <div className="space-y-3">
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-3">
@@ -128,7 +195,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                     <Printer className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900">Receipt &amp; Kitchen ESC/POS Printer</h3>
+                    <h3 className="text-base font-bold text-slate-900">Receipt &amp; Kitchen Printer</h3>
                     <p className="text-xs text-slate-500">{hw.printerDeviceName}</p>
                   </div>
                 </div>
@@ -140,7 +207,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
                 <span className="text-xs font-medium text-slate-600">Thermal Roll Width</span>
                 <div className="flex p-0.5 bg-slate-100 rounded-md text-xs font-semibold">
-                  {(['80mm', '58mm'] as const).map((w) => (
+                  {(['72mm', '80mm', '58mm'] as const).map((w) => (
                     <button
                       key={w}
                       type="button"
@@ -149,131 +216,12 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                         hw.printerPaperWidth === w ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                       }`}
                     >
-                      {w} ({w === '80mm' ? '42 col' : '32 col'})
+                      {w === '72mm' ? '72 mm (80 mm roll)' : w} ({w === '58mm' ? '32 col' : '42 col'})
                     </button>
                   ))}
                 </div>
               </div>
 
-              {/* Transport Selector */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    hardwareHub.switchPrinterToOsSpooler();
-                    notify('Using OS System Print Spooler (system print dialog & Save as PDF).');
-                  }}
-                  className={`h-9 px-2.5 border rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
-                    hw.printerTransport === 'OS_PRINT'
-                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
-                      : 'border-slate-200 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  <HardDrive className="w-3.5 h-3.5" />
-                  <span>OS Spooler</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    hardwareHub.setNetworkPrinterConfig(lanIp, Number(lanPort) || 9100, kotIp, true);
-                    notify(`Active transport set to LAN TCP ${lanIp}:${Number(lanPort) || 9100}.`);
-                  }}
-                  className={`h-9 px-2.5 border rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
-                    hw.printerTransport === 'NETWORK_IP'
-                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
-                      : 'border-slate-200 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  <Globe className="w-3.5 h-3.5" />
-                  <span>LAN IP :9100</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const res = await hardwareHub.connectUsbPrinter();
-                    notify(res.message);
-                  }}
-                  className={`h-9 px-2.5 border rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
-                    hw.printerTransport === 'USB'
-                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
-                      : 'border-slate-200 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  <Usb className="w-3.5 h-3.5" />
-                  <span>WebUSB</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const res = await hardwareHub.connectSerialPrinter();
-                    notify(res.message);
-                  }}
-                  className={`h-9 px-2.5 border rounded-lg text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
-                    hw.printerTransport === 'SERIAL'
-                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
-                      : 'border-slate-200 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  <Cpu className="w-3.5 h-3.5" />
-                  <span>Web Serial</span>
-                </button>
-              </div>
-
-              {/* LAN IP Config Strip */}
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
-                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                  <div className="sm:col-span-5">
-                    <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">
-                      Receipt Printer IP
-                    </label>
-                    <input
-                      type="text"
-                      value={lanIp}
-                      onChange={(e) => setLanIp(e.target.value)}
-                      placeholder="192.168.1.87"
-                      className="w-full h-8 px-2.5 bg-white border border-slate-300 rounded text-xs font-mono-tabular"
-                    />
-                  </div>
-                  <div className="sm:col-span-2">
-                    <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">Port</label>
-                    <input
-                      type="number"
-                      value={lanPort}
-                      onChange={(e) => setLanPort(e.target.value)}
-                      placeholder="9100"
-                      className="w-full h-8 px-2 bg-white border border-slate-300 rounded text-xs font-mono-tabular"
-                    />
-                  </div>
-                  <div className="sm:col-span-5">
-                    <label className="block text-[10px] font-bold uppercase text-slate-500 mb-1">
-                      Kitchen KOT IP (Optional)
-                    </label>
-                    <div className="flex gap-1.5">
-                      <input
-                        type="text"
-                        value={kotIp}
-                        onChange={(e) => setKotIp(e.target.value)}
-                        placeholder="192.168.1.92"
-                        className="flex-1 min-w-0 h-8 px-2.5 bg-white border border-slate-300 rounded text-xs font-mono-tabular"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          hardwareHub.setNetworkPrinterConfig(
-                            lanIp,
-                            Number(lanPort) || 9100,
-                            kotIp,
-                            hw.printerTransport === 'NETWORK_IP'
-                          );
-                          notify(`Saved LAN printer settings (${lanIp}:${Number(lanPort) || 9100}).`);
-                        }}
-                        className="h-8 px-2.5 bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold rounded cursor-pointer shrink-0"
-                      >
-                        Save
-                      </button>
-                    </div>
-                  </div>
-                </div>
                 <div className="flex flex-wrap gap-4 pt-1 border-t border-slate-200/80 text-xs">
                   <label className="inline-flex items-center gap-1.5 font-medium text-slate-700 cursor-pointer">
                     <input
@@ -301,40 +249,78 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                     <input
                       type="checkbox"
                       checked={hw.kdsDisplayEnabled}
-                      onChange={(e) => {
-                        hardwareHub.setKdsDisplayEnabled(e.target.checked);
-                        notify(
-                          e.target.checked
-                            ? 'KDS kitchen display ON for this terminal.'
-                            : 'KDS OFF: paper KOT mode — every order auto-prints a KOT on the kitchen printer.'
-                        );
+                      onChange={async (e) => {
+                        const next = e.target.checked;
+                        hardwareHub.setKdsDisplayEnabled(next);
+                        const res = await fetch('/api/v1/enterprise/business-profile', {
+                          method: 'PUT',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ kdsDisplayEnabled: next }),
+                        }).catch(() => null);
+                        if (res?.ok) {
+                          const c = await fetch('/api/v1/session/context').catch(() => null);
+                          if (c?.ok) onRefresh(await c.json());
+                          notify(
+                            next
+                              ? 'Kitchen display on. The KDS screen is available in the menu.'
+                              : 'Kitchen display off. Paper KOT prints automatically for every order.'
+                          );
+                        } else {
+                          hardwareHub.setKdsDisplayEnabled(!next);
+                          notify('Could not save the kitchen display setting. Admin sign-in is required.');
+                        }
                       }}
                       className="accent-emerald-600"
                     />
-                    <span>Kitchen Display Screen (KDS) — off = auto-print paper KOT</span>
+                    <span>Kitchen display screen (KDS)</span>
+                      <span className="block text-[11px] text-slate-500">Off: paper KOT prints automatically and the KDS screen is hidden.</span>
                   </label>
+                  <div className="space-y-1.5 p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg">
+                    <label className="flex items-center gap-1.5 text-xs font-bold text-emerald-950 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(ctx.enterpriseProfile?.printStationEnabled)}
+                        onChange={async (e) => {
+                          const res = await fetch('/api/v1/enterprise/business-profile', {
+                            method: 'PUT',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ printStationEnabled: e.target.checked }),
+                          }).catch(() => null);
+                          notify(
+                            res?.ok
+                              ? e.target.checked
+                                ? 'Cashier Print Station on. Waiter orders will print from the cashier terminal.'
+                                : 'Cashier Print Station off.'
+                              : 'Could not save the Print Station setting. Admin sign-in is required.'
+                          );
+                          if (res?.ok) {
+                            const c = await fetch('/api/v1/session/context').catch(() => null);
+                            if (c?.ok) onRefresh(await c.json());
+                          }
+                        }}
+                        className="accent-emerald-600"
+                      />
+                      <span>Cashier Print Station</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 text-xs font-semibold text-emerald-900 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={hw.printStationTerminal}
+                        onChange={(e) => {
+                          hardwareHub.setPrintStationTerminal(e.target.checked);
+                          notify(
+                            e.target.checked
+                              ? 'This terminal is the Print Station. Queued KOTs will print here.'
+                              : 'This terminal is no longer the Print Station.'
+                          );
+                        }}
+                        className="accent-emerald-600"
+                      />
+                      <span>This terminal is the Print Station</span>
+                    </label>
+                  </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[11px] font-bold uppercase text-slate-500">KOT Printer</span>
-                    {(
-                      [
-                        ['BLUETOOTH', 'Bluetooth'],
-                        ['LAN', 'LAN IP'],
-                        ['OS_PRINT', 'OS Print'],
-                      ] as const
-                    ).map(([value, label]) => (
-                      <button
-                        key={value}
-                        type="button"
-                        onClick={() => hardwareHub.setKotPrinterTransport(value)}
-                        className={`h-8 px-2.5 border rounded-lg text-xs font-semibold cursor-pointer ${
-                          hw.kotPrinterTransport === value
-                            ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
-                            : 'border-slate-200 text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
-                        {label}
-                      </button>
-                    ))}
+<span className="text-[11px] font-bold uppercase text-slate-500">Bluetooth Kitchen Printer</span>
                     <button
                       type="button"
                       onClick={async () => {
@@ -345,19 +331,77 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                     >
                       Pair Bluetooth Kitchen Printer
                     </button>
+                    {hw.bluetoothPrinterName && !hw.bluetoothPrinterConnected && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const ok = await hardwareHub.ensureBluetoothPrinterInteractive();
+                          notify(ok ? `Bluetooth printer connected: ${hardwareHub.getState().bluetoothPrinterName}` : 'Bluetooth printer unreachable. Switch the printer on and try again.');
+                        }}
+                        className="h-8 px-2.5 bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold rounded-lg cursor-pointer"
+                      >
+                        Reconnect Printer
+                      </button>
+                    )}
                     <span className="text-[11px] text-slate-500">
                       {hw.bluetoothPrinterName
-                        ? `${hw.bluetoothPrinterName} · ${hw.bluetoothPrinterConnected ? 'Connected' : 'Paired (reconnects on print)'}`
+                        ? `${hw.bluetoothPrinterName} · ${hw.bluetoothPrinterConnected ? 'Connected' : 'Paired — reconnects automatically'}`
                         : hardwareHub.isWebBluetoothSupported()
                           ? 'No Bluetooth printer paired yet'
-                          : 'Web Bluetooth unavailable in this browser — use OS Print'}
+                          : 'Web Bluetooth unavailable in this browser'}
                     </span>
                   </div>
-                  {/* Two kitchens: separate stations, output and printer per kitchen */}
+                  {/* Printer registry: add every physical printer once, then assign by dropdown */}
                   <div className="space-y-2 pt-1">
-                    <p className="text-[11px] font-bold uppercase text-slate-500">
-                      Kitchens (separate printer / KDS per kitchen)
-                    </p>
+                    <div className="flex items-center justify-between">
+                      <p className="text-[11px] font-bold uppercase text-slate-500">Printers</p>
+                      <button type="button" onClick={() => setPrinters((p) => [...p, newPrinter(p)])} className="h-7 px-2.5 bg-slate-900 text-white text-[11px] font-bold rounded cursor-pointer">Add Printer</button>
+                    </div>
+                    {printers.map((printer) => (
+                      <div key={printer.id} className="p-2.5 bg-white border border-slate-200 rounded-lg flex flex-wrap items-center gap-2">
+                        <input type="checkbox" checked={printer.enabled} onChange={(e) => updatePrinter(printer.id, { enabled: e.target.checked })} className="accent-emerald-600" aria-label="Printer enabled" />
+                        <input value={printer.name} onChange={(e) => updatePrinter(printer.id, { name: e.target.value })} className="w-36 h-7 px-2 border border-slate-300 rounded text-xs font-bold" aria-label="Printer name" />
+                        <select value={printer.kind} onChange={(e) => updatePrinter(printer.id, { kind: e.target.value as PrinterProfile['kind'] })} className="h-7 px-1.5 border border-slate-300 rounded text-xs font-semibold" aria-label="Printer use">
+                          <option value="RECEIPT">Receipt</option><option value="KOT">Kitchen KOT</option><option value="LABEL">Label</option><option value="ANY">Any print</option>
+                        </select>
+                        <select value={printer.transport} onChange={(e) => updatePrinter(printer.id, { transport: e.target.value as PrinterProfile['transport'] })} className="h-7 px-1.5 border border-slate-300 rounded text-xs font-semibold" aria-label="Printer connection">
+                          <option value="LAN">LAN IP</option><option value="BLUETOOTH">Bluetooth</option><option value="USB">USB</option><option value="SERIAL">Serial</option><option value="OS_PRINT">Direct / OS</option>
+                        </select>
+                        {printer.transport === 'LAN' && (<>
+                          <input value={printer.ip || ''} onChange={(e) => updatePrinter(printer.id, { ip: e.target.value })} placeholder="Printer IP" className="w-28 h-7 px-2 border border-slate-300 rounded text-xs" aria-label="Printer IP" />
+                          <input type="number" value={printer.port || 9100} onChange={(e) => updatePrinter(printer.id, { port: Number(e.target.value) || 9100 })} className="w-16 h-7 px-2 border border-slate-300 rounded text-xs" aria-label="Printer port" />
+                        </>)}
+                        {printer.transport === 'BLUETOOTH' && (
+                          <button type="button" onClick={async () => { const res = await hardwareHub.connectBluetoothPrinter(); if (res.ok) updatePrinter(printer.id, { bluetoothPrinterName: hardwareHub.getState().bluetoothPrinterName }); notify(res.message); }} className="h-7 px-2.5 bg-slate-900 text-white text-[11px] font-semibold rounded cursor-pointer">Pair {printer.bluetoothPrinterName || ''}</button>
+                        )}
+                        <select value={printer.paperWidth || '80mm'} onChange={(e) => updatePrinter(printer.id, { paperWidth: e.target.value as PrinterProfile['paperWidth'] })} className="h-7 px-1.5 border border-slate-300 rounded text-xs font-semibold" aria-label="Paper width">
+                          <option value="80mm">80mm</option><option value="72mm">72mm</option><option value="58mm">58mm</option>
+                        </select>
+                        <button type="button" onClick={() => setPrinters((p) => p.filter((x) => x.id !== printer.id))} className="h-7 px-2 text-[11px] font-bold text-red-700 cursor-pointer">Remove</button>
+                      </div>
+                    ))}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
+                      {([
+                        ['receiptPrinterId', 'POS Receipt Printer', 'RECEIPT'],
+                        ['preBillPrinterId', 'Pre-Bill Printer', 'RECEIPT'],
+                        ['defaultKotPrinterId', 'Default KOT Printer', 'KOT'],
+                        ['labelPrinterId', 'Label Printer', 'LABEL'],
+                        ['zReportPrinterId', 'Z Report Printer', 'RECEIPT'],
+                      ] as const).map(([key, label, kind]) => (
+                        <label key={key} className="text-[11px] font-bold text-slate-600">{label}
+                          <select value={printRouting[key] || ''} onChange={(e) => setPrintRouting((r) => ({ ...r, [key]: e.target.value }))} className="mt-1 w-full h-8 px-2 bg-white border border-slate-300 rounded text-xs font-semibold" aria-label={label}>
+                            {(printersForKind(printers, kind).length ? printersForKind(printers, kind) : printers.filter((p) => p.enabled)).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                          </select>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                  {/* Dynamic kitchens: add as many as the restaurant has */}
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center justify-between">
+                      <p className="text-[11px] font-bold uppercase text-slate-500">Kitchen Routing</p>
+                      <button type="button" onClick={() => setKitchens((k) => [...k, newKitchen(k)])} className="h-7 px-2.5 bg-slate-900 text-white text-[11px] font-bold rounded cursor-pointer">Add Kitchen</button>
+                    </div>
                     {kitchens.map((kitchen) => (
                       <div key={kitchen.id} className="p-2.5 bg-white border border-slate-200 rounded-lg space-y-2">
                         <div className="flex flex-wrap items-center gap-2">
@@ -383,57 +427,25 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                             className="h-7 px-1.5 border border-slate-300 rounded text-xs font-semibold"
                             aria-label="Kitchen output"
                           >
-                            <option value="AUTO">Auto (follow KDS setting)</option>
-                            <option value="KDS">KDS screen only</option>
                             <option value="KOT">Paper KOT only</option>
-                            <option value="BOTH">KDS + Paper KOT</option>
+                            <option value="KDS" disabled={!hw.kdsDisplayEnabled}>Kitchen display only{hw.kdsDisplayEnabled ? '' : ' (display is off)'}</option>
+                            <option value="BOTH" disabled={!hw.kdsDisplayEnabled}>Kitchen display + paper KOT{hw.kdsDisplayEnabled ? '' : ' (display is off)'}</option>
+                            <option value="AUTO">Automatic (follow kitchen display setting)</option>
                           </select>
                           <select
-                            value={kitchen.kotTransport}
-                            onChange={(e) =>
-                              updateKitchen(kitchen.id, {
-                                kotTransport: e.target.value as KitchenProfile['kotTransport'],
-                              })
-                            }
+                            value={kitchen.printerId || ''}
+                            onChange={(e) => updateKitchen(kitchen.id, { printerId: e.target.value || undefined })}
                             className="h-7 px-1.5 border border-slate-300 rounded text-xs font-semibold"
-                            aria-label="KOT printer type"
+                            aria-label="Kitchen printer"
                           >
-                            <option value="BLUETOOTH">Bluetooth printer</option>
-                            <option value="LAN">LAN IP printer</option>
-                            <option value="OS_PRINT">OS Print</option>
+                            {printers.filter((p) => p.enabled).map((p) => (
+                              <option key={p.id} value={p.id}>{p.name}</option>
+                            ))}
                           </select>
-                          {kitchen.kotTransport === 'LAN' && (
-                            <input
-                              value={kitchen.kotPrinterIp || ''}
-                              onChange={(e) => updateKitchen(kitchen.id, { kotPrinterIp: e.target.value })}
-                              placeholder="192.168.1.92"
-                              className="w-32 h-7 px-2 border border-slate-300 rounded text-xs font-mono-tabular"
-                              aria-label="Kitchen LAN printer IP"
-                            />
-                          )}
-                          {kitchen.kotTransport === 'BLUETOOTH' && (
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                const res = await hardwareHub.connectBluetoothPrinter();
-                                if (res.ok) {
-                                  updateKitchen(kitchen.id, {
-                                    bluetoothPrinterName: hardwareHub.getState().bluetoothPrinterName,
-                                  });
-                                }
-                                notify(res.message);
-                              }}
-                              className="h-7 px-2.5 bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold rounded cursor-pointer"
-                            >
-                              Pair {kitchen.name} Printer
-                            </button>
-                          )}
-                          {kitchen.bluetoothPrinterName && (
-                            <span className="text-[11px] text-slate-500">{kitchen.bluetoothPrinterName}</span>
-                          )}
+                          <button type="button" disabled={kitchens.length <= 1} onClick={() => setKitchens((k) => k.filter((x) => x.id !== kitchen.id))} className="h-7 px-2 text-[11px] font-bold text-red-700 disabled:opacity-40 cursor-pointer">Remove Kitchen</button>
                         </div>
                         <div className="flex flex-wrap gap-2">
-                          {ALL_KITCHEN_STATIONS.map((st) => (
+                          {[...ALL_KITCHEN_STATIONS, ...kitchen.stations.filter((s) => !ALL_KITCHEN_STATIONS.includes(s))].map((st) => (
                             <label
                               key={st}
                               className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 cursor-pointer"
@@ -453,16 +465,57 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                               {st}
                             </label>
                           ))}
+                          <span className="inline-flex items-center gap-1">
+                            <input value={customStation[kitchen.id] || ''} onChange={(e) => setCustomStation((s) => ({ ...s, [kitchen.id]: e.target.value }))} placeholder="New station" className="w-24 h-6 px-1.5 border border-slate-300 rounded text-[11px]" aria-label="New station name" />
+                            <button type="button" onClick={() => { const name = (customStation[kitchen.id] || '').trim(); if (!name) return; updateKitchen(kitchen.id, { stations: [...new Set([...kitchen.stations, name])] }); setCustomStation((s) => ({ ...s, [kitchen.id]: '' })); }} className="h-6 px-2 bg-slate-900 text-white text-[11px] font-bold rounded cursor-pointer">Add Station</button>
+                          </span>
                         </div>
                       </div>
                     ))}
+                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg space-y-2">
+                      <p className="text-[11px] font-bold uppercase text-emerald-900">Station Routing — which station prints where</p>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs">
+                          <thead><tr className="text-left text-[10px] uppercase text-slate-500"><th className="py-1 pr-2">Station</th><th className="py-1 pr-2">Kitchen</th><th className="py-1">Printer</th></tr></thead>
+                          <tbody>
+                            {stationRoutingRows(kitchens, printers, printRouting).map((row) => (
+                              <tr key={row.station} className="border-t border-emerald-100">
+                                <td className="py-1.5 pr-2 font-bold text-slate-800">{row.station}</td>
+                                <td className="py-1.5 pr-2">
+                                  <select value={row.kitchenId} onChange={(e) => setKitchens((k) => assignStationToKitchen(k, row.station, e.target.value))} className="h-7 px-1.5 bg-white border border-slate-300 rounded text-xs font-semibold" aria-label={`${row.station} kitchen`}>
+                                    <option value="">Not assigned</option>
+                                    {kitchens.filter((k) => k.enabled).map((k) => <option key={k.id} value={k.id}>{k.name}</option>)}
+                                  </select>
+                                </td>
+                                <td className="py-1.5 font-semibold text-slate-700">{row.printerName}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      {menuSections.length > 0 && (
+                        <div className="pt-1 border-t border-emerald-100 space-y-1.5">
+                          <p className="text-[11px] font-bold uppercase text-emerald-900">Menu Section Station</p>
+                          <div className="flex flex-wrap gap-2">
+                            {menuSections.filter((sec) => sec.active).map((sec) => (
+                              <label key={sec.id} className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">{sec.name}
+                                <select value={sec.station || ''} onChange={(e) => setMenuSections((prev) => prev.map((x) => x.id === sec.id ? { ...x, station: (e.target.value || undefined) as typeof x.station } : x))} className="h-7 px-1.5 bg-white border border-slate-300 rounded text-xs font-semibold" aria-label={`${sec.name} station`}>
+                                  <option value="">Item-wise</option>
+                                  {ALL_KITCHEN_STATIONS.map((st) => <option key={st} value={st}>{st}</option>)}
+                                </select>
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
                     <button
                       type="button"
                       disabled={savingKitchens}
                       onClick={() => void saveKitchens(kitchens)}
                       className="h-8 px-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold rounded-lg cursor-pointer"
                     >
-                      {savingKitchens ? 'Saving…' : 'Save Kitchen Routing'}
+                      {savingKitchens ? 'Saving…' : 'Save Kitchen Routing & Printers'}
                     </button>
                   </div>
                   {hw.failedKotQueue.length > 0 && (
@@ -483,27 +536,26 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                     </div>
                   )}
                 </div>
-              </div>
             </div>
 
             <div className="flex gap-2">
               <button
                 type="button"
                 onClick={async () => {
-                  const job = await hardwareHub.printTestSlip(ctx.branchName, true);
+                  const job = await hardwareHub.printTestSlip(ctx.branchName, false);
                   setSelectedJob(job);
-                  notify(`${job.statusMessage} (${job.byteLength} ESC/POS bytes).`);
+                  notify(job.statusMessage);
                 }}
                 className="flex-1 h-10 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
               >
-                Print Self-Test Slip
+                Print Test Slip
               </button>
               {latestPaidOrder && (
                 <button
                   type="button"
                   onClick={async () => {
                     const job = await hardwareHub.printOrderReceipt(latestPaidOrder, ctx.branchName, {
-                      openOsPrint: true,
+                      openOsPrint: false,
                     });
                     setSelectedJob(job);
                     notify(`Printed ${latestPaidOrder.orderNumber}: ${job.statusMessage}`);
@@ -516,8 +568,8 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
             </div>
           </div>
 
-          {/* Device 2: RJ11 Cash Drawer Kick */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between space-y-4">
+          {/* Device 2: Cash Drawer */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between space-y-4 min-w-0">
             <div className="space-y-3">
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-3">
@@ -525,7 +577,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                     <Wallet className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900">RJ11 Cash Drawer Kick</h3>
+                    <h3 className="text-base font-bold text-slate-900">Cash Drawer</h3>
                     <p className="text-xs text-slate-500 font-mono-tabular">
                       Pulse: \x1B\x70\x00\x19\xFA (Pin 2 Solenoid)
                     </p>
@@ -574,7 +626,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
           </div>
 
           {/* Device 3: Camera, USB HID & Gift Card Scanner */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between space-y-4">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between space-y-4 min-w-0">
             <div className="space-y-3">
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-3">
@@ -582,7 +634,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                     <ScanBarcode className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900">Camera, USB HID &amp; QR Barcode Scanner</h3>
+                    <h3 className="text-base font-bold text-slate-900">Camera &amp; Barcode Scanner</h3>
                     <p className="text-xs text-slate-500">
                       Live in Till POS (Auto-Wedge + Camera), Gift Cards &amp; Inventory GRN Receiving
                     </p>
@@ -621,7 +673,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
           </div>
 
           {/* Device 4: Web Serial Kitchen Portion Scale */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between space-y-4">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between space-y-4 min-w-0">
             <div className="space-y-3">
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-3">
@@ -629,7 +681,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                     <Scale className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-sm font-bold text-slate-900">Kitchen Portion Scale (RS-232 / Manual)</h3>
+                    <h3 className="text-base font-bold text-slate-900">Kitchen Scale</h3>
                     <p className="text-xs text-slate-500">{hw.scaleDeviceName}</p>
                   </div>
                 </div>
@@ -638,15 +690,19 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                     scaleStatus === 'IN_SPEC'
                       ? 'text-emerald-700'
                       : scaleStatus === 'OVER'
-                      ? 'text-rose-700'
-                      : 'text-amber-700'
+                        ? 'text-rose-700'
+                        : scaleStatus === 'NOT_CONNECTED'
+                          ? 'text-slate-400'
+                          : 'text-amber-700'
                   }`}
                 >
-                  {scaleStatus === 'IN_SPEC'
-                    ? 'IN SPEC'
-                    : scaleStatus === 'OVER'
-                    ? `+${deltaGrams}g OVER`
-                    : `${deltaGrams}g UNDER`}
+                  {scaleStatus === 'NOT_CONNECTED'
+                    ? 'NOT CONNECTED'
+                    : scaleStatus === 'IN_SPEC'
+                      ? 'IN SPEC'
+                      : scaleStatus === 'OVER'
+                        ? `+${deltaGrams}g OVER`
+                        : `${deltaGrams}g UNDER`}
                 </span>
               </div>
 
@@ -726,43 +782,36 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
           </div>
         </div>
 
-        {/* Bottom Split: Thermal Tape & ESC/POS Byte Inspector + Command Queue Log */}
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+        )}
+        {isPrintCentre && (
+        <>
+        <div id="print-fields" className="scroll-mt-4">
+          <PrintFieldSelectionPanel ctx={ctx} onRefresh={onRefresh} notify={notify} />
+        </div>
+
+        {/* Recent print jobs and preview */}
+        <div id="print-jobs" className="grid grid-cols-1 xl:grid-cols-12 gap-5 scroll-mt-4">
           {/* Left 7 cols */}
-          <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl p-5 flex flex-col">
+          <div className="xl:col-span-7 bg-white border border-slate-200 rounded-xl p-5 flex flex-col min-w-0">
             <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-100">
               <div>
-                <h3 className="text-sm font-bold text-slate-900">
-                  ESC/POS Print Spooler Tape &amp; Binary Byte Inspector
+                <h3 className="text-base font-bold text-slate-900">
+                  Recent Print Jobs
                 </h3>
                 <p className="text-xs text-slate-500">
                   {activePreviewJob
                     ? `${activePreviewJob.title} · ${activePreviewJob.byteLength} bytes (${activePreviewJob.statusMessage})`
-                    : 'Print a receipt, pre-bill, KOT, or self-test slip to verify thermal formatting & ESC/POS bytes'}
+                    : 'Print a receipt, pre-bill, KOT or test slip to check the layout'}
                 </p>
               </div>
-              {activePreviewJob && (
-                <button
-                  type="button"
-                  onClick={() => setInspectHex((v) => !v)}
-                  className="h-8 px-3 border border-slate-200 hover:bg-slate-50 rounded-md text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Code2 className="w-3.5 h-3.5" />
-                  <span>{inspectHex ? 'Show Tape Preview' : 'Inspect Raw Hex'}</span>
-                </button>
-              )}
             </div>
 
             {activePreviewJob ? (
               <div className="mt-4 bg-slate-950 rounded-xl p-5 flex justify-center overflow-x-auto">
-                {inspectHex ? (
-                  <pre className="text-[11px] font-mono-tabular text-emerald-400 leading-relaxed whitespace-pre w-full">
-                    {activePreviewJob.hexDump}
-                  </pre>
-                ) : (
+                {(
                   <pre
-                    className={`bg-white text-slate-900 p-4 rounded shadow-sm font-mono-tabular text-[11px] leading-relaxed whitespace-pre ${
-                      activePreviewJob.width === '58mm' ? 'min-w-[260px]' : 'min-w-[330px]'
+                    className={`bg-white text-slate-900 p-4 rounded shadow-sm font-mono-tabular text-[11px] leading-relaxed whitespace-pre max-w-full ${
+                      activePreviewJob.width === '58mm' ? 'min-w-[240px]' : 'min-w-[260px] sm:min-w-[330px]'
                     }`}
                   >
                     {activePreviewJob.textPreview}
@@ -771,15 +820,15 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
               </div>
             ) : (
               <div className="mt-4 py-12 text-center text-xs text-slate-400 border border-dashed border-slate-200 rounded-xl">
-                No ESC/POS jobs yet in this session. Click <strong>Print Self-Test Slip</strong> above.
+                No print jobs yet in this session. Use <strong>Print Test Slip</strong> above to check the printer.
               </div>
             )}
           </div>
 
           {/* Right 5 cols: Recent Peripheral Command Log */}
-          <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-5 flex flex-col">
+          <div className="xl:col-span-5 bg-white border border-slate-200 rounded-xl p-5 flex flex-col min-w-0">
             <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <h3 className="text-sm font-bold text-slate-900">Peripheral Command Queue ({hw.jobs.length})</h3>
+              <h3 className="text-base font-bold text-slate-900">Device Activity ({hw.jobs.length})</h3>
               {selectedJob && (
                 <button
                   type="button"
@@ -822,6 +871,8 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
             )}
           </div>
         </div>
+        </>
+        )}
       </div>
 
       {scannerOpen && (
@@ -831,17 +882,187 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
           onClose={() => setScannerOpen(false)}
           onScan={(code) => {
             const menuMatch = ctx.catalog.find((c) => c.barcode === code || c.id === code);
-            const gcMatch = ctx.giftCards.find((g) => g.code.toUpperCase() === code.toUpperCase());
             const resolved = menuMatch
               ? `Menu: ${menuMatch.name} (${formatPKR(menuMatch.pricePaisa)})`
-              : gcMatch
-              ? `Gift Card: ${gcMatch.issuedTo} (${formatPKR(gcMatch.balancePaisa)})`
-              : 'Raw Barcode Captured';
+              : /^ZB-GC-/i.test(code) || /^REK-GC-/i.test(code)
+                ? 'Gift card code (redeem at till with its PIN)'
+                : 'Raw Barcode Captured';
             setScanHistory((prev) => [{ code, resolved, at: new Date().toLocaleTimeString() }, ...prev]);
             notify(`Decoded ${code} → ${resolved}`);
           }}
         />
       )}
+    </div>
+  );
+};
+
+
+const PrintTemplatesPanel: React.FC<{
+  ctx: SystemContextPayload;
+  onRefresh: (next: SystemContextPayload) => void;
+  notify: (msg: string) => void;
+}> = ({ ctx, onRefresh, notify }) => {
+  const profile = ctx.enterpriseProfile;
+  const [design, setDesign] = useState<'CLASSIC' | 'CENTERED' | 'MINIMAL'>(profile?.receiptTemplateDesign || 'CENTERED');
+  const [header, setHeader] = useState(profile?.receiptHeader || '');
+  const [footer, setFooter] = useState(profile?.receiptFooter || '');
+  const [a4Design, setA4Design] = useState<'CLASSIC' | 'MODERN' | 'MINIMAL'>(profile?.a4TemplateDesign || 'MODERN');
+  const [a4Header, setA4Header] = useState(profile?.a4HeaderText || '');
+  const [a4Footer, setA4Footer] = useState(profile?.a4FooterText || '');
+  const [a4ShowLogo, setA4ShowLogo] = useState(profile?.a4ShowLogo !== false);
+  const [a4ShowName, setA4ShowName] = useState(profile?.a4ShowBusinessName !== false);
+  const [a4ShowAddress, setA4ShowAddress] = useState(profile?.a4ShowAddressPhone !== false);
+  const [a4ShowTaxIds, setA4ShowTaxIds] = useState(profile?.a4ShowNtnStrn === true);
+  const [a4Orientation, setA4Orientation] = useState<'PORTRAIT' | 'LANDSCAPE'>(profile?.a4Orientation || 'PORTRAIT');
+  const [a4Margin, setA4Margin] = useState(profile?.a4MarginMm || 12);
+  const [a4Accent, setA4Accent] = useState(profile?.a4AccentColor || '#047857');
+  const [saving, setSaving] = useState(false);
+  const a4PreviewSettings = sanitizeA4PrintSettings({
+    design: a4Design, headerText: a4Header, footerText: a4Footer,
+    showLogo: a4ShowLogo, showBusinessName: a4ShowName, showAddressPhone: a4ShowAddress,
+    showNtnStrn: a4ShowTaxIds, orientation: a4Orientation, marginMm: a4Margin, accentColor: a4Accent,
+    businessName: ctx.businessProfile?.businessName || profile?.brandName || ctx.branchName,
+    logoUrl: ctx.businessProfile?.logoDataUrl || profile?.logoUrl || '',
+    address: ctx.businessProfile?.address || profile?.branchAddress || '',
+    phone: ctx.businessProfile?.phone || profile?.phone || '',
+    ntn: ctx.businessProfile?.ntn || profile?.ntnNumber || '',
+    strn: ctx.businessProfile?.strn || profile?.strnNumber || '',
+  });
+  const save = async () => {
+    setSaving(true);
+    try {
+      const res = await fetch('/api/v1/enterprise/business-profile', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ receiptTemplateDesign: design, receiptHeader: header, receiptFooter: footer,
+          a4TemplateDesign: a4Design, a4HeaderText: a4Header, a4FooterText: a4Footer,
+          a4ShowLogo, a4ShowBusinessName: a4ShowName, a4ShowAddressPhone: a4ShowAddress,
+          a4ShowNtnStrn: a4ShowTaxIds, a4Orientation, a4MarginMm: a4Margin, a4AccentColor: a4Accent }),
+      }).catch(() => null);
+      if (res?.ok) {
+        const c = await fetch('/api/v1/session/context').catch(() => null);
+        if (c?.ok) onRefresh(await c.json());
+        notify('Print template saved.');
+      } else {
+        notify('Could not save print template (admin login required).');
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4 min-w-0">
+      <h3 className="text-base font-bold text-slate-900">Templates</h3>
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        {([
+          { id: 'CENTERED', label: 'Centered', hint: 'Name and header centered' },
+          { id: 'CLASSIC', label: 'Classic', hint: 'Rule lines top and bottom' },
+          { id: 'MINIMAL', label: 'Minimal', hint: 'Clean, fewer lines' },
+        ] as const).map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setDesign(t.id)}
+            className={`rounded-xl border p-3.5 text-left cursor-pointer transition ${
+              design === t.id ? 'border-emerald-500 bg-emerald-50' : 'border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <span className="block text-sm font-bold text-slate-900">{t.label}</span>
+            <span className="block text-xs text-slate-500 mt-0.5">{t.hint}</span>
+          </button>
+        ))}
+      </div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label className="block">
+          <span className="block text-xs font-semibold text-slate-700 mb-1">Receipt Header</span>
+          <textarea rows={2} value={header} onChange={(e) => setHeader(e.target.value)}
+            placeholder="Address, phone, timings"
+            className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm" />
+        </label>
+        <label className="block">
+          <span className="block text-xs font-semibold text-slate-700 mb-1">Receipt Footer</span>
+          <textarea rows={2} value={footer} onChange={(e) => setFooter(e.target.value)}
+            placeholder="Thank-you message"
+            className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm" />
+        </label>
+      </div>
+      <div className="border-t border-slate-100 pt-4 space-y-3">
+        <div>
+          <h4 className="text-sm font-bold text-slate-900">A4 Document Templates</h4>
+          <p className="text-xs text-slate-500 mt-0.5">Reports, statements, proposals, ledgers and every other A4 print use this template.</p>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          {([
+            { id: 'MODERN', label: 'Modern', hint: 'Accent rule and coloured table header' },
+            { id: 'CLASSIC', label: 'Classic', hint: 'Double rule, formal letterhead' },
+            { id: 'MINIMAL', label: 'Minimal', hint: 'Clean, light lines only' },
+          ] as const).map((t) => (
+            <button key={t.id} type="button" onClick={() => setA4Design(t.id)}
+              className={`rounded-xl border p-3.5 text-left cursor-pointer transition ${a4Design === t.id ? 'border-emerald-500 bg-emerald-50' : 'border-slate-200 hover:bg-slate-50'}`}>
+              <span className="block text-sm font-bold text-slate-900">{t.label}</span>
+              <span className="block text-xs text-slate-500 mt-0.5">{t.hint}</span>
+            </button>
+          ))}
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <label className="block"><span className="block text-xs font-semibold text-slate-700 mb-1">A4 Header Line</span>
+            <textarea rows={2} value={a4Header} onChange={(e) => setA4Header(e.target.value)} placeholder="Timings, website or tagline shown under the name" className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm" /></label>
+          <label className="block"><span className="block text-xs font-semibold text-slate-700 mb-1">A4 Footer Line</span>
+            <textarea rows={2} value={a4Footer} onChange={(e) => setA4Footer(e.target.value)} placeholder="Thank-you note or terms shown at the bottom" className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm" /></label>
+        </div>
+        <div className="flex flex-wrap gap-x-5 gap-y-2 text-sm text-slate-700">
+          {([
+            ['Logo', a4ShowLogo, setA4ShowLogo],
+            ['Business name', a4ShowName, setA4ShowName],
+            ['Address & phone', a4ShowAddress, setA4ShowAddress],
+            ['NTN / STRN', a4ShowTaxIds, setA4ShowTaxIds],
+          ] as const).map(([label, value, setter]) => (
+            <label key={label} className="inline-flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" checked={value} onChange={(e) => setter(e.target.checked)} className="h-4 w-4 accent-emerald-600" /> {label}
+            </label>
+          ))}
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <label className="block"><span className="block text-xs font-semibold text-slate-700 mb-1">Page Orientation</span>
+            <select value={a4Orientation} onChange={(e) => setA4Orientation(e.target.value as 'PORTRAIT' | 'LANDSCAPE')} className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm bg-white">
+              <option value="PORTRAIT">Portrait</option><option value="LANDSCAPE">Landscape</option>
+            </select></label>
+          <label className="block"><span className="block text-xs font-semibold text-slate-700 mb-1">Page Margin (mm)</span>
+            <input type="number" min={6} max={25} value={a4Margin} onChange={(e) => setA4Margin(Math.max(6, Math.min(25, Number(e.target.value) || 12)))} className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm" /></label>
+          <label className="block"><span className="block text-xs font-semibold text-slate-700 mb-1">Accent Colour</span>
+            <span className="flex items-center gap-2">
+              <input type="color" value={a4Accent} onChange={(e) => setA4Accent(e.target.value)} className="h-10 w-14 border border-slate-300 rounded-lg bg-white cursor-pointer" />
+              {['#047857', '#101820', '#1d4ed8', '#b45309', '#be123c'].map((c) => (
+                <button key={c} type="button" aria-label={`Accent ${c}`} onClick={() => setA4Accent(c)}
+                  className={`h-7 w-7 rounded-full border-2 cursor-pointer ${a4Accent === c ? 'border-slate-900' : 'border-white'}`} style={{ background: c }} />
+              ))}
+            </span></label>
+        </div>
+        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+          <p className="text-[11px] font-bold uppercase tracking-wide text-slate-500 mb-2">A4 Preview</p>
+          <div className="bg-white rounded-lg shadow-sm px-5 py-4 max-w-2xl mx-auto">
+            <div dangerouslySetInnerHTML={{ __html: buildA4LetterheadHtml(a4PreviewSettings, 'Sample Report', 'Statement · This month') }} />
+            <table className="w-full text-xs"><thead><tr>
+              <th className="text-left px-2 py-1.5 text-white" style={{ background: a4Design === 'MINIMAL' ? '#f1f5f9' : a4Accent, color: a4Design === 'MINIMAL' ? '#0f172a' : '#fff' }}>Item</th>
+              <th className="text-right px-2 py-1.5 text-white" style={{ background: a4Design === 'MINIMAL' ? '#f1f5f9' : a4Accent, color: a4Design === 'MINIMAL' ? '#0f172a' : '#fff' }}>Amount</th>
+            </tr></thead><tbody>
+              <tr className="border-b border-slate-100"><td className="px-2 py-1.5">Sample entry</td><td className="px-2 py-1.5 text-right">PKR 1,000</td></tr>
+              <tr><td className="px-2 py-1.5">Sample entry</td><td className="px-2 py-1.5 text-right">PKR 2,500</td></tr>
+            </tbody></table>
+            <div dangerouslySetInnerHTML={{ __html: buildA4FooterHtml(a4PreviewSettings) }} />
+          </div>
+        </div>
+      </div>
+      <div className="flex flex-wrap justify-end gap-2">
+        <button type="button" onClick={() => { setA4PrintSettings(a4PreviewSettings); printA4TableDocument({ title: 'Sample Report', subtitle: 'A4 template test print', columns: [{ label: 'Item' }, { label: 'Amount', align: 'right' }], rows: [['Sample entry', 'PKR 1,000'], ['Sample entry', 'PKR 2,500']], totals: [['Total', 'PKR 3,500']] }); }}
+          className="min-h-[42px] px-5 py-2 bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 text-xs font-semibold rounded-lg cursor-pointer">
+          Test Print A4
+        </button>
+        <button type="button" disabled={saving} onClick={() => void save()}
+          className="min-h-[42px] px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg disabled:opacity-60 cursor-pointer">
+          {saving ? 'Saving...' : 'Save Template'}
+        </button>
+      </div>
     </div>
   );
 };

@@ -129,10 +129,11 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
   const scaleActive = ctx.modules.some((m) => m.id === 'E-06' && m.active);
   const darkKitchenActive = ctx.modules.some((m) => m.id === 'E-04' && m.active);
   const hwHub = useHardwareHub();
-  const liveScaleGrams =
-    hwHub.scaleTransport === 'SERIAL' && hwHub.scaleConnected
-      ? Math.max(0, Math.round(hwHub.scaleRawGrams - hwHub.scaleTareOffsetGrams))
-      : ctx.enterprise.scaleLiveGrams;
+  const scaleConnected = hwHub.scaleTransport === 'SERIAL' && hwHub.scaleConnected;
+  const liveScaleGrams = scaleConnected
+    ? Math.max(0, Math.round(hwHub.scaleRawGrams - hwHub.scaleTareOffsetGrams))
+    : 0;
+  const scaleTargetGrams = ctx.enterprise.scaleTargetGrams || 180;
 
   const seenPingIdsRef = useRef<Set<string>>(new Set((ctx.intercomPings || []).map((p) => p.id)));
   const seenTicketIdsRef = useRef<Set<string>>(new Set(ctx.kdsTickets.map((t) => t.id)));
@@ -854,32 +855,24 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
         {scaleActive && (
           <div className="flex items-center gap-3 bg-slate-900 border border-slate-700 px-3 py-1.5 rounded-lg">
             <Scale className="w-4 h-4 text-emerald-400" />
-            <span className="text-xs text-slate-300">
-              {hwHub.scaleTransport === 'SERIAL' ? 'Live RS-232 Scale' : 'Portion Scale'} (180g ±5g):
-            </span>
-            <input
-              type="range"
-              min={150}
-              max={225}
-              value={Math.min(225, Math.max(150, liveScaleGrams))}
-              onChange={async (e) => {
-                const res = await fetch('/api/v1/enterprise/action', { credentials: 'include', method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ type: 'SIMULATE_SCALE', payload: { grams: Number(e.target.value) } }),
-                });
-                if (res.ok) onRefresh(await res.json());
-              }}
-              className="w-24 accent-emerald-500"
-            />
-            <span
-              className={`font-mono-tabular text-xs font-bold px-2 py-0.5 rounded ${
-                Math.abs(liveScaleGrams - 180) <= 5
-                  ? 'bg-emerald-500/20 text-emerald-300'
-                  : 'bg-red-500/20 text-red-300'
-              }`}
-            >
-              {liveScaleGrams}g
-            </span>
+            {scaleConnected ? (
+              <>
+                <span className="text-xs text-slate-300">
+                  Live Scale (target {scaleTargetGrams}g ±5g):
+                </span>
+                <span
+                  className={`font-mono-tabular text-xs font-bold px-2 py-0.5 rounded ${
+                    Math.abs(liveScaleGrams - scaleTargetGrams) <= 5
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : 'bg-red-500/20 text-red-300'
+                  }`}
+                >
+                  {liveScaleGrams}g
+                </span>
+              </>
+            ) : (
+              <span className="text-xs text-slate-400">Scale not connected</span>
+            )}
           </div>
         )}
       </div>
@@ -1598,7 +1591,7 @@ export const KdsWorkspace: React.FC<KdsWorkspaceProps> = ({ ctx, onRefresh }) =>
             <button
               type="button"
               onClick={() => {
-                void hardwareHub.printKitchenKot(kotModalTicket, ctx.branchName, { forceOsDialog: true });
+                void hardwareHub.printKitchenKot(kotModalTicket, ctx.branchName);
                 setKotModalTicket(null);
               }}
               className="w-full py-2.5 bg-slate-900 text-white font-sans font-semibold rounded-lg cursor-pointer"
