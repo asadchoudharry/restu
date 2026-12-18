@@ -1,12 +1,13 @@
 /**
- * Windows Print Agent — Hard-Locked Deterministic Routing Policy
+ * Windows Print Agent — Routing Policy
  * Publisher: Rektrs (Private) Limited
  *
- * IMMUTABLE HARD LOCKS:
- * - BILL, PRE_BILL, Z_REPORT, DOCUMENT -> Attached USB / COM receipt printer ONLY.
- *   Never Bluetooth, never LAN cross-fallback, never Windows OS/PDF print dialog.
- * - KOT -> Bluetooth kitchen printer JP80M_A6CF ONLY.
- *   Never USB fallback, NEVER JP80M_02DC (which is the POS/USB printer's Bluetooth name).
+ * Owner 2026-12-18: koi hard lock nahi. Owner-set primary printer
+ * pehle (bill/Z/documents aam tor par USB/COM, KOT kitchen ka
+ * admin-saved Bluetooth printer). Printer fallback ON (default,
+ * Hardware setting, cloud config se ata hai) ho to primary band/na
+ * mile par doosra available printer (Bluetooth/USB/LAN) print karta
+ * hai. OFF ho to purana sakht rule. OS/PDF dialog kabhi nahi.
  * - LAN 9100 -> Private RFC1918 subnet only (never public/WAN TCP 9100).
  */
 
@@ -14,8 +15,9 @@ export type AgentDocumentType = 'BILL' | 'PRE_BILL' | 'Z_REPORT' | 'DOCUMENT' | 
 export type AgentTransportType = 'USB' | 'COM' | 'BLUETOOTH' | 'LAN_9100';
 export type AgentDevicePurpose = 'BILL_DOCUMENT' | 'KOT_KITCHEN' | 'AUXILIARY';
 
+/** Legacy default kitchen printer name; admin-saved naam authoritative hai. */
 export const AUTHORIZED_KOT_BLUETOOTH_NAME = 'JP80M_A6CF';
-export const FORBIDDEN_KOT_BLUETOOTH_NAMES = new Set(['JP80M_02DC']);
+export const FORBIDDEN_KOT_BLUETOOTH_NAMES = new Set<string>();
 
 export interface AgentPrinterDescriptor {
   stableHardwareId: string;
@@ -45,43 +47,11 @@ export function isPrivateIpv4Address(host: string): boolean {
 }
 
 export function validateAgentPrinterBinding(
-  printer: AgentPrinterDescriptor
+  printer: AgentPrinterDescriptor,
+  opts?: { fallbackEnabled?: boolean }
 ): { ok: true } | { ok: false; error: string; message: string } {
+  const fallbackOn = opts?.fallbackEnabled !== false;
   const btUpper = String(printer.bluetoothName || '').trim().toUpperCase();
-
-  if (printer.purpose === 'KOT_KITCHEN') {
-    if (FORBIDDEN_KOT_BLUETOOTH_NAMES.has(btUpper)) {
-      return {
-        ok: false,
-        error: 'FORBIDDEN_KOT_PRINTER_JP80M_02DC',
-        message: 'JP80M_02DC is the POS/USB printer Bluetooth name and must never be configured as the KOT printer.',
-      };
-    }
-    if (printer.transport !== 'BLUETOOTH') {
-      return {
-        ok: false,
-        error: 'KOT_MUST_USE_BLUETOOTH',
-        message: `KOT printer must use Bluetooth (${AUTHORIZED_KOT_BLUETOOTH_NAME}), not ${printer.transport}.`,
-      };
-    }
-    if (btUpper !== AUTHORIZED_KOT_BLUETOOTH_NAME) {
-      return {
-        ok: false,
-        error: 'UNAUTHORIZED_KOT_BLUETOOTH_NAME',
-        message: `KOT printer is locked to ${AUTHORIZED_KOT_BLUETOOTH_NAME}; "${printer.bluetoothName || ''}" is rejected.`,
-      };
-    }
-  }
-
-  if (printer.purpose === 'BILL_DOCUMENT') {
-    if (printer.transport !== 'USB' && printer.transport !== 'COM') {
-      return {
-        ok: false,
-        error: 'BILL_MUST_USE_USB_COM',
-        message: `Bill/Pre-Bill/Z-Report printer must use attached USB or COM, not ${printer.transport}.`,
-      };
-    }
-  }
 
   if (printer.transport === 'LAN_9100') {
     if (!printer.lanHost || !isPrivateIpv4Address(printer.lanHost)) {
@@ -92,42 +62,86 @@ export function validateAgentPrinterBinding(
       };
     }
   }
+  if (printer.transport === 'BLUETOOTH' && !btUpper) {
+    return {
+      ok: false,
+      error: 'PRINTER_NAME_MISSING',
+      message: 'Bluetooth printer ka naam save karein (Hardware settings).',
+    };
+  }
+  if (fallbackOn) return { ok: true };
 
+  // Fallback OFF: purana sakht rule.
+  if (printer.purpose === 'KOT_KITCHEN') {
+    if (printer.transport !== 'BLUETOOTH') {
+      return {
+        ok: false,
+        error: 'KOT_MUST_USE_BLUETOOTH',
+        message: `KOT printer must use Bluetooth, not ${printer.transport} (printer fallback is OFF).`,
+      };
+    }
+    if (!btUpper) {
+      return {
+        ok: false,
+        error: 'KOT_PRINTER_NAME_MISSING',
+        message: 'KOT kitchen printer ka Bluetooth naam save karein (Hardware settings).',
+      };
+    }
+  }
+  if (printer.purpose === 'BILL_DOCUMENT' && printer.transport !== 'USB' && printer.transport !== 'COM') {
+    return {
+      ok: false,
+      error: 'BILL_MUST_USE_USB_COM',
+      message: `Bill/Pre-Bill/Z-Report printer must use attached USB or COM, not ${printer.transport} (printer fallback is OFF).`,
+    };
+  }
   return { ok: true };
+}
+
+/** Ye printer is document ka owner-set primary hai? */
+export function isAgentPrimaryPrinter(
+  documentType: AgentDocumentType,
+  printer: AgentPrinterDescriptor
+): boolean {
+  if (documentType === 'KOT') {
+    return printer.transport === 'BLUETOOTH' && printer.purpose === 'KOT_KITCHEN' && Boolean(String(printer.bluetoothName || '').trim());
+  }
+  return (printer.transport === 'USB' || printer.transport === 'COM') && printer.purpose === 'BILL_DOCUMENT';
 }
 
 export function validateAgentRouteForJob(
   documentType: AgentDocumentType,
-  printer: AgentPrinterDescriptor
+  printer: AgentPrinterDescriptor,
+  opts?: { fallbackEnabled?: boolean }
 ): { ok: true } | { ok: false; error: string; message: string } {
-  const binding = validateAgentPrinterBinding(printer);
+  const fallbackOn = opts?.fallbackEnabled !== false;
+  const binding = validateAgentPrinterBinding(printer, opts);
   if (!binding.ok) return binding;
+  if (fallbackOn) return { ok: true };
 
   if (documentType === 'KOT') {
     if (printer.transport !== 'BLUETOOTH' || printer.purpose !== 'KOT_KITCHEN') {
       return {
         ok: false,
         error: 'KOT_ROUTE_LOCK_VIOLATION',
-        message: `KOT is locked to Bluetooth ${AUTHORIZED_KOT_BLUETOOTH_NAME}; cross-fallback to ${printer.transport} is forbidden.`,
+        message: `KOT must print only on the admin-saved Bluetooth kitchen printer; printer fallback is OFF, cross-fallback to ${printer.transport} is not allowed.`,
       };
     }
-    const btUpper = String(printer.bluetoothName || '').trim().toUpperCase();
-    if (btUpper !== AUTHORIZED_KOT_BLUETOOTH_NAME) {
+    if (!String(printer.bluetoothName || '').trim()) {
       return {
         ok: false,
         error: 'KOT_BLUETOOTH_IDENTITY_MISMATCH',
-        message: `KOT requires ${AUTHORIZED_KOT_BLUETOOTH_NAME}, got "${printer.bluetoothName || 'unknown'}".`,
+        message: 'KOT printer ka Bluetooth naam save nahi hai.',
       };
     }
     return { ok: true };
   }
 
-  // BILL, PRE_BILL, Z_REPORT, DOCUMENT -> USB/COM only
   if (printer.transport !== 'USB' && printer.transport !== 'COM') {
     return {
       ok: false,
       error: 'DOCUMENT_ROUTE_LOCK_VIOLATION',
-      message: `${documentType} is locked to attached USB/COM printer; cross-fallback to ${printer.transport} is forbidden.`,
+      message: `${documentType} must print only on attached USB/COM printer; printer fallback is OFF, cross-fallback to ${printer.transport} is not allowed.`,
     };
   }
   if (printer.purpose !== 'BILL_DOCUMENT') {

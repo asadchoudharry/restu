@@ -303,6 +303,16 @@ function getBearerOrCookieToken(req: Request): string | undefined {
   }
   const cookies = parseCookieHeader(req.headers.cookie);
   if (cookies['rektrs_session']) return cookies['rektrs_session'];
+  // EventSource cannot set an Authorization header, and a session cookie
+  // set on the zillbill.com apex login is host-only, so it never reaches
+  // the tenant subdomain. The client already sends its signed session
+  // token as ?token= for the SSE stream; accept it ONLY there (verified
+  // exactly like a Bearer token below). Without this the stream 401s
+  // forever after an apex login and the terminal shows Syncing/Offline
+  // while heartbeat and session context are 200 (owner report 2026-12-18).
+  if (req.path === '/events/stream' && typeof req.query.token === 'string' && req.query.token.trim()) {
+    return req.query.token.trim();
+  }
   return undefined;
 }
 

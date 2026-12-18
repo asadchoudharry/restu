@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -49,6 +49,8 @@ import {
 } from 'lucide-react';
 import { setActiveCurrency } from './utils/money.ts';
 import type { ModuleId, SystemContextPayload } from './types/rektrs.ts';
+import { safeLazy } from './lib/safe-lazy.ts';
+import { clearOfflineContext, loadOfflineContext, saveOfflineContext } from './lib/offline-context.ts';
 import { AuthLockScreen } from './components/AuthLockScreen.tsx';
 import { RealtimeNotificationBell } from './components/RealtimeNotificationBell.tsx';
 import { PrintStationRunner } from './components/PrintStationRunner.tsx';
@@ -59,23 +61,23 @@ import { DeliveryAndMandiView } from './components/DeliveryAndMandiView.tsx';
 import { GuestAndDisplayViews } from './components/GuestAndDisplayViews.tsx';
 import { AdminOperqonAndEnterprise } from './components/AdminOperqonAndEnterprise.tsx';
 import { WaiterHandheldWorkspace } from './components/WaiterHandheldWorkspace.tsx';
-const PriceBookPromoHub = lazy(() => import('./components/PriceBookPromoHub.tsx').then((m) => ({ default: m.PriceBookPromoHub })));
-const MenuEngineeringView = lazy(() => import('./components/MenuEngineeringView.tsx').then((m) => ({ default: m.MenuEngineeringView })));
-const HardwareHubView = lazy(() => import('./components/HardwareHubView.tsx').then((m) => ({ default: m.HardwareHubView })));
+const PriceBookPromoHub = safeLazy(() => import('./components/PriceBookPromoHub.tsx').then((m) => ({ default: m.PriceBookPromoHub })));
+const MenuEngineeringView = safeLazy(() => import('./components/MenuEngineeringView.tsx').then((m) => ({ default: m.MenuEngineeringView })));
+const HardwareHubView = safeLazy(() => import('./components/HardwareHubView.tsx').then((m) => ({ default: m.HardwareHubView })));
 import { CustomerPoleDisplayView } from './components/CustomerPoleDisplayView.tsx';
 import { AuditLogView } from './components/AuditLogView.tsx';
 import { SelfServiceKioskView } from './components/SelfServiceKioskView.tsx';
-const ConsolidatedPnlView = lazy(() => import('./components/ConsolidatedPnlView.tsx').then((m) => ({ default: m.ConsolidatedPnlView })));
-const OpenApisHubView = lazy(() => import('./components/OpenApisHubView.tsx').then((m) => ({ default: m.OpenApisHubView })));
+const ConsolidatedPnlView = safeLazy(() => import('./components/ConsolidatedPnlView.tsx').then((m) => ({ default: m.ConsolidatedPnlView })));
+const OpenApisHubView = safeLazy(() => import('./components/OpenApisHubView.tsx').then((m) => ({ default: m.OpenApisHubView })));
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { BranchOnboardingWizard } from './components/BranchOnboardingWizard.tsx';
-const IntegrationsHubView = lazy(() => import('./components/IntegrationsHubView.tsx').then((m) => ({ default: m.IntegrationsHubView })));
-const SendqonAutomationConsole = lazy(() => import('./components/SendqonAutomationConsole.tsx').then((m) => ({ default: m.SendqonAutomationConsole })));
-const RecipeCostingCalculator = lazy(() => import('./components/RecipeCostingCalculator.tsx').then((m) => ({ default: m.RecipeCostingCalculator })));
-const EnterpriseSuiteHubView = lazy(() => import('./components/EnterpriseSuiteHubView.tsx').then((m) => ({ default: m.EnterpriseSuiteHubView })));
-const WarehouseErpConsole = lazy(() => import('./components/WarehouseErpConsole.tsx').then((m) => ({ default: m.WarehouseErpConsole })));
-const AiBusinessIntelligenceHub = lazy(() => import('./components/AiBusinessIntelligenceHub.tsx').then((m) => ({ default: m.AiBusinessIntelligenceHub })));
-const UniversalReportCentre = lazy(() => import('./components/UniversalReportCentre.tsx').then((m) => ({ default: m.UniversalReportCentre })));
+const IntegrationsHubView = safeLazy(() => import('./components/IntegrationsHubView.tsx').then((m) => ({ default: m.IntegrationsHubView })));
+const SendqonAutomationConsole = safeLazy(() => import('./components/SendqonAutomationConsole.tsx').then((m) => ({ default: m.SendqonAutomationConsole })));
+const RecipeCostingCalculator = safeLazy(() => import('./components/RecipeCostingCalculator.tsx').then((m) => ({ default: m.RecipeCostingCalculator })));
+const EnterpriseSuiteHubView = safeLazy(() => import('./components/EnterpriseSuiteHubView.tsx').then((m) => ({ default: m.EnterpriseSuiteHubView })));
+const WarehouseErpConsole = safeLazy(() => import('./components/WarehouseErpConsole.tsx').then((m) => ({ default: m.WarehouseErpConsole })));
+const AiBusinessIntelligenceHub = safeLazy(() => import('./components/AiBusinessIntelligenceHub.tsx').then((m) => ({ default: m.AiBusinessIntelligenceHub })));
+const UniversalReportCentre = safeLazy(() => import('./components/UniversalReportCentre.tsx').then((m) => ({ default: m.UniversalReportCentre })));
 import { useRealtimeSync } from './lib/useRealtimeSync.ts';
 import { installAutoOfflineLanSync } from './utils/offlineQueue.ts';
 import { hardwareHub, useHardwareHub } from './lib/hardware-hub.ts';
@@ -248,9 +250,26 @@ export default function App(props: LivePosEmbedProps = {}) {
     });
   }, [ctx?.businessProfile, ctx?.enterpriseProfile, ctx?.branchName]);
   const [offlineOutbox, setOfflineOutbox] = useState<Record<string, unknown>[]>(() => {
+    // Load BOTH the legacy unscoped key and every scoped
+    // (tenant::user) key: saves went to the scoped key while loads
+    // read only the unscoped one, so queued offline bills vanished
+    // from the UI after a refresh (owner report 2026-12-18).
     try {
-      const saved = localStorage.getItem(OFFLINE_OUTBOX_KEY);
-      return saved ? (JSON.parse(saved) as Record<string, unknown>[]) : [];
+      const merged: Record<string, unknown>[] = [];
+      const seen = new Set<string>();
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!key || !key.startsWith(OFFLINE_OUTBOX_KEY)) continue;
+        const parsed = JSON.parse(localStorage.getItem(key) || '[]') as Record<string, unknown>[];
+        if (!Array.isArray(parsed)) continue;
+        for (const entry of parsed) {
+          const idk = String((entry as { idempotencyKey?: string }).idempotencyKey || '');
+          if (idk && seen.has(idk)) continue;
+          if (idk) seen.add(idk);
+          merged.push(entry);
+        }
+      }
+      return merged;
     } catch {
       return [];
     }
@@ -307,11 +326,28 @@ export default function App(props: LivePosEmbedProps = {}) {
 
   const fetchContext = useCallback(async () => {
     try {
-      const res = await fetch('/api/v1/session/context');
-      if (res.ok) {
-        const data = (await res.json()) as SystemContextPayload;
-        setActiveCurrency(data.currency);
-        setCtx(data);
+      const res = await fetch('/api/v1/session/context', { cache: 'no-store', credentials: 'include', signal: AbortSignal.timeout(10000) });
+      if (!res.ok) throw new Error(`context HTTP ${res.status}`);
+      const data = (await res.json()) as SystemContextPayload;
+      setActiveCurrency(data.currency);
+      setCtx(data);
+      // Offline same-address refresh: keep the trimmed signed-in
+      // context (menu/tables/Edge Hub) on this device; a locked or
+      // logged-out answer clears it so cache never resurrects a session.
+      if (data.user) saveOfflineContext(data);
+      else clearOfflineContext();
+    } catch {
+      // Internet down, router LAN up: the shell came from the service
+      // worker on this same address; restore the last signed-in
+      // context so waiter/Till keep working and orders go to the
+      // Cashier PC Edge Hub instead of a forever-Loading screen.
+      const cached = loadOfflineContext();
+      if (cached) {
+        setActiveCurrency(cached.currency);
+        setCtx((prev) => prev ?? cached);
+        setOfflineMode(true);
+        setSyncNotice('Offline — cached menu/session restored on this address. Orders Cashier PC (Edge Hub) ko jayenge, internet aane par sync ho jayenge.');
+        window.setTimeout(() => setSyncNotice(null), 8000);
       }
     } finally {
       setLoading(false);
@@ -325,7 +361,7 @@ export default function App(props: LivePosEmbedProps = {}) {
     if (!ctx?.user) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') void fetchContext();
-    }, 15_000);
+    }, 5_000);
     const onWake = () => {
       if (document.visibilityState === 'visible') void fetchContext();
     };
@@ -467,39 +503,50 @@ export default function App(props: LivePosEmbedProps = {}) {
   offlineModeRef.current = offlineMode;
   const replayRef = useRef<() => Promise<void>>(async () => {});
   useEffect(() => {
-    if (typeof navigator !== 'undefined' && !navigator.onLine) setOfflineMode(true);
-    const onOffline = () => setOfflineMode(true);
-    const onOnline = () => { void probeServer(); };
-    const onUnreachable = () => setOfflineMode(true);
-    const onReachable = () => setOfflineMode(false);
+    // Owner report 2026-12-18: system showed OFFLINE right after login on
+    // mobile while heartbeat/session were 200 on the server. One failed
+    // probe (mobile network switch, slow first load) flipped offline mode
+    // instantly. Now: probe immediately on mount, require TWO consecutive
+    // failures before showing offline (a browser 'offline' event plus a
+    // failed probe still flips at once), and any success clears it.
     let probing = false;
+    let consecutiveFailures = 0;
     const probeServer = async () => {
       if (probing) return;
       probing = true;
       try {
         const abort = new AbortController();
-        const t = window.setTimeout(() => abort.abort(), 8000);
-        const res = await fetch('/api/v1/health', { signal: abort.signal, cache: 'no-store' });
+        const t = window.setTimeout(() => abort.abort(), 4000);
+        const res = await fetch('/api/v1/health', { signal: abort.signal, cache: 'no-store', credentials: 'include' });
         window.clearTimeout(t);
         if (res.ok) {
+          consecutiveFailures = 0;
           if (offlineModeRef.current) {
             setOfflineMode(false);
             await replayRef.current();
           }
         } else if (res.status >= 502) {
-          setOfflineMode(true);
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= 2) setOfflineMode(true);
         }
       } catch {
-        setOfflineMode(true);
+        consecutiveFailures += 1;
+        const browserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+        if (browserOffline || consecutiveFailures >= 2) setOfflineMode(true);
       } finally {
         probing = false;
       }
     };
+    const onOffline = () => { void probeServer(); };
+    const onOnline = () => { void probeServer(); };
+    const onUnreachable = () => setOfflineMode(true);
+    const onReachable = () => { consecutiveFailures = 0; if (offlineModeRef.current) setOfflineMode(false); void replayRef.current(); };
+    void probeServer();
     window.addEventListener('offline', onOffline);
     window.addEventListener('online', onOnline);
     window.addEventListener('zillbill:server-unreachable', onUnreachable);
     window.addEventListener('zillbill:server-reachable', onReachable);
-    const iv = window.setInterval(() => { void probeServer(); }, 10000);
+    const iv = window.setInterval(() => { void probeServer(); if (!offlineModeRef.current) void replayRef.current(); }, 6000);
     return () => {
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
@@ -508,6 +555,12 @@ export default function App(props: LivePosEmbedProps = {}) {
       window.clearInterval(iv);
     };
   }, []);
+
+  // A live SSE connection proves the server is reachable; never keep
+  // showing LAN Offline while realtime is CONNECTED.
+  useEffect(() => {
+    if (sseStatus === 'CONNECTED') { if (offlineModeRef.current) setOfflineMode(false); void replayRef.current(); }
+  }, [sseStatus]);
 
   // Toggle LAN Offline Edge Bridge & deterministically replay outbox on reconnect
   const toggleOfflineBridge = async () => {
@@ -537,20 +590,25 @@ export default function App(props: LivePosEmbedProps = {}) {
           // on the same table with identical items.
           const sig = (items: unknown) => Array.isArray(items)
             ? items.map((i: any) => `${i.itemId}:${i.qty}`).sort().join('|') : '';
-          const heldMatch = (payload as any).mode === 'PAY'
-            ? ctx?.orders.find((o) =>
-                (o.status === 'HELD' || o.status === 'FIRED') &&
-                (((payload as any).heldOrderId && o.id === (payload as any).heldOrderId) ||
-                  ((payload as any).tableId && o.tableId === (payload as any).tableId &&
-                    sig(o.items) === sig((payload as any).items))))
-            : undefined;
-          const res = heldMatch
-            ? await fetch(`/api/v1/orders/${heldMatch.id}/pay-held`, {
+          // A queued PAY with a heldOrderId must ALWAYS settle that
+          // bill via pay-held — never POST /orders (that created a
+          // duplicate PAID order and left the held bill standing).
+          const heldId = (payload as any).mode === 'PAY' && (payload as any).heldOrderId
+            ? String((payload as any).heldOrderId)
+            : (payload as any).mode === 'PAY'
+              ? ctx?.orders.find((o) =>
+                  (o.status === 'HELD' || o.status === 'FIRED') &&
+                  (payload as any).tableId && o.tableId === (payload as any).tableId &&
+                  sig(o.items) === sig((payload as any).items))?.id
+              : undefined;
+          const res = heldId
+            ? await fetch(`/api/v1/orders/${heldId}/pay-held`, { signal: AbortSignal.timeout(15000),
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                   tenders: (payload as any).tenders || [],
                   discountPaisa: (payload as any).discountPaisa || 0,
+                  discountPercentBps: (payload as any).discountPercentBps || undefined,
                   tipPaisa: (payload as any).tipPaisa || 0,
                   loyaltyRedeemPaisa: (payload as any).loyaltyRedeemPaisa || 0,
                   serviceChargePaisa: (payload as any).serviceChargePaisa || 0,
@@ -558,9 +616,12 @@ export default function App(props: LivePosEmbedProps = {}) {
                   taxExempt: (payload as any).taxExempt,
                   customerId: (payload as any).customerId,
                   corporateId: (payload as any).corporateId,
+                  corporateEmployeeId: (payload as any).corporateEmployeeId,
+                  udhaarOverridePin: (payload as any).udhaarOverridePin || undefined,
+                  idempotencyKey: (payload as any).idempotencyKey || undefined,
                 }),
               })
-            : await fetch('/api/v1/orders', {
+            : await fetch('/api/v1/orders', { signal: AbortSignal.timeout(15000),
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -572,8 +633,16 @@ export default function App(props: LivePosEmbedProps = {}) {
               ...(replayToken ? { offlineReplayToken: replayToken } : {}),
             }),
           });
-          if (res.status === 409) {
-            // Already settled on the server — clear it, never re-post/print.
+          if (res.status === 409 || res.status === 404) {
+            // Conflict handling (owner 2026-12-18 21:42): bill server
+            // par pehle paid/void/gone hai to entry clear karo, wajah
+            // batao, dobara post/print kabhi nahi. Pehle FIRE/HOLD
+            // entries 404 par atki rehti thi aur queue clear nahi
+            // hoti thi.
+            const errData = await res.json().catch(() => ({}));
+            allConflicts.push(
+              `${(payload as any).heldOrderNumber || (payload as any).tableName || 'Bill'}: ${errData.message || 'server par pehle settle hai'} — queue se clear kar diya.`
+            );
             syncedCount++;
             continue;
           }
@@ -589,13 +658,18 @@ export default function App(props: LivePosEmbedProps = {}) {
           } else {
             const errData = await res.json().catch(() => ({}));
             allConflicts.push(errData.message || `Order rejected (HTTP ${res.status})`);
-            remaining.push(payload);
+            remaining.push({ ...payload, syncAttempts: Number((payload as any).syncAttempts || 0) + 1, syncLastError: errData.message || `HTTP ${res.status}`, syncLastTryAt: new Date().toISOString() });
           }
-        } catch {
-          remaining.push(payload);
+        } catch (e) {
+          remaining.push({ ...payload, syncAttempts: Number((payload as any).syncAttempts || 0) + 1, syncLastError: e instanceof Error ? e.message : 'Network error', syncLastTryAt: new Date().toISOString() });
         }
       }
-      setOfflineOutbox(remaining);
+      // Functional update: entries queued DURING replay must survive.
+      setOfflineOutbox((prev) => {
+        const replayedKeys = new Set(offlineOutbox.map((e) => String((e as any).idempotencyKey || '')));
+        const queuedDuringReplay = prev.filter((e) => !replayedKeys.has(String((e as any).idempotencyKey || '')));
+        return [...remaining, ...queuedDuringReplay];
+      });
       setSyncNotice(
         remaining.length > 0
           ? `Edge Sync: Replayed ${syncedCount} order(s); ${remaining.length} still pending (${allConflicts[0] || 'retry when ready'}).`
@@ -603,7 +677,7 @@ export default function App(props: LivePosEmbedProps = {}) {
             ? `Edge Sync: ${syncedCount} order(s) replayed with ${allConflicts.length} alert(s): ${allConflicts[0]}`
             : `Edge Bridge Reconnected: Replayed ${syncedCount} offline outbox order(s) idempotently.`
       );
-      setTimeout(() => setSyncNotice(null), 6500);
+      if (remaining.length === 0) setTimeout(() => setSyncNotice(null), 6500);
     } finally {
       setReplayingOutbox(false);
     }
@@ -621,7 +695,7 @@ export default function App(props: LivePosEmbedProps = {}) {
           setMemorySessionToken(null);
         }
         setActiveTenantHeader(targetTenantId);
-        const res = await fetch('/api/v1/session/context');
+        const res = await fetch('/api/v1/session/context', { cache: 'no-store', credentials: 'include', signal: AbortSignal.timeout(10000) });
         if (res.ok) {
           const nextCtx = (await res.json()) as SystemContextPayload;
           setActiveCurrency(nextCtx.currency);
@@ -963,7 +1037,7 @@ export default function App(props: LivePosEmbedProps = {}) {
           <span className="text-sm font-bold truncate">{activeSurface === 'WAITER' ? 'Waiter' : activeSurface === 'KDS' ? 'Kitchen' : 'POS Till'} · {ctx.user.name}</span>
           <div className="flex items-center gap-2 shrink-0">
             <button type="button" onClick={toggleFullscreen} aria-label="Full Screen" className="h-8 px-3 rounded-md bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer">{isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}<span>Full Screen</span></button>
-            <button type="button" onClick={async () => { await fetch('/api/v1/auth/lock', { method: 'POST' }); setMemorySessionToken(null); try { await logOutFirebase(); } catch {} setCtx((prev) => (prev ? { ...prev, user: null } : prev)); if (onSessionLocked) onSessionLocked(); }} className="h-8 px-3 rounded-md border border-slate-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"><Lock className="w-3.5 h-3.5" /><span>Lock</span></button>
+            <button type="button" onClick={async () => { await fetch('/api/v1/auth/lock', { method: 'POST' }); clearOfflineContext(); setMemorySessionToken(null); try { await logOutFirebase(); } catch {} setCtx((prev) => (prev ? { ...prev, user: null } : prev)); if (onSessionLocked) onSessionLocked(); }} className="h-8 px-3 rounded-md border border-slate-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"><Lock className="w-3.5 h-3.5" /><span>Lock</span></button>
           </div>
         </div>
       ) : (<>
@@ -1194,6 +1268,7 @@ export default function App(props: LivePosEmbedProps = {}) {
             type="button"
             onClick={async () => {
               await fetch('/api/v1/auth/lock', { method: 'POST' });
+              clearOfflineContext();
               setMemorySessionToken(null);
               try {
                 await logOutFirebase();
@@ -1248,7 +1323,9 @@ export default function App(props: LivePosEmbedProps = {}) {
           <div className="flex items-center gap-2 tabular-nums">
             <WifiOff className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span>
-              Offline Edge Outbox: {offlineOutbox.length} queued order(s) awaiting sync.
+              Offline queue: {offlineOutbox.length} bill(s) sync pending
+              {offlineOutbox.slice(0, 4).map((e: any) => ` · ${e.mode === 'PAY' ? 'Paid offline' : e.mode || 'Order'} ${e.heldOrderNumber || e.tableName || ''} ${Array.isArray(e.tenders) && e.tenders[0] ? e.tenders[0].method : ''}${e.syncLastError ? ` (${e.syncLastError})` : ''}`).join('')}
+              {offlineOutbox.length > 4 ? ` · +${offlineOutbox.length - 4} more` : ''}
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -1362,7 +1439,13 @@ export default function App(props: LivePosEmbedProps = {}) {
                 ctx={ctx}
                 offlineMode={offlineMode}
                 onRefresh={safeSetCtx}
-                onQueueOfflineOrder={(payload) => setOfflineOutbox((prev) => [...prev, payload])}
+                offlineOutbox={offlineOutbox}
+                onQueueOfflineOrder={(payload) => setOfflineOutbox((prev) => {
+                  const idk = String((payload as any).idempotencyKey || '');
+                  // Double click / double try = one queue entry only.
+                  if (idk && prev.some((e) => String((e as any).idempotencyKey || '') === idk)) return prev;
+                  return [...prev, payload];
+                })}
                 preselectedTableId={preselectedTableId}
                 preselectSplit={preselectSplit}
                 onClearPreselectedTable={() => {

@@ -1,11 +1,13 @@
-import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
-const SupplierRfqHub = lazy(() => import('./SupplierRfqHub.tsx').then((m) => ({ default: m.SupplierRfqHub })));
-const ProcurementAndApHub = lazy(() => import('./ProcurementAndApHub.tsx').then((m) => ({ default: m.ProcurementAndApHub })));
-const MarginContractAuditHub = lazy(() => import('./MarginContractAuditHub.tsx').then((m) => ({ default: m.MarginContractAuditHub })));
+import React, { Suspense, useCallback, useEffect, useState } from 'react';
+import { safeLazy } from '../lib/safe-lazy.ts';
+const SupplierRfqHub = safeLazy(() => import('./SupplierRfqHub.tsx').then((m) => ({ default: m.SupplierRfqHub })));
+const ProcurementAndApHub = safeLazy(() => import('./ProcurementAndApHub.tsx').then((m) => ({ default: m.ProcurementAndApHub })));
+const MarginContractAuditHub = safeLazy(() => import('./MarginContractAuditHub.tsx').then((m) => ({ default: m.MarginContractAuditHub })));
 import { BookOpen, Contact, MessageCircle, PackagePlus, Plus, Printer, RotateCcw, Truck, Wallet } from 'lucide-react';
 import { printA4TableDocument } from '../utils/printDocument.ts';
 import type { SystemContextPayload } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
+import { PAKISTAN_BANK_CATALOG } from '../lib/pakistan-banks.ts';
 
 interface Supplier { id: string; name: string; company?: string; contactPerson?: string; phone?: string; whatsapp?: string; email?: string; address?: string; city?: string; category?: string; paymentTermsDays: number; bankName?: string; accountTitle?: string; iban?: string; totals: { purchasedPaisa: number; returnedPaisa: number; paidPaisa: number; openBills: number; balanceDuePaisa: number }; }
 interface LedgerEntry { date: string; type: string; reference: string; description: string; debitPaisa: number; creditPaisa: number; runningBalancePaisa: number; }
@@ -144,7 +146,7 @@ export function BuyerCentreView({ ctx, mode, notify }: { ctx: SystemContextPaylo
             </div>
             <input className={inp} placeholder="Address" value={form.address} onChange={(e) => setForm({ ...form, address: e.target.value })} />
             <div className="grid grid-cols-2 gap-2">
-              <input className={inp} placeholder="Bank name (for payouts)" value={form.bankName} onChange={(e) => setForm({ ...form, bankName: e.target.value })} />
+              <select className={inp} value={form.bankName} onChange={(e) => setForm({ ...form, bankName: e.target.value })}><option value="">Select bank / wallet</option>{[...new Set(PAKISTAN_BANK_CATALOG.map((b) => b.group))].map((group) => (<optgroup key={group} label={group}>{PAKISTAN_BANK_CATALOG.filter((b) => b.group === group).map((b) => (<option key={b.name} value={b.name}>{b.name}</option>))}</optgroup>))}</select>
               <input className={inp} placeholder="Account title" value={form.accountTitle} onChange={(e) => setForm({ ...form, accountTitle: e.target.value })} />
             </div>
             <input className={inp} placeholder="IBAN / account number" value={form.iban} onChange={(e) => setForm({ ...form, iban: e.target.value })} />

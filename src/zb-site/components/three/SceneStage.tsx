@@ -1,11 +1,12 @@
-import { Component, lazy, Suspense, type ReactNode } from 'react';
+import { Component, Suspense, type ReactNode } from 'react';
+import { safeLazy } from '@/src/lib/safe-lazy';
 import { ProductVisual } from '@zb/components/ProductVisual';
 import type { CameraPresetId } from './HeroEcosystemScene';
 
-const LazyHeroEcosystem = lazy(() => import('./HeroEcosystemScene'));
-const LazyModularStack = lazy(() => import('./ModularStackScene'));
-const LazyEnterpriseNetwork = lazy(() => import('./EnterpriseNetworkScene'));
-const LazyKitchenSync = lazy(() => import('./KitchenSyncScene'));
+const LazyHeroEcosystem = safeLazy(() => import('./HeroEcosystemScene'));
+const LazyModularStack = safeLazy(() => import('./ModularStackScene'));
+const LazyEnterpriseNetwork = safeLazy(() => import('./EnterpriseNetworkScene'));
+const LazyKitchenSync = safeLazy(() => import('./KitchenSyncScene'));
 
 interface ErrorBoundaryProps {
   fallback: ReactNode;

@@ -253,9 +253,13 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
 
     let payInPaisa = 0;
     let payOutPaisa = 0;
+    let riderFloatIssuedPaisa = 0;
+    let riderFloatReturnedPaisa = 0;
     for (const ev of shift?.cashEvents || []) {
       if (ev.type === 'PAY_IN') payInPaisa += ev.amountPaisa;
       else payOutPaisa += ev.amountPaisa;
+      if (ev.reasonCode === 'RIDER_FLOAT_ISSUE') riderFloatIssuedPaisa += ev.amountPaisa;
+      if (ev.reasonCode === 'RIDER_FLOAT_RETURN') riderFloatReturnedPaisa += ev.amountPaisa;
     }
 
     const openingFloatPaisa = shift?.openingFloatPaisa || 0;
@@ -287,6 +291,8 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
       openingFloatPaisa,
       payInPaisa,
       payOutPaisa,
+      riderFloatIssuedPaisa,
+      riderFloatReturnedPaisa,
       expectedCashPaisa,
       taxBreakdown,
     };
@@ -387,6 +393,8 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
         openingFloatPaisa: activeSealed.openingFloatPaisa,
         payInPaisa: activeSealed.payInPaisa,
         payOutPaisa: activeSealed.payOutPaisa,
+        riderFloatIssuedPaisa: (activeSealed as any).riderFloatIssuedPaisa || 0,
+        riderFloatReturnedPaisa: (activeSealed as any).riderFloatReturnedPaisa || 0,
         expectedCashPaisa: activeSealed.expectedCashPaisa,
         countedCashPaisa: activeSealed.countedCashPaisa,
         variancePaisa: activeSealed.variancePaisa,
@@ -780,6 +788,18 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
                   -{formatPKR(display.payOutPaisa)}
                 </span>
               </div>
+              {(display as any).riderFloatIssuedPaisa > 0 && (
+                <div className="flex justify-between text-xs">
+                  <span className="text-slate-600">Rider Float Issued (in Pay-Out above)</span>
+                  <span className="font-mono-tabular font-semibold text-slate-800">-{formatPKR((display as any).riderFloatIssuedPaisa)}</span>
+                </div>
+              )}
+              {(display as any).riderFloatReturnedPaisa > 0 && (
+                <div className="flex justify-between text-xs">
+                  <span className="text-slate-600">Rider Float Returned (in Pay-In above)</span>
+                  <span className="font-mono-tabular font-semibold text-slate-800">+{formatPKR((display as any).riderFloatReturnedPaisa)}</span>
+                </div>
+              )}
               <div className="flex justify-between pt-2 border-t border-slate-100 font-bold text-slate-900 text-sm">
                 <span>Expected Drawer Cash</span>
                 <span className="font-mono-tabular">{formatPKR(display.expectedCashPaisa)}</span>

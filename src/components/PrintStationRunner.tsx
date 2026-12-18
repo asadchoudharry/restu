@@ -47,10 +47,19 @@ export const PrintStationRunner: React.FC<{ ctx: SystemContextPayload }> = ({ ct
         const readyPrinterNames = hwRef.current.bluetoothPrinters
           .filter((b) => b.connected)
           .map((b) => b.name);
+        // Printer fallback ON (default) ho to koi bhi connected printer
+        // (USB/Bluetooth) ya saved LAN printer job le sakta hai: primary
+        // band ho to bill Bluetooth par, KOT USB par print hoga.
+        const fallbackOn = ctxRef.current.enterpriseProfile?.printRouting?.printerFallbackEnabled !== false;
+        const lanReady = (ctxRef.current.enterpriseProfile?.printers || []).some(
+          (x) => x.enabled && x.transport === 'LAN' && x.ip?.trim()
+        );
+        const fallbackReady =
+          fallbackOn && (hwRef.current.usbPrinterConnected || readyPrinterNames.length > 0 || lanReady);
         const res = await fetch('/api/v1/hardware/print-station/claim', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ stationId, readyPrinterNames, supportsReceipt: true, usbReady: hwRef.current.usbPrinterConnected }),
+          body: JSON.stringify({ stationId, readyPrinterNames, supportsReceipt: true, usbReady: hwRef.current.usbPrinterConnected, fallbackReady }),
         });
         if (!res.ok) return;
         const data = (await res.json()) as {
@@ -62,7 +71,7 @@ export const PrintStationRunner: React.FC<{ ctx: SystemContextPayload }> = ({ ct
         if (!data.job || cancelled) {
           if (data.waitingUsb) {
             setStatus('error');
-            setLastMsg(`${data.waitingOrderNumber || 'Receipt'} waiting — connect USB receipt printer on this terminal`);
+            setLastMsg(`${data.waitingOrderNumber || 'Receipt'} waiting — connect a printer (USB/Bluetooth) on this terminal`);
           } else if (data.waitingPrinter) {
             setStatus('error');
             setLastMsg(
@@ -110,13 +119,20 @@ export const PrintStationRunner: React.FC<{ ctx: SystemContextPayload }> = ({ ct
         await fetch(`/api/v1/hardware/print-station/jobs/${job.id}/ack`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ok, error: ok ? undefined : printed.statusMessage, stationId }),
+          body: JSON.stringify({
+            ok,
+            error: ok ? undefined : printed.statusMessage,
+            stationId,
+            printedOnPrinter: printed.printerName,
+            statusMessage: printed.statusMessage,
+            outcomeUnknown: Boolean(printed.outcomeUnknown),
+          }),
         }).catch(() => undefined);
         setStatus(ok ? 'idle' : 'error');
         setLastMsg(
           ok
-            ? `Printed ${job.orderNumber} on ${job.kitchenName} printer`
-            : `${job.orderNumber} (${job.kitchenName}) failed — queued for retry`
+            ? `${job.orderNumber}: ${printed.statusMessage}`
+            : `${job.orderNumber} (${job.kitchenName}) failed — ${printed.statusMessage}`
         );
         // Drain immediately on success; back off 15s on failure so a
         // disconnected printer cannot burn every retry attempt at once.

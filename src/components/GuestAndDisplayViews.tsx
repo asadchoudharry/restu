@@ -654,7 +654,7 @@ export const GuestAndDisplayViews: React.FC<GuestAndDisplayViewsProps> = ({
 
             {tenantZones.length === 0 && (
               <p className="text-[11px] text-amber-700">
-                No delivery zones configured for this branch yet — delivery fee is Rs 0. Add zones in Delivery Zones settings.
+                No delivery zones configured for this branch yet — delivery fee is Rs 0. Add routes in Delivery & Riders → Delivery Routes / Zones.
               </p>
             )}
 

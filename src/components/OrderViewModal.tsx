@@ -30,6 +30,11 @@ interface OrderViewModalProps {
   busy?: boolean;
   onAdjustQty?: (lineId: string, delta: number) => void;
   onRemoveLine?: (lineId: string) => void;
+  /** Waiter/POS bill edit: sent items quantity/remove + explicit Save. */
+  onAdjustSentQty?: (lineId: string, delta: number) => void;
+  onRemoveSentLine?: (lineId: string) => void;
+  onSaveSentEdits?: () => void;
+  sentEditDirty?: boolean;
   onFireToKitchen?: () => void;
   onProceedToPay?: () => void;
   payButtonLabel?: string;
@@ -50,6 +55,10 @@ export const OrderViewModal: React.FC<OrderViewModalProps> = ({
   busy = false,
   onAdjustQty,
   onRemoveLine,
+  onAdjustSentQty,
+  onRemoveSentLine,
+  onSaveSentEdits,
+  sentEditDirty = false,
   onFireToKitchen,
   onProceedToPay,
   payButtonLabel = 'Pay / Checkout',
@@ -306,9 +315,26 @@ export const OrderViewModal: React.FC<OrderViewModalProps> = ({
                           {line.note && <p className="text-[11px] text-slate-500 pl-5 mt-0.5">Note: {line.note}</p>}
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
-                          <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 text-[10px] font-bold">
-                            SENT
-                          </span>
+                          {onAdjustSentQty ? (
+                            <span className="flex items-center gap-1">
+                              <button type="button" aria-label="Quantity kam karein" onClick={() => onAdjustSentQty(line.lineId, -1)} className="w-7 h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 flex items-center justify-center cursor-pointer">
+                                <Minus className="w-3.5 h-3.5 text-slate-700" />
+                              </button>
+                              <span className="w-6 text-center font-mono text-xs font-extrabold">{line.qty}</span>
+                              <button type="button" aria-label="Quantity barhayein" onClick={() => onAdjustSentQty(line.lineId, 1)} className="w-7 h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 flex items-center justify-center cursor-pointer">
+                                <Plus className="w-3.5 h-3.5 text-slate-700" />
+                              </button>
+                              {onRemoveSentLine && (
+                                <button type="button" aria-label="Item hatayein" title="Item hatayein" onClick={() => onRemoveSentLine(line.lineId)} className="w-7 h-7 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 flex items-center justify-center cursor-pointer">
+                                  <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                                </button>
+                              )}
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 text-[10px] font-bold">
+                              SENT
+                            </span>
+                          )}
                           <span className="font-mono text-xs font-bold text-slate-800 tabular-nums">
                             {formatMoney(line.unitPricePaisa * line.qty - (line.discountPaisa || 0))}
                           </span>
@@ -353,6 +379,17 @@ export const OrderViewModal: React.FC<OrderViewModalProps> = ({
             >
               + Add More Items
             </button>
+            {onSaveSentEdits && sentEditDirty && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onSaveSentEdits}
+                className="flex-1 py-2.5 px-4 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shadow-sm cursor-pointer"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                Save Bill
+              </button>
+            )}
             {onFireToKitchen && unsentItems.length > 0 && (
               <button
                 type="button"

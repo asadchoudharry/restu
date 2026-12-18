@@ -1,3 +1,4 @@
+import { discountLabel, serviceChargeLabel, roundOffSigned } from './bill-labels';
 /**
  * Phase 04 — Canonical Print Designer Layout & Rendering Engine
  *
@@ -107,6 +108,9 @@ export interface CanonicalPrintSnapshot {
   fiscalQrPayload?: string;
   subtotalPaisa?: number;
   discountPaisa?: number;
+  discountPercentBps?: number;
+  serviceChargeBps?: number;
+  roundOffPaisa?: number;
   serviceChargePaisa?: number;
   taxPaisa?: number;
   deliveryFeePaisa?: number;
@@ -612,10 +616,10 @@ export function renderCanonicalDocument(params: {
         blockLines.push(rule);
         blockLines.push(padRow('Subtotal', fmtMoney(snapshot.subtotalPaisa!, symbol), cols));
         if ((snapshot.discountPaisa || 0) > 0) {
-          blockLines.push(padRow('Discount', `-${fmtMoney(snapshot.discountPaisa!, symbol)}`, cols));
+          blockLines.push(padRow(discountLabel(snapshot.discountPaisa!, snapshot.discountPercentBps), `-${fmtMoney(snapshot.discountPaisa!, symbol)}`, cols));
         }
         if ((snapshot.serviceChargePaisa || 0) > 0) {
-          blockLines.push(padRow('Service Charge', fmtMoney(snapshot.serviceChargePaisa!, symbol), cols));
+          blockLines.push(padRow(serviceChargeLabel(snapshot.serviceChargePaisa!, Math.max(0,(snapshot.subtotalPaisa||0)-(snapshot.discountPaisa||0)), snapshot.serviceChargeBps), fmtMoney(snapshot.serviceChargePaisa!, symbol), cols));
         }
         // HARD LOCK: No tax label if tax unconfigured or 0
         if (showTaxLine) {
@@ -627,6 +631,7 @@ export function renderCanonicalDocument(params: {
         if ((snapshot.tipPaisa || 0) > 0) {
           blockLines.push(padRow('Tip', fmtMoney(snapshot.tipPaisa!, symbol), cols));
         }
+        if ((snapshot.roundOffPaisa || 0) !== 0) blockLines.push(padRow('Round Off', roundOffSigned(snapshot.roundOffPaisa!, (p) => fmtMoney(p, symbol)), cols));
         blockLines.push(rule);
         blockLines.push(padRow('TOTAL DUE', fmtMoney(snapshot.totalPaisa!, symbol), cols));
         break;

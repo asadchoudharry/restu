@@ -4,7 +4,8 @@
  *
  * Owns physical Bluetooth (JP80M_A6CF), USB/COM, and private LAN 9100 connections:
  * - Persistent Bluetooth connection with exponential-backoff auto-reconnect after Windows sleep/disconnect.
- * - Strict routing lock verification before EVERY physical write.
+ * - Routing verification before EVERY physical write: primary pehle,
+ *   fallback setting ON ho to doosra available printer, OFF ho to sakht rule.
  * - Never falls back to Windows OS/PDF print dialog.
  * - Honest connection state: CONNECTED only when transport handle is actually open/verified.
  */
@@ -14,6 +15,7 @@ import fs from 'node:fs';
 import {
   type AgentDocumentType,
   type AgentPrinterDescriptor,
+  isAgentPrimaryPrinter,
   isPrivateIpv4Address,
   validateAgentPrinterBinding,
   validateAgentRouteForJob,
@@ -125,16 +127,29 @@ export class PrinterTransportManager {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private onStatusChange?: (statuses: TransportRuntimeStatus[]) => void;
 
+  private printerFallbackEnabled = true;
+
   constructor(options?: {
     driver?: LowLevelTransportDriver;
     onStatusChange?: (statuses: TransportRuntimeStatus[]) => void;
+    printerFallbackEnabled?: boolean;
   }) {
     this.driver = options?.driver ?? defaultWindowsTransportDriver;
     this.onStatusChange = options?.onStatusChange;
+    this.printerFallbackEnabled = options?.printerFallbackEnabled !== false;
+  }
+
+  /** Cloud config/heartbeat se owner setting sync hoti hai. Default ON. */
+  setPrinterFallbackEnabled(enabled: boolean): void {
+    this.printerFallbackEnabled = enabled !== false;
+  }
+
+  isPrinterFallbackEnabled(): boolean {
+    return this.printerFallbackEnabled;
   }
 
   registerPrinter(printer: AgentPrinterDescriptor): { ok: true } | { ok: false; error: string; message: string } {
-    const check = validateAgentPrinterBinding(printer);
+    const check = validateAgentPrinterBinding(printer, { fallbackEnabled: this.printerFallbackEnabled });
     if (!check.ok) return check;
     this.printers.set(printer.stableHardwareId, printer);
     if (!this.statuses.has(printer.stableHardwareId)) {
@@ -219,26 +234,28 @@ export class PrinterTransportManager {
   }
 
   /**
-   * Resolves the ONLY authorized connected printer for a document type.
-   * Returns null if that locked printer is disconnected (NEVER cross-falls back).
+   * Connected printer chunta hai: owner-set primary pehle; wo band ho
+   * aur fallback ON ho to doosra connected printer. OFF ho to sirf
+   * primary, warna null (job queue mein rehta hai).
    */
   findConnectedAuthorizedPrinter(documentType: AgentDocumentType): AgentPrinterDescriptor | null {
-    for (const [hwId, printer] of this.printers.entries()) {
-      const status = this.statuses.get(hwId);
-      if (!status?.connected) continue;
-      if (validateAgentRouteForJob(documentType, printer).ok) {
-        return printer;
-      }
-    }
-    return null;
+    const connected = [...this.printers.entries()]
+      .filter(([hwId]) => this.statuses.get(hwId)?.connected)
+      .map(([, printer]) => printer)
+      .filter((printer) => validateAgentRouteForJob(documentType, printer, { fallbackEnabled: this.printerFallbackEnabled }).ok);
+    return (
+      connected.find((printer) => isAgentPrimaryPrinter(documentType, printer)) ||
+      connected[0] ||
+      null
+    );
   }
 
   /**
    * Writes raw ESC/POS bytes to a verified authorized printer.
-   * Re-checks routing lock immediately before physical write.
+   * Re-checks routing (primary/fallback setting) before physical write.
    */
   async writeRaw(documentType: AgentDocumentType, printer: AgentPrinterDescriptor, payload: Buffer): Promise<void> {
-    const check = validateAgentRouteForJob(documentType, printer);
+    const check = validateAgentRouteForJob(documentType, printer, { fallbackEnabled: this.printerFallbackEnabled });
     if (!check.ok) {
       throw new Error(`${check.error}: ${check.message}`);
     }

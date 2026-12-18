@@ -3,7 +3,7 @@
  * Publisher: Rektrs (Private) Limited
  *
  * Allows waiter mobile devices on the SAME restaurant Wi-Fi router to keep
- * sending KOTs directly to the Cashier PC's Bluetooth JP80M_A6CF printer
+ * sending KOTs directly to the Cashier PC's kitchen printer
  * even when the internet connection is completely down.
  *
  * Security guarantees:
@@ -15,7 +15,8 @@
  *   3. Unique nonce (X-ZillBill-Nonce) rejected on replay
  *   4. Matching tenantId & branchId
  *   5. Matching payloadHash (SHA-256 of decoded ESC/POS bytes)
- * - Enforces hard routing lock (KOT -> JP80M_A6CF; BILL/Z -> USB/COM).
+ * - Routing: primary printer pehle; fallback setting ON ho to doosra
+ *   available printer, OFF ho to sakht rule (KOT kitchen Bluetooth; BILL/Z USB/COM).
  * - Deduplicates via shared DurableDiskQueue so cloud reconnect never double-prints.
  */
 

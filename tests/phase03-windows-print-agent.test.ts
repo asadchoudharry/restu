@@ -88,16 +88,17 @@ test('Phase 03: Agent enrollment & heartbeat mirrors JP80M_A6CF Connected / Not 
   assert.ok(hbDisconnected.mirroredDevices[0].lastConnectedAt);
 });
 
-test('Phase 03: Routing locks inside Windows Print Agent block JP80M_02DC, cross-fallback, and WAN 9100', () => {
-  const badKot = validateAgentPrinterBinding({
+test('Phase 03: Windows agent fallback default ON, OFF par sakht rule, WAN 9100 hamesha band', () => {
+  // Admin-saved naam authoritative hai: JP80M_02DC bhi chal sakta hai
+  // agar owner ne wahi set kiya (koi cemented/forbidden naam nahi).
+  const adminKot = validateAgentPrinterBinding({
     stableHardwareId: 'bt-02dc',
     displayName: 'POS BT',
     transport: 'BLUETOOTH',
     purpose: 'KOT_KITCHEN',
     bluetoothName: 'JP80M_02DC',
   });
-  assert.equal(badKot.ok, false);
-  if (!badKot.ok) assert.equal(badKot.error, 'FORBIDDEN_KOT_PRINTER_JP80M_02DC');
+  assert.equal(adminKot.ok, true);
 
   const badWan = validateAgentPrinterBinding({
     stableHardwareId: 'wan-9100',
@@ -127,9 +128,13 @@ test('Phase 03: Routing locks inside Windows Print Agent block JP80M_02DC, cross
   };
 
   assert.equal(validateAgentRouteForJob('BILL', usbBill).ok, true);
-  assert.equal(validateAgentRouteForJob('BILL', btKot).ok, false);
   assert.equal(validateAgentRouteForJob('KOT', btKot).ok, true);
-  assert.equal(validateAgentRouteForJob('KOT', usbBill).ok, false);
+  // Default ON: bill Bluetooth par, KOT USB par — fallback chal sakta hai.
+  assert.equal(validateAgentRouteForJob('BILL', btKot).ok, true);
+  assert.equal(validateAgentRouteForJob('KOT', usbBill).ok, true);
+  // OFF: purana sakht rule.
+  assert.equal(validateAgentRouteForJob('BILL', btKot, { fallbackEnabled: false }).ok, false);
+  assert.equal(validateAgentRouteForJob('KOT', usbBill, { fallbackEnabled: false }).ok, false);
 });
 
 test('Phase 03: Offline LAN intake server prints waiter mobile KOTs with auth + shared cloud reconnect dedupe', async () => {

@@ -23,6 +23,7 @@ import { formatPKR } from '../utils/money.ts';
 import { printElementInIsolation } from '../utils/printDocument.ts';
 import { BarcodeScannerModal } from './BarcodeScannerModal.tsx';
 import { DeliveryDispatchMap } from './DeliveryDispatchMap.tsx';
+import { DeliveryRoutesZones } from './DeliveryRoutesZones.tsx';
 import { RiderHandheldView } from './RiderHandheldView.tsx';
 import { RecipeCostingCalculator } from './RecipeCostingCalculator.tsx';
 import { CorporateB2BConsole } from './CorporateB2BConsole.tsx';
@@ -47,7 +48,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
   const [toast, setToast] = useState<string | null>(null);
 
   // Delivery Dispatch state (M-06)
-  const [deliverySubTab, setDeliverySubTab] = useState<'DISPATCH' | 'RIDER_MOBILE'>('DISPATCH');
+  const [deliverySubTab, setDeliverySubTab] = useState<'DISPATCH' | 'ROUTES' | 'RIDER_MOBILE'>('DISPATCH');
   const [selectedRiderByOrder, setSelectedRiderByOrder] = useState<Record<string, string>>({});
   const [showAddRider, setShowAddRider] = useState(false);
   const [newRiderName, setNewRiderName] = useState('');
@@ -186,6 +187,17 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => setDeliverySubTab('ROUTES')}
+                className={`px-3.5 py-1.5 rounded-md cursor-pointer transition-colors ${
+                  deliverySubTab === 'ROUTES'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Delivery Routes / Zones
+              </button>
+              <button
+                type="button"
                 onClick={() => setDeliverySubTab('RIDER_MOBILE')}
                 className={`px-3.5 py-1.5 rounded-md cursor-pointer transition-colors ${
                   deliverySubTab === 'RIDER_MOBILE'
@@ -200,6 +212,8 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
 
           {deliverySubTab === 'RIDER_MOBILE' ? (
             <RiderHandheldView ctx={ctx} onRefresh={onRefresh} onNotify={notify} />
+          ) : deliverySubTab === 'ROUTES' ? (
+            <DeliveryRoutesZones onNotify={notify} />
           ) : (
             <>
               <DeliveryDispatchMap ctx={ctx} onRefresh={onRefresh} onNotify={notify} />
@@ -290,7 +304,7 @@ export const DeliveryAndMandiView: React.FC<DeliveryAndMandiViewProps> = ({
 
             {tenantZones.length === 0 && (
               <p className="text-xs text-amber-700">
-                No delivery zones configured for this branch yet — delivery fee is Rs 0. Add zones in Delivery Zones settings.
+                No delivery zones configured for this branch yet — delivery fee is Rs 0. Add routes in the Delivery Routes / Zones tab above.
               </p>
             )}
 

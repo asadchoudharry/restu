@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { RefreshCw, Landmark, Plus } from 'lucide-react';
 import type { SystemContextPayload } from '../types/rektrs.ts';
+import { PAKISTAN_BANK_CATALOG } from '../lib/pakistan-banks.ts';
 
 interface RegisteredBankAccount {
   id: string;
@@ -32,11 +33,7 @@ export const ProductionReadinessHub: React.FC<{ ctx: SystemContextPayload }> = (
   const [branchName, setBranchName] = useState(ctx.branchName || 'Main Branch');
   const [coaAccountCode, setCoaAccountCode] = useState('1010');
 
-  const bankCatalog = [
-    'Meezan Bank', 'HBL (Habib Bank)', 'UBL Islamic', 'MCB Bank', 'Bank Alfalah',
-    'Faysal Bank', 'Allied Bank', 'Askari Bank', 'Standard Chartered',
-    'SadaPay Business', 'NayaPay Business', 'JazzCash Merchant', 'Easypaisa Merchant',
-  ];
+  const bankCatalog = PAKISTAN_BANK_CATALOG;
   const branchOptions = (data?.branches && data.branches.length > 0)
     ? data.branches.map((b) => b.branchName)
     : [ctx.branchName || 'Main Branch'];
@@ -72,7 +69,7 @@ export const ProductionReadinessHub: React.FC<{ ctx: SystemContextPayload }> = (
       });
       const body = await res.json();
       if (!res.ok) throw new Error(body.error || 'Failed to add bank account');
-      setBankName('');
+      setBankName('Meezan Bank');
       setAccountTitle('');
       setAccountLast4('');
       setIbanMasked('');
@@ -158,8 +155,12 @@ export const ProductionReadinessHub: React.FC<{ ctx: SystemContextPayload }> = (
                     onChange={(e) => setBankName(e.target.value)}
                     className="px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white font-semibold"
                   >
-                    {bankCatalog.map((bk) => (
-                      <option key={bk} value={bk}>{bk}</option>
+                    {[...new Set(bankCatalog.map((b) => b.group))].map((group) => (
+                      <optgroup key={group} label={group}>
+                        {bankCatalog.filter((b) => b.group === group).map((bk) => (
+                          <option key={bk.name} value={bk.name}>{bk.name}</option>
+                        ))}
+                      </optgroup>
                     ))}
                   </select>
                   <input

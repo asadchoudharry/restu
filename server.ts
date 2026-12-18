@@ -349,6 +349,15 @@ import {
   validateOrderAuthorizations,
 } from './server/services/order-validation.ts';
 import {
+  buildEdgeMenuSnapshot,
+  syncEdgeOrders,
+  EDGE_MAX_ORDERS_PER_BATCH,
+} from './server/services/edge-cloud-sync.ts';
+import {
+  authenticateAgentStation,
+  getTenantPrinterCoreState,
+} from './server/services/printer-core-engine.ts';
+import {
   buildCashEventJournalLines,
   computeAllDayPrepTotals,
   computeDenominationTotalPaisa,
@@ -549,6 +558,41 @@ const db: RektrsDatabase = createScopedDbProxy(fallbackDb);
 
 function getActiveTenantId(): string {
   return getRequestScopeOrNull()?.tenantId || DEFAULT_TENANT_ID;
+}
+
+// Receiving account for a digital/bank tender: validate the cashier's
+// selection against the tenant's registered bank accounts and stamp the
+// label server-side (never trust a client-supplied label). A single
+// registered account auto-selects when the client sent none.
+function stampTenderBankAccounts(tenders: TenderLine[]): TenderLine[] {
+  const DIGITAL = ['CARD', 'RAAST', 'JAZZCASH', 'EASYPAISA', 'BANK_TRANSFER'];
+  let accounts: ReturnType<typeof getTenantProductionCatalog>['bankAccounts'] = [];
+  try {
+    accounts = getTenantProductionCatalog(getActiveTenantId()).bankAccounts.filter((b) => b.active);
+  } catch { accounts = []; }
+  return (tenders || []).map((t) => {
+    if (!DIGITAL.includes(t.method)) return { ...t, bankAccountId: undefined, bankAccountLabel: undefined };
+    let acc = t.bankAccountId ? accounts.find((b) => b.id === t.bankAccountId) : undefined;
+    if (!acc && accounts.length === 1) acc = accounts[0];
+    if (!acc) return { ...t, bankAccountId: undefined, bankAccountLabel: undefined };
+    return {
+      ...t,
+      bankAccountId: acc.id,
+      bankAccountLabel: `${acc.bankName}${acc.accountLast4 ? ` ****${acc.accountLast4}` : ''}${acc.accountTitle ? ` — ${acc.accountTitle}` : ''}`,
+    };
+  });
+}
+
+function tenderJournalLine(t: TenderLine, applied: number): { accountCode: string; accountName: string; debitPaisa: number; creditPaisa: number } {
+  if (t.bankAccountId) {
+    let coa = '1010';
+    try {
+      const acc = getTenantProductionCatalog(getActiveTenantId()).bankAccounts.find((b) => b.id === t.bankAccountId);
+      if (acc?.coaAccountCode) coa = acc.coaAccountCode;
+    } catch { /* default bank GL */ }
+    return { accountCode: coa, accountName: t.bankAccountLabel || 'Bank Account', debitPaisa: applied, creditPaisa: 0 };
+  }
+  return { accountCode: '1020', accountName: `${t.method} Clearing Account`, debitPaisa: applied, creditPaisa: 0 };
 }
 
 function getCurrentUser(): ScopedSessionUser | null {
@@ -1569,6 +1613,8 @@ function computeShiftCashSummary() {
 
   return {
     ...fin,
+    riderFloatIssuedPaisa: shift.cashEvents.filter((e) => e.reasonCode === 'RIDER_FLOAT_ISSUE').reduce((sum, e) => sum + e.amountPaisa, 0),
+    riderFloatReturnedPaisa: shift.cashEvents.filter((e) => e.reasonCode === 'RIDER_FLOAT_RETURN').reduce((sum, e) => sum + e.amountPaisa, 0),
     cogsPaisa,
   };
 }
@@ -1598,6 +1644,71 @@ function mergedTenantJournals(tid: string): JournalEntry[] {
   } catch {
     return legacy;
   }
+}
+
+/**
+ * Edge Hub device token provisioning. Normal path needs NO owner
+ * copy-paste: derive the token from the enrolled cashier-PC station
+ * (same HMAC formula the agent accepts) and hand it to signed-in
+ * terminals in ctx, so waiter/Till can talk to the LAN hub offline.
+ * An owner-entered override in network settings wins. Only ever
+ * called for authenticated context — the lock-screen shell carries
+ * no networkSettings at all. Tenant-scoped: station must belong to
+ * this tenant and be ENROLLED; most recent heartbeat wins.
+ */
+function resolveNetworkSettingsForCtx(tenantId: string) {
+  const stored = db.enterprise?.networkSettings || EMPTY_NETWORK_SETTINGS;
+  if (stored.edgeToken) return { ...stored, edgeTokenSource: 'override' as const };
+  try {
+    const stations = (getTenantPrinterCoreState(tenantId).stations || [])
+      .filter((st) => st.status === 'ENROLLED' && st.tenantId === tenantId && st.lanSharedSecret)
+      .sort((a, b) => String(b.lastHeartbeatAt || b.enrolledAt).localeCompare(String(a.lastHeartbeatAt || a.enrolledAt)));
+    const station = stations[0];
+    if (station) {
+      const derived = crypto
+        .createHmac('sha256', station.lanSharedSecret)
+        .update('zillbill-edge-hub-v1')
+        .digest('hex');
+      return { ...stored, edgeToken: derived, edgeTokenSource: 'auto' as const };
+    }
+  } catch {
+    // Printer-core state unavailable: terminals simply have no token
+    // yet (same as before enrollment); never break context loading.
+  }
+  return { ...stored, edgeToken: '', edgeTokenSource: 'none' as const };
+}
+
+// Waiter scoping (owner 2026-12-18): order booker/waiter ko sirf apne
+// orders/tables dikhen, baaqi sab ke nahi. Cashier/manager/owner ko sab.
+// Server par rok hai, sirf screen par chhupana nahi.
+function waiterOwnsOrder(user: { id: string; name: string }, order: Order): boolean {
+  if (order.waiterId) return order.waiterId === user.id;
+  if (order.waiterName) return order.waiterName === user.name;
+  // Legacy order (waiter field se pehle): table us waiter ko assigned ho to us ka.
+  const tbl = order.tableId ? db.tables.find((t) => t.id === order.tableId) : undefined;
+  return Boolean(tbl && (tbl.assignedWaiterId === user.id || tbl.assignedWaiterName === user.name));
+}
+// Bill round figure (owner 2026-12-18): total qareebi rupee par round,
+// farq Round Off line mein, accounting/cash milan wahi round total.
+function roundBillTotal(totalPaisa: number): { totalPaisa: number; roundOffPaisa: number } {
+  const rounded = Math.round(totalPaisa / 100) * 100;
+  return { totalPaisa: rounded, roundOffPaisa: rounded - totalPaisa };
+}
+function validatedDiscountPercentBps(raw: unknown, discountPaisa: number, subtotalPaisa: number): number | undefined {
+  const bps = Math.round(Number(raw) || 0);
+  if (bps <= 0 || bps > 10000 || discountPaisa <= 0 || subtotalPaisa <= 0) return undefined;
+  const expected = Math.round((subtotalPaisa * bps) / 10000);
+  // Asal lagi percentage hi store ho — amount us percentage se milta ho.
+  return Math.abs(expected - discountPaisa) <= Math.max(100, Math.round(subtotalPaisa * 0.01)) ? bps : undefined;
+}
+function serviceBpsFor(svcPaisa: number, netSubtotal: number): number | undefined {
+  if (svcPaisa <= 0 || netSubtotal <= 0) return undefined;
+  const profile = resolveBusinessProfile(db);
+  if (profile.serviceChargeEnabled === true) {
+    const bps = Math.max(0, Math.min(3000, Math.round(Number(profile.serviceChargeBps ?? 1000))));
+    if (bps > 0 && Math.abs(Math.round((netSubtotal * bps) / 10000) - svcPaisa) <= 1) return bps;
+  }
+  return Math.round((svcPaisa / netSubtotal) * 10000);
 }
 
 function getPublicContext() {
@@ -1696,6 +1807,35 @@ function getPublicContext() {
   // Role-scoped context: operational terminals (waiter/kitchen/cashier)
   // must not receive finance/audit/customer-PII datasets they never use.
   const financeRoles = ['OWNER', 'MANAGER', 'ACCOUNTANT', 'PLATFORM_ADMIN'];
+  // Purane open/held bills bhi round figure (owner 2026-12-18 20:34):
+  // bill bante hi round, purana open bill bhi round total dikhaye.
+  // Paid/confirmed purane bills ka record nahi chhedte.
+  let roundedOld = false;
+  for (const o of db.orders) {
+    if ((o.status === 'HELD' || o.status === 'FIRED') && o.totalPaisa % 100 !== 0) {
+      const r = roundBillTotal(o.totalPaisa);
+      o.roundOffPaisa = (o.roundOffPaisa || 0) + r.roundOffPaisa || undefined;
+      o.totalPaisa = r.totalPaisa;
+      const t = o.tableId ? db.tables.find((x) => x.id === o.tableId) : undefined;
+      if (t && t.activeOrderId === o.id) t.billPaisa = o.totalPaisa;
+      roundedOld = true;
+    }
+  }
+  if (roundedOld) saveDb();
+  const isWaiter = user.role === 'WAITER';
+  const visibleOrders = isWaiter ? db.orders.filter((o) => waiterOwnsOrder(user, o)) : db.orders;
+  const visibleOrderIds = new Set(visibleOrders.map((o) => o.id));
+  const visibleTables = !isModuleActive('M-02')
+    ? []
+    : isWaiter
+      ? db.tables
+          .filter((t) => !t.assignedWaiterId || t.assignedWaiterId === user.id || t.assignedWaiterName === user.name)
+          .map((t) =>
+            t.activeOrderId && !visibleOrderIds.has(t.activeOrderId)
+              ? { ...t, activeOrderId: undefined, billPaisa: undefined }
+              : t
+          )
+      : db.tables;
   const canSeeFinance = financeRoles.includes(user.role);
   const canSeeCustomers = canSeeFinance || user.role === 'CASHIER';
 
@@ -1738,9 +1878,9 @@ function getPublicContext() {
     ],
     catalog: db.catalog,
     menuSections: ensureMenuSections(db),
-    orders: db.orders,
-    kdsTickets: isModuleActive('M-01') ? db.kdsTickets : [],
-    tables: isModuleActive('M-02') ? db.tables : [],
+    orders: visibleOrders,
+    kdsTickets: isModuleActive('M-01') ? (isWaiter ? db.kdsTickets.filter((k) => visibleOrderIds.has(k.orderId)) : db.kdsTickets) : [],
+    tables: visibleTables,
     waitlist: isModuleActive('M-02') ? db.waitlist : [],
     reservations: isModuleActive('M-02') ? db.reservations : [],
     ingredients: isModuleActive('M-04') ? db.ingredients : [],
@@ -1759,7 +1899,7 @@ function getPublicContext() {
     staff: sanitizeStaffForRole(db.staff, user.role) as StaffMember[], // Never expose PINs, hashes, or salary to non-privileged roles
     aggregators: isModuleActive('M-10') || isModuleActive('P-08') ? db.aggregators : [],
     feedbacks: isModuleActive('M-14') ? db.feedbacks : [],
-    enterprise: { ...(canSeeFinance ? db.enterprise : { ...db.enterprise, whatsappAiOrders: [], commissaryTransfers: [], franchises: [], cateringEvents: [], prepForecasts: [], supplierPOs: [] }), lanMeshNodes: dedupeLanNodes((db.enterprise.lanMeshNodes || []).map((n) => ({ ...n }))), networkSettings: db.enterprise.networkSettings || EMPTY_NETWORK_SETTINGS },
+    enterprise: { ...(canSeeFinance ? db.enterprise : { ...db.enterprise, whatsappAiOrders: [], commissaryTransfers: [], franchises: [], cateringEvents: [], prepForecasts: [], supplierPOs: [] }), lanMeshNodes: dedupeLanNodes((db.enterprise.lanMeshNodes || []).map((n) => ({ ...n }))), networkSettings: resolveNetworkSettingsForCtx(tid) },
     happyHourActive: db.happyHourActive,
     sendqonOutbox: canSeeFinance ? tenantSendqonCache.get(tid) || [] : [],
     intercomPings: isModuleActive('M-01') ? db.intercomPings || [] : [],
@@ -2435,7 +2575,11 @@ async function startServer() {
           req.path === '/agents/enroll' ||
           req.path === '/agents/heartbeat' ||
           req.path === '/agents/config' ||
-          req.path.startsWith('/agents/jobs/');
+          req.path.startsWith('/agents/jobs/') ||
+          // Edge Hub cloud sync: enrolled-agent Bearer token auth in the
+          // handler (cashier PC has no browser session cookie).
+          req.path === '/edge/sync/orders' ||
+          req.path === '/edge/menu-snapshot';
 
         if (!isPublicApiPath && !req.sessionUser) {
           res.status(401).json({
@@ -2603,7 +2747,12 @@ async function startServer() {
       p === '/agents/enroll' ||
       p === '/agents/heartbeat' ||
       p === '/agents/config' ||
-      p.startsWith('/agents/jobs/');
+      p.startsWith('/agents/jobs/') ||
+      // Edge Hub cloud sync: enrolled-agent Bearer token auth in the
+      // handler (cashier PC has no browser session cookie). BOTH
+      // allowlists must carry these or the agent gets 401.
+      p === '/edge/sync/orders' ||
+      p === '/edge/menu-snapshot';
     if (isPublicAllowlisted) {
       next();
       return;
@@ -3546,14 +3695,21 @@ async function startServer() {
       res.status(409).json({ error: 'NO_OPEN_SHIFT', message: 'Open a shift first.' });
       return;
     }
-    const { type, amountPaisa = 0, reasonCode, reason, managerPin, riderId } = req.body as {
+    const { type, amountPaisa = 0, reasonCode, reason, managerPin, riderId, idempotencyKey } = req.body as {
       type: 'PAY_IN' | 'PAY_OUT' | 'NO_SALE' | 'SAFE_DROP';
       amountPaisa?: number;
       reasonCode?: string;
       reason?: string;
       managerPin?: string;
       riderId?: string;
+      idempotencyKey?: string;
     };
+    // Double-click guard (server): same idempotency key = same event,
+    // never a second cash movement / second float issue.
+    if (idempotencyKey && db.currentShift.cashEvents.some((e) => (e as any).idempotencyKey === idempotencyKey)) {
+      res.json(getPublicContext());
+      return;
+    }
     const mgr = verifyManagerOrOwnerPin(managerPin);
     const check = validateCashEventInput({
       type,
@@ -3570,6 +3726,17 @@ async function startServer() {
     // Phase A trust fix: a rider float return must reduce that rider's
     // outstanding float; otherwise Close-Z stays blocked forever.
     let floatReturnRider: (typeof db.riders)[number] | undefined;
+    let floatIssueRider: (typeof db.riders)[number] | undefined;
+    if (type === 'PAY_OUT' && check.reasonCode === 'RIDER_FLOAT_ISSUE') {
+      floatIssueRider = db.riders.find((r) => r.id === riderId);
+      if (!floatIssueRider) {
+        res.status(400).json({
+          error: 'RIDER_REQUIRED',
+          message: 'Select the rider receiving float cash.',
+        });
+        return;
+      }
+    }
     if (type === 'PAY_IN' && check.reasonCode === 'RIDER_FLOAT_RETURN') {
       floatReturnRider = db.riders.find((r) => r.id === riderId);
       if (!floatReturnRider) {
@@ -3592,7 +3759,17 @@ async function startServer() {
     const cleanAmt = type === 'NO_SALE' ? 0 : Math.round(Number(amountPaisa) || 0);
     let eventJournalId: string | undefined;
     if ((type === 'PAY_IN' || type === 'PAY_OUT' || type === 'SAFE_DROP') && cleanAmt > 0) {
-      const cashLines = buildCashEventJournalLines(type === 'SAFE_DROP' ? 'PAY_OUT' : type, cleanAmt);
+      const cashLines = floatIssueRider
+        ? [
+            { accountCode: '1106', accountName: 'Rider Float Receivable', debitPaisa: cleanAmt, creditPaisa: 0 },
+            { accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: 0, creditPaisa: cleanAmt },
+          ]
+        : floatReturnRider
+          ? [
+              { accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: cleanAmt, creditPaisa: 0 },
+              { accountCode: '1106', accountName: 'Rider Float Receivable', debitPaisa: 0, creditPaisa: cleanAmt },
+            ]
+          : buildCashEventJournalLines(type === 'SAFE_DROP' ? 'PAY_OUT' : type, cleanAmt);
       if (cashLines.length > 0) {
         const cashJrn = addBalancedJournal(
           `SHIFT-${db.currentShift.shiftNumber}-${type}`,
@@ -3602,6 +3779,9 @@ async function startServer() {
         );
         eventJournalId = cashJrn.id;
       }
+    }
+    if (floatIssueRider) {
+      floatIssueRider.openingFloatPaisa += cleanAmt;
     }
     if (floatReturnRider) {
       floatReturnRider.openingFloatPaisa = Math.max(0, floatReturnRider.openingFloatPaisa - cleanAmt);
@@ -3613,7 +3793,9 @@ async function startServer() {
       id: `ce-${Date.now()}`,
       type,
       amountPaisa: cleanAmt,
-      reason: check.reasonLabel,
+      reason: floatIssueRider ? `${check.reasonLabel} — ${floatIssueRider.name}` : floatReturnRider ? `${check.reasonLabel} — ${floatReturnRider.name}` : check.reasonLabel,
+      ...((idempotencyKey ? { idempotencyKey } : {}) as any),
+      ...(((floatIssueRider || floatReturnRider) ? { riderId: (floatIssueRider || floatReturnRider)!.id } : {}) as any),
       reasonCode: check.reasonCode,
       authorizedBy: mgr ? mgr.name : getCurrentUser()?.name ?? 'System',
       cctvBookmarkId: type === 'PAY_OUT' || type === 'NO_SALE' ? bookmarkId : undefined,
@@ -5003,6 +5185,7 @@ async function startServer() {
       autoAssignRider = true,
       items,
       discountPaisa = 0,
+      discountPercentBps,
       serviceChargePaisa = 0,
       serviceChargeWaived = false,
       taxExempt = false,
@@ -5033,6 +5216,7 @@ async function startServer() {
       autoAssignRider?: boolean;
       items: OrderItem[];
       discountPaisa?: number;
+      discountPercentBps?: number;
       serviceChargePaisa?: number;
       serviceChargeWaived?: boolean;
       taxExempt?: boolean;
@@ -5042,7 +5226,7 @@ async function startServer() {
       tipPaisa?: number;
       loyaltyRedeemPaisa?: number;
       tenders?: TenderLine[];
-      mode?: 'PAY' | 'FIRE' | 'HOLD';
+      mode?: 'PAY' | 'FIRE' | 'HOLD' | 'SAVE';
       virtualBrand?: string;
       offlineSyncReplay?: boolean;
       couponCode?: string;
@@ -5206,56 +5390,188 @@ async function startServer() {
     });
     const { taxPaisa, cashTaxPaisa, digitalTaxPaisa, allocations: tenderTaxAllocations } = dualTaxResult;
     const taxRateLabel = orderTaxChargeable ? dualTaxResult.taxRateLabel : '';
-    const totalPaisa = netSubtotal + taxPaisa + cleanServiceChargePaisa + cleanDeliveryFeePaisa + cleanTipPaisa;
+    const { totalPaisa, roundOffPaisa } = roundBillTotal(netSubtotal + taxPaisa + cleanServiceChargePaisa + cleanDeliveryFeePaisa + cleanTipPaisa);
     const syncConflicts: string[] = [];
 
-    // Resume a parked (HELD) order in place: Edit-in-Till then Park/Fire
-    // must update the SAME order, never create a duplicate while the parked
-    // copy stays open (owner: "park items clear nahi ho rahe").
-    if (heldOrderId && (mode === 'HOLD' || mode === 'FIRE')) {
+    // Resume / edit an open (HELD/FIRED) order in place: Edit-in-Till,
+    // waiter bill edit and POS Save must update the SAME order, never a
+    // duplicate. SAVE keeps the current status (a FIRED order never drops
+    // back to HELD), pay is never forced, and the KOT carries ONLY the
+    // new/increased items plus a clear CANCEL line for removed/reduced
+    // items (owner 2026-12-18: waiter bill edit nahi hota; POS edit ke
+    // baad save ka option nahi aata, KOT sirf nayi cheez ka nikle).
+    // Duplicate guard (owner 2026-12-18 19:27): editing/re-firing a table
+    // bill must NEVER create a second order while the old one stands. If
+    // the client lost the heldOrderId link but the table already has an
+    // open bill, this submission lands on THAT bill — full-cart edits
+    // replace, new-item carts append.
+    let resolvedHeldOrderId = heldOrderId;
+    let resolvedAppendItems = appendItems;
+    if (!resolvedHeldOrderId && tableId && (mode === 'HOLD' || mode === 'FIRE' || mode === 'SAVE')) {
+      const openForTable = db.orders.find(
+        (o) => o.tableId === tableId && (o.status === 'HELD' || o.status === 'FIRED')
+      );
+      if (openForTable) {
+        resolvedHeldOrderId = openForTable.id;
+        const submittedByKey = new Map<string, number>();
+        for (const it of sanitizedItems) {
+          const k = `${it.itemId}|${it.courseNo || 1}|${it.note || ''}|${it.seatNo || 1}`;
+          submittedByKey.set(k, (submittedByKey.get(k) || 0) + it.qty);
+        }
+        // Edit mein ek cheez remove ho to submitted purane ka superset
+        // nahi rehta — pehle ye append samajh kar purane + naye dono
+        // jod deta tha, items double (owner 2026-12-18). SAVE hamesha
+        // full bill hai; FIRE mein overlap ho to bhi full edit hai.
+        // Sirf bilkul nayi cheezain (koi overlap nahi) append hoti hain.
+        const overlap = openForTable.items.some((it) => {
+          const k = `${it.itemId}|${it.courseNo || 1}|${it.note || ''}|${it.seatNo || 1}`;
+          return (submittedByKey.get(k) || 0) > 0;
+        });
+        const isFullEdit = mode === 'SAVE' || overlap;
+        resolvedAppendItems = !isFullEdit;
+      }
+    }
+    if (resolvedHeldOrderId && (mode === 'HOLD' || mode === 'FIRE' || mode === 'SAVE')) {
+      const heldOrderId = resolvedHeldOrderId;
+      const appendItems = resolvedAppendItems;
       const held = db.orders.find((o) => o.id === heldOrderId);
       if (!held || (held.status !== 'HELD' && held.status !== 'FIRED')) {
-        res.status(404).json({ error: 'PARKED_ORDER_NOT_FOUND', message: 'Parked order is no longer open.' });
+        // Offline sync conflict (owner 2026-12-18 21:42): a queued
+        // FIRE/HOLD/SAVE for a bill that is already PAID/VOIDED on the
+        // server must CLEAR the queue, not retry forever. The settled
+        // bill is never edited and nothing is re-posted or re-printed.
+        if (offlineSyncReplay && held) {
+          res.json({
+            order: held,
+            context: getPublicContext(),
+            idempotentHit: true,
+            duplicate: true,
+            kotItems: [],
+            syncConflicts: [`Bill ${held.orderNumber} server par pehle se ${held.status} hai — offline entry clear kar di, dobara nahi lagi.`],
+          });
+          return;
+        }
+        res.status(404).json({ error: 'PARKED_ORDER_NOT_FOUND', message: 'Bill is no longer open — paid bills cannot be edited.' });
         return;
       }
-      const prevByKey = new Map<string, number>();
-      for (const it of held.items) prevByKey.set(`${it.itemId}|${it.courseNo || 1}|${it.note || ''}`, (prevByKey.get(`${it.itemId}|${it.courseNo || 1}|${it.note || ''}`) || 0) + it.qty);
-      const kotItems = appendItems ? sanitizedItems : sanitizedItems
-        .map((it) => {
-          const k = `${it.itemId}|${it.courseNo || 1}|${it.note || ''}`;
-          const prev = prevByKey.get(k) || 0;
-          prevByKey.set(k, 0);
-          return it.qty > prev ? { ...it, qty: Math.round((it.qty - prev) * 100) / 100 } : null;
-        })
-        .filter(Boolean) as OrderItem[];
+      const actor = getCurrentUser();
+      if (actor?.role === 'WAITER' && !waiterOwnsOrder(actor, held)) {
+        res.status(403).json({ error: 'NOT_YOUR_ORDER', message: 'Ye order kisi aur waiter ka hai — aap sirf apne orders edit kar sakte hain.' });
+        return;
+      }
+      if (!held.waiterId && actor?.role === 'WAITER') { held.waiterId = actor.id; held.waiterName = actor.name; }
       const wasFired = held.status === 'FIRED';
+      const actorRole = getCurrentUser()?.role;
+      const prevItems = held.items.map((it) => ({ ...it }));
+      const keyOf = (it: OrderItem) => `${it.itemId}|${it.courseNo || 1}|${it.note || ''}|${it.seatNo || 1}`;
+      const prevByKey = new Map<string, number>();
+      for (const it of prevItems) prevByKey.set(keyOf(it), (prevByKey.get(keyOf(it)) || 0) + it.qty);
+
+      let finalItems: OrderItem[];
       if (appendItems) {
-        const merged = held.items.map((it) => ({ ...it }));
+        const merged = prevItems.map((it) => ({ ...it }));
         for (const it of sanitizedItems) {
-          const ex = merged.find((m) => m.itemId === it.itemId && (m.courseNo || 1) === (it.courseNo || 1) && (m.note || '') === (it.note || '') && (m.seatNo || 1) === (it.seatNo || 1));
+          const ex = merged.find((m) => keyOf(m) === keyOf(it));
           if (ex) { ex.qty = Math.round((ex.qty + it.qty) * 100) / 100; }
           else merged.push({ ...it });
         }
-        held.items = merged;
-        held.subtotalPaisa = merged.reduce((sum, it) => sum + Math.round(it.unitPricePaisa * it.qty) - (it.discountPaisa || 0), 0);
+        finalItems = merged;
       } else {
-        held.items = sanitizedItems;
-        held.subtotalPaisa = subtotalPaisa;
+        finalItems = sanitizedItems;
       }
+      if (finalItems.length === 0) {
+        res.status(422).json({ error: 'EMPTY_BILL', message: 'Bill khali nahi ho sakta — kam az kam ek item rakhein, ya bill Void karein.' });
+        return;
+      }
+
+      // Delta vs what the kitchen already has: increases go on a fresh
+      // KOT, decreases/removals go as CANCEL lines. Nothing unchanged is
+      // ever reprinted.
+      const finalByKey = new Map<string, number>();
+      for (const it of finalItems) finalByKey.set(keyOf(it), (finalByKey.get(keyOf(it)) || 0) + it.qty);
+      const increaseItems: OrderItem[] = [];
+      const seenInc = new Set<string>();
+      for (const it of finalItems) {
+        const k = keyOf(it);
+        if (seenInc.has(k)) continue;
+        seenInc.add(k);
+        const delta = Math.round(((finalByKey.get(k) || 0) - (prevByKey.get(k) || 0)) * 100) / 100;
+        if (delta > 0) increaseItems.push({ ...it, qty: delta });
+      }
+      const cancelItems: OrderItem[] = [];
+      const seenCancel = new Set<string>();
+      for (const it of prevItems) {
+        const k = keyOf(it);
+        if (seenCancel.has(k)) continue;
+        seenCancel.add(k);
+        const delta = Math.round(((prevByKey.get(k) || 0) - (finalByKey.get(k) || 0)) * 100) / 100;
+        if (delta > 0) {
+          cancelItems.push({
+            ...it,
+            qty: delta,
+            name: `CANCEL: ${it.name}`,
+            note: 'CANCEL — quantity kam / item hataya gaya, ye mat banayein',
+          });
+        }
+      }
+      const kotItems = wasFired ? [...increaseItems, ...cancelItems] : increaseItems;
+
+      held.items = finalItems;
+      held.subtotalPaisa = finalItems.reduce(
+        (sum, it) => sum + Math.round(it.unitPricePaisa * it.qty) - (it.discountPaisa || 0),
+        0
+      );
       held.channel = channel;
-      held.discountPaisa = appendItems ? held.discountPaisa : effectiveDiscount;
-      held.serviceChargePaisa = cleanServiceChargePaisa || undefined;
-      held.taxPaisa = taxPaisa;
-      held.cashTaxPaisa = cashTaxPaisa;
-      held.digitalTaxPaisa = digitalTaxPaisa;
-      held.taxRateLabel = taxRateLabel;
-      held.totalPaisa = appendItems ? Math.max(0, held.subtotalPaisa - held.discountPaisa) + taxPaisa + (held.serviceChargePaisa || 0) : totalPaisa;
+      // A waiter edits items/quantities only: discount and tax-exempt stay
+      // exactly as they were (manager-owned). Till/manager edits may set
+      // discount through the normal authorization check above.
+      const preserveDiscount = appendItems || actorRole === 'WAITER';
+      held.discountPaisa = preserveDiscount
+        ? Math.min(held.discountPaisa || 0, held.subtotalPaisa)
+        : effectiveDiscount;
+      // Totals always recompute on the FULL edited bill (append used to
+      // tax/service only the new items and overwrite the old charge).
+      const fullNetSubtotal = Math.max(0, held.subtotalPaisa - held.discountPaisa);
+      const fullConfiguredSvc = configuredServiceChargePaisa(fullNetSubtotal, channel);
+      const fullServiceChargePaisa = fullNetSubtotal === 0 || serviceChargeWaived
+        ? 0
+        : fullConfiguredSvc !== null
+          ? fullConfiguredSvc
+          : appendItems || actorRole === 'WAITER'
+            ? held.serviceChargePaisa || 0
+            : cleanServiceChargePaisa;
+      const fullTax = computeDualTax(
+        fullNetSubtotal,
+        tenders,
+        dualTaxEnabled && orderTaxChargeable,
+        zatcaEnabled && orderTaxChargeable,
+        actorRole === 'WAITER' ? Boolean(held.taxExempt) && orderTaxChargeable : effectiveTaxExempt,
+        {
+          cashTaxBps: flatVatBps !== null ? flatVatBps : taxCfg.cashTaxBps,
+          digitalTaxBps: flatVatBps !== null ? flatVatBps : taxCfg.digitalTaxBps,
+        }
+      );
+      held.serviceChargePaisa = fullServiceChargePaisa || undefined;
+      held.serviceChargeBps = serviceBpsFor(fullServiceChargePaisa, fullNetSubtotal);
+      if (!preserveDiscount) {
+        held.discountPercentBps = validatedDiscountPercentBps(discountPercentBps, held.discountPaisa, held.subtotalPaisa);
+      }
+      held.taxPaisa = fullTax.taxPaisa;
+      held.cashTaxPaisa = fullTax.cashTaxPaisa;
+      held.digitalTaxPaisa = fullTax.digitalTaxPaisa;
+      held.taxRateLabel = orderTaxChargeable ? fullTax.taxRateLabel : '';
+      const heldRounded = roundBillTotal(fullNetSubtotal + fullTax.taxPaisa + fullServiceChargePaisa + (held.deliveryFeePaisa || 0) + (held.tipPaisa || 0));
+      held.totalPaisa = heldRounded.totalPaisa;
+      held.roundOffPaisa = heldRounded.roundOffPaisa || undefined;
       held.orderNote = orderNote?.trim() || held.orderNote;
-      held.status = mode === 'HOLD' ? 'HELD' : 'FIRED';
+      // SAVE/HOLD on a fired order keeps it FIRED; only FIRE promotes a
+      // held order. Saving never forces pay and never demotes the bill.
+      held.status = mode === 'FIRE' ? 'FIRED' : held.status;
       const tbl2 = held.tableId ? db.tables.find((t) => t.id === held.tableId) : undefined;
-      if (tbl2) { tbl2.status = 'OCCUPIED'; tbl2.activeOrderId = held.id; tbl2.billPaisa = totalPaisa; }
-      if (mode === 'FIRE') {
-        // Refresh KDS tickets to the edited items; print only new/changed.
+      if (tbl2) { tbl2.status = 'OCCUPIED'; tbl2.activeOrderId = held.id; tbl2.billPaisa = held.totalPaisa; }
+
+      const firingNow = mode === 'FIRE' && !wasFired;
+      if (wasFired || firingNow) {
         db.kdsTickets = db.kdsTickets.filter((k) => k.orderId !== held.id);
         if (isModuleActive('M-01')) {
           pushKdsTicketsSplitByKitchen(
@@ -5263,15 +5579,37 @@ async function startServer() {
             held.items.filter((it) => (it.courseNo || 1) <= 1)
           );
         }
-        const printItems = wasFired ? kotItems : sanitizedItems.filter((it) => (it.courseNo || 1) <= 1);
+        const printItems = firingNow
+          ? finalItems.filter((it) => (it.courseNo || 1) <= 1)
+          : kotItems.filter((it) => (it.courseNo || 1) <= 1);
         if (printItems.length > 0) {
-          enqueueKotPrintJobs({ orderId: held.id, orderNumber: held.orderNumber, channel, tableName: held.tableName, waiterOrCashier: getCurrentUser()?.name ?? 'System', orderNote: held.orderNote }, printItems);
+          // force: a delta KOT is a NEW job — the per-order dedupe key must
+          // not swallow it (that was why edited KOTs never printed).
+          enqueueKotPrintJobs({ orderId: held.id, orderNumber: held.orderNumber, channel, tableName: held.tableName, waiterOrCashier: getCurrentUser()?.name ?? 'System', orderNote: held.orderNote }, printItems, true);
         }
-        if (!wasFired || appendItems) depleteOrderInventory(sanitizedItems, channel, held.orderNumber, offlineSyncReplay);
+        // Inventory follows the delta only: added qty depletes, removed
+        // qty restores. First fire depletes the whole bill once.
+        if (firingNow) {
+          depleteOrderInventory(finalItems, channel, held.orderNumber, offlineSyncReplay);
+        } else {
+          if (increaseItems.length > 0) depleteOrderInventory(increaseItems, channel, held.orderNumber, offlineSyncReplay);
+          if (cancelItems.length > 0) {
+            restoreOrderInventory(
+              cancelItems.map((it) => ({ ...it, name: it.name.replace(/^CANCEL: /, '') })),
+              channel,
+              held.orderNumber
+            );
+          }
+        }
       }
-      addAudit(getCurrentUser()?.name || 'Till', getCurrentUser()?.role || 'CASHIER', 'PARKED_ORDER_RESUMED', `Parked order ${held.orderNumber} ${mode === 'HOLD' ? 're-parked' : 'fired'} with ${sanitizedItems.length} item lines (same order, no duplicate).`);
-      await withTenantLock(activeTid, () => saveDbAsync('PARKED_ORDER_RESUMED'));
-      res.json({ order: held, context: getPublicContext(), kotItems, syncConflicts, resumed: true });
+      addAudit(
+        getCurrentUser()?.name || 'Till',
+        actorRole || 'CASHIER',
+        'ORDER_EDIT_SAVED',
+        `Bill ${held.orderNumber} edited & saved (${held.status}): +${increaseItems.reduce((s, i) => s + i.qty, 0)} qty new, -${cancelItems.reduce((s, i) => s + i.qty, 0)} qty cancelled, total ${held.totalPaisa} paisa. KOT only for changed items.`
+      );
+      await withTenantLock(activeTid, () => saveDbAsync('ORDER_EDIT_SAVED'));
+      res.json({ order: held, context: getPublicContext(), kotItems, syncConflicts, resumed: true, saved: true });
       return;
     }
 
@@ -5343,7 +5681,7 @@ async function startServer() {
       tenderPlan.commit();
     }
 
-    const enrichedTenders: TenderLine[] = tenders.map((t, idx) => {
+    const enrichedTenders: TenderLine[] = stampTenderBankAccounts(tenders).map((t, idx) => {
       const alloc = tenderTaxAllocations.find((a) => a.tenderLineId === t.id) || tenderTaxAllocations[idx];
       return alloc
         ? {
@@ -5381,7 +5719,18 @@ async function startServer() {
       items: sanitizedItems,
       subtotalPaisa,
       discountPaisa: effectiveDiscount,
+      discountPercentBps:
+        validatedDiscountPercentBps(discountPercentBps, cleanDiscountPaisa, subtotalPaisa) ??
+        (appliedCorpDiscountPaisa > 0 && activeCorpForOrder?.specialDiscountPct
+          ? Math.round(activeCorpForOrder.specialDiscountPct * 100)
+          : undefined),
       serviceChargePaisa: cleanServiceChargePaisa || undefined,
+      serviceChargeBps: serviceBpsFor(cleanServiceChargePaisa, netSubtotal),
+      waiterId: tbl?.assignedWaiterId || (getCurrentUser()?.role === 'WAITER' ? getCurrentUser()?.id : undefined),
+      waiterName: tbl?.assignedWaiterName || (getCurrentUser()?.role === 'WAITER' ? getCurrentUser()?.name : undefined),
+      placedByName: getCurrentUser()?.name || tbl?.assignedWaiterName || undefined,
+      placedByRole: getCurrentUser()?.role || undefined,
+      terminalLabel: typeof (req.body as any)?.terminalLabel === 'string' && (req.body as any).terminalLabel.trim() ? String((req.body as any).terminalLabel).trim().slice(0, 40) : undefined,
       taxExempt: (orderTaxChargeable && Boolean(taxExempt)) || undefined,
       guestsCount: seatSelection?.guestsCount ?? (typeof guestsCount === 'number' && guestsCount > 0 ? Math.round(guestsCount) : undefined),
       occupiedSeatNos: seatSelection?.occupiedSeatNos,
@@ -5393,6 +5742,7 @@ async function startServer() {
       taxRateLabel,
       tipPaisa: cleanTipPaisa,
       totalPaisa,
+      roundOffPaisa: roundOffPaisa || undefined,
       tenders: enrichedTenders,
       changeDuePaisa,
       fiscalInvoiceNo: fiscal.fiscalInvoiceNo,
@@ -5568,7 +5918,7 @@ async function startServer() {
         journalLines.push({ accountCode: '1020', accountName: `${fpAgg.name} Net Receivable`, debitPaisa: netRecPaisa, creditPaisa: 0 });
         journalLines.push({ accountCode: '5301', accountName: `${fpAgg.name} Commission Expense (${fpAgg.commissionPct}%)`, debitPaisa: commPaisa, creditPaisa: 0 });
       } else {
-        for (const t of tenders) {
+        for (const t of enrichedTenders) {
           const applied = Math.min(t.amountPaisa, remainingApplied);
           if (applied <= 0) continue;
           remainingApplied -= applied;
@@ -5579,7 +5929,7 @@ async function startServer() {
           } else if (t.method === 'GIFT_CARD') {
             journalLines.push({ accountCode: '2305', accountName: 'Gift Card Liability Redeemed', debitPaisa: applied, creditPaisa: 0 });
           } else {
-            journalLines.push({ accountCode: '1020', accountName: `${t.method} Clearing Account`, debitPaisa: applied, creditPaisa: 0 });
+            journalLines.push(tenderJournalLine(t, applied));
           }
         }
       }
@@ -5710,6 +6060,7 @@ async function startServer() {
     const {
       tenders,
       discountPaisa: bodyDiscountPaisa,
+      discountPercentBps: bodyDiscountPercentBps,
       tipPaisa = 0,
       loyaltyRedeemPaisa = 0,
       serviceChargePaisa,
@@ -5722,6 +6073,7 @@ async function startServer() {
     } = req.body as {
       tenders: TenderLine[];
       discountPaisa?: number;
+      discountPercentBps?: number;
       tipPaisa?: number;
       loyaltyRedeemPaisa?: number;
       serviceChargePaisa?: number;
@@ -5807,7 +6159,7 @@ async function startServer() {
       effTaxExempt,
       { cashTaxBps: taxCfgHeld.cashTaxBps, digitalTaxBps: taxCfgHeld.digitalTaxBps }
     );
-    const totalPaisa = netSubtotal + taxPaisa + effServiceChargePaisa + order.deliveryFeePaisa + effTipPaisa;
+    const { totalPaisa, roundOffPaisa: heldRoundOffPaisa } = roundBillTotal(netSubtotal + taxPaisa + effServiceChargePaisa + order.deliveryFeePaisa + effTipPaisa);
     const effCustomerId = customerId || order.customerId;
     const effCorporateId = corporateId || order.corporateId;
     const heldOverrideMgr = verifyManagerOrOwnerPin(managerPin);
@@ -5837,7 +6189,11 @@ async function startServer() {
     tenderPlan.commit();
 
     order.discountPaisa = effectiveDiscount;
+    order.discountPercentBps =
+      validatedDiscountPercentBps(bodyDiscountPercentBps, checkoutDiscount, order.subtotalPaisa) ??
+      (typeof bodyDiscountPaisa === 'number' ? undefined : order.discountPercentBps);
     order.serviceChargePaisa = effServiceChargePaisa || undefined;
+    order.serviceChargeBps = serviceBpsFor(effServiceChargePaisa, netSubtotal);
     order.taxExempt = effTaxExempt || undefined;
     if (appliedLoyalty > 0) order.loyaltyRedeemedPaisa = (order.loyaltyRedeemedPaisa || 0) + appliedLoyalty;
     order.customerId = effCustomerId;
@@ -5850,7 +6206,8 @@ async function startServer() {
     order.taxRateLabel = taxRateLabel;
     order.tipPaisa = effTipPaisa;
     order.totalPaisa = totalPaisa;
-    order.tenders = tenders.map((t, idx) => {
+    order.roundOffPaisa = heldRoundOffPaisa || undefined;
+    order.tenders = stampTenderBankAccounts(tenders).map((t, idx) => {
       const alloc = heldTaxAllocs.find((a) => a.tenderLineId === t.id) || heldTaxAllocs[idx];
       return alloc
         ? {
@@ -5889,7 +6246,7 @@ async function startServer() {
 
     const journalLines: JournalEntry['lines'] = [];
     let rem = totalPaisa;
-    for (const t of tenders) {
+    for (const t of order.tenders) {
       const applied = Math.min(t.amountPaisa, rem);
       if (applied <= 0) continue;
       rem -= applied;
@@ -5900,7 +6257,7 @@ async function startServer() {
       } else if (t.method === 'GIFT_CARD') {
         journalLines.push({ accountCode: '2305', accountName: 'Gift Card Liability Redeemed', debitPaisa: applied, creditPaisa: 0 });
       } else {
-        journalLines.push({ accountCode: '1020', accountName: `${t.method} Clearing`, debitPaisa: applied, creditPaisa: 0 });
+        journalLines.push(tenderJournalLine(t, applied));
       }
     }
     journalLines.push({
@@ -9292,6 +9649,7 @@ async function startServer() {
     res.json({
       kdsDisplayEnabled: db.enterpriseProfile?.kdsDisplayEnabled !== false,
       printStationEnabled: Boolean(db.enterpriseProfile?.printStationEnabled),
+      printerFallbackEnabled: db.enterpriseProfile?.printRouting?.printerFallbackEnabled !== false,
     });
   });
 
@@ -9329,6 +9687,15 @@ async function startServer() {
     updated.a4Orientation = updated.a4Orientation === 'LANDSCAPE' ? 'LANDSCAPE' : 'PORTRAIT';
     updated.a4MarginMm = Math.max(6, Math.min(25, Math.round(Number(updated.a4MarginMm) || 12)));
     updated.a4AccentColor = /^#[0-9a-fA-F]{6}$/.test(String(updated.a4AccentColor || '')) ? String(updated.a4AccentColor) : '#047857';
+    // Printer fallback owner setting (Hardware): server profile mein
+    // save hoti hai, refresh/restart par wahi rehti hai. Default ON —
+    // sirf explicit false OFF hai (purane tenants ke liye bhi ON).
+    if (updated.printRouting) {
+      updated.printRouting = {
+        ...updated.printRouting,
+        printerFallbackEnabled: updated.printRouting.printerFallbackEnabled !== false,
+      };
+    }
     db.enterpriseProfile = updated;
     const curBp = resolveBusinessProfile(db);
     (db as typeof db & { businessProfile?: import('./src/types/rektrs.ts').BusinessBrandingProfile }).businessProfile = {
@@ -9740,6 +10107,8 @@ async function startServer() {
   // Roadmap routers: admin-only except explicit public guest/webhook paths.
   const roadmapGuard = (publicPrefixes: string[]) => (req: AuthedRequest, res: Response, next: NextFunction) => {
     if (publicPrefixes.some((pre) => req.path.startsWith(pre))) { next(); return; }
+    // Delivery routes/zones readable at Till/waiter; writes Owner/Manager only.
+    if (req.method === 'GET' && req.path === '/delivery/config') return floorRoles(req, res, next);
     return adminOnly(req, res, next);
   };
   app.use('/api/v1/accounting-gl', financeReadRoles, createAccountingGlRouter());
@@ -10075,6 +10444,189 @@ async function startServer() {
       `LAN sync batch reconciled: ${outcome.accepted.length} accepted, ${outcome.duplicates.length} duplicate(s), ${outcome.rejected.length} rejected.`
     );
     res.json({ ...outcome, syncedTotal: processed.size });
+  });
+
+  // Edge Hub cloud sync (owner-approved 2026-12-18): the Cashier PC agent
+  // records Held/Open/Paid orders locally while offline and pushes them
+  // here on reconnect. Auth is the SAME enrolled-agent Bearer token as
+  // /agents/heartbeat (authenticateAgentStation against the scoped
+  // tenant's printer-core state); tenant/branch come from the station,
+  // never from the request body. No tillRoles here: the agent has no
+  // browser session, the token IS the role guard.
+  const requireEdgeAgent = (req: Request, res: Response) => {
+    const tenantId = getActiveTenantId();
+    const auth = String(req.headers.authorization || '').trim();
+    const token = auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : '';
+    if (!token) {
+      res.status(401).json({
+        error: 'AGENT_UNAUTHENTICATED',
+        message: 'Missing Authorization Bearer token for the enrolled Edge Hub agent.',
+      });
+      return null;
+    }
+    const station = authenticateAgentStation(getTenantPrinterCoreState(tenantId), token);
+    if (!station) {
+      res.status(401).json({
+        error: 'AGENT_TOKEN_INVALID',
+        message: 'Edge Hub agent token is invalid, revoked, or belongs to another tenant.',
+      });
+      return null;
+    }
+    if (station.tenantId !== tenantId) {
+      res.status(403).json({
+        error: 'AGENT_TENANT_MISMATCH',
+        message: 'Enrolled agent station does not belong to the scoped tenant.',
+      });
+      return null;
+    }
+    return { tenantId, station };
+  };
+
+  app.post('/api/v1/edge/sync/orders', async (req, res) => {
+    const auth = requireEdgeAgent(req, res);
+    if (!auth) return;
+    const body = (req.body || {}) as { orders?: unknown[] };
+    const inputs: unknown[] = Array.isArray(body.orders)
+      ? body.orders
+      : Array.isArray(req.body)
+        ? (req.body as unknown[])
+        : body && typeof body === 'object' && ('uuid' in body || 'localUuid' in body)
+          ? [body]
+          : [];
+    if (inputs.length === 0) {
+      res.status(400).json({ error: 'EMPTY_SYNC_BATCH', message: 'Provide orders: [ { uuid, status, items, payments? } ].' });
+      return;
+    }
+    if (inputs.length > EDGE_MAX_ORDERS_PER_BATCH) {
+      res.status(400).json({
+        error: 'SYNC_BATCH_TOO_LARGE',
+        message: `Send at most ${EDGE_MAX_ORDERS_PER_BATCH} local orders per sync batch.`,
+      });
+      return;
+    }
+    try {
+      const outcome = await withTenantLock(auth.tenantId, async () => {
+        const result = syncEdgeOrders(db, inputs, {
+          tenantId: auth.tenantId,
+          agent: {
+            stationId: auth.station.id,
+            stationName: auth.station.stationName,
+            branchId: auth.station.branchId,
+          },
+          isModuleActive,
+          configuredServiceChargePaisa,
+          addBalancedJournal,
+          addAudit: (actor, role, action, detail, severity) =>
+            addAudit(actor, role, action, detail, severity || 'INFO'),
+          depleteOrderInventory: (items, channel, orderNumber, isOfflineReplay) =>
+            depleteOrderInventory(items, channel, orderNumber, isOfflineReplay),
+          postOrderRecipeCogsToGl,
+          resolveFiscalStamp,
+          enqueueFiscalSync,
+        });
+        if (result.created.length > 0 || result.updated.length > 0) {
+          await saveDbAsync('EDGE_ORDER_SYNC');
+          for (const order of [...result.created, ...result.updated]) {
+            try {
+              await recordNormalizedPosTransaction({
+                tenantId: auth.tenantId,
+                order: {
+                  id: order.id,
+                  tenantId: auth.tenantId,
+                  branchId: auth.station.branchId || auth.tenantId,
+                  orderNumber: order.orderNumber,
+                  channel: order.channel,
+                  status: order.status,
+                  tableId: order.tableId ?? null,
+                  customerId: order.customerId ?? null,
+                  subtotalPaisa: order.subtotalPaisa,
+                  discountPaisa: order.discountPaisa,
+                  taxPaisa: order.taxPaisa,
+                  serviceChargePaisa: order.serviceChargePaisa || 0,
+                  tipPaisa: order.tipPaisa || 0,
+                  totalPaisa: order.totalPaisa,
+                  createdAt: order.createdAt,
+                },
+                items: order.items.map((it, idx) => ({
+                  id: `${order.id}_it_${idx + 1}`,
+                  orderId: order.id,
+                  menuItemId: it.itemId,
+                  name: it.name,
+                  qty: it.qty,
+                  unitPricePaisa: it.unitPricePaisa,
+                  lineTotalPaisa: Math.round(it.unitPricePaisa * it.qty),
+                  modifiers: it.modifiers || [],
+                })),
+                payments: (order.tenders || []).map((t, idx) => ({
+                  id: `${order.id}_pay_${idx + 1}`,
+                  orderId: order.id,
+                  method: t.method,
+                  amountPaisa: t.amountPaisa,
+                  reference: t.reference || null,
+                  status: order.status === 'PAID' ? 'CAPTURED' : 'PENDING',
+                })),
+              });
+            } catch (normErr) {
+              // Governing tenant snapshot already persisted above; a
+              // normalized-ledger miss is logged, never a fake sync failure
+              // that would make the agent re-push a settled order.
+              logJson('ERROR', 'edge_sync_normalized_record_failed', {
+                tenantId: auth.tenantId,
+                orderId: order.id,
+                error: normErr instanceof Error ? normErr.message : String(normErr),
+              });
+            }
+            void appendTenantDeltaEvent({
+              tenantId: auth.tenantId,
+              entityType: 'ORDER',
+              entityId: order.id,
+              op: 'UPSERT',
+              payload: { id: order.id, orderNumber: order.orderNumber, status: order.status, totalPaisa: order.totalPaisa, channel: order.channel },
+            });
+          }
+        }
+        return result;
+      });
+      res.json({
+        ok: true,
+        tenantId: auth.tenantId,
+        branchId: auth.station.branchId,
+        stationId: auth.station.id,
+        results: outcome.results,
+        created: outcome.created.length,
+        updated: outcome.updated.length,
+        duplicates: outcome.duplicates,
+        rejected: outcome.rejected,
+        serverTime: new Date().toISOString(),
+      });
+    } catch (err) {
+      logJson('ERROR', 'edge_sync_orders_failed', {
+        tenantId: auth.tenantId,
+        stationId: auth.station.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      res.status(500).json({
+        error: 'EDGE_SYNC_FAILED',
+        message: 'Cloud sync could not be saved. Orders stay queued on the agent; retry.',
+      });
+    }
+  });
+
+  app.get('/api/v1/edge/menu-snapshot', (req, res) => {
+    const auth = requireEdgeAgent(req, res);
+    if (!auth) return;
+    res.json(
+      buildEdgeMenuSnapshot(db, {
+        tenantId: auth.tenantId,
+        agent: {
+          stationId: auth.station.id,
+          stationName: auth.station.stationName,
+          branchId: auth.station.branchId,
+        },
+        isModuleActive,
+        businessProfile: resolveBusinessProfile(db),
+      })
+    );
   });
 
   app.post('/api/v1/comms/sendqon', requireModule('P-07'), async (req, res) => {
@@ -11157,11 +11709,11 @@ async function startServer() {
     const session = req.sessionUser;
     if (!session) { res.status(401).json({ error: 'AUTH_REQUIRED' }); return; }
     if (!['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(session.role)) { res.status(403).json({ error: 'OWNER_OR_MANAGER_ONLY' }); return; }
-    const v = validateNetworkSettings(req.body || {});
+    const v = validateNetworkSettings(req.body || {}, db.enterprise?.networkSettings || null);
     if (!v.ok) { res.status(400).json({ error: v.error }); return; }
     if (!db.enterprise) { res.status(409).json({ error: 'ENTERPRISE_NOT_AVAILABLE' }); return; }
     db.enterprise.networkSettings = v.settings;
-    addAudit(session.name, session.role, 'NETWORK_SETTINGS_UPDATED', `Router ${v.settings.routerIp || '-'} · LAN hub ${v.settings.hubLanUrl || '-'} · WAN ${v.settings.wanUrl || '-'} · DHCP reserved ${v.settings.dhcpReserved ? 'yes' : 'no'}`);
+    addAudit(session.name, session.role, 'NETWORK_SETTINGS_UPDATED', `Router ${v.settings.routerIp || '-'} · LAN hub ${v.settings.hubLanUrl || '-'} · WAN ${v.settings.wanUrl || '-'} · DHCP reserved ${v.settings.dhcpReserved ? 'yes' : 'no'} · Edge token ${v.settings.edgeToken ? 'manual override set' : 'automatic'}`);
     saveDb();
     res.json({ ok: true, settings: v.settings });
   });
@@ -11752,14 +12304,21 @@ async function startServer() {
     return new Promise((resolve, reject) => {
       const socket = net.createConnection({ host, port });
       let settled = false;
+      // Connect ke baad write shuru ho jaye to fail par aadha print
+      // mumkin hai: outcomeUnknown tag karo taake caller fallback par
+      // poora job dobara na bheje (duplicate guard).
+      let writeStarted = false;
+      const tagUnknown = (err: Error): Error =>
+        writeStarted ? Object.assign(err, { outcomeUnknown: true }) : err;
       socket.setTimeout(1800);
       socket.once('connect', () => {
+        writeStarted = true;
         socket.write(payload, (writeErr) => {
           if (writeErr) {
             if (!settled) {
               settled = true;
               socket.destroy();
-              reject(writeErr);
+              reject(tagUnknown(writeErr));
             }
             return;
           }
@@ -11775,14 +12334,14 @@ async function startServer() {
         if (!settled) {
           settled = true;
           socket.destroy();
-          reject(new Error(`TCP connection to ${host}:${port} timed out after 1800ms.`));
+          reject(tagUnknown(new Error(`TCP connection to ${host}:${port} timed out after 1800ms.`)));
         }
       });
       socket.once('error', (err) => {
         if (!settled) {
           settled = true;
           socket.destroy();
-          reject(err);
+          reject(tagUnknown(err));
         }
       });
     });
@@ -11847,6 +12406,7 @@ async function startServer() {
         ok: false,
         reachable: false,
         fallbackToOsPrint: true,
+        outcomeUnknown: Boolean((err as { outcomeUnknown?: boolean })?.outcomeUnknown),
         host: cleanHost,
         port: cleanPort,
         error: 'LAN_PRINTER_UNREACHABLE',
@@ -12048,7 +12608,7 @@ async function startServer() {
       // A FAILED job is never dead: the printer may reconnect later, so it
       // requeues after 60s with a fresh attempt budget (order #1019 KOT
       // died FAILED while its Bluetooth printer was disconnected).
-      if (j.status === 'FAILED' && j.updatedAt && Date.parse(j.updatedAt) < Date.now() - 60_000) {
+      if (j.status === 'FAILED' && !j.outcomeUnknown && j.updatedAt && Date.parse(j.updatedAt) < Date.now() - 60_000) {
         j.status = 'QUEUED';
         j.attempts = 0;
         j.updatedAt = new Date().toISOString();
@@ -12093,6 +12653,14 @@ async function startServer() {
     // Absent field (older bundle) keeps the previous behaviour.
     const usbReady = (req.body || {}).usbReady;
     const profile = db.enterpriseProfile;
+    // Printer fallback (default ON): primary band ho to terminal par
+    // koi bhi connected printer (USB/Bluetooth/LAN) job le sakta hai —
+    // bill Bluetooth par, KOT USB par. OFF ho to purana sakht claim.
+    const printerFallbackOn = profile?.printRouting?.printerFallbackEnabled !== false;
+    // Sirf naya bundle fallbackReady bhejta hai: purana bundle KOT
+    // claim karke Bluetooth par fail/loop na kare, job queue mein
+    // mehfooz rahe jab tak cashier tab refresh na ho.
+    const fallbackReady = printerFallbackOn && (req.body || {}).fallbackReady === true;
     const jobPrinterName = (j: KotPrintJob): string | undefined => {
       const kitchen = (profile?.kitchens || []).find((k) => k.id === j.kitchenId);
       if (kitchen?.kotTransport && kitchen.kotTransport !== 'BLUETOOTH') return undefined;
@@ -12105,13 +12673,14 @@ async function startServer() {
     const job = jobs.find((j) => {
       if (j.status !== 'QUEUED') return false;
       if (j.kind === 'RECEIPT' && !supportsReceipt) return false;
-      if (j.kind === 'RECEIPT' && usbReady === false) {
+      if (j.kind === 'RECEIPT' && usbReady === false && !fallbackReady) {
         waitingUsb = waitingUsb || j;
         return false;
       }
       if (!readyNames) return true;
       const name = jobPrinterName(j);
       if (!name || readyNames.includes(name)) return true;
+      if (fallbackReady) return true;
       waiting = waiting || j;
       return false;
     });
@@ -12140,12 +12709,24 @@ async function startServer() {
       res.status(404).json({ error: 'PRINT_JOB_NOT_FOUND' });
       return;
     }
-    const { ok, error } = (req.body || {}) as { ok?: boolean; error?: string };
+    const { ok, error, printedOnPrinter, statusMessage, outcomeUnknown } = (req.body || {}) as {
+      ok?: boolean; error?: string; printedOnPrinter?: string; statusMessage?: string; outcomeUnknown?: boolean;
+    };
     const now = new Date().toISOString();
+    if (printedOnPrinter) job.printedOnPrinter = String(printedOnPrinter).slice(0, 120);
+    if (statusMessage) job.printStatusMessage = String(statusMessage).slice(0, 400);
     if (ok) {
       job.status = 'PRINTED';
       job.printedAt = now;
       job.lastError = undefined;
+      job.outcomeUnknown = false;
+    } else if (outcomeUnknown) {
+      // Aadha print ho sakta hai: auto retry/fallback duplicate karega.
+      // Job FAILED + outcomeUnknown rehta hai jab tak operator paper
+      // check karke khud retry na kare.
+      job.outcomeUnknown = true;
+      job.lastError = String(error || 'Print outcome unknown — paper check karein').slice(0, 300);
+      job.status = 'FAILED';
     } else {
       job.lastError = String(error || 'Print failed').slice(0, 300);
       // Printer simply not connected is not a print failure: keep the job
@@ -12172,6 +12753,7 @@ async function startServer() {
     }
     if (job.status !== 'PRINTED') {
       job.status = 'QUEUED';
+      job.outcomeUnknown = false;
       job.attempts = 0;
       job.updatedAt = new Date().toISOString();
       saveDb('KOT_PRINT_RETRY');
@@ -12227,6 +12809,7 @@ async function startServer() {
     createPrinterCoreRouter({
       getTenantId: () => getActiveTenantId(),
       getBranchId: () => getCurrentUser()?.branchId || 'branch-main',
+      getPrinterFallbackEnabled: () => db.enterpriseProfile?.printRouting?.printerFallbackEnabled !== false,
       getActor: () => {
         const u = getCurrentUser();
         return u ? { id: u.id, name: u.name, role: u.role } : null;

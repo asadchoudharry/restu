@@ -11,6 +11,10 @@ export interface DeliveryZone {
   id: string;
   branchId: string;
   zoneName: string;
+  /** Areas covered by this route, e.g. "Model Town, Satellite Town". */
+  area?: string;
+  /** Optional OpenStreetMap pin for the centre of this route. */
+  pin?: { lat: number; lng: number };
   zoneType: 'NAMED_AREA' | 'RADIUS_TIER' | 'POLYGON';
   minRadiusKm?: number;
   maxRadiusKm?: number;
@@ -397,6 +401,20 @@ export function upsertDeliveryZone(
   const state = getPhaseBState(tenantId);
   if (!input.zoneName?.trim()) throw new Error('Zone name is required');
   if (input.feePaisa < 0 || input.minOrderPaisa < 0) throw new Error('Fee and min order cannot be negative');
+  input = {
+    ...input,
+    zoneName: input.zoneName.trim().slice(0, 120),
+    area: input.area?.trim() ? input.area.trim().slice(0, 300) : undefined,
+    feePaisa: Math.round(Number(input.feePaisa) || 0),
+    minOrderPaisa: Math.round(Number(input.minOrderPaisa) || 0),
+    freeAbovePaisa: input.freeAbovePaisa ? Math.max(0, Math.round(Number(input.freeAbovePaisa))) : undefined,
+    baseEtaMinutes: Math.min(240, Math.max(1, Math.round(Number(input.baseEtaMinutes) || 30))),
+    pin:
+      input.pin && Number.isFinite(input.pin.lat) && Number.isFinite(input.pin.lng) &&
+      Math.abs(input.pin.lat) <= 90 && Math.abs(input.pin.lng) <= 180
+        ? { lat: Number(input.pin.lat), lng: Number(input.pin.lng) }
+        : undefined,
+  };
   if (input.id) {
     const idx = state.deliveryZones.findIndex((z) => z.id === input.id);
     if (idx >= 0) {

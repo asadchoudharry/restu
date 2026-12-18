@@ -2,10 +2,19 @@
  * Phase 02 — Printer Core & Deterministic Routing Engine
  * + Phase 03 — Cloud-Side Windows Print Agent Enrollment, Heartbeat & Claim Protocol
  *
- * HARD ROUTING LOCKS (IMMUTABLE):
- * - BILL, PRE_BILL, Z_REPORT, DOCUMENT -> ONLY attached USB/COM printer. Never Bluetooth, never LAN fallback, never OS/PDF print dialog.
- * - KOT -> ONLY Bluetooth kitchen printer JP80M_A6CF (verified hardware identity). Never USB fallback, never JP80M_02DC.
- * - LAN 9100 and WAN outbound relay are supported transport infrastructure without authorizing cross-fallback for locked document types.
+ * ROUTING (owner 2026-12-18: koi hard lock nahi):
+ * - Owner-set primary printer pehle chalta hai: bill/Z/documents ke
+ *   liye aam tor par attached USB/COM, KOT ke liye us kitchen ka
+ *   admin-saved Bluetooth printer (changeable, pehla naam cement nahi).
+ * - Printer fallback ON (default, Hardware setting) ho to primary
+ *   band/na mile par doosra available printer (Bluetooth/USB/LAN)
+ *   print karta hai — bill Bluetooth par bhi, KOT USB par bhi. Ek hi
+ *   device bill aur KOT dono purpose par lag sakta hai.
+ * - Fallback OFF ho to purana sakht behavior: bill/Z USB only, KOT
+ *   kitchen Bluetooth only, cross-fallback band, ek device do purpose
+ *   par nahi.
+ * - OS/PDF print dialog kabhi fallback nahi. LAN 9100 / WAN relay
+ *   transport infrastructure hain; WAN inbound 9100 hamesha mana hai.
  * - WAN uses outbound authenticated agent polling ONLY; inbound port-forwarding of TCP 9100 is explicitly forbidden.
  */
 
@@ -20,14 +29,20 @@ export type DevicePurpose = 'BILL_DOCUMENT' | 'KOT_KITCHEN' | 'AUXILIARY';
 export type AllowedLockedRoute = 'USB_COM' | 'BLUETOOTH_JP80M_A6CF';
 export type DurablePrintJobState = 'QUEUED' | 'CLAIMED' | 'SENDING' | 'ACKED' | 'FAILED' | 'UNKNOWN' | 'CANCELLED';
 
+/** Legacy default kitchen printer name; admin can change it per kitchen. */
 export const AUTHORIZED_KOT_BLUETOOTH_NAME = 'JP80M_A6CF';
-export const FORBIDDEN_KOT_BLUETOOTH_NAMES = new Set(['JP80M_02DC']);
+/** No Bluetooth name is forbidden by itself any more: the admin-saved
+ *  name for a kitchen is authoritative. Purpose conflict (same device
+ *  saved for bill AND KOT) is what gets blocked. */
+export const FORBIDDEN_KOT_BLUETOOTH_NAMES = new Set<string>();
 
 export interface RegisteredPrintDevice {
   id: string;
   tenantId: string;
   branchId: string;
   stationId?: string;
+  /** Kitchen this KOT printer belongs to (Kitchen 1 / Kitchen 2 alag). */
+  kitchenId?: string;
   stableHardwareId: string;
   displayName: string;
   transport: PrintTransportType;
@@ -96,6 +111,9 @@ export interface PrintJobAttemptLog {
   attemptNumber: number;
   stationId?: string;
   deviceId?: string;
+  printerName?: string;
+  transport?: PrintTransportType;
+  usedFallback?: boolean;
   outcome: 'CLAIMED' | 'SEND_INTENT' | 'ACKED' | 'FAILED' | 'UNKNOWN' | 'SKIPPED_OFFLINE' | 'REPRINT_REQUESTED' | 'UNKNOWN_RESOLVED';
   errorMessage?: string;
   createdAt: string;
@@ -112,6 +130,13 @@ export interface DurablePrintJob {
   kitchenId?: string;
   kitchenName?: string;
   targetDeviceId?: string;
+  /** Owner-set primary device (claim par fallback chale to bhi record rahe). */
+  primaryDeviceId?: string;
+  /** Kis printer par asal print gaya — saaf pata chale. */
+  printedOnPrinterName?: string;
+  printedOnTransport?: PrintTransportType;
+  usedFallback?: boolean;
+  printerFallbackEnabled?: boolean;
   allowedTransport: AllowedLockedRoute;
   idempotencyKey: string;
   payloadHash: string;
@@ -136,6 +161,8 @@ export interface DurablePrintJob {
 }
 
 export interface TenantPrinterCoreState {
+  /** Mirror of the Hardware owner setting; undefined = ON (default). */
+  printerFallbackEnabled?: boolean;
   devices: RegisteredPrintDevice[];
   stations: EnrolledAgentStation[];
   enrollmentCodes: PendingEnrollmentCode[];
@@ -183,58 +210,94 @@ export function sha256Hex(input: string | Buffer): string {
 }
 
 /**
- * Deterministic locked routing policy:
- * - BILL / PRE_BILL / Z_REPORT / DOCUMENT -> USB_COM only
- * - KOT -> BLUETOOTH_JP80M_A6CF only
+ * Primary routing policy (owner-set printer pehle):
+ * - BILL / PRE_BILL / Z_REPORT / DOCUMENT -> USB_COM primary
+ * - KOT -> admin-saved kitchen Bluetooth primary
+ * Fallback ON ho to primary na mile par doosra printer chal sakta hai.
  */
 export function resolveLockedRouteForDocument(documentType: PrintDocumentType): AllowedLockedRoute {
   return documentType === 'KOT' ? 'BLUETOOTH_JP80M_A6CF' : 'USB_COM';
 }
 
+/** Fallback setting: explicit false ke siwa hamesha ON (default). */
+export function isPrinterFallbackEnabled(
+  state?: TenantPrinterCoreState | null,
+  override?: boolean
+): boolean {
+  if (typeof override === 'boolean') return override;
+  return state?.printerFallbackEnabled !== false;
+}
+
+export function setPrinterFallbackEnabled(state: TenantPrinterCoreState, enabled: boolean): void {
+  state.printerFallbackEnabled = enabled;
+}
+
+/** Purana sakht primary rule: ye device is document ka primary hai? */
+export function isPrimaryDeviceForDocument(
+  device: RegisteredPrintDevice,
+  documentType: PrintDocumentType
+): boolean {
+  if (!device.active) return false;
+  if (documentType === 'KOT') {
+    return device.transport === 'BLUETOOTH' && device.purpose === 'KOT_KITCHEN' && Boolean(String(device.bluetoothName || '').trim());
+  }
+  return (device.transport === 'USB' || device.transport === 'COM') && device.purpose === 'BILL_DOCUMENT';
+}
+
 /**
- * Validates that a candidate device is authorized for a locked document type.
- * NEVER permits cross-fallback or JP80M_02DC for KOT.
+ * Validates that a candidate device may print this document.
+ * Fallback ON (default): koi bhi active, pohanchne wala printer
+ * (USB/COM/Bluetooth naam ke sath/LAN host ke sath) chal sakta hai —
+ * primary pehle, ye sirf eligibility hai.
+ * Fallback OFF: purana sakht rule, cross-fallback mana.
  */
 export function isDeviceAuthorizedForDocument(
   device: RegisteredPrintDevice,
-  documentType: PrintDocumentType
+  documentType: PrintDocumentType,
+  opts?: { fallbackEnabled?: boolean }
 ): { ok: true } | { ok: false; error: string; message: string } {
   if (!device.active) {
     return { ok: false, error: 'DEVICE_INACTIVE', message: `Printer ${device.displayName} is inactive.` };
   }
-
-  if (documentType === 'KOT') {
-    const btUpper = String(device.bluetoothName || '').trim().toUpperCase();
-    if (FORBIDDEN_KOT_BLUETOOTH_NAMES.has(btUpper)) {
+  const fallbackOn = opts?.fallbackEnabled !== false;
+  if (fallbackOn) {
+    if (device.transport === 'BLUETOOTH' && !String(device.bluetoothName || '').trim()) {
       return {
         ok: false,
-        error: 'FORBIDDEN_KOT_PRINTER_JP80M_02DC',
-        message: 'JP80M_02DC is the POS/USB printer Bluetooth name and must never be used for KOT.',
+        error: 'PRINTER_NAME_MISSING',
+        message: 'Bluetooth printer ka naam save nahi hai. Admin: Hardware settings mein printer select karke Save karein.',
       };
     }
+    if (device.transport === 'LAN_9100' && !String(device.lanHost || '').trim()) {
+      return { ok: false, error: 'PRINTER_HOST_MISSING', message: `LAN printer ${device.displayName} ka IP save nahi hai.` };
+    }
+    return { ok: true };
+  }
+
+  if (documentType === 'KOT') {
     if (device.transport !== 'BLUETOOTH' || device.purpose !== 'KOT_KITCHEN') {
       return {
         ok: false,
         error: 'KOT_ROUTE_LOCK_VIOLATION',
-        message: `KOT must print only on authorized Bluetooth kitchen printer (${AUTHORIZED_KOT_BLUETOOTH_NAME}); cross-fallback to ${device.transport} is forbidden.`,
+        message: `KOT must print only on the admin-saved Bluetooth kitchen printer; printer fallback is OFF in Hardware settings, cross-fallback to ${device.transport} is not allowed.`,
       };
     }
-    if (btUpper && btUpper !== AUTHORIZED_KOT_BLUETOOTH_NAME) {
+    if (!String(device.bluetoothName || '').trim()) {
       return {
         ok: false,
-        error: 'UNAUTHORIZED_KOT_BLUETOOTH_DEVICE',
-        message: `KOT is locked to ${AUTHORIZED_KOT_BLUETOOTH_NAME}; Bluetooth device "${device.bluetoothName}" is not authorized for KOT.`,
+        error: 'KOT_PRINTER_NAME_MISSING',
+        message: 'KOT printer has no Bluetooth name saved. Admin: Hardware settings mein printer select karke Save karein.',
       };
     }
     return { ok: true };
   }
 
-  // BILL, PRE_BILL, Z_REPORT, DOCUMENT -> USB or COM only
+  // BILL, PRE_BILL, Z_REPORT, DOCUMENT -> USB or COM only (fallback OFF)
   if (device.transport !== 'USB' && device.transport !== 'COM') {
     return {
       ok: false,
       error: 'DOCUMENT_ROUTE_LOCK_VIOLATION',
-      message: `${documentType} must print only on attached USB/COM printer; cross-fallback to ${device.transport} is forbidden.`,
+      message: `${documentType} must print only on attached USB/COM printer; printer fallback is OFF in Hardware settings, cross-fallback to ${device.transport} is not allowed.`,
     };
   }
   if (device.purpose !== 'BILL_DOCUMENT') {
@@ -249,7 +312,9 @@ export function isDeviceAuthorizedForDocument(
 
 /**
  * Registers or updates a multi-Bluetooth, multi-USB/COM, LAN 9100, or WAN Relay device.
- * Enforces hard locks at registration time (e.g. blocks JP80M_02DC as KOT printer and blocks WAN inbound port forwarding).
+ * Fallback ON (default): koi purpose/transport lock nahi — bill printer
+ * Bluetooth/LAN par, KOT printer USB par, ek device dono purpose par.
+ * Fallback OFF: purane sakht locks. WAN inbound 9100 hamesha mana.
  */
 export function registerPrintDevice(
   state: TenantPrinterCoreState,
@@ -257,6 +322,7 @@ export function registerPrintDevice(
     tenantId: string;
     branchId: string;
     stationId?: string;
+    kitchenId?: string;
     stableHardwareId: string;
     displayName: string;
     transport: PrintTransportType;
@@ -270,6 +336,7 @@ export function registerPrintDevice(
     lanPort?: number;
     wanInboundPortForward?: boolean;
     paperWidthMm?: 58 | 80;
+    fallbackEnabled?: boolean;
   }
 ): { ok: true; device: RegisteredPrintDevice } | { ok: false; status: number; error: string; message: string } {
   if (!params.stableHardwareId?.trim() || !params.displayName?.trim()) {
@@ -286,36 +353,53 @@ export function registerPrintDevice(
     };
   }
 
-  // Hard lock: JP80M_02DC must never be saved as a KOT printer
+  const fallbackOn = isPrinterFallbackEnabled(state, params.fallbackEnabled);
+  // Admin-saved Bluetooth name is authoritative per kitchen (changeable).
+  // Bluetooth device tak pohanchne ke liye naam lazmi hai, purpose jo bhi ho.
   const btUpper = String(params.bluetoothName || '').trim().toUpperCase();
-  if (params.purpose === 'KOT_KITCHEN' && FORBIDDEN_KOT_BLUETOOTH_NAMES.has(btUpper)) {
+  if (params.transport === 'BLUETOOTH' && !btUpper) {
     return {
       ok: false,
       status: 400,
-      error: 'FORBIDDEN_KOT_PRINTER_JP80M_02DC',
-      message: 'JP80M_02DC is the POS/USB printer Bluetooth name and must never be saved as the KOT printer.',
+      error: params.purpose === 'KOT_KITCHEN' ? 'KOT_PRINTER_NAME_MISSING' : 'PRINTER_NAME_MISSING',
+      message: 'Bluetooth printer ka naam save karein (Hardware settings).',
     };
   }
-
-  if (params.purpose === 'KOT_KITCHEN' && btUpper !== AUTHORIZED_KOT_BLUETOOTH_NAME) {
+  if (!fallbackOn && params.purpose === 'KOT_KITCHEN' && !btUpper) {
     return {
       ok: false,
       status: 400,
-      error: 'UNAUTHORIZED_KOT_BLUETOOTH_DEVICE',
-      message: `KOT kitchen printer is locked to Bluetooth ${AUTHORIZED_KOT_BLUETOOTH_NAME}; got "${params.bluetoothName || 'unknown'}".`,
+      error: 'KOT_PRINTER_NAME_MISSING',
+      message: 'KOT kitchen printer ka Bluetooth naam save karein (Hardware settings).',
     };
   }
+  if (!fallbackOn && btUpper) {
+    const conflict = state.devices.find(
+      (d) => d.branchId === params.branchId && d.active &&
+        d.stableHardwareId !== params.stableHardwareId.trim() &&
+        String(d.bluetoothName || '').trim().toUpperCase() === btUpper &&
+        d.purpose !== params.purpose
+    );
+    if (conflict) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'DEVICE_PURPOSE_CONFLICT',
+        message: `Bluetooth printer ${params.bluetoothName} pehle se ${conflict.purpose} ke liye saved hai (${conflict.displayName}). Ek device do jagah nahi chal sakta — pehle wahan se change karein.`,
+      };
+    }
+  }
 
-  if (params.purpose === 'KOT_KITCHEN' && params.transport !== 'BLUETOOTH') {
+  if (!fallbackOn && params.purpose === 'KOT_KITCHEN' && params.transport !== 'BLUETOOTH') {
     return {
       ok: false,
       status: 400,
       error: 'KOT_TRANSPORT_LOCKED_BLUETOOTH',
-      message: 'KOT kitchen printer must use Bluetooth transport (JP80M_A6CF).',
+      message: 'KOT kitchen printer must use Bluetooth transport.',
     };
   }
 
-  if (params.purpose === 'BILL_DOCUMENT' && params.transport !== 'USB' && params.transport !== 'COM') {
+  if (!fallbackOn && params.purpose === 'BILL_DOCUMENT' && params.transport !== 'USB' && params.transport !== 'COM') {
     return {
       ok: false,
       status: 400,
@@ -329,32 +413,25 @@ export function registerPrintDevice(
   );
 
   if (existing) {
-    // Gate merge-fix: an update must not smuggle a forbidden binding past the
-    // locks (e.g. renaming an existing KOT device to JP80M_02DC under a
-    // different purpose). Validate the FINAL transport/purpose/name.
+    // Update bhi wahi setting respect kare: fallback OFF ho to final
+    // transport/purpose/name sakht rule se validate ho.
     const finalPurpose = params.purpose;
     const finalTransport = params.transport;
     const finalBtUpper = String(params.bluetoothName ?? existing.bluetoothName ?? '').trim().toUpperCase();
-    if (finalPurpose === 'KOT_KITCHEN' && finalBtUpper !== AUTHORIZED_KOT_BLUETOOTH_NAME) {
-      return {
-        ok: false,
-        status: 400,
-        error: FORBIDDEN_KOT_BLUETOOTH_NAMES.has(finalBtUpper)
-          ? 'FORBIDDEN_KOT_PRINTER_JP80M_02DC'
-          : 'UNAUTHORIZED_KOT_BLUETOOTH_DEVICE',
-        message: `KOT kitchen printer is locked to Bluetooth ${AUTHORIZED_KOT_BLUETOOTH_NAME}.`,
-      };
+    if (finalTransport === 'BLUETOOTH' && !finalBtUpper) {
+      return { ok: false, status: 400, error: 'KOT_PRINTER_NAME_MISSING', message: 'KOT kitchen printer ka Bluetooth naam save karein.' };
     }
-    if (finalPurpose === 'KOT_KITCHEN' && finalTransport !== 'BLUETOOTH') {
-      return { ok: false, status: 400, error: 'KOT_TRANSPORT_LOCKED_BLUETOOTH', message: 'KOT kitchen printer must use Bluetooth transport (JP80M_A6CF).' };
+    if (!fallbackOn && finalPurpose === 'KOT_KITCHEN' && finalTransport !== 'BLUETOOTH') {
+      return { ok: false, status: 400, error: 'KOT_TRANSPORT_LOCKED_BLUETOOTH', message: 'KOT kitchen printer must use Bluetooth transport.' };
     }
-    if (finalPurpose === 'BILL_DOCUMENT' && finalTransport !== 'USB' && finalTransport !== 'COM') {
+    if (!fallbackOn && finalPurpose === 'BILL_DOCUMENT' && finalTransport !== 'USB' && finalTransport !== 'COM') {
       return { ok: false, status: 400, error: 'DOCUMENT_TRANSPORT_LOCKED_USB_COM', message: 'Bill/Pre-Bill/Z/Document printer must use attached USB or COM transport.' };
     }
     existing.transport = finalTransport;
     existing.purpose = finalPurpose;
     existing.displayName = params.displayName.trim();
     existing.stationId = params.stationId ?? existing.stationId;
+    existing.kitchenId = params.kitchenId ?? existing.kitchenId;
     existing.bluetoothAddress = params.bluetoothAddress ?? existing.bluetoothAddress;
     existing.bluetoothName = params.bluetoothName ?? existing.bluetoothName;
     existing.usbVid = params.usbVid ?? existing.usbVid;
@@ -371,6 +448,7 @@ export function registerPrintDevice(
     tenantId: params.tenantId,
     branchId: params.branchId,
     stationId: params.stationId,
+    kitchenId: params.kitchenId,
     stableHardwareId: params.stableHardwareId.trim(),
     displayName: params.displayName.trim(),
     transport: params.transport,
@@ -501,6 +579,7 @@ export function enqueueDurablePrintJob(
     isReprint?: boolean;
     /** Required for BILL/PRE_BILL/Z_REPORT to enforce Phase 00 zero-silent-zero before rendering/queuing. */
     financialCheck?: { totalPaisa?: unknown };
+    fallbackEnabled?: boolean;
   }
 ): { ok: true; job: DurablePrintJob; deduplicated: boolean } | { ok: false; status: number; error: string; message: string } {
   if (!params.payloadBase64 || typeof params.payloadBase64 !== 'string') {
@@ -528,7 +607,7 @@ export function enqueueDurablePrintJob(
     if (!dev) {
       return { ok: false, status: 404, error: 'TARGET_DEVICE_NOT_FOUND', message: 'Target printer device not found in this branch.' };
     }
-    const routeCheck = isDeviceAuthorizedForDocument(dev, params.documentType);
+    const routeCheck = isDeviceAuthorizedForDocument(dev, params.documentType, { fallbackEnabled: isPrinterFallbackEnabled(state, params.fallbackEnabled) });
     if (!routeCheck.ok) {
       return { ok: false, status: 403, error: routeCheck.error, message: routeCheck.message };
     }
@@ -557,6 +636,8 @@ export function enqueueDurablePrintJob(
     kitchenId: params.kitchenId,
     kitchenName: params.kitchenName,
     targetDeviceId: params.targetDeviceId,
+    primaryDeviceId: params.targetDeviceId,
+    printerFallbackEnabled: isPrinterFallbackEnabled(state, params.fallbackEnabled),
     allowedTransport,
     idempotencyKey,
     payloadHash,
@@ -609,9 +690,13 @@ export function sweepExpiredPrintLeases(state: TenantPrinterCoreState, nowMs = D
 
 /**
  * Atomic station/agent claim:
- * - Only claims jobs whose authorized device is CONNECTED (fresh heartbeat + transportConnected).
- * - If the required device (USB for bill/Z or Bluetooth JP80M_A6CF for KOT) is offline,
- *   leaves job QUEUED with ZERO attempt increment! Never cross-falls back to another transport!
+ * - Owner-set primary device CONNECTED ho to wahi claim hota hai.
+ * - Primary offline ho aur fallback ON (default) ho to doosra
+ *   connected printer (Bluetooth/USB/LAN) claim karta hai; job par
+ *   usedFallback + printer naam/transport record hota hai.
+ * - Fallback OFF ho to purana sakht rule: sirf primary, warna job
+ *   QUEUED rehta hai ZERO attempt increment ke sath.
+ * - UNKNOWN (aadha print mumkin) job kabhi auto claim nahi hota.
  */
 export function claimNextPrintJob(
   state: TenantPrinterCoreState,
@@ -620,10 +705,12 @@ export function claimNextPrintJob(
     stationId: string;
     connectedDeviceIds: string[];
     nowMs?: number;
+    fallbackEnabled?: boolean;
   }
 ): { job: DurablePrintJob | null; waitingReason?: string } {
   const nowMs = params.nowMs ?? Date.now();
   sweepExpiredPrintLeases(state, nowMs);
+  const fallbackOn = isPrinterFallbackEnabled(state, params.fallbackEnabled);
 
   const connectedSet = new Set(params.connectedDeviceIds);
   let waitingReason: string | undefined;
@@ -631,33 +718,58 @@ export function claimNextPrintJob(
   for (const job of state.jobs) {
     if (job.branchId !== params.branchId || job.state !== 'QUEUED') continue;
 
-    // Find an authorized, connected device in this branch
-    const candidateDevices = state.devices.filter((d) => {
-      if (d.branchId !== params.branchId || !d.active) return false;
-      if (job.targetDeviceId && d.id !== job.targetDeviceId) return false;
-      return isDeviceAuthorizedForDocument(d, job.documentType).ok;
+    const branchDevices = state.devices.filter((d) => d.branchId === params.branchId && d.active);
+    const kitchenMatches = (d: RegisteredPrintDevice): boolean =>
+      job.documentType !== 'KOT' || !job.kitchenId || !d.kitchenId || d.kitchenId === job.kitchenId;
+    // Primary: explicit target, warna document ka owner-set primary rule
+    // (bill/Z USB-COM BILL_DOCUMENT, KOT us kitchen ka Bluetooth).
+    const primaryDevices = job.targetDeviceId
+      ? branchDevices.filter((d) => d.id === job.targetDeviceId)
+      : branchDevices.filter((d) => isPrimaryDeviceForDocument(d, job.documentType) && kitchenMatches(d));
+    const primaryIds = new Set(primaryDevices.map((d) => d.id));
+
+    const candidateDevices = branchDevices.filter((d) => {
+      if (!isDeviceAuthorizedForDocument(d, job.documentType, { fallbackEnabled: fallbackOn }).ok) return false;
+      if (!fallbackOn) {
+        if (job.targetDeviceId && d.id !== job.targetDeviceId) return false;
+        // Kitchen 1 ka KOT Kitchen 2 ke printer par nahi (fallback OFF).
+        if (!kitchenMatches(d)) return false;
+      }
+      return true;
     });
 
-    const readyDevice = candidateDevices.find((d) => {
-      if (!connectedSet.has(d.id) && !connectedSet.has(d.stableHardwareId)) return false;
-      return evaluateDeviceLiveStatus(d, nowMs).status === 'CONNECTED';
-    });
+    const score = (d: RegisteredPrintDevice): number => {
+      if (primaryIds.has(d.id)) return 0;
+      if (job.documentType === 'KOT' && job.kitchenId && d.kitchenId === job.kitchenId) return 1;
+      if (job.documentType === 'KOT' ? d.purpose === 'KOT_KITCHEN' : d.purpose === 'BILL_DOCUMENT') return 2;
+      return 3;
+    };
+    const readyDevice = candidateDevices
+      .filter((d) => (connectedSet.has(d.id) || connectedSet.has(d.stableHardwareId)) && evaluateDeviceLiveStatus(d, nowMs).status === 'CONNECTED')
+      .sort((a, b) => score(a) - score(b))[0];
 
     if (!readyDevice) {
-      waitingReason =
-        job.allowedTransport === 'USB_COM'
-          ? `${job.documentType} (${job.sourceId}) waiting: attached USB/COM printer is not connected.`
-          : `KOT (${job.sourceId}) waiting: Bluetooth kitchen printer (${AUTHORIZED_KOT_BLUETOOTH_NAME}) is not connected.`;
+      waitingReason = fallbackOn
+        ? `${job.documentType} (${job.sourceId}) waiting: primary printer connected nahi hai aur koi fallback printer (Bluetooth/USB/LAN) bhi connected nahi mila — job queued hai.`
+        : job.allowedTransport === 'USB_COM'
+          ? `${job.documentType} (${job.sourceId}) waiting: attached USB/COM printer is not connected (printer fallback is OFF in Hardware settings).`
+          : `KOT (${job.sourceId}) waiting: is kitchen ka saved Bluetooth printer connected nahi hai (printer fallback is OFF in Hardware settings).`;
       // Offline device MUST NOT consume job attempts
       continue;
     }
 
+    const usedFallback = !primaryIds.has(readyDevice.id);
     const leaseToken = `plev-${crypto.randomBytes(12).toString('hex')}`;
     const nowIso = new Date(nowMs).toISOString();
     const leaseExpiresIso = new Date(nowMs + state.defaultClaimLeaseSec * 1000).toISOString();
     job.state = 'CLAIMED';
     job.stationId = params.stationId;
+    job.primaryDeviceId = job.primaryDeviceId || primaryDevices[0]?.id;
     job.targetDeviceId = readyDevice.id;
+    job.printedOnPrinterName = readyDevice.displayName;
+    job.printedOnTransport = readyDevice.transport;
+    job.usedFallback = usedFallback;
+    job.printerFallbackEnabled = fallbackOn;
     job.leaseToken = leaseToken;
     job.claimedBy = params.stationId;
     job.claimedAt = nowIso;
@@ -668,7 +780,13 @@ export function claimNextPrintJob(
       attemptNumber: job.attempts,
       stationId: params.stationId,
       deviceId: readyDevice.id,
+      printerName: readyDevice.displayName,
+      transport: readyDevice.transport,
+      usedFallback,
       outcome: 'CLAIMED',
+      errorMessage: usedFallback
+        ? `Primary printer available nahi tha — fallback printer ${readyDevice.displayName} (${readyDevice.transport}) par print hoga.`
+        : undefined,
       createdAt: nowIso,
     });
     return { job };
@@ -727,6 +845,9 @@ export function ackDurablePrintJob(
     attemptNumber: job.attempts,
     stationId: params.stationId,
     deviceId: job.targetDeviceId,
+    printerName: job.printedOnPrinterName,
+    transport: job.printedOnTransport,
+    usedFallback: job.usedFallback,
     outcome: 'ACKED',
     createdAt: nowIso,
   });
@@ -834,7 +955,7 @@ export function resolveUnknownPrintJob(
     sourceRevision: job.sourceRevision,
     kitchenId: job.kitchenId,
     kitchenName: job.kitchenName,
-    targetDeviceId: job.targetDeviceId,
+    targetDeviceId: job.primaryDeviceId || job.targetDeviceId,
     payloadBase64: job.payloadBase64,
     copyNumber: maxCopy + 1,
     isReprint: true,
@@ -933,7 +1054,7 @@ export function processAgentHeartbeat(
 
   const mirroredDevices: DeviceLiveStatus[] = [];
   for (const rep of params.devices) {
-    // Register if newly reported (still enforcing JP80M_02DC KOT lock!)
+    // Register if newly reported (fallback setting respect hoti hai)
     const reg = registerPrintDevice(state, {
       tenantId: params.station.tenantId,
       branchId: params.station.branchId,

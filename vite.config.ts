@@ -63,18 +63,47 @@ export default defineConfig(() => {
           // Precache only the app shell. Marketing mockups and food
           // photography are heavy (previously ~20 MB precache) and load
           // on demand via runtime caching instead of blocking install.
-          maximumFileSizeToCacheInBytes: 2 * 1024 * 1024,
-          globPatterns: ['index.html', 'assets/index-*.{js,css}', '*.{ico,svg,woff2}'],
+          // App-*.js is the operational bundle (Till/Waiter/KDS inside):
+          // without it in precache an offline refresh on the same
+          // sarayenawab.zillbill.com/waiter|/pos address cannot boot.
+          maximumFileSizeToCacheInBytes: 3 * 1024 * 1024,
+          globPatterns: ['index.html', 'assets/index-*.{js,css}', 'assets/App-*.{js,css}', '*.{ico,svg,woff2}'],
           globIgnores: ['**/mockups/**', 'src/assets/**', '**/*.{jpg,jpeg,webp,png}'],
           // Auth/admin navigations must always hit the network for a fresh
           // index.html: a stale precached shell predates newer routes
           // (e.g. /admin/login) and renders NotFound for them.
-          navigateFallbackDenylist: [/^\/api\//, /^\/admin(\/|$)/, /^\/login(\/|$)/, /^\/reset-password(\/|$)/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/admin(\/|$)/, /^\/login(\/|$)/, /^\/reset-password(\/|$)/, /^\/(pos|owner|waiter|kitchen|pay)(\/|$)/, /^\/t\//],
           runtimeCaching: [
+            {
+              // Operational navigations: FRESH shell online (Terminal
+              // Recovery fix — never serve a stale precached shell that
+              // predates newer routes), cached shell offline so the
+              // SAME tenant address (/waiter, /pos) opens with the
+              // internet down and orders go to the LAN Edge Hub.
+              // NetworkFirst + short timeout: online always wins;
+              // only a dead/slow network falls back to the last shell
+              // this terminal actually loaded, then the precached one.
+              urlPattern: ({request, url}) =>
+                request.mode === 'navigate' &&
+                /^\/(pos|owner|waiter|kitchen|pay|admin|login|reset-password)(\/|$)|^\/t\//.test(url.pathname),
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'restu-shell-cache',
+                networkTimeoutSeconds: 3,
+                cacheableResponse: {statuses: [200]},
+                expiration: {maxEntries: 20, maxAgeSeconds: 7 * 24 * 60 * 60},
+                plugins: [
+                  {
+                    handlerDidError: async () =>
+                      (await caches.match('/index.html', {ignoreSearch: true})) || Response.error(),
+                  },
+                ],
+              },
+            },
             {
               urlPattern: ({url}) => url.pathname.startsWith('/assets/'),
               handler: 'CacheFirst',
-              options: {cacheName: 'restu-assets-cache', expiration: {maxEntries: 300, maxAgeSeconds: 30 * 24 * 60 * 60}},
+              options: {cacheName: 'restu-assets-cache', cacheableResponse: {statuses: [200]}, expiration: {maxEntries: 300, maxAgeSeconds: 30 * 24 * 60 * 60}},
             },
             {
               urlPattern: ({request}) => request.destination === 'image',

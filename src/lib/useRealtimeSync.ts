@@ -145,7 +145,10 @@ export function useRealtimeSync({
         };
         if (data.presence) setPresence(data.presence);
         const serverSeq = typeof data.seq === 'number' ? data.seq : 0;
-        // AUD-RT-002: Always trigger authoritative catch-up on reconnect regardless of replica sequence
+        // Server restart/deploy par seq reset ho jata hai: purani bari seq
+        // par atki screen har naya sync ignore kar deti thi (data refresh
+        // nahi hota tha). Seq peeche jaye to reset + catch-up lazmi.
+        if (serverSeq < lastSeqRef.current) lastSeqRef.current = 0;
         if (hasConnectedOnceRef.current) {
           onRemoteSyncRef.current({
             seq: serverSeq,
@@ -179,7 +182,8 @@ export function useRealtimeSync({
           timestamp?: string;
         };
         const seq = typeof data.seq === 'number' ? data.seq : lastSeqRef.current + 1;
-        if (seq <= lastSeqRef.current) return;
+        if (seq === lastSeqRef.current) return;
+        if (seq < lastSeqRef.current) lastSeqRef.current = 0; // server restart: seq reset
         lastSeqRef.current = seq;
 
         const pulse: LastSyncPulse = {

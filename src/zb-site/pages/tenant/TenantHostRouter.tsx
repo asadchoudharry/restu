@@ -29,9 +29,10 @@ import { getAppHref, getMarketingHref, getTenantHref } from '@zb/lib/host';
 import { formatPaisa } from '@zb/lib/money';
 import { useFeedback } from '@zb/components/ui/FeedbackProvider';
 import { setActiveTenantHeader, setMemorySessionToken } from '@/src/lib/firebase';
+import { safeLazy } from '@/src/lib/safe-lazy';
 
-const LivePosApp = React.lazy(() => import('@/src/App'));
-const PoleDisplayView = React.lazy(() =>
+const LivePosApp = safeLazy(() => import('@/src/App'));
+const PoleDisplayView = safeLazy(() =>
   import('@/src/components/CustomerPoleDisplayView').then((m) => ({ default: m.CustomerPoleDisplayView }))
 );
 

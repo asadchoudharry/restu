@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import type { SystemContextPayload } from '../types/rektrs.ts';
 import { formatPKR } from '../utils/money.ts';
+import { PAKISTAN_BANK_CATALOG } from '../lib/pakistan-banks.ts';
 
 type SubTab = 'PAYMENT_QUEUE' | 'CASHFLOW_FORECAST';
 
@@ -515,8 +516,7 @@ export function CashflowPaymentsHub({ ctx }: { ctx: SystemContextPayload }) {
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="block text-xs text-slate-400">Destination Bank</label>
-                <input value={destBank} onChange={(e) => setDestBank(e.target.value)} placeholder="e.g. Meezan Bank"
-                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900" />
+                <select className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900" value={destBank} onChange={(e) => setDestBank(e.target.value)}><option value="">Select bank / wallet</option>{[...new Set(PAKISTAN_BANK_CATALOG.map((b) => b.group))].map((group) => (<optgroup key={group} label={group}>{PAKISTAN_BANK_CATALOG.filter((b) => b.group === group).map((b) => (<option key={b.name} value={b.name}>{b.name}</option>))}</optgroup>))}</select>
               </div>
               <div>
                 <label className="block text-xs text-slate-400">Account Title</label>

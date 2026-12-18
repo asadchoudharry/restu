@@ -22,7 +22,7 @@ test('Bluetooth disconnect par auto-reconnect + write retry + serialized writes'
   const hub = read('src/lib/hardware-hub.ts');
   assert.ok(hub.includes('scheduleBleReconnect'));
   assert.ok(hub.includes('bleListenerDevices'), 'disconnect listener duplicate nahi lagta');
-  assert.ok(hub.includes('attempt < 3'), 'write 3 attempts retry');
+  assert.ok(hub.includes('maxAttempts = 3'), 'write default 3 attempts retry');
   assert.ok(hub.includes('bleWriteQueue'), 'receipt+KOT writes interleave nahi hote');
 });
 

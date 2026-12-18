@@ -33,6 +33,13 @@ export class ErrorBoundary extends React.Component<
   };
 
   handleRecoverState = () => {
+    // A chunk error's lazy payload stays cached (undefined/failed), so a
+    // plain re-render crashes again forever. Run stale-shell recovery.
+    if (isChunkLoadError(new Error(this.state.errorMessage))) {
+      this.setState({ errorMessage: 'Updating to the latest version…' });
+      void recoverFromStaleChunk();
+      return;
+    }
     this.setState({ hasError: false, errorMessage: '' });
   };
 

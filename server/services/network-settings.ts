@@ -7,6 +7,12 @@ export interface NetworkSettings {
   hubLanUrl: string;       // e.g. http://192.168.1.50:9123 or http://zillbill-hub.local:9123
   wanUrl: string;          // e.g. https://sarayenawab.zillbill.com or DDNS hostname
   dhcpReserved: boolean;   // owner reserved hub IP in router DHCP
+  /**
+   * Edge Hub device token override (owner pasted from the agent GUI).
+   * Empty = auto: server derives it from the enrolled cashier-PC
+   * station and provisions it to signed-in terminals via ctx.
+   */
+  edgeToken?: string;
   updatedAt?: string;
 }
 export const EMPTY_NETWORK_SETTINGS: NetworkSettings = {
@@ -22,7 +28,10 @@ export function normalizeHostUrl(raw: string, defaultScheme = 'http'): string {
   if (!t) return '';
   return /^https?:\/\//i.test(t) ? t : `${defaultScheme}://${t}`;
 }
-export function validateNetworkSettings(input: Partial<NetworkSettings>): { ok: true; settings: NetworkSettings } | { ok: false; error: string } {
+export function validateNetworkSettings(
+  input: Partial<NetworkSettings>,
+  existing?: NetworkSettings | null
+): { ok: true; settings: NetworkSettings } | { ok: false; error: string } {
   const routerIp = String(input.routerIp || '').trim();
   if (routerIp && !isValidIpv4(routerIp)) return { ok: false, error: 'Router IP must be a valid IPv4 address, e.g. 192.168.1.1' };
   const hubLanUrl = normalizeHostUrl(String(input.hubLanUrl || ''));
@@ -38,7 +47,22 @@ export function validateNetworkSettings(input: Partial<NetworkSettings>): { ok: 
       }
     } catch { return { ok: false, error: `${label} is not a valid address` }; }
   }
-  return { ok: true, settings: { routerIp, hubLanUrl, wanUrl, dhcpReserved: Boolean(input.dhcpReserved), updatedAt: new Date().toISOString() } };
+  // edgeToken: undefined in the payload preserves the stored override
+  // (older settings forms do not send the field); explicit '' clears it
+  // back to auto-provisioning. Never logged by callers.
+  const edgeTokenRaw = input.edgeToken === undefined ? existing?.edgeToken || '' : String(input.edgeToken || '').trim();
+  if (edgeTokenRaw && (edgeTokenRaw.length < 16 || edgeTokenRaw.length > 256 || /\s/.test(edgeTokenRaw))) {
+    return { ok: false, error: 'Edge token looks invalid — copy it exactly from the Print Agent app (Edge Hub card), or leave it empty for automatic setup.' };
+  }
+  return {
+    ok: true,
+    settings: {
+      routerIp, hubLanUrl, wanUrl,
+      dhcpReserved: Boolean(input.dhcpReserved),
+      edgeToken: edgeTokenRaw,
+      updatedAt: new Date().toISOString(),
+    },
+  };
 }
 
 export interface LanNode { id: string; name: string; ip: string; role: 'PRIMARY' | 'STANDBY' | 'OFFLINE'; lastHeartbeatSec: number; lastHeartbeatAt?: string }

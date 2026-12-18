@@ -5,8 +5,12 @@ import { installApiFetchInterceptor } from './lib/firebase.ts';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 
 installApiFetchInterceptor();
-window.addEventListener('vite:preloadError', (event) => {
-  event.preventDefault();
+window.addEventListener('vite:preloadError', () => {
+  // Do NOT preventDefault: Vite's preload helper treats a prevented
+  // event as "handled" and resolves the dynamic import to undefined,
+  // which crashed React.lazy with reading-'default' (2026-12-18 mobile
+  // Terminal Recovery). Let it reject so the ErrorBoundary recognises a
+  // chunk error while recovery unregisters the stale SW and reloads.
   void import('./lib/chunk-recovery.ts').then((m) => m.recoverFromStaleChunk());
 });
 

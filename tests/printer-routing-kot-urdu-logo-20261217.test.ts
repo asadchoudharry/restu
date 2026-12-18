@@ -7,12 +7,15 @@ const printers = [
 ];
 const routing = { receiptPrinterId:'p-usb', defaultKotPrinterId:'p-bt' };
 
-test('POS receipt USB, KOT Bluetooth — never crossed', () => {
+test('POS receipt USB primary, KOT Bluetooth primary; owner USB set kare to KOT USB par', () => {
   assert.equal(resolveReceiptPrinter(printers, routing, [])?.transport, 'USB');
   assert.equal(resolveKotPrinter(printers, routing, [], null)?.transport, 'BLUETOOTH');
-  // Kitchen accidentally pointed at USB receipt printer still gets BT KOT
-  const kitchen:any = { id:'k1', name:'Kitchen', stations:['Grill'], output:'KOT', kotTransport:'OS_PRINT', printerId:'p-usb', enabled:true };
-  assert.equal(resolveKotPrinter(printers, routing, [kitchen], kitchen)?.id, 'p-bt');
+  // Owner ne kitchen printer USB set kiya: wahi primary (fallback
+  // default ON, koi hard lock nahi). Fallback OFF ho to purana sakht
+  // rule: KOT USB par nahi, queue rahega.
+  const kitchen:any = { id:'k1', name:'Kitchen', stations:['Grill'], output:'KOT', kotTransport:'USB', printerId:'p-usb', enabled:true };
+  assert.equal(resolveKotPrinter(printers, routing, [kitchen], kitchen)?.id, 'p-usb');
+  assert.equal(resolveKotPrinter(printers, { ...routing, printerFallbackEnabled: false }, [kitchen], kitchen), null);
 });
 
 test('KOT urdu name in preview, item double-height bold, no double-width', () => {

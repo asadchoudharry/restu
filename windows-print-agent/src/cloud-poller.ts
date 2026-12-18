@@ -3,7 +3,8 @@
  * Publisher: Rektrs (Private) Limited
  *
  * Outbound HTTPS ONLY (never requires inbound router port-forwarding):
- * - Mirrors live Bluetooth (JP80M_A6CF) and USB/COM connection state to the web app via /api/v1/agents/heartbeat.
+ * - Mirrors live Bluetooth and USB/COM connection state to the web app via /api/v1/agents/heartbeat;
+ *   heartbeat response se printer fallback owner setting bhi sync hoti hai.
  * - Claims pending cloud jobs via /api/v1/agents/jobs/claim only for connected printers.
  * - Drains durable disk queue (both CLOUD and LOCAL_LAN jobs) without burning attempts while a printer is offline.
  * - Syncs offline LOCAL_LAN printed KOTs via /api/v1/agents/jobs/sync-local upon internet reconnect
@@ -77,6 +78,12 @@ export class CloudRelayAndQueueWorker {
         }),
       });
       if (!res.ok) return { ok: false, error: `HTTP_${res.status}` };
+      const data = (await res.json().catch(() => null)) as {
+        routingPolicy?: { printerFallbackEnabled?: boolean };
+      } | null;
+      if (typeof data?.routingPolicy?.printerFallbackEnabled === 'boolean') {
+        this.transports.setPrinterFallbackEnabled(data.routingPolicy.printerFallbackEnabled);
+      }
       return { ok: true };
     } catch (err) {
       return { ok: false, error: (err as Error)?.message || 'CLOUD_UNREACHABLE' };
@@ -119,7 +126,7 @@ export class CloudRelayAndQueueWorker {
   }
 
   /**
-   * Polls cloud for 1 eligible job whose locked printer is currently connected,
+   * Polls cloud for 1 eligible job whose primary (ya fallback) printer connected hai,
    * enqueues it into the durable disk queue (shared dedupe protects against double-print),
    * and immediately drains the local disk queue.
    */
@@ -182,7 +189,7 @@ export class CloudRelayAndQueueWorker {
   }
 
   /**
-   * Drains queued jobs on disk whose locked printer is currently connected.
+   * Drains queued jobs on disk whose primary (ya fallback) printer connected hai.
    * Jobs whose printer is offline are skipped WITHOUT burning attempts!
    */
   async drainDiskQueue(): Promise<{ printed: number; skippedOffline: number; failed: number }> {

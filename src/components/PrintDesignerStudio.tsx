@@ -339,7 +339,7 @@ export const PrintDesignerStudio: React.FC<{
                 doc === d ? 'bg-slate-900 text-white' : 'bg-white border border-slate-300 text-slate-700'
               }`}
             >
-              {d === 'RECEIPT' ? 'Paid Receipt (USB Only)' : 'Kitchen KOT (Bluetooth JP80M_A6CF)'}
+              {d === 'RECEIPT' ? 'Paid Receipt (receipt printer)' : 'Kitchen KOT (kitchen printer)'}
             </button>
           ))}
         </div>

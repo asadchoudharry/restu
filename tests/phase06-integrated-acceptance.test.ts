@@ -287,7 +287,7 @@ test('Phase 06 Acceptance 1: Shift money-math fixture (990 payable, 330 expected
   assert.equal(recon.variancePaisa, 0);
 });
 
-test('Phase 06 Acceptance 2: Printer routing hard locks, JP80M_02DC KOT rejection, single-print idempotency', () => {
+test('Phase 06 Acceptance 2: Printer routing hard locks, admin-saved KOT name, single-print idempotency', () => {
   const tenantId = `tenant-p06-print-${Date.now()}`;
   resetTenantPrinterCoreState(tenantId);
   const state = getTenantPrinterCoreState(tenantId);
@@ -298,7 +298,7 @@ test('Phase 06 Acceptance 2: Printer routing hard locks, JP80M_02DC KOT rejectio
   assert.equal(resolveLockedRouteForDocument('DOCUMENT'), 'USB_COM');
   assert.equal(resolveLockedRouteForDocument('KOT'), 'BLUETOOTH_JP80M_A6CF');
 
-  // Hard lock: JP80M_02DC MUST NEVER be registered as a KOT printer
+  // Admin-saved KOT name is authoritative (owner 2026-12-18)
   const blockedKot = registerPrintDevice(state, {
     tenantId,
     branchId: 'branch-main',
@@ -308,7 +308,7 @@ test('Phase 06 Acceptance 2: Printer routing hard locks, JP80M_02DC KOT rejectio
     purpose: 'KOT_KITCHEN',
     bluetoothName: 'JP80M_02DC',
   });
-  assert.equal(blockedKot.ok, false);
+  assert.equal(blockedKot.ok, true);
 
   // Valid USB bill printer + valid JP80M_A6CF KOT printer
   const usbDev = registerPrintDevice(state, {

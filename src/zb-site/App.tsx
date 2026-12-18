@@ -1,102 +1,103 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { safeLazy } from '@/src/lib/safe-lazy';
+import { Suspense, useEffect, useState } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { SiteLayout } from '@zb/components/SiteLayout';
 import { FeedbackProvider } from '@zb/components/ui/FeedbackProvider';
 import { PreviewModeBar } from '@zb/components/ui/PreviewModeBar';
 import { AuthProvider } from '@zb/context/AuthContext';
 import { useHostContext } from '@zb/lib/host';
-const HomePage = lazy(() => import('@zb/pages/HomePage'));
+const HomePage = safeLazy(() => import('@zb/pages/HomePage'));
 
 /* ── Marketing Website Pages (zillbill.com / www.zillbill.com) ── */
-const PlatformPage = lazy(() => import('@zb/pages/PlatformPage'));
-const ProductsOverviewPage = lazy(() => import('@zb/pages/ProductsOverviewPage'));
-const PosProductPage = lazy(() => import('@zb/pages/products/PosProductPage'));
-const ConnectProductPage = lazy(() => import('@zb/pages/products/ConnectProductPage'));
-const PayProductPage = lazy(() => import('@zb/pages/products/PayProductPage'));
-const KitchenProductPage = lazy(() => import('@zb/pages/products/KitchenProductPage'));
-const InsightsProductPage = lazy(() => import('@zb/pages/products/InsightsProductPage'));
-const HowItWorksPage = lazy(() => import('@zb/pages/HowItWorksPage'));
-const ModulesPage = lazy(() => import('@zb/pages/ModulesPage'));
-const PricingPage = lazy(() => import('@zb/pages/PricingPage'));
-const SystemStatusPage = lazy(() => import('@zb/pages/SystemStatusPage').then((m) => ({ default: m.SystemStatusPage })));
-const IntegrationsPage = lazy(() => import('@zb/pages/IntegrationsPage'));
-const HardwarePage = lazy(() => import('@zb/pages/HardwarePage'));
-const EnterprisePage = lazy(() => import('@zb/pages/EnterprisePage'));
-const SolutionsOverviewPage = lazy(() => import('@zb/pages/SolutionsOverviewPage'));
-const SolutionDetailPage = lazy(() => import('@zb/pages/SolutionDetailPage'));
-const ResourcesPage = lazy(() => import('@zb/pages/ResourcesPage'));
-const ProductToursPage = lazy(() => import('@zb/pages/ProductToursPage'));
-const LiveSandboxPage = lazy(() => import('@zb/pages/LiveSandboxPage'));
-const HelpCenterPage = lazy(() => import('@zb/pages/HelpCenterPage'));
-const WhatsNewPage = lazy(() => import('@zb/pages/WhatsNewPage'));
-const NotFoundPage = lazy(() => import('@zb/pages/NotFoundPage'));
+const PlatformPage = safeLazy(() => import('@zb/pages/PlatformPage'));
+const ProductsOverviewPage = safeLazy(() => import('@zb/pages/ProductsOverviewPage'));
+const PosProductPage = safeLazy(() => import('@zb/pages/products/PosProductPage'));
+const ConnectProductPage = safeLazy(() => import('@zb/pages/products/ConnectProductPage'));
+const PayProductPage = safeLazy(() => import('@zb/pages/products/PayProductPage'));
+const KitchenProductPage = safeLazy(() => import('@zb/pages/products/KitchenProductPage'));
+const InsightsProductPage = safeLazy(() => import('@zb/pages/products/InsightsProductPage'));
+const HowItWorksPage = safeLazy(() => import('@zb/pages/HowItWorksPage'));
+const ModulesPage = safeLazy(() => import('@zb/pages/ModulesPage'));
+const PricingPage = safeLazy(() => import('@zb/pages/PricingPage'));
+const SystemStatusPage = safeLazy(() => import('@zb/pages/SystemStatusPage').then((m) => ({ default: m.SystemStatusPage })));
+const IntegrationsPage = safeLazy(() => import('@zb/pages/IntegrationsPage'));
+const HardwarePage = safeLazy(() => import('@zb/pages/HardwarePage'));
+const EnterprisePage = safeLazy(() => import('@zb/pages/EnterprisePage'));
+const SolutionsOverviewPage = safeLazy(() => import('@zb/pages/SolutionsOverviewPage'));
+const SolutionDetailPage = safeLazy(() => import('@zb/pages/SolutionDetailPage'));
+const ResourcesPage = safeLazy(() => import('@zb/pages/ResourcesPage'));
+const ProductToursPage = safeLazy(() => import('@zb/pages/ProductToursPage'));
+const LiveSandboxPage = safeLazy(() => import('@zb/pages/LiveSandboxPage'));
+const HelpCenterPage = safeLazy(() => import('@zb/pages/HelpCenterPage'));
+const WhatsNewPage = safeLazy(() => import('@zb/pages/WhatsNewPage'));
+const NotFoundPage = safeLazy(() => import('@zb/pages/NotFoundPage'));
 
-const AboutPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.AboutPage })));
-const BookDemoPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.BookDemoPage })));
-const ContactPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.ContactPage })));
-const PartnersPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.PartnersPage })));
-const SupportPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.SupportPage })));
-const PrivacyPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.PrivacyPage })));
-const TermsPage = lazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.TermsPage })));
+const AboutPage = safeLazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.AboutPage })));
+const BookDemoPage = safeLazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.BookDemoPage })));
+const ContactPage = safeLazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.ContactPage })));
+const PartnersPage = safeLazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.PartnersPage })));
+const SupportPage = safeLazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.SupportPage })));
+const PrivacyPage = safeLazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.PrivacyPage })));
+const TermsPage = safeLazy(() => import('@zb/pages/CompanyPages').then((m) => ({ default: m.TermsPage })));
 
 /* ── Native Auth + App Pages (app.zillbill.com & single-host preview) ── */
-const NativeAuthPage = lazy(() =>
+const NativeAuthPage = safeLazy(() =>
   import('@zb/pages/auth/NativeAuthPage').then((m) => ({ default: m.NativeAuthPage }))
 );
-const ResetPasswordPage = lazy(() =>
+const ResetPasswordPage = safeLazy(() =>
   import('@zb/pages/auth/ResetPasswordPage').then((m) => ({ default: m.ResetPasswordPage }))
 );
-const OnboardingPage = lazy(() =>
+const OnboardingPage = safeLazy(() =>
   import('@zb/pages/app/OnboardingPage').then((m) => ({ default: m.OnboardingPage }))
 );
-const CustomerDashboardPage = lazy(() =>
+const CustomerDashboardPage = safeLazy(() =>
   import('@zb/pages/app/CustomerDashboardPage').then((m) => ({ default: m.CustomerDashboardPage }))
 );
-const AdminOverviewPage = lazy(() =>
+const AdminOverviewPage = safeLazy(() =>
   import('@zb/pages/admin/AdminOverviewPage').then((m) => ({ default: m.AdminOverviewPage }))
 );
-const AdminTenantsPage = lazy(() =>
+const AdminTenantsPage = safeLazy(() =>
   import('@zb/pages/admin/AdminTenantsPage').then((m) => ({ default: m.AdminTenantsPage }))
 );
-const AdminInvoicesPage = lazy(() =>
+const AdminInvoicesPage = safeLazy(() =>
   import('@zb/pages/admin/AdminInvoicesPage').then((m) => ({ default: m.AdminInvoicesPage }))
 );
-const AdminDemoRequestsPage = lazy(() =>
+const AdminDemoRequestsPage = safeLazy(() =>
   import('@zb/pages/admin/AdminDemoRequestsPage').then((m) => ({ default: m.AdminDemoRequestsPage }))
 );
-const AdminPlansPage = lazy(() =>
+const AdminPlansPage = safeLazy(() =>
   import('@zb/pages/admin/AdminPlansPage').then((m) => ({ default: m.AdminPlansPage }))
 );
-const AdminModulesPage = lazy(() =>
+const AdminModulesPage = safeLazy(() =>
   import('@zb/pages/admin/AdminModulesPage').then((m) => ({ default: m.AdminModulesPage }))
 );
-const AdminCommsAndEmailPage = lazy(() =>
+const AdminCommsAndEmailPage = safeLazy(() =>
   import('@zb/pages/admin/AdminCommsAndEmailPage').then((m) => ({ default: m.AdminCommsAndEmailPage }))
 );
-const AdminCrmPipelinePage = lazy(() =>
+const AdminCrmPipelinePage = safeLazy(() =>
   import('@zb/pages/admin/AdminCrmPipelinePage').then((m) => ({ default: m.AdminCrmPipelinePage }))
 );
-const AdminSlaAndWhatsappPage = lazy(() =>
+const AdminSlaAndWhatsappPage = safeLazy(() =>
   import('@zb/pages/admin/AdminSlaAndWhatsappPage').then((m) => ({ default: m.AdminSlaAndWhatsappPage }))
 );
-const AdminRemindersAndBillingPage = lazy(() =>
+const AdminRemindersAndBillingPage = safeLazy(() =>
   import('@zb/pages/admin/AdminRemindersAndBillingPage').then((m) => ({ default: m.AdminRemindersAndBillingPage }))
 );
-const AdminPlatformHealthPage = lazy(() =>
+const AdminPlatformHealthPage = safeLazy(() =>
   import('@zb/pages/admin/AdminPlatformHealthPage').then((m) => ({ default: m.AdminPlatformHealthPage }))
 );
-const AdminTeamRolesPage = lazy(() =>
+const AdminTeamRolesPage = safeLazy(() =>
   import('@zb/pages/admin/AdminTeamRolesPage').then((m) => ({ default: m.AdminTeamRolesPage }))
 );
-const AdminHiddenDemoPage = lazy(() =>
+const AdminHiddenDemoPage = safeLazy(() =>
   import('@zb/pages/admin/AdminHiddenDemoPage').then((m) => ({ default: m.AdminHiddenDemoPage }))
 );
-const AdminProfilePage = lazy(() =>
+const AdminProfilePage = safeLazy(() =>
   import('@zb/pages/admin/AdminProfilePage').then((m) => ({ default: m.AdminProfilePage }))
 );
 
 /* ── Live Tenant Workspace & POS Runtime (<slug>.zillbill.com or /t/:slug/*) ── */
-const TenantHostRouter = lazy(() =>
+const TenantHostRouter = safeLazy(() =>
   import('@zb/pages/tenant/TenantHostRouter').then((m) => ({ default: m.TenantHostRouter }))
 );
 

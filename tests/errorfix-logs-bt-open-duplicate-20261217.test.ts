@@ -17,8 +17,8 @@ test('waiter add-on merges into same open order, KOT only new items', () => {
   assert.match(w, /heldOrderId: activeTableSentOrder\?\.id/);
   assert.match(w, /appendItems: Boolean\(activeTableSentOrder\)/);
   const s = read('server.ts');
-  assert.match(s, /appendItems \? sanitizedItems/);
-  assert.match(s, /merge into the/);
+  assert.match(s, /const kotItems = wasFired \? \[\.\.\.increaseItems, \.\.\.cancelItems\]/);
+  assert.match(w, /merge into the/);
   assert.match(s, /isSubset/);
 });
 

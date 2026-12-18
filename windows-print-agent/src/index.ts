@@ -134,8 +134,10 @@ function argValue(args: string[], name: string): string {
  * Usage:
  *   node dist/index.js enroll --url https://<tenant>.zillbill.com --code ZB-XXXXXXXX \
  *     --usb-com COM3 --kot-com COM5 --lan-host 192.168.1.50
- * --usb-com: attached USB/COM receipt printer (bill/Z/documents, hard lock).
- * --kot-com: outgoing Bluetooth COM port paired to JP80M_A6CF (KOT, hard lock).
+ * --usb-com: attached USB/COM receipt printer (bill/Z/documents primary).
+ * --kot-com: outgoing Bluetooth COM port paired to the kitchen printer (KOT primary).
+ * --kot-name: kitchen Bluetooth printer name (default JP80M_A6CF; admin-saved naam dein).
+ * Printer fallback setting cloud se sync hoti hai (default ON).
  */
 async function enroll(args: string[]): Promise<void> {
   const cloudBaseUrl = argValue(args, '--url').replace(/\/+$/, '');
@@ -143,6 +145,7 @@ async function enroll(args: string[]): Promise<void> {
   const usbCom = argValue(args, '--usb-com').trim().toUpperCase();
   const kotCom = argValue(args, '--kot-com').trim().toUpperCase();
   const lanHost = argValue(args, '--lan-host').trim();
+  const kotName = argValue(args, '--kot-name').trim() || 'JP80M_A6CF';
   if (!cloudBaseUrl || !code || !usbCom || !kotCom || !lanHost) {
     console.error('Usage: node dist/index.js enroll --url https://<tenant>.zillbill.com --code ZB-XXXXXXXX --usb-com COM3 --kot-com COM5 --lan-host 192.168.1.50');
     process.exit(2);
@@ -178,11 +181,11 @@ async function enroll(args: string[]): Promise<void> {
         comPort: usbCom,
       },
       {
-        stableHardwareId: 'bluetooth-jp80m-a6cf',
-        displayName: 'Kitchen KOT Printer (JP80M_A6CF)',
+        stableHardwareId: `bluetooth-${kotName.toLowerCase()}`,
+        displayName: `Kitchen KOT Printer (${kotName})`,
         transport: 'BLUETOOTH',
         purpose: 'KOT_KITCHEN',
-        bluetoothName: 'JP80M_A6CF',
+        bluetoothName: kotName,
         comPort: kotCom,
       },
     ],

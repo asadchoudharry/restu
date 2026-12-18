@@ -120,6 +120,7 @@ export const STRUCTURED_CASH_REASONS: Record<
     { code: 'RIDER_FLOAT_RETURN', label: 'In-House Rider Float Return' },
   ],
   PAY_OUT: [
+    { code: 'RIDER_FLOAT_ISSUE', label: 'Rider Float Issue' },
     { code: 'MANDI_QUICK_BUY', label: 'Mandi Quick Purchase (M-04)' },
     { code: 'ICE_AND_GAS', label: 'Ice Blocks / Cylinder / Diesel' },
     { code: 'UTILITY_PETTY', label: 'Petty Utility / Repairs' },

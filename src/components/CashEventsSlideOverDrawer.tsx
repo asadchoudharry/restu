@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Banknote, Delete, KeyRound, Lock, ShieldAlert, X } from 'lucide-react';
 import type { SystemContextPayload } from '../types/rektrs.ts';
 import { hardwareHub } from '../lib/hardware-hub.ts';
@@ -14,6 +14,7 @@ const REASON_CHIPS: Record<DrawerTab, Array<{ code: string; label: string }>> = 
     { code: 'RIDER_FLOAT_RETURN', label: 'Rider Float Return' },
   ],
   PAY_OUT: [
+    { code: 'RIDER_FLOAT_ISSUE', label: 'Rider Float Issue (daily)' },
     { code: 'MANDI_QUICK_BUY', label: 'Mandi Quick Purchase' },
     { code: 'ICE_AND_GAS', label: 'Ice / Gas / Diesel' },
     { code: 'UTILITY_PETTY', label: 'Utility / Petty Repair' },
@@ -49,6 +50,7 @@ export const CashEventsSlideOverDrawer: React.FC<CashEventsSlideOverDrawerProps>
   const [managerPin, setManagerPin] = useState('');
   const [pinFocus, setPinFocus] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [riderId, setRiderId] = useState('');
 
   if (!open) return null;
@@ -84,6 +86,12 @@ export const CashEventsSlideOverDrawer: React.FC<CashEventsSlideOverDrawerProps>
   };
 
   const handleExecute = async () => {
+    // Double click guard: one cash event only, synchronously.
+    if (submittingRef.current) return;
+    if ((reasonCode === 'RIDER_FLOAT_ISSUE' || reasonCode === 'RIDER_FLOAT_RETURN') && !riderId) {
+      onNotify('err', 'Select the rider first.');
+      return;
+    }
     if (tab !== 'NO_SALE' && amountPaisa <= 0) {
       onNotify('err', 'Enter a positive PKR amount on the keypad.');
       return;
@@ -94,13 +102,14 @@ export const CashEventsSlideOverDrawer: React.FC<CashEventsSlideOverDrawerProps>
       return;
     }
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       const endpoint = tab === 'NO_SALE' ? '/api/v1/shifts/no-sale' : '/api/v1/shifts/cash-event';
       const payload =
         tab === 'NO_SALE'
           ? { reasonCode, managerPin: managerPin || undefined }
-          : { type: tab, amountPaisa, reasonCode, managerPin: managerPin || undefined, riderId: riderId || undefined };
+          : { type: tab, amountPaisa, reasonCode, managerPin: managerPin || undefined, riderId: riderId || undefined, idempotencyKey: `ce-${tab}-${reasonCode}-${riderId || 'till'}-${amountPaisa}-${Math.floor(Date.now() / 10000)}` };
 
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -129,6 +138,7 @@ export const CashEventsSlideOverDrawer: React.FC<CashEventsSlideOverDrawerProps>
     } catch {
       onNotify('err', 'Network error saving cash event.');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -183,16 +193,16 @@ export const CashEventsSlideOverDrawer: React.FC<CashEventsSlideOverDrawerProps>
         {/* Body */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
           {/* Amount Display (Hidden for No-Sale) */}
-        {tab === 'PAY_IN' && reasonCode === 'RIDER_FLOAT_RETURN' && (
+        {((tab === 'PAY_IN' && reasonCode === 'RIDER_FLOAT_RETURN') || (tab === 'PAY_OUT' && reasonCode === 'RIDER_FLOAT_ISSUE')) && (
           <div className="px-5 pt-4">
-            <label className="block text-xs font-semibold text-slate-700 mb-1">Rider returning float</label>
+            <label className="block text-xs font-semibold text-slate-700 mb-1">{reasonCode === 'RIDER_FLOAT_ISSUE' ? 'Rider receiving float cash' : 'Rider returning float'}</label>
             <select
               value={riderId}
               onChange={(e) => setRiderId(e.target.value)}
               className="w-full h-10 px-3 border border-slate-300 rounded-lg text-sm bg-white"
             >
               <option value="">Select rider…</option>
-              {(ctx.riders || []).filter((r) => r.openingFloatPaisa > 0).map((r) => (
+              {(ctx.riders || []).filter((r) => reasonCode === 'RIDER_FLOAT_ISSUE' || r.openingFloatPaisa > 0).map((r) => (
                 <option key={r.id} value={r.id}>
                   {r.name} — float {formatPKR(r.openingFloatPaisa)}
                 </option>

@@ -39,7 +39,7 @@ test('gate fix: existing KOT device cannot be renamed to JP80M_02DC via update',
   resetTenantPrinterCoreState(tenantId);
 });
 
-test('gate fix: KOT registration requires exact JP80M_A6CF name', () => {
+test('printer change: KOT registration requires a saved Bluetooth name, any admin-chosen name works', () => {
   const tenantId = `gate-fix2-${Date.now()}`;
   const state = getTenantPrinterCoreState(tenantId);
   const noName = registerPrintDevice(state, {
@@ -60,7 +60,7 @@ test('gate fix: KOT registration requires exact JP80M_A6CF name', () => {
     purpose: 'KOT_KITCHEN',
     bluetoothName: 'JP80M_02DC',
   });
-  assert.equal(wrong.ok, false);
+  assert.equal(wrong.ok, true, 'admin-saved name JP80M_02DC bhi chalega agar admin ne wahi save kiya');
   resetTenantPrinterCoreState(tenantId);
 });
 

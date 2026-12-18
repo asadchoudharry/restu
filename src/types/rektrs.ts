@@ -73,6 +73,7 @@ export type TenderMethod =
   | 'JAZZCASH'
   | 'EASYPAISA'
   | 'RAAST'
+  | 'BANK_TRANSFER'
   | 'UDHAAR'
   | 'CORPORATE_KHATA'
   | 'GIFT_CARD'
@@ -474,6 +475,9 @@ export interface TenderLine {
   method: TenderMethod;
   amountPaisa: number;
   reference?: string;
+  /** Registered receiving account (Finance → Bank Accounts) this tender settled into. */
+  bankAccountId?: string;
+  bankAccountLabel?: string;
   taxRateBps?: number;
   taxableBasePaisa?: number;
   taxPaisa?: number;
@@ -507,15 +511,28 @@ export interface Order {
   items: OrderItem[];
   subtotalPaisa: number;
   discountPaisa: number;
+  /** Percentage discount laga ho to us ki bps (10% = 1000); amount discount par undefined. */
+  discountPercentBps?: number;
   taxPaisa: number;
   taxRateLabel: string;
   tipPaisa: number;
   serviceChargePaisa?: number;
+  /** Asal lagi hui service charge percentage bps (10% = 1000). */
+  serviceChargeBps?: number;
+  /** Order lene wala waiter — waiter ko sirf apne orders dikhte hain. */
+  waiterId?: string;
+  waiterName?: string;
+  /** Order lagane wala user (waiter/cashier/owner) — Held card par dikhta hai. */
+  placedByName?: string;
+  placedByRole?: string;
+  terminalLabel?: string;
   taxExempt?: boolean;
   guestsCount?: number;
   occupiedSeatNos?: number[];
   orderNote?: string;
   totalPaisa: number;
+  /** Round figure: total qareebi rupee par, farq yahan (+/- paisa). */
+  roundOffPaisa?: number;
   tenders: TenderLine[];
   changeDuePaisa: number;
   fiscalInvoiceNo?: string;
@@ -804,6 +821,8 @@ export interface CashEvent {
   cctvBookmarkId?: string;
   mandiPurchaseRef?: string;
   journalId?: string;
+  riderId?: string;
+  idempotencyKey?: string;
   createdBy: string;
   createdAt: string;
 }
@@ -1163,7 +1182,7 @@ export interface EnterpriseState {
     lastHeartbeatSec: number;
     lastHeartbeatAt?: string;
   }[];
-  networkSettings?: { routerIp: string; hubLanUrl: string; wanUrl: string; dhcpReserved: boolean; updatedAt?: string };
+  networkSettings?: { routerIp: string; hubLanUrl: string; wanUrl: string; dhcpReserved: boolean; edgeToken?: string; edgeTokenSource?: 'auto' | 'override' | 'none'; updatedAt?: string };
   supplierPOs: {
     id: string;
     poNumber: string;
@@ -1320,6 +1339,11 @@ export interface KotPrintJob {
   claimedBy?: string;
   claimedAt?: string;
   printedAt?: string;
+  /** Which printer actually printed this job (primary or fallback). */
+  printedOnPrinter?: string;
+  printStatusMessage?: string;
+  /** Partial print may have happened: never auto-reprint/fallback. */
+  outcomeUnknown?: boolean;
   lastError?: string;
   createdAt: string;
   updatedAt: string;
@@ -1507,6 +1531,8 @@ export interface PrinterProfile {
   ip?: string;
   port?: number;
   bluetoothPrinterName?: string;
+  /** Physical USB/COM device the admin last connected for this profile. */
+  usbDeviceName?: string;
   paperWidth?: '80mm' | '72mm' | '58mm';
   enabled: boolean;
 }
@@ -1517,6 +1543,15 @@ export interface PrintRoutingConfig {
   labelPrinterId?: string;
   defaultKotPrinterId?: string;
   zReportPrinterId?: string;
+  /**
+   * Owner setting (Hardware, 2026-12-18): no hard printer lock.
+   * Undefined = ON (default for old tenants too): the owner-set primary
+   * printer prints first; if it is off / not connected, the job falls
+   * back to another available printer (Bluetooth / USB / LAN) — a bill
+   * can print on Bluetooth and a KOT on USB. Explicit false restores
+   * the old strict routing (bill/Z USB only, KOT kitchen Bluetooth only).
+   */
+  printerFallbackEnabled?: boolean;
 }
 
 export interface KitchenProfile {
@@ -1524,7 +1559,7 @@ export interface KitchenProfile {
   name: string;
   stations: string[];
   output: 'AUTO' | 'KDS' | 'KOT' | 'BOTH';
-  kotTransport: 'BLUETOOTH' | 'LAN' | 'OS_PRINT';
+  kotTransport: 'BLUETOOTH' | 'LAN' | 'USB' | 'SERIAL' | 'OS_PRINT';
   kotPrinterIp?: string;
   bluetoothPrinterName?: string;
   printerId?: string;

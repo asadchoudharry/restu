@@ -17,7 +17,7 @@ test('client locks and stable keys wired',()=>{
  const w=fs.readFileSync('src/components/WaiterHandheldWorkspace.tsx','utf8');
  const t=fs.readFileSync('src/components/TillWorkspace.tsx','utf8');
  const s=fs.readFileSync('server.ts','utf8');
- assert.match(w,/sendingRef\.current/); assert.match(w,/idempotencyKey: submissionRef/); assert.match(w,/duplicate blocked/);
+ assert.match(w,/sendingRef\.current/); assert.match(w,/idempotencyKey: orderUuid/); assert.match(w,/duplicate blocked/);
  assert.match(t,/submittingRef\.current/); assert.match(t,/already sent to kitchen/);
  assert.match(s,/findRecentDuplicateOrder/); assert.match(s,/kotItems: \[\]/);
 });

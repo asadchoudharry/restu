@@ -61,16 +61,64 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
   const [customStation, setCustomStation] = useState<Record<string, string>>({});
   const updatePrinter = (id: string, patch: Partial<PrinterProfile>) =>
     setPrinters((prev) => prev.map((p) => (p.id === id ? { ...p, ...patch } : p)));
-  const saveKitchens = async (next: KitchenProfile[]) => {
-    const synced = next.map((k) => kitchenWithPrinter(k, printers));
+  // Same physical Bluetooth device saved in two places (e.g. receipt +
+  // KOT, or Kitchen 1 + Kitchen 2) — warn, admin decides.
+  const duplicateBtNames = (() => {
+    const seen = new Map<string, string[]>();
+    for (const x of printers) {
+      if (!x.enabled || x.transport !== 'BLUETOOTH' || !x.bluetoothPrinterName) continue;
+      const key = x.bluetoothPrinterName.trim().toLowerCase();
+      seen.set(key, [...(seen.get(key) || []), x.name]);
+    }
+    return [...seen.entries()].filter(([, names]) => names.length > 1);
+  })();
+  const pairPrinter = async (printer: PrinterProfile, change: boolean) => {
+    const res = await hardwareHub.connectBluetoothPrinter(
+      change ? undefined : printer.bluetoothPrinterName || undefined,
+      { change }
+    );
+    if (res.ok && res.name) {
+      const nextPrinters = printers.map((x) => (x.id === printer.id ? { ...x, bluetoothPrinterName: res.name } : x));
+      setPrinters(nextPrinters);
+      // Save immediately so the new printer survives refresh/restart —
+      // pairing alone used to leave the old saved name in charge.
+      const saved = await saveKitchens(kitchens, nextPrinters);
+      notify(saved ? `${res.message} — saved for ${printer.name}.` : `${res.message} — lekin save nahi hua, Save button dabayein.`);
+    } else {
+      notify(res.message);
+    }
+  };
+  const saveKitchens = async (next: KitchenProfile[], nextPrinters?: PrinterProfile[]) => {
+    const printerList = nextPrinters || printers;
+    const synced = next.map((k) => kitchenWithPrinter(k, printerList));
+    // Routing ids follow the admin-saved registry: owner-set receipt
+    // printer primary hai (USB/Bluetooth/LAN jo set ho), default KOT =
+    // first enabled kitchen's printer.
+    const receiptChoice =
+      printerList.find((x) => x.id === printRouting.receiptPrinterId && x.enabled && (x.kind === 'RECEIPT' || x.kind === 'ANY')) ||
+      printerList.find((x) => x.enabled && x.kind === 'RECEIPT' && (x.transport === 'USB' || x.transport === 'SERIAL')) ||
+      printerList.find((x) => x.enabled && x.kind === 'RECEIPT');
+    const defaultKotChoice =
+      printerList.find((x) => x.id === synced.find((k) => k.enabled)?.printerId && x.enabled) ||
+      printerList.find((x) => x.id === printRouting.defaultKotPrinterId && x.enabled);
+    const routing: PrintRoutingConfig = {
+      ...printRouting,
+      receiptPrinterId: receiptChoice?.id || printRouting.receiptPrinterId,
+      preBillPrinterId: receiptChoice?.id || printRouting.preBillPrinterId,
+      zReportPrinterId: receiptChoice?.id || printRouting.zReportPrinterId,
+      defaultKotPrinterId: defaultKotChoice?.id || printRouting.defaultKotPrinterId,
+      printerFallbackEnabled: printRouting.printerFallbackEnabled !== false,
+    };
     setKitchens(synced);
+    if (nextPrinters) setPrinters(nextPrinters);
+    setPrintRouting(routing);
     setSavingKitchens(true);
     try {
-      const receiptPrinter = printers.find((p) => p.id === printRouting.receiptPrinterId);
-      const kotPrinter = printers.find((p) => p.id === printRouting.defaultKotPrinterId);
-      if (receiptPrinter?.transport === 'USB') {
-        // POS Receipt = USB: authoritative, Bluetooth kitchen pairing
-        // must never route POS bills to Bluetooth.
+      const receiptPrinter = printerList.find((x) => x.id === routing.receiptPrinterId);
+      const kotPrinter = printerList.find((x) => x.id === routing.defaultKotPrinterId);
+      if (receiptPrinter?.transport === 'USB' || receiptPrinter?.transport === 'SERIAL') {
+        // POS Receipt primary = USB. Band ho to fallback setting
+        // (default ON) doosre available printer par bhejegi.
         hardwareHub.selectUsbReceiptPrinter(receiptPrinter.name);
       } else {
         hardwareHub.setNetworkPrinterConfig(
@@ -80,11 +128,11 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
           receiptPrinter?.transport === 'LAN'
         );
       }
-      hardwareHub.setPrintRoutingConfig(printers, printRouting, synced);
+      hardwareHub.setPrintRoutingConfig(printerList, routing, synced);
       const res = await fetch('/api/v1/enterprise/business-profile', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ kitchens: synced, printers, printRouting }),
+        body: JSON.stringify({ kitchens: synced, printers: printerList, printRouting: routing }),
       });
       if (res.ok && menuSections.length > 0) {
         await fetch('/api/v1/catalog/menu-sections', {
@@ -93,18 +141,53 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
           body: JSON.stringify({ sections: menuSections }),
         }).catch(() => null);
       }
+      if (res.ok) {
+        const c = await fetch('/api/v1/session/context').catch(() => null);
+        if (c?.ok) onRefresh(await c.json());
+      }
       notify(
         res.ok
-          ? 'Kitchen routing saved.'
-          : 'Could not save kitchen routing. Admin sign-in is required.'
+          ? 'Printers saved. Yehi printers refresh/restart ke baad bhi chalenge.'
+          : 'Could not save printers. Admin sign-in is required.'
       );
+      return res.ok;
     } catch {
-      notify('Could not save kitchen routing. The server could not be reached.');
+      notify('Could not save printers. The server could not be reached.');
+      return false;
     } finally {
       setSavingKitchens(false);
     }
   };
 
+
+  const printerFallbackOn = printRouting.printerFallbackEnabled !== false;
+  const setPrinterFallback = async (next: boolean) => {
+    const routing: PrintRoutingConfig = { ...printRouting, printerFallbackEnabled: next };
+    setPrintRouting(routing);
+    hardwareHub.setPrintRoutingConfig(printers, routing, kitchens);
+    // Server profile mein foran save: refresh/restart par wahi setting.
+    const res = await fetch('/api/v1/enterprise/business-profile', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        printRouting: { ...(ctx.enterpriseProfile?.printRouting || {}), ...routing, printerFallbackEnabled: next },
+      }),
+    }).catch(() => null);
+    if (res?.ok) {
+      const c = await fetch('/api/v1/session/context').catch(() => null);
+      if (c?.ok) onRefresh(await c.json());
+      notify(
+        next
+          ? 'Printer fallback ON: primary printer band ho to bill/KOT doosre available printer (Bluetooth/USB/LAN) par print hoga.'
+          : 'Printer fallback OFF: bill/Z sirf USB printer par, KOT sirf kitchen Bluetooth par — purana sakht rule.'
+      );
+    } else {
+      const revert: PrintRoutingConfig = { ...printRouting, printerFallbackEnabled: !next };
+      setPrintRouting(revert);
+      hardwareHub.setPrintRoutingConfig(printers, revert, kitchens);
+      notify('Could not save printer fallback setting. Admin sign-in is required.');
+    }
+  };
 
   useEffect(() => {
     hardwareHub.registerBluetoothPrinters(
@@ -339,6 +422,23 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                       <span>This terminal is the Print Station</span>
                     </label>
                   </div>
+                  {/* Printer fallback owner setting: default ON, koi hard lock nahi */}
+                  <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg space-y-1">
+                    <label className="flex items-center gap-1.5 text-xs font-bold text-emerald-950 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={printerFallbackOn}
+                        onChange={(e) => void setPrinterFallback(e.target.checked)}
+                        className="accent-emerald-600"
+                      />
+                      <span>Printer fallback {printerFallbackOn ? 'ON' : 'OFF'}</span>
+                    </label>
+                    <p className="text-[11px] font-semibold text-emerald-900">
+                      {printerFallbackOn
+                        ? 'Jo printer aap ne set kiya hai wahi pehle chalega. Wo band ya na mile to bill, Z report aur KOT doosre available printer (Bluetooth / USB / LAN) par print ho jayega — bill Bluetooth par bhi, KOT USB par bhi. Kis printer par print hua, message mein saaf likha ayega.'
+                        : 'Sakht rule: bill, pre-bill, Z report aur documents sirf USB receipt printer par; KOT sirf kitchen ke Bluetooth printer par. Primary band ho to job queue mein rahega, doosre printer par nahi jayega.'}
+                    </p>
+                  </div>
                   {/* Printer registry: add every physical printer once, then assign by dropdown */}
                   <div className="space-y-2 pt-1">
                     <div className="flex items-center justify-between">
@@ -361,9 +461,10 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                         </>)}
                         {printer.transport === 'USB' && (
                           <span className="inline-flex items-center gap-1.5">
-                            <button type="button" onClick={async () => { const res = await hardwareHub.connectUsbPrinter(); notify(res.message); }} className="h-7 px-2.5 bg-emerald-700 text-white text-[11px] font-semibold rounded cursor-pointer">Connect USB Printer</button>
-                            <button type="button" onClick={async () => { const res = await hardwareHub.connectSerialPrinter(); notify(res.message); }} className="h-7 px-2.5 bg-slate-900 text-white text-[11px] font-semibold rounded cursor-pointer">Connect USB Serial (COM)</button>
-                            <span className="text-[11px] font-semibold text-slate-500">{hw.usbPrinterConnected ? `USB Connected: ${hw.usbPrinterName}` : 'USB not connected — pehle Connect USB, na aye to Connect USB Serial (COM)'}</span>
+                            <button type="button" onClick={async () => { const res = await hardwareHub.connectUsbPrinter(); if (res.ok) { const nextPrinters = printers.map((x) => (x.id === printer.id ? { ...x, usbDeviceName: hardwareHub.getState().usbPrinterName } : x)); setPrinters(nextPrinters); await saveKitchens(kitchens, nextPrinters); } notify(res.message); }} className="h-7 px-2.5 bg-emerald-700 text-white text-[11px] font-semibold rounded cursor-pointer">Connect / Change USB Printer</button>
+                            <button type="button" onClick={async () => { const res = await hardwareHub.connectSerialPrinter(); if (res.ok) { const nextPrinters = printers.map((x) => (x.id === printer.id ? { ...x, usbDeviceName: hardwareHub.getState().usbPrinterName } : x)); setPrinters(nextPrinters); await saveKitchens(kitchens, nextPrinters); } notify(res.message); }} className="h-7 px-2.5 bg-slate-900 text-white text-[11px] font-semibold rounded cursor-pointer">Windows driver wala hai to: Connect USB Serial (COM)</button>
+                            {printer.usbDeviceName && <span className="text-[11px] font-semibold text-slate-500">Saved USB device: {printer.usbDeviceName}</span>}
+                            <span className={`text-[11px] font-bold ${hw.usbPrinterConnected ? 'text-emerald-700' : 'text-rose-700'}`}>{hw.usbPrinterConnected ? `Connected — ${hw.usbPrinterName}` : printer.usbDeviceName ? `Saved hai (${printer.usbDeviceName}) lekin abhi connected nahi — cable/printer ON check karke Connect dabayein` : 'Not connected — Connect / Change USB Printer dabayein'}</span>
                           </span>
                         )}
                         {printer.transport === 'BLUETOOTH' && (() => {
@@ -374,10 +475,13 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                             <span className={`w-2 h-2 rounded-full ${btConnected ? 'bg-emerald-600' : 'bg-red-600'}`} />
                             {printer.bluetoothPrinterName ? (btConnected ? `Connected — ${printer.bluetoothPrinterName}` : `Not connected — ${printer.bluetoothPrinterName} (auto-reconnecting)`) : hardwareHub.isWebBluetoothSupported() ? 'Not paired yet' : 'Web Bluetooth unavailable in this browser'}
                           </span>
+                          <input value={printer.bluetoothPrinterName || ''} onChange={(e) => updatePrinter(printer.id, { bluetoothPrinterName: e.target.value })} placeholder="Bluetooth printer name" className="w-36 h-7 px-2 border border-slate-300 rounded text-xs" aria-label="Bluetooth printer name" />
                           {!btConnected && (
-                            <button type="button" onClick={async () => { const res = await hardwareHub.connectBluetoothPrinter(printer.bluetoothPrinterName || undefined); if (res.ok) updatePrinter(printer.id, { bluetoothPrinterName: hardwareHub.getState().bluetoothPrinterName }); notify(res.message); }} className="h-7 px-2.5 bg-slate-900 text-white text-[11px] font-semibold rounded cursor-pointer">{printer.bluetoothPrinterName ? `Pair once: ${printer.bluetoothPrinterName}` : printer.kind === 'KOT' ? 'Pair Bluetooth Kitchen Printer (KOT only)' : 'Pair Bluetooth Printer'}</button>
+                            <button type="button" onClick={() => void pairPrinter(printer, false)} className="h-7 px-2.5 bg-slate-900 text-white text-[11px] font-semibold rounded cursor-pointer">{printer.bluetoothPrinterName ? `Pair: ${printer.bluetoothPrinterName}` : 'Pair Bluetooth Printer'}</button>
                           )}
+                          <button type="button" onClick={() => void pairPrinter(printer, true)} className="h-7 px-2.5 bg-indigo-700 text-white text-[11px] font-semibold rounded cursor-pointer">Change Printer</button>
                           {btProfile?.lastConnectedAt && <span className="text-[11px] font-semibold text-slate-500">Last connected {new Date(btProfile.lastConnectedAt).toLocaleTimeString()}</span>}
+                          {!btConnected && btProfile?.reconnectNote && <span className="text-[11px] font-bold text-amber-800">{btProfile.reconnectNote}</span>}
                           </>);
                         })()}
                         <select value={printer.paperWidth || '80mm'} onChange={(e) => updatePrinter(printer.id, { paperWidth: e.target.value as PrinterProfile['paperWidth'] })} className="h-7 px-1.5 border border-slate-300 rounded text-xs font-semibold" aria-label="Paper width">
@@ -386,7 +490,10 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                         <button type="button" onClick={() => setPrinters((p) => p.filter((x) => x.id !== printer.id))} className="h-7 px-2 text-[11px] font-bold text-red-700 cursor-pointer">Remove</button>
                       </div>
                     ))}
-                    <p className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-600">Printing is automatic: POS bill, pre-bill, Z report and documents print on the USB receipt printer above; KOT prints on the kitchen Bluetooth printer. No LAN cable or routing selection is needed. Pair the Bluetooth printer once by its saved name — after that it reconnects automatically and the browser picker is not shown again unless browser permission is cleared. Keep this cashier tab open, keep the printer powered and in range, and use only one Print Station tab.</p>
+                    {duplicateBtNames.map(([name, names]) => (
+                      <p key={name} className="p-2.5 bg-amber-50 border border-amber-300 rounded-lg text-[11px] font-bold text-amber-900">Warning: ek hi Bluetooth printer ({name}) do jagah select hai — {names.join(', ')}. Har kitchen ka alag printer rakhein warna dono KOT ek hi printer par jayenge.</p>
+                    ))}
+                    <p className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-600">Printing is automatic: jo printer aap ne set kiya hai wahi pehle chalega — aam tor par bill, pre-bill, Z report aur documents USB receipt printer par, KOT kitchen Bluetooth printer par. Printer fallback ON (default) ho to primary band/na mile par print doosre available printer (Bluetooth/USB/LAN) par ho jayega aur message mein printer ka naam saaf ayega; OFF ho to sakht rule chalega aur job queue mein rahega. Har kitchen ka apna printer rakhein (Kitchen 1 alag, Kitchen 2 alag). Printer badalna ho to usi row par Change Printer dabayein, tamam Bluetooth devices dikhenge, select karte hi naya naam save ho jayega aur phir reconnects automatically hoga. Naam haath se likh kar Save bhi kar sakte hain. Keep this cashier tab open, keep the printer powered and in range, and use only one Print Station tab.</p>
                   </div>
                   {/* Dynamic kitchens: add as many as the restaurant has */}
                   <div className="space-y-2 pt-1">
@@ -431,7 +538,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                             aria-label="Kitchen printer"
                           >
                             {printers.filter((p) => p.enabled).map((p) => (
-                              <option key={p.id} value={p.id}>{p.name}</option>
+                              <option key={p.id} value={p.id}>{p.name}{p.bluetoothPrinterName ? ` (${p.bluetoothPrinterName})` : ''}</option>
                             ))}
                           </select>
                           <button type="button" disabled={kitchens.length <= 1} onClick={() => setKitchens((k) => k.filter((x) => x.id !== kitchen.id))} className="h-7 px-2 text-[11px] font-bold text-red-700 disabled:opacity-40 cursor-pointer">Remove Kitchen</button>

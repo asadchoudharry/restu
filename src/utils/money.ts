@@ -1,6 +1,6 @@
 import type { TenderLine, TenderMethod, TenderTaxAllocation } from '../types/rektrs.ts';
 
-export const DIGITAL_TENDERS: TenderMethod[] = ['CARD', 'JAZZCASH', 'EASYPAISA', 'RAAST'];
+export const DIGITAL_TENDERS: TenderMethod[] = ['CARD', 'JAZZCASH', 'EASYPAISA', 'RAAST', 'BANK_TRANSFER'];
 
 export type SupportedCurrency = 'PKR' | 'SAR' | 'AED' | 'KWD' | 'BHD' | 'GBP';
 let activeCurrency: SupportedCurrency = 'PKR';

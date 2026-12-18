@@ -49,17 +49,21 @@ export const DeliveryDispatchMap: React.FC<DeliveryDispatchMapProps> = ({ ctx })
 
   useEffect(() => {
     const el = mapContainerRef.current;
-    if (!el || locatedRiders.length === 0) return;
+    if (!el) return;
     if (!mapRef.current) {
+      // OpenStreetMap is free and open — no API key, nothing to set
+      // in settings. The map ALWAYS renders (owner report 2026-12-18:
+      // "map nahi aa raha" — previously the map only appeared after a
+      // rider reported a location, so the screen looked broken).
       const first = locatedRiders[0];
       const map = L.map(el, {
-        center: [first.lat!, first.lng!],
-        zoom: 13,
+        center: first ? [first.lat!, first.lng!] : [29.3956, 71.6836],
+        zoom: first ? 13 : 12,
         zoomControl: true,
         attributionControl: true,
       });
-      L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
-        attribution: '&copy; OpenStreetMap &copy; CARTO',
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
         maxZoom: 19,
       }).addTo(map);
       layerRef.current = L.layerGroup().addTo(map);
@@ -68,6 +72,9 @@ export const DeliveryDispatchMap: React.FC<DeliveryDispatchMapProps> = ({ ctx })
     }
     const group = layerRef.current;
     if (!group) return;
+    if (locatedRiders.length > 0 && mapRef.current) {
+      mapRef.current.setView([locatedRiders[0].lat!, locatedRiders[0].lng!], Math.max(mapRef.current.getZoom(), 13));
+    }
     group.clearLayers();
     locatedRiders.forEach((rider) => {
       const active = rider.status === 'ON_DELIVERY';
@@ -104,7 +111,7 @@ export const DeliveryDispatchMap: React.FC<DeliveryDispatchMapProps> = ({ ctx })
           <div>
             <h3 className="text-sm font-bold text-slate-900">Delivery Dispatch Map</h3>
             <p className="text-xs text-slate-500">
-              Only riders who have reported a real device location appear on the map. Order
+              OpenStreetMap (free — no API key, nothing to set). Only riders who have reported a real device location appear as pins. Order
               addresses are listed as entered — no estimated pins or arrival times are shown.
             </p>
           </div>
@@ -113,17 +120,15 @@ export const DeliveryDispatchMap: React.FC<DeliveryDispatchMapProps> = ({ ctx })
 
       <div className="grid grid-cols-1 lg:grid-cols-12">
         <div className="lg:col-span-8 relative min-h-[380px] bg-slate-100">
-          {locatedRiders.length === 0 ? (
-            <div className="h-[400px] flex flex-col items-center justify-center gap-2 px-8 text-center">
-              <MapPin className="w-8 h-8 text-slate-300" />
-              <p className="text-sm font-bold text-slate-800">No rider location reported yet</p>
-              <p className="text-xs text-slate-500 max-w-sm">
-                When a rider updates a delivery stage from the rider handheld with location
-                permission on, their real position will appear here.
+          <div ref={mapContainerRef} className="w-full h-[400px] z-0" />
+          {locatedRiders.length === 0 && (
+            <div className="absolute left-3 bottom-3 z-[500] bg-white/95 border border-slate-200 rounded-lg px-3 py-2 shadow-sm max-w-xs">
+              <p className="text-xs font-bold text-slate-800">No rider location reported yet</p>
+              <p className="text-[11px] text-slate-500">
+                Map is OpenStreetMap — free, no API key needed. Rider position appears here
+                when the rider handheld reports location.
               </p>
             </div>
-          ) : (
-            <div ref={mapContainerRef} className="w-full h-[400px] z-0" />
           )}
         </div>
 

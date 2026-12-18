@@ -2,17 +2,18 @@
  * Phase 02 — Printer Core & Deterministic Routing Routes (/api/v1/print/*)
  * Phase 03 — Windows Desktop Print Agent Cloud Protocol (/api/v1/agents/*)
  *
- * Security & Hard-Lock Guarantees:
+ * Security & Routing Guarantees:
  * - Tenant & branch scoping resolved server-side from session or enrolled agent token.
  * - Agent polling endpoints (/agents/heartbeat, /agents/config, /agents/jobs/*) authenticate via Bearer station token.
  * - Enrollment (/agents/enroll) authenticates via single-use short-lived enrollment code.
- * - Hard locks enforced on every registration, enqueue, claim, and heartbeat:
- *   BILL/PRE_BILL/Z_REPORT/DOCUMENT -> USB/COM only; KOT -> Bluetooth JP80M_A6CF only (JP80M_02DC rejected).
+ * - Owner-set primary printer pehle (bill/Z USB-COM, KOT kitchen
+ *   Bluetooth). Printer fallback ON (default, Hardware setting) ho to
+ *   primary na mile par doosra available printer print karta hai;
+ *   OFF ho to purana sakht routing har registration/enqueue/claim par.
  */
 
 import { Router, type Request, type Response } from 'express';
 import {
-  AUTHORIZED_KOT_BLUETOOTH_NAME,
   ackDurablePrintJob,
   authenticateAgentStation,
   claimNextPrintJob,
@@ -23,11 +24,13 @@ import {
   failDurablePrintJob,
   getTenantPrinterCoreState,
   isDeviceAuthorizedForDocument,
+  isPrinterFallbackEnabled,
   processAgentHeartbeat,
   recordPrintSendIntent,
   registerPrintDevice,
   resolveLockedRouteForDocument,
   resolveUnknownPrintJob,
+  setPrinterFallbackEnabled,
   splitKotItemsByStation,
   sweepExpiredPrintLeases,
   type DevicePurpose,
@@ -39,6 +42,8 @@ import {
 export interface PrinterCoreRouterDeps {
   getTenantId: () => string;
   getBranchId: () => string;
+  /** Hardware owner setting from the server profile; undefined = ON. */
+  getPrinterFallbackEnabled?: () => boolean;
   getActor: () => { id: string; name: string; role: string } | null;
   recordAudit?: (action: string, details: string) => void;
 }
@@ -100,6 +105,30 @@ function requireActorRole(
 export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
   const router = Router();
 
+  // Server profile hi authoritative hai; state mein mirror taake
+  // heartbeat/enqueue/claim sab ek hi setting dekhein. Default ON.
+  const fallbackEnabled = (tenantId: string): boolean => {
+    const state = getTenantPrinterCoreState(tenantId);
+    if (deps.getPrinterFallbackEnabled) {
+      setPrinterFallbackEnabled(state, deps.getPrinterFallbackEnabled() !== false);
+    }
+    return isPrinterFallbackEnabled(state);
+  };
+  const routingPolicy = (tenantId: string) => {
+    const enabled = fallbackEnabled(tenantId);
+    return {
+      locked: !enabled,
+      printerFallbackEnabled: enabled,
+      primaryBillDocumentTransport: 'USB_COM',
+      billDocumentTransport: 'USB_COM',
+      primaryKotTransport: 'BLUETOOTH',
+      kotTransport: 'BLUETOOTH',
+      kotPrinterNameSource: 'ADMIN_SAVED_PER_KITCHEN',
+      crossFallbackAllowed: enabled,
+      browserOsPrintFallbackAllowed: false,
+    };
+  };
+
   // =========================================================================
   // PHASE 02: PRINTER REGISTRY & LIVE HONEST STATUS (/api/v1/print/devices)
   // =========================================================================
@@ -118,14 +147,7 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
     res.json({
       tenantId,
       branchId,
-      routingPolicy: {
-        locked: true,
-        billDocumentTransport: 'USB_COM',
-        kotTransport: 'BLUETOOTH',
-        authorizedKotBluetoothName: AUTHORIZED_KOT_BLUETOOTH_NAME,
-        crossFallbackAllowed: false,
-        browserOsPrintFallbackAllowed: false,
-      },
+      routingPolicy: routingPolicy(tenantId),
       summary: {
         total: live.length,
         connected: live.filter((d) => d.liveStatus.status === 'CONNECTED').length,
@@ -167,6 +189,7 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
       tenantId,
       branchId,
       stationId: typeof body.stationId === 'string' ? body.stationId : undefined,
+      kitchenId: typeof body.kitchenId === 'string' ? body.kitchenId : undefined,
       stableHardwareId,
       displayName,
       transport,
@@ -179,6 +202,7 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
       lanHost: typeof body.lanHost === 'string' ? body.lanHost : undefined,
       lanPort: typeof body.lanPort === 'number' ? body.lanPort : undefined,
       wanInboundPortForward: Boolean(body.wanInboundPortForward || body.wanInboundPortForwarding),
+      fallbackEnabled: fallbackEnabled(tenantId),
     });
 
     if (!result.ok) {
@@ -258,6 +282,7 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
         body.financialCheck && typeof body.financialCheck === 'object'
           ? (body.financialCheck as { totalPaisa?: unknown })
           : undefined,
+      fallbackEnabled: fallbackEnabled(tenantId),
     });
 
     if (!result.ok) {
@@ -269,7 +294,7 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
     const printerCurrentlyConnected = state.devices.some(
       (d) =>
         d.branchId === branchId &&
-        isDeviceAuthorizedForDocument(d, documentType).ok &&
+        isDeviceAuthorizedForDocument(d, documentType, { fallbackEnabled: fallbackEnabled(tenantId) }).ok &&
         evaluateDeviceLiveStatus(d, nowMs).status === 'CONNECTED'
     );
 
@@ -277,9 +302,12 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
       job: result.job,
       deduplicated: result.deduplicated,
       printerCurrentlyConnected,
+      printerFallbackEnabled: fallbackEnabled(tenantId),
       statusMessage: printerCurrentlyConnected
         ? 'Queued for connected printer.'
-        : 'Printer is currently offline. Job is safely queued and will print automatically when the printer reconnects.',
+        : fallbackEnabled(tenantId)
+          ? 'Primary aur fallback dono printers offline hain. Job safely queued hai — koi printer connected hote hi print ho jayega.'
+          : 'Printer is currently offline. Job is safely queued and will print automatically when the printer reconnects.',
     });
   });
 
@@ -304,6 +332,7 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
       branchId,
       stationId,
       connectedDeviceIds,
+      fallbackEnabled: fallbackEnabled(tenantId),
     });
     res.json(result);
   });
@@ -440,7 +469,7 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
     const splits = splitKotItemsByStation(normalized);
     res.json({
       allowedTransport: resolveLockedRouteForDocument('KOT'),
-      authorizedBluetoothName: AUTHORIZED_KOT_BLUETOOTH_NAME,
+      kotPrinterNameSource: 'ADMIN_SAVED_PER_KITCHEN',
       stationCount: splits.length,
       tickets: splits,
     });
@@ -561,11 +590,7 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
       agentToken: result.agentToken,
       lanSharedSecret: result.lanSharedSecret,
       heartbeatTtlSec: result.station.heartbeatTtlSec,
-      routingPolicy: {
-        billDocumentTransport: 'USB_COM',
-        kotBluetoothName: AUTHORIZED_KOT_BLUETOOTH_NAME,
-        forbiddenKotNames: ['JP80M_02DC'],
-      },
+      routingPolicy: { ...routingPolicy(tenantId), forbiddenKotNames: [] },
     });
   });
 
@@ -579,12 +604,7 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
       branchId: station.branchId,
       stationName: station.stationName,
       heartbeatTtlSec: station.heartbeatTtlSec,
-      routingPolicy: {
-        billDocumentTransport: 'USB_COM',
-        kotBluetoothName: AUTHORIZED_KOT_BLUETOOTH_NAME,
-        forbiddenKotNames: ['JP80M_02DC'],
-        crossFallbackAllowed: false,
-      },
+      routingPolicy: { ...routingPolicy(tenantId), forbiddenKotNames: [] },
     });
   });
 
@@ -601,6 +621,7 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
     if (typeof body.lanEndpointUrl === 'string') station.lanEndpointUrl = body.lanEndpointUrl;
     if (typeof body.agentVersion === 'string') station.agentVersion = body.agentVersion;
 
+    fallbackEnabled(tenantId);
     const result = processAgentHeartbeat(state, {
       station,
       devices: Array.isArray(body.devices) ? body.devices : [],
@@ -610,6 +631,7 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
       stationId: station.id,
       serverTime: new Date().toISOString(),
       mirroredDevices: result.mirroredDevices,
+      routingPolicy: routingPolicy(tenantId),
     });
   });
 
@@ -629,6 +651,7 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
       branchId: station.branchId,
       stationId: station.id,
       connectedDeviceIds,
+      fallbackEnabled: fallbackEnabled(tenantId),
     });
     res.json(result);
   });
@@ -732,6 +755,7 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
         kitchenName: item.kitchenName,
         payloadBase64: item.payloadBase64,
         copyNumber: item.copyNumber ?? 1,
+        fallbackEnabled: fallbackEnabled(tenantId),
       });
       if (!enq.ok) continue;
       const alreadyRecorded = enq.job.state === 'ACKED';

@@ -38,10 +38,13 @@ test('kitchen assigned printer syncs transport and IP', () => {
   assert.equal(synced.kotPrinterIp, '10.0.0.9');
 });
 
-test('hardware UI has add kitchen/printer and routing dropdowns, no dialog print', () => {
+test('hardware UI has add kitchen/printer, no routing dropdowns (owner removed), no dialog print', () => {
   const ui = read('src/components/HardwareHubView.tsx');
-  for (const label of ['Add Kitchen', 'Add Printer', 'POS Receipt Printer', 'Default KOT Printer', 'Label Printer', 'Kitchen printer', 'Add Station']) {
+  for (const label of ['Add Kitchen', 'Add Printer', 'Kitchen printer', 'Add Station', 'Change Printer']) {
     assert.ok(ui.includes(label), label);
+  }
+  for (const removed of ['Default KOT Printer', 'Label Printer']) {
+    assert.ok(!ui.includes(removed), removed);
   }
   assert.ok(!ui.includes('window.print'));
 });

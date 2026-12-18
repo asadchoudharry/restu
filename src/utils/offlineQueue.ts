@@ -119,7 +119,7 @@ export async function flushOfflineLanQueue(): Promise<{
 
   for (const endpoint of candidates) {
     try {
-      const res = await fetch(endpoint, {
+      const res = await fetch(endpoint, { signal: AbortSignal.timeout(8000),
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ items: queue }),
@@ -166,7 +166,7 @@ export function installAutoOfflineLanSync(
     if (getOfflineLanQueue().length > 0) {
       triggerSync();
     }
-  }, 20_000);
+  }, 8_000);
   return () => {
     window.removeEventListener('online', triggerSync);
     window.clearInterval(interval);

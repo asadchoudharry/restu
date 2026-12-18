@@ -26,6 +26,12 @@ import { formatMoney } from '../utils/money.ts';
 import { playClickTone, playOrderBell, playWaiterReadyAlert, speakAnnouncement } from '../utils/sound.ts';
 import { OrderViewModal } from './OrderViewModal.tsx';
 import { hardwareHub } from '../lib/hardware-hub.ts';
+import {
+  connectToRestaurantNetwork,
+  EdgeHubError,
+  postEdgeOrder,
+  pushMenuSnapshotThrottled,
+} from '../lib/edge-hub.ts';
 
 interface Props {
   ctx: SystemContextPayload;
@@ -59,12 +65,44 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
   const submissionRef = useRef<{ signature: string; key: string } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [orderViewOpen, setOrderViewOpen] = useState(false);
+  const [edgeConnectState, setEdgeConnectState] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle');
   const [editingNoteLineId, setEditingNoteLineId] = useState<string | null>(null);
+  // Draft of the already-sent bill while the waiter edits it. Null = no
+  // edit in progress; Save Bill posts it back onto the SAME open order.
+  const [sentDraft, setSentDraft] = useState<OrderItem[] | null>(null);
+  const [sentDraftOrderId, setSentDraftOrderId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
 
   const showToast = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(null), 3200);
+  };
+
+  // While online, keep the Cashier PC Edge Hub's menu/settings snapshot
+  // fresh (light + throttled inside) so offline orders price correctly.
+  useEffect(() => {
+    void pushMenuSnapshotThrottled(ctx);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ctx.snapshotVersion]);
+
+  // User-gesture LAN health call: this is what makes Chrome show the
+  // Local Network Access permission prompt before an offline order
+  // depends on it.
+  const handleConnectRestaurantNetwork = async () => {
+    if (edgeConnectState === 'connecting') return;
+    setEdgeConnectState('connecting');
+    try {
+      await connectToRestaurantNetwork(ctx);
+      setEdgeConnectState('connected');
+      showToast('Restaurant network se connect ho gaya — Cashier PC mil gaya (offline order chalega).');
+    } catch (err) {
+      setEdgeConnectState('error');
+      showToast(
+        err instanceof EdgeHubError
+          ? err.message
+          : 'Cashier PC se rabta nahi hua — restaurant Wi-Fi check karein.'
+      );
+    }
   };
 
   const selectedTable: FloorTable | undefined = useMemo(
@@ -246,6 +284,94 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
     setCart((prev) => prev.filter((l) => l.lineId !== lineId));
   };
 
+  const sentDraftItems = sentDraft && sentDraftOrderId === activeTableSentOrder?.id
+    ? sentDraft
+    : activeTableSentOrder?.items || [];
+  const sentEditDirty = Boolean(
+    sentDraft &&
+      sentDraftOrderId === activeTableSentOrder?.id &&
+      JSON.stringify(sentDraft.map((l) => `${l.lineId}:${l.qty}`).sort()) !==
+        JSON.stringify((activeTableSentOrder?.items || []).map((l) => `${l.lineId}:${l.qty}`).sort())
+  );
+  const adjustSentQty = (lineId: string, delta: number) => {
+    const base = sentDraftItems.map((l) => ({ ...l }));
+    setSentDraftOrderId(activeTableSentOrder?.id || null);
+    setSentDraft(
+      base
+        .map((l) => (l.lineId === lineId ? { ...l, qty: Math.round((l.qty + delta) * 100) / 100 } : l))
+        .filter((l) => l.qty > 0)
+    );
+  };
+  const removeSentLine = (lineId: string) => {
+    setSentDraftOrderId(activeTableSentOrder?.id || null);
+    setSentDraft(sentDraftItems.filter((l) => l.lineId !== lineId).map((l) => ({ ...l })));
+  };
+
+  // Save the edited open bill: same order, status stays, pay is not
+  // forced, KOT only for new/increased items (+ CANCEL lines).
+  const saveEditedBill = async () => {
+    if (!selectedTable || !activeTableSentOrder || busy) return;
+    const items = [...sentDraftItems, ...cart];
+    if (items.length === 0) {
+      showToast('Bill khali nahi ho sakta — kam az kam ek item rakhein.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await fetch('/api/v1/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          idempotencyKey: `waiter-edit-${activeTableSentOrder.id}-${items.map((c) => `${c.itemId}:${c.qty}:${c.courseNo || 1}:${c.seatNo || 1}:${c.note || ''}`).sort().join('|')}`,
+          heldOrderId: activeTableSentOrder.id,
+          channel: 'DINE_IN',
+          tableId: selectedTable.id,
+          guestsCount: persons,
+          occupiedSeatNos: occupiedSeats,
+          items,
+          mode: 'SAVE',
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.message || 'Bill save nahi hua.');
+        return;
+      }
+      onContextUpdate(data.context);
+      setSentDraft(null);
+      setSentDraftOrderId(null);
+      setCart([]);
+      setOrderViewOpen(false);
+      const kotCount = Array.isArray(data.kotItems) ? data.kotItems.length : 0;
+      if (kotCount > 0) {
+        const kdsModuleActive = ctx.modules.some((m) => m.id === 'M-01' && m.active);
+        void hardwareHub.printOrderKots(
+          {
+            orderNumber: data.order.orderNumber,
+            channel: data.order.channel,
+            tableName: data.order.tableName || selectedTable.name,
+            waiterOrCashier: ctx.user?.name || 'Waiter',
+            items: data.kotItems,
+            orderNote: data.order.orderNote,
+          },
+          ctx.branchName,
+          ctx.enterpriseProfile?.kitchens,
+          kdsModuleActive,
+          Boolean(ctx.enterpriseProfile?.printStationEnabled)
+        );
+      }
+      showToast(
+        kotCount > 0
+          ? `Bill ${data.order.orderNumber} save ho gaya — KOT sirf naye/changed items ka gaya.`
+          : `Bill ${data.order.orderNumber} save ho gaya.`
+      );
+    } catch {
+      showToast('Bill save nahi hua — internet check karke dobara Save dabayein.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const saveLineNote = (lineId: string, note: string) => {
     setCart((prev) =>
       prev.map((l) => (l.lineId === lineId ? { ...l, note: note.trim() || undefined } : l))
@@ -281,32 +407,96 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
     sendingRef.current = true;
     const signature = `${selectedTable.id}|${cart.map((c) => `${c.itemId}:${c.qty}:${c.courseNo || 1}:${c.seatNo || 1}:${c.note || ''}`).sort().join('|')}`;
     if (submissionRef.current?.signature !== signature) {
-      submissionRef.current = { signature, key: `waiter-${Date.now()}-${Math.random().toString(36).slice(2, 9)}` };
+      // One UUID for both routes: cloud idempotency key AND Edge Hub
+      // uuid — the same order can never land twice after sync.
+      const uuid =
+        typeof crypto !== 'undefined' && 'randomUUID' in crypto
+          ? crypto.randomUUID()
+          : `waiter-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+      submissionRef.current = { signature, key: uuid };
     }
+    const orderUuid = submissionRef.current.key;
     setBusy(true);
-    try {
-      const res = await fetch('/api/v1/orders', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          idempotencyKey: submissionRef.current.key,
-          // Add-on items merge into the table's existing open order.
-          heldOrderId: activeTableSentOrder?.id || undefined,
-          appendItems: Boolean(activeTableSentOrder),
-          channel: 'DINE_IN',
+
+    // Internet down / cloud unreachable: the order goes over the router
+    // LAN to the Cashier PC Edge Hub instead of dying on the phone.
+    const sendViaEdgeHub = async (): Promise<boolean> => {
+      try {
+        const edge = await postEdgeOrder(ctx, {
+          uuid: orderUuid,
           tableId: selectedTable.id,
-          guestsCount: persons,
-          occupiedSeatNos: occupiedSeats,
+          tableName: selectedTable.name,
           items: cart,
-          mode: 'FIRE',
-        }),
-      });
-      const data = await res.json();
+          waiterName: ctx.user?.name || 'Waiter',
+          orderType: 'DINE_IN',
+        });
+        playOrderBell();
+        submissionRef.current = null;
+        setCart([]);
+        setActiveCourse(1);
+        setOrderViewOpen(false);
+        showToast(
+          edge.offNumber
+            ? `Cashier PC ko bhej diya (offline) · ${edge.offNumber}`
+            : 'Cashier PC ko bhej diya (offline)'
+        );
+        return true;
+      } catch (err) {
+        // Cart stays on the pad with the same UUID — retry cannot duplicate.
+        showToast(
+          err instanceof EdgeHubError
+            ? `Order nahi gaya — ${err.message}`
+            : 'Order nahi gaya — Cashier PC se rabta nahi. "Connect to Restaurant Network" dabayein.'
+        );
+        return false;
+      }
+    };
+
+    try {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        await sendViaEdgeHub();
+        return;
+      }
+      // Hard timeout: internet down but router LAN up leaves a plain
+      // fetch hanging — the waiter must reach the Edge Hub fallback.
+      const abort = new AbortController();
+      const abortTimer = window.setTimeout(() => abort.abort(), 12000);
+      let res: Response;
+      try {
+        res = await fetch('/api/v1/orders', {
+          method: 'POST',
+          signal: abort.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            idempotencyKey: orderUuid,
+            // Add-on items merge into the table's existing open order.
+            heldOrderId: activeTableSentOrder?.id || undefined,
+            appendItems: Boolean(activeTableSentOrder),
+            channel: 'DINE_IN',
+            tableId: selectedTable.id,
+            guestsCount: persons,
+            occupiedSeatNos: occupiedSeats,
+            items: cart,
+            mode: 'FIRE',
+          }),
+        });
+      } catch {
+        await sendViaEdgeHub();
+        return;
+      } finally {
+        window.clearTimeout(abortTimer);
+      }
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (res.status >= 502) {
+          await sendViaEdgeHub();
+          return;
+        }
         showToast(data.message || 'Could not send order to kitchen.');
         return;
       }
       playOrderBell();
+      submissionRef.current = null;
       onContextUpdate(data.context);
       if (data.duplicate || data.idempotentHit) {
         setCart([]);
@@ -508,6 +698,25 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
 
         {/* Right Controls: Dedicated Order View Button + Voice Toggle + Desktop Tabs */}
         <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={() => void handleConnectRestaurantNetwork()}
+            disabled={edgeConnectState === 'connecting'}
+            className={`flex min-h-[38px] items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-extrabold transition cursor-pointer shadow-sm disabled:opacity-60 ${
+              edgeConnectState === 'connected'
+                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/40'
+                : edgeConnectState === 'error'
+                  ? 'bg-red-500/15 text-red-300 border border-red-500/40'
+                  : 'bg-slate-800 text-slate-200 hover:bg-slate-700 border border-slate-700'
+            }`}
+            title="Cashier PC (Edge Hub) se LAN par connect karein — Chrome Local Network permission mangega"
+          >
+            {edgeConnectState === 'connecting'
+              ? 'Connecting…'
+              : edgeConnectState === 'connected'
+                ? 'Restaurant Network: Connected'
+                : 'Connect to Restaurant Network'}
+          </button>
           <button
             type="button"
             onClick={() => setOrderViewOpen(true)}
@@ -1244,6 +1453,20 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
                         >
                           <Eye className="w-3.5 h-3.5 text-emerald-600" /> Order View
                         </button>
+                        {ord && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedTableId(tbl.id);
+                              setSentDraft(null);
+                              setSentDraftOrderId(null);
+                              setOrderViewOpen(true);
+                            }}
+                            className="flex-1 py-2 px-3 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1 cursor-pointer"
+                          >
+                            Edit Bill
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={busy}
@@ -1344,13 +1567,17 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
         subtitle={`${selectedTable?.zone || 'Dine-In'} · Server: ${ctx.user?.name || 'Waiter'}`}
         currency={ctx.currency}
         unsentItems={cart}
-        sentOrder={activeTableSentOrder}
+        sentOrder={activeTableSentOrder ? { ...activeTableSentOrder, items: sentDraftItems } : null}
         guestsCount={persons}
         isWithoutTax={isWithoutTaxBusiness}
         estimatedTaxPaisa={0}
         busy={busy}
         onAdjustQty={adjustQty}
         onRemoveLine={removeLine}
+        onAdjustSentQty={activeTableSentOrder ? adjustSentQty : undefined}
+        onRemoveSentLine={activeTableSentOrder ? removeSentLine : undefined}
+        onSaveSentEdits={activeTableSentOrder ? () => void saveEditedBill() : undefined}
+        sentEditDirty={sentEditDirty || cart.length > 0}
         onFireToKitchen={cart.length > 0 ? () => void sendOrderAndStay() : undefined}
         onProceedToPay={
           selectedTable && (cart.length > 0 || activeTableSentOrder)

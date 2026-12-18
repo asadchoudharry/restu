@@ -54,6 +54,9 @@ interface DurableJobRow {
   documentType: string;
   sourceId: string;
   kitchenName?: string;
+  printedOnPrinterName?: string;
+  printedOnTransport?: string;
+  usedFallback?: boolean;
   state: 'QUEUED' | 'CLAIMED' | 'SENDING' | 'ACKED' | 'FAILED' | 'UNKNOWN' | 'CANCELLED';
   attempts: number;
   lastError?: string;
@@ -87,6 +90,7 @@ export const PrintAgentStatusPanel: React.FC<PrintAgentStatusPanelProps> = ({ us
   const [stationNameInput, setStationNameInput] = useState('Cashier Counter PC');
   const [enrollmentCode, setEnrollmentCode] = useState<{ code: string; expiresAt: string } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const [printerFallbackOn, setPrinterFallbackOn] = useState<boolean>(true);
 
   const loadStatus = useCallback(async () => {
     setLoading(true);
@@ -99,6 +103,9 @@ export const PrintAgentStatusPanel: React.FC<PrintAgentStatusPanelProps> = ({ us
       if (devRes.ok) {
         const d = await devRes.json();
         setDevices(Array.isArray(d.devices) ? d.devices : []);
+        if (typeof d.routingPolicy?.printerFallbackEnabled === 'boolean') {
+          setPrinterFallbackOn(d.routingPolicy.printerFallbackEnabled);
+        }
       }
       if (stnRes.ok) {
         const s = await stnRes.json();
@@ -171,7 +178,7 @@ export const PrintAgentStatusPanel: React.FC<PrintAgentStatusPanelProps> = ({ us
         setMessage(
           action === 'MARK_PRINTED'
             ? 'Job marked as printed after operator check.'
-            : 'Controlled reprint queued for the locked printer.'
+            : 'Controlled reprint queued — primary printer pehle, fallback setting ke mutabiq doosra printer bhi chal sakta hai.'
         );
         void loadStatus();
       }
@@ -205,7 +212,7 @@ export const PrintAgentStatusPanel: React.FC<PrintAgentStatusPanelProps> = ({ us
         </button>
       </div>
 
-      {/* Locked Deterministic Routing Policy (Read-Only — No Routing Dropdowns) */}
+      {/* Routing policy: owner-set primary pehle, fallback setting Hardware se (read-only yahan) */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 flex items-center gap-3">
           <Usb className="w-4 h-4 text-slate-700 shrink-0" />
@@ -213,11 +220,13 @@ export const PrintAgentStatusPanel: React.FC<PrintAgentStatusPanelProps> = ({ us
             <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
               Bills, Pre-Bills & Z-Reports
               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-semibold">
-                <Lock className="w-2.5 h-2.5" /> Locked
+                {printerFallbackOn ? 'Fallback ON' : <><Lock className="w-2.5 h-2.5" /> Fallback OFF</>}
               </span>
             </div>
             <div className="text-[11px] text-slate-600">
-              Attached USB / COM receipt printer only. No Bluetooth or browser print fallback.
+              {printerFallbackOn
+                ? 'Owner-set receipt printer pehle (aam tor par USB). Wo band/na mile to bill/Z doosre available printer (Bluetooth/LAN) par print hoga — kis printer par gaya, job mein saaf likha ayega. Browser print dialog kabhi nahi khulta.'
+                : 'Attached USB / COM receipt printer only. Printer fallback OFF hai (Hardware settings), is liye Bluetooth/LAN par nahi jayega.'}
             </div>
           </div>
         </div>
@@ -227,11 +236,13 @@ export const PrintAgentStatusPanel: React.FC<PrintAgentStatusPanelProps> = ({ us
             <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
               Kitchen Order Tickets (KOT)
               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-100 text-blue-800 text-[10px] font-semibold">
-                <Lock className="w-2.5 h-2.5" /> JP80M_A6CF Only
+                {printerFallbackOn ? 'Fallback ON' : <><Lock className="w-2.5 h-2.5" /> Kitchen Bluetooth Only</>}
               </span>
             </div>
             <div className="text-[11px] text-slate-600">
-              Bluetooth kitchen printer JP80M_A6CF only. Never routes to USB or JP80M_02DC.
+              {printerFallbackOn
+                ? 'KOT pehle us kitchen ke admin-saved printer par jata hai. Wo band/na mile to doosre available printer (USB/LAN) par print hoga — kis printer par gaya, job mein saaf likha ayega.'
+                : 'KOT sirf us kitchen ke admin-saved Bluetooth printer par jata hai. Printer fallback OFF hai (Hardware settings).'}
             </div>
           </div>
         </div>
@@ -349,6 +360,9 @@ export const PrintAgentStatusPanel: React.FC<PrintAgentStatusPanelProps> = ({ us
                   <span className="font-bold text-slate-900">{job.documentType}</span>
                   <span className="text-slate-600"> • Ref {job.sourceId}</span>
                   {job.kitchenName && <span className="text-slate-500"> • {job.kitchenName}</span>}
+                  {job.printedOnPrinterName && (
+                    <span className="text-slate-500"> • {job.usedFallback ? 'Fallback printer: ' : 'Printer: '}{job.printedOnPrinterName}{job.printedOnTransport ? ` (${job.printedOnTransport})` : ''}</span>
+                  )}
                 </div>
                 <div className="flex items-center gap-2">
                   <button

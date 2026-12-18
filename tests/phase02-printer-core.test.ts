@@ -262,10 +262,11 @@ test('Phase 02: crash before send retries safely; crash after send becomes UNKNO
   }
 });
 
-test('Phase 02: hard routing locks — zero cross-fallback, JP80M_02DC blocked, WAN 9100 blocked, multi-device selection', () => {
+test('Phase 02: printer fallback default ON, OFF par sakht rule, admin-saved KOT name, WAN 9100 blocked', () => {
   const state = freshState();
 
-  // JP80M_02DC must NEVER be registered as KOT printer
+  // Admin-saved KOT name is authoritative (owner 2026-12-18): any
+  // Bluetooth printer the admin saves for a kitchen may be its KOT printer.
   const badKot = registerPrintDevice(state, {
     tenantId: TENANT,
     branchId: BRANCH,
@@ -275,8 +276,7 @@ test('Phase 02: hard routing locks — zero cross-fallback, JP80M_02DC blocked, 
     purpose: 'KOT_KITCHEN',
     bluetoothName: 'JP80M_02DC',
   });
-  assert.equal(badKot.ok, false);
-  if (!badKot.ok) assert.equal(badKot.error, 'FORBIDDEN_KOT_PRINTER_JP80M_02DC');
+  assert.equal(badKot.ok, true);
 
   // WAN inbound port-forwarding 9100 must NEVER be allowed
   const badWan = registerPrintDevice(state, {
@@ -291,7 +291,8 @@ test('Phase 02: hard routing locks — zero cross-fallback, JP80M_02DC blocked, 
   assert.equal(badWan.ok, false);
   if (!badWan.ok) assert.equal(badWan.error, 'WAN_INBOUND_PORT_FORWARD_FORBIDDEN');
 
-  // USB absent + Bluetooth JP80M_A6CF connected -> BILL stays queued (no cross-fallback)
+  // USB absent + Bluetooth connected: fallback OFF ho to BILL queued
+  // rehta hai (sakht rule); default ON ho to Bluetooth par print hota hai.
   const bt = makeBtKotDevice(state, true, AUTHORIZED_KOT_BLUETOOTH_NAME, '1');
   const lan = registerPrintDevice(state, {
     tenantId: TENANT,
@@ -316,16 +317,34 @@ test('Phase 02: hard routing locks — zero cross-fallback, JP80M_02DC blocked, 
     sourceId: 'ORD-NO-USB',
     payloadBase64: Buffer.from('BILL').toString('base64'),
   });
-  const billClaimNoUsb = claimNextPrintJob(state, {
+  const billClaimFallbackOff = claimNextPrintJob(state, {
+    branchId: BRANCH,
+    stationId: 'stn-1',
+    connectedDeviceIds: [bt.id, ...(lan.ok ? [lan.device.id] : [])],
+    fallbackEnabled: false,
+  });
+  assert.equal(billClaimFallbackOff.job, null);
+  assert.match(billClaimFallbackOff.waitingReason || '', /fallback is OFF/);
+
+  const billClaimFallbackOn = claimNextPrintJob(state, {
     branchId: BRANCH,
     stationId: 'stn-1',
     connectedDeviceIds: [bt.id, ...(lan.ok ? [lan.device.id] : [])],
   });
-  assert.equal(billClaimNoUsb.job, null);
+  assert.ok(billClaimFallbackOn.job);
+  assert.equal(billClaimFallbackOn.job!.usedFallback, true);
+  assert.ok(billClaimFallbackOn.job!.printedOnPrinterName);
 
-  // Now connect two USB devices + a second BT auxiliary device -> BILL routes strictly to USB
+  // Primary USB connected ho to BILL hamesha primary par, fallback par nahi.
   const usb1 = makeUsbBillDevice(state, '1', true);
   const usb2 = makeUsbBillDevice(state, '2', true);
+  enqueueDurablePrintJob(state, {
+    tenantId: TENANT,
+    branchId: BRANCH,
+    documentType: 'BILL',
+    sourceId: 'ORD-WITH-USB',
+    payloadBase64: Buffer.from('BILL').toString('base64'),
+  });
   const billClaimWithUsb = claimNextPrintJob(state, {
     branchId: BRANCH,
     stationId: 'stn-1',
@@ -333,6 +352,7 @@ test('Phase 02: hard routing locks — zero cross-fallback, JP80M_02DC blocked, 
   });
   assert.ok(billClaimWithUsb.job);
   assert.equal(billClaimWithUsb.job!.targetDeviceId, usb1.id);
+  assert.equal(billClaimWithUsb.job!.usedFallback, false);
 
   // Stale heartbeat -> NOT_CONNECTED with lastConnectedAt preserved
   const stale = evaluateDeviceLiveStatus(usb1, Date.now() + 120_000);
