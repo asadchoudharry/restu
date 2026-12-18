@@ -26,7 +26,7 @@ export interface TenantSummary {
 export interface BranchIntegrationConfig {
   id: string;
   providerId: string;
-  category: 'PAYMENT' | 'FISCAL' | 'WHATSAPP' | 'NVR' | 'AGGREGATOR';
+  category: 'PAYMENT' | 'FISCAL' | 'WHATSAPP' | 'NVR' | 'AGGREGATOR' | 'AI';
   endpointUrl: string;
   merchantId: string;
   secretPreview?: string;
@@ -530,6 +530,7 @@ export interface Order {
   refundReason?: string;
   refundedAt?: string;
   refundedTotalPaisa?: number;
+  refundMethod?: TenderMethod;
   refundedLineQuantities?: Record<string, number>;
   cashTaxPaisa?: number;
   digitalTaxPaisa?: number;
@@ -549,6 +550,7 @@ export interface KdsTicket {
   orderNumber: string;
   channel: OrderChannel;
   tableName?: string;
+  tableLocation?: string;
   waiterOrCashier: string;
   stationFilter: string;
   status: 'ACTIVE' | 'HOLD_FOR_RIDER' | 'HELD_COURSE' | 'BUMPED';
@@ -794,7 +796,7 @@ export interface CorporateAccount {
 
 export interface CashEvent {
   id: string;
-  type: 'PAY_IN' | 'PAY_OUT' | 'MANDI_BUY' | 'NO_SALE';
+  type: 'PAY_IN' | 'PAY_OUT' | 'MANDI_BUY' | 'NO_SALE' | 'SAFE_DROP';
   amountPaisa: number;
   reason: string;
   reasonCode?: string;
@@ -881,6 +883,15 @@ export interface ShiftState {
   openingVariancePaisa?: number | null;
   hygieneChecklistDone: boolean;
   hygieneSignedBy?: string;
+  drawerName?: string;
+  assignedTo?: string;
+  countInSignedBy?: string;
+  countInAt?: string;
+  xReportCount?: number;
+  version?: number;
+  leaseId?: string;
+  businessDate?: string;
+  openingFundingSource?: 'SAFE' | 'BANK' | 'OWNER' | 'RETAINED_COUNTER';
 }
 
 export interface ZReportSnapshot {
@@ -911,10 +922,44 @@ export interface ZReportSnapshot {
   retainedFloatPaisa?: number;
   nextOpeningFloatPaisa?: number;
   cashEvents?: CashEvent[];
-  cashHandover?: { destination: 'OWNER' | 'BANK' | 'SAFE' | 'COUNTER'; recipientName: string; amountPaisa: number; retainedPaisa: number };
+  cashHandover?: { destination: 'OWNER' | 'BANK' | 'SAFE' | 'COUNTER'; recipientName: string; entityId?: string; entityName?: string; accountCode?: string; accountName?: string; amountPaisa: number; retainedPaisa: number };
   approvedBy?: string;
+  drawerName?: string;
+  countInSignedBy?: string;
+  countOutSignedBy?: string;
+  noSaleCount?: number;
+  safeDropMidShiftPaisa?: number;
+  openOrdersOverride?: string;
   idempotencyKey?: string;
   journalId: string;
+  serviceChargePaisa?: number;
+  refundsTotalPaisa?: number;
+  cashRefundsPaisa?: number;
+  grossSalesBeforeRefundPaisa?: number;
+  netSalesAfterRefundPaisa?: number;
+  businessDate?: string;
+  reprintCount?: number;
+  tendersBreakdown?: {
+    cashAppliedPaisa: number;
+    cardPaisa: number;
+    raastPaisa: number;
+    foodpandaPaisa: number;
+    jazzcashPaisa: number;
+    easypaisaPaisa: number;
+    udhaarPaisa: number;
+    otherDigitalPaisa: number;
+  };
+  tenderReconciliations?: Array<{
+    method: 'CARD' | 'RAAST' | 'FOODPANDA' | 'JAZZCASH' | 'EASYPAISA';
+    expectedPaisa: number;
+    declaredPaisa: number;
+    variancePaisa: number;
+    commissionPaisa?: number;
+    netSettlementPaisa?: number;
+    settlementRef?: string;
+    reconciledBy: string;
+    reconciledAt: string;
+  }>;
 }
 
 export interface JournalLine {
@@ -1010,6 +1055,11 @@ export interface BusinessBrandingProfile {
   receiptHeader?: string;
   receiptFooter?: string;
   receiptTemplateDesign?: 'CLASSIC' | 'CENTERED' | 'MINIMAL';
+  printDesigner?: string;
+  printDesignerKot?: string;
+  menuUrl?: string;
+  wifiQrText?: string;
+  paymentQrText?: string;
   a4TemplateDesign?: 'CLASSIC' | 'MODERN' | 'MINIMAL';
   a4HeaderText?: string;
   a4FooterText?: string;
@@ -1113,6 +1163,7 @@ export interface EnterpriseState {
     lastHeartbeatSec: number;
     lastHeartbeatAt?: string;
   }[];
+  networkSettings?: { routerIp: string; hubLanUrl: string; wanUrl: string; dhcpReserved: boolean; updatedAt?: string };
   supplierPOs: {
     id: string;
     poNumber: string;
@@ -1247,6 +1298,10 @@ export interface PrintSpoolJob {
 
 export interface KotPrintJob {
   id: string;
+  // KOT = kitchen ticket; RECEIPT = paid bill receipt printed by the
+  // cashier Print Station on the POS receipt printer.
+  kind?: 'KOT' | 'RECEIPT';
+  receiptOrder?: Order;
   dedupeKey: string;
   orderId: string;
   orderNumber: string;
@@ -1255,11 +1310,12 @@ export interface KotPrintJob {
   printerId?: string;
   channel: string;
   tableName?: string;
+  tableLocation?: string;
   waiterOrCashier: string;
   items: OrderItem[];
   orderNote?: string;
   branchName: string;
-  status: 'QUEUED' | 'CLAIMED' | 'PRINTED' | 'FAILED';
+  status: 'QUEUED' | 'CLAIMED' | 'PRINTED' | 'FAILED' | 'CANCELLED';
   attempts: number;
   claimedBy?: string;
   claimedAt?: string;

@@ -13,6 +13,8 @@ import { ALL_KITCHEN_STATIONS, assignStationToKitchen, hardwareHub, kitchenWithP
 import type { KitchenProfile, PrintRoutingConfig, PrinterProfile } from '../types/rektrs.ts';
 import { BarcodeScannerModal } from './BarcodeScannerModal.tsx';
 import { PrintFieldSelectionPanel } from './PrintFieldSelectionPanel.tsx';
+import { PrintDesignerStudio } from './PrintDesignerStudio.tsx';
+import { PrintAgentStatusPanel } from './PrintAgentStatusPanel.tsx';
 import { formatPKR } from '../utils/money.ts';
 import { buildA4FooterHtml, buildA4LetterheadHtml, printA4TableDocument, sanitizeA4PrintSettings, setA4PrintSettings } from '../utils/printDocument.ts';
 
@@ -78,6 +80,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
           receiptPrinter?.transport === 'LAN'
         );
       }
+      hardwareHub.setPrintRoutingConfig(printers, printRouting, synced);
       const res = await fetch('/api/v1/enterprise/business-profile', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -198,6 +201,10 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
         {/* Device setup lives in Hardware & Peripherals only; Print Centre
             holds templates, bill fields and print history. */}
         {!isPrintCentre && (
+          <PrintAgentStatusPanel userRole={ctx.user?.role} />
+        )}
+
+        {!isPrintCentre && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
           {/* Device 1: ESC/POS Thermal Printer */}
           <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between space-y-4 min-w-0">
@@ -265,7 +272,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                       onChange={async (e) => {
                         const next = e.target.checked;
                         hardwareHub.setKdsDisplayEnabled(next);
-                        const res = await fetch('/api/v1/enterprise/business-profile', {
+      const res = await fetch('/api/v1/enterprise/business-profile', {
                           method: 'PUT',
                           headers: { 'Content-Type': 'application/json' },
                           body: JSON.stringify({ kdsDisplayEnabled: next }),
@@ -294,7 +301,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                         type="checkbox"
                         checked={Boolean(ctx.enterpriseProfile?.printStationEnabled)}
                         onChange={async (e) => {
-                          const res = await fetch('/api/v1/enterprise/business-profile', {
+      const res = await fetch('/api/v1/enterprise/business-profile', {
                             method: 'PUT',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({ printStationEnabled: e.target.checked }),
@@ -355,34 +362,31 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
                         {printer.transport === 'USB' && (
                           <span className="inline-flex items-center gap-1.5">
                             <button type="button" onClick={async () => { const res = await hardwareHub.connectUsbPrinter(); notify(res.message); }} className="h-7 px-2.5 bg-emerald-700 text-white text-[11px] font-semibold rounded cursor-pointer">Connect USB Printer</button>
-                            <span className="text-[11px] font-semibold text-slate-500">{hw.usbPrinterConnected ? `USB Connected: ${hw.usbPrinterName}` : 'USB not connected — POS bill Bluetooth par nahi jayega'}</span>
+                            <button type="button" onClick={async () => { const res = await hardwareHub.connectSerialPrinter(); notify(res.message); }} className="h-7 px-2.5 bg-slate-900 text-white text-[11px] font-semibold rounded cursor-pointer">Connect USB Serial (COM)</button>
+                            <span className="text-[11px] font-semibold text-slate-500">{hw.usbPrinterConnected ? `USB Connected: ${hw.usbPrinterName}` : 'USB not connected — pehle Connect USB, na aye to Connect USB Serial (COM)'}</span>
                           </span>
                         )}
-                        {printer.transport === 'BLUETOOTH' && (<>
-                          <button type="button" onClick={async () => { const res = await hardwareHub.connectBluetoothPrinter(); if (res.ok) updatePrinter(printer.id, { bluetoothPrinterName: hardwareHub.getState().bluetoothPrinterName }); notify(res.message); }} className="h-7 px-2.5 bg-slate-900 text-white text-[11px] font-semibold rounded cursor-pointer">{printer.bluetoothPrinterName ? `Pair again: ${printer.bluetoothPrinterName}` : printer.kind === 'KOT' ? 'Pair Bluetooth Kitchen Printer (KOT only)' : 'Pair Bluetooth Printer'}</button>
-                          <span className="text-[11px] font-semibold text-slate-500">{printer.bluetoothPrinterName ? (hardwareHub.bluetoothPrinterStatus(printer.bluetoothPrinterName) ? 'Connected' : 'Paired — reconnects automatically') : hardwareHub.isWebBluetoothSupported() ? 'Not paired yet' : 'Web Bluetooth unavailable in this browser'}</span>
-                        </>)}
+                        {printer.transport === 'BLUETOOTH' && (() => {
+                          const btConnected = printer.bluetoothPrinterName ? hardwareHub.bluetoothPrinterStatus(printer.bluetoothPrinterName) : false;
+                          const btProfile = hw.bluetoothPrinters.find((b) => b.name === printer.bluetoothPrinterName);
+                          return (<>
+                          <span className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full text-[11px] font-bold ${btConnected ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-800'}`}>
+                            <span className={`w-2 h-2 rounded-full ${btConnected ? 'bg-emerald-600' : 'bg-red-600'}`} />
+                            {printer.bluetoothPrinterName ? (btConnected ? `Connected — ${printer.bluetoothPrinterName}` : `Not connected — ${printer.bluetoothPrinterName} (auto-reconnecting)`) : hardwareHub.isWebBluetoothSupported() ? 'Not paired yet' : 'Web Bluetooth unavailable in this browser'}
+                          </span>
+                          {!btConnected && (
+                            <button type="button" onClick={async () => { const res = await hardwareHub.connectBluetoothPrinter(printer.bluetoothPrinterName || undefined); if (res.ok) updatePrinter(printer.id, { bluetoothPrinterName: hardwareHub.getState().bluetoothPrinterName }); notify(res.message); }} className="h-7 px-2.5 bg-slate-900 text-white text-[11px] font-semibold rounded cursor-pointer">{printer.bluetoothPrinterName ? `Pair once: ${printer.bluetoothPrinterName}` : printer.kind === 'KOT' ? 'Pair Bluetooth Kitchen Printer (KOT only)' : 'Pair Bluetooth Printer'}</button>
+                          )}
+                          {btProfile?.lastConnectedAt && <span className="text-[11px] font-semibold text-slate-500">Last connected {new Date(btProfile.lastConnectedAt).toLocaleTimeString()}</span>}
+                          </>);
+                        })()}
                         <select value={printer.paperWidth || '80mm'} onChange={(e) => updatePrinter(printer.id, { paperWidth: e.target.value as PrinterProfile['paperWidth'] })} className="h-7 px-1.5 border border-slate-300 rounded text-xs font-semibold" aria-label="Paper width">
                           <option value="80mm">80mm</option><option value="72mm">72mm</option><option value="58mm">58mm</option>
                         </select>
                         <button type="button" onClick={() => setPrinters((p) => p.filter((x) => x.id !== printer.id))} className="h-7 px-2 text-[11px] font-bold text-red-700 cursor-pointer">Remove</button>
                       </div>
                     ))}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2.5 bg-slate-50 border border-slate-200 rounded-lg">
-                      {([
-                        ['receiptPrinterId', 'POS Receipt Printer', 'RECEIPT'],
-                        ['preBillPrinterId', 'Pre-Bill Printer', 'RECEIPT'],
-                        ['defaultKotPrinterId', 'Default KOT Printer', 'KOT'],
-                        ['labelPrinterId', 'Label Printer', 'LABEL'],
-                        ['zReportPrinterId', 'Z Report Printer', 'RECEIPT'],
-                      ] as const).map(([key, label, kind]) => (
-                        <label key={key} className="text-[11px] font-bold text-slate-600">{label}
-                          <select value={printRouting[key] || ''} onChange={(e) => setPrintRouting((r) => ({ ...r, [key]: e.target.value }))} className="mt-1 w-full h-8 px-2 bg-white border border-slate-300 rounded text-xs font-semibold" aria-label={label}>
-                            {(printersForKind(printers, kind).length ? printersForKind(printers, kind) : printers.filter((p) => p.enabled)).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-                          </select>
-                        </label>
-                      ))}
-                    </div>
+                    <p className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-600">Printing is automatic: POS bill, pre-bill, Z report and documents print on the USB receipt printer above; KOT prints on the kitchen Bluetooth printer. No LAN cable or routing selection is needed. Pair the Bluetooth printer once by its saved name — after that it reconnects automatically and the browser picker is not shown again unless browser permission is cleared. Keep this cashier tab open, keep the printer powered and in range, and use only one Print Station tab.</p>
                   </div>
                   {/* Dynamic kitchens: add as many as the restaurant has */}
                   <div className="space-y-2 pt-1">
@@ -538,12 +542,54 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
               >
                 Print Test Slip
               </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  // Print current shift Z-Report on the routed Z Report
+                  // printer (Hardware routing above; POS Receipt/USB default).
+                  hardwareHub.setPrintRoutingConfig(printers, printRouting, kitchens);
+                  const shift = ctx.shift;
+                  const paid = ctx.orders.filter((o) => o.status === 'PAID' && (!shift || o.shiftId === shift.id));
+                  const sum = (f: (o: (typeof paid)[number]) => number) => paid.reduce((a, o) => a + f(o), 0);
+                  const gross = sum((o) => o.subtotalPaisa + o.taxPaisa + (o.serviceChargePaisa || 0));
+                  const discounts = sum((o) => o.discountPaisa);
+                  const tax = sum((o) => o.taxPaisa);
+                  let cash = 0, digital = 0, udhaar = 0;
+                  for (const o of paid) for (const t of o.tenders) {
+                    if (t.method === 'CASH') cash += Math.max(0, t.amountPaisa - o.changeDuePaisa);
+                    else if (t.method === 'UDHAAR' || t.method === 'CORPORATE_KHATA') udhaar += t.amountPaisa;
+                    else digital += t.amountPaisa;
+                  }
+                  let payIn = 0, payOut = 0;
+                  for (const ev of shift?.cashEvents || []) { if (ev.type === 'PAY_IN') payIn += ev.amountPaisa; else payOut += ev.amountPaisa; }
+                  const opening = shift?.openingFloatPaisa || 0;
+                  const job = await hardwareHub.printZReport({
+                    branchName: ctx.branchName, layout: 'THERMAL',
+                    shiftNumber: shift?.shiftNumber ?? ((ctx.zReports?.[0]?.shiftNumber || 0) + 1),
+                    cashierName: shift?.cashierName || ctx.user?.name || 'Cashier',
+                    isSealed: false, fiscalAuthorityLabel: tax > 0 ? 'Fiscal Tax' : 'No Tax Configured',
+                    orderCount: paid.length, grossSalesPaisa: gross, discountsPaisa: discounts,
+                    taxPaisa: tax, serviceChargePaisa: sum((o) => o.serviceChargePaisa || 0),
+                    netSalesPaisa: gross - discounts - tax,
+                    cashSalesPaisa: cash, digitalSalesPaisa: digital, udhaarSalesPaisa: udhaar,
+                    openingFloatPaisa: opening, payInPaisa: payIn, payOutPaisa: payOut,
+                    expectedCashPaisa: opening + cash + payIn - payOut,
+                    countedCashPaisa: null, variancePaisa: null, taxSlabs: [],
+                  });
+                  setSelectedJob(job);
+                  notify(`Z-Report: ${job.statusMessage}`);
+                }}
+                className="flex-1 h-10 bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+              >
+                Print Z Report (80mm)
+              </button>
               {latestPaidOrder && (
                 <button
                   type="button"
                   onClick={async () => {
                     const job = await hardwareHub.printOrderReceipt(latestPaidOrder, ctx.branchName, {
                       openOsPrint: false,
+                      interactivePairing: true,
                     });
                     setSelectedJob(job);
                     notify(`Printed ${latestPaidOrder.orderNumber}: ${job.statusMessage}`);
@@ -774,6 +820,7 @@ export const HardwareHubView: React.FC<HardwareHubViewProps> = ({ ctx, onRefresh
         {isPrintCentre && (
         <>
         <div id="print-fields" className="scroll-mt-4">
+          <PrintDesignerStudio ctx={ctx} onRefresh={onRefresh} notify={notify} />
           <PrintFieldSelectionPanel ctx={ctx} onRefresh={onRefresh} notify={notify} />
         </div>
 

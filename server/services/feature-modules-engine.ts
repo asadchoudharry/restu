@@ -563,7 +563,7 @@ function reconcileCatalog(state: TenantFeatureModulesState): void {
       const existing = mod.features.find((f) => f.featureId === catFeat.featureId);
       if (!existing) {
         mod.features.push({ ...catFeat, enabled: mod.enabled || Boolean(catFeat.coreProtected) });
-      } else {
+      } else if (JSON.stringify(existing.apiPrefixes || []) !== JSON.stringify(catFeat.apiPrefixes || [])) {
         existing.apiPrefixes = catFeat.apiPrefixes;
       }
     }

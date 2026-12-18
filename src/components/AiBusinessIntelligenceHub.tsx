@@ -37,6 +37,7 @@ interface BiReport {
     recommendedStaffCount: number;
     demandLevel: 'PEAK' | 'HIGH' | 'NORMAL';
   }>;
+  forecastBasis?: { paidOrders: number; activeDays: number; historyDays: number; note: string };
   anomalies: Array<{
     id: string;
     category: string;
@@ -73,7 +74,34 @@ export const AiBusinessIntelligenceHub: React.FC = () => {
     intent: string;
     answer: string;
     highlights: Array<{ label: string; value: string }>;
+    source?: string;
+    model?: string;
   } | null>(null);
+
+
+  // Tenant Gemini API settings
+  const [gemini, setGemini] = useState<{ configured: boolean; enabled: boolean; keyPreview: string | null; model: string; resolvedModel?: string; models: string[]; modelsSource?: string; source: string } | null>(null);
+  const [geminiKey, setGeminiKey] = useState('');
+  const [geminiModel, setGeminiModel] = useState('auto');
+  const [geminiMsg, setGeminiMsg] = useState<string | null>(null);
+  const [geminiBusy, setGeminiBusy] = useState(false);
+  useEffect(() => {
+    fetch('/api/v1/ai-bi/gemini-settings', { credentials: 'include' })
+      .then((r) => r.json()).then((j) => { if (j.settings) { setGemini(j.settings); setGeminiModel(j.settings.model); } }).catch(() => {});
+  }, []);
+  async function geminiAction(action: 'save' | 'test' | 'remove') {
+    setGeminiBusy(true); setGeminiMsg(null);
+    try {
+      const res = await fetch(action === 'test' ? '/api/v1/ai-bi/gemini-settings/test' : '/api/v1/ai-bi/gemini-settings', {
+        method: action === 'remove' ? 'DELETE' : 'POST', credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: action === 'remove' ? undefined : JSON.stringify({ key: geminiKey, model: geminiModel, enabled: true }),
+      });
+      const j = await res.json();
+      if (j.settings) { setGemini(j.settings); setGeminiModel(j.settings.model || 'auto'); setGeminiKey(''); }
+      setGeminiMsg(j.message || (res.ok ? (action === 'save' ? 'Gemini API key saved securely.' : 'Gemini API key removed.') : 'Could not save. Please try again.'));
+    } catch { setGeminiMsg('Network error. Please try again.'); } finally { setGeminiBusy(false); }
+  }
 
   async function loadInsights(pct = targetFoodCostPct) {
     setLoading(true);
@@ -150,7 +178,7 @@ export const AiBusinessIntelligenceHub: React.FC = () => {
       });
       const json = await res.json();
       if (res.ok) {
-        setAnswer({ intent: json.intent, answer: json.answer, highlights: json.highlights || [] });
+        setAnswer({ intent: json.intent, answer: json.answer, highlights: json.highlights || [], source: json.source, model: json.model });
       }
     } finally {
       setAsking(false);
@@ -171,7 +199,7 @@ export const AiBusinessIntelligenceHub: React.FC = () => {
           <div>
             <h2 className="text-lg font-bold text-slate-900">AI Business Intelligence & Profit Copilot</h2>
             <p className="text-xs text-slate-500">
-              100% live tenant-database forecasting, recipe margin leak detection, anomaly radar, and bilingual Q&A.
+              Paid-order history only — no sample or assumed numbers. Forecast, margin leaks and anomalies are computed from your real orders and recipes.
             </p>
           </div>
         </div>
@@ -201,18 +229,43 @@ export const AiBusinessIntelligenceHub: React.FC = () => {
       </div>
 
       {error && <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">{error}</div>}
+      {/* Tenant Gemini API Settings */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">Gemini API Settings</h3>
+            <p className="text-xs text-slate-500">Add your own Google Gemini API key for Business AI, WhatsApp order parsing, prep forecast and menu advice. The key is stored encrypted and never shown again.</p>
+          </div>
+          <span className={`rounded-full px-2.5 py-1 text-[11px] font-bold ${gemini?.enabled ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-100 text-slate-600'}`}>
+            {gemini?.enabled ? `Connected ${gemini.keyPreview || ''}` : gemini?.source === 'PLATFORM' ? 'Platform key in use' : 'Not configured'}
+          </span>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <input type="password" autoComplete="off" value={geminiKey} onChange={(e) => setGeminiKey(e.target.value)} placeholder={gemini?.configured ? 'Paste a new key to replace the saved key' : 'Paste your Gemini API key'} className="min-w-64 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs" />
+          <select value={geminiModel} onChange={(e) => setGeminiModel(e.target.value)} className="rounded-lg border border-slate-300 px-2 py-2 text-xs" title="Auto fetches the latest model available to your API key from Google">
+            <option value="auto">Auto — latest available{gemini?.resolvedModel ? ` (${gemini.resolvedModel})` : ''}</option>
+            {(gemini?.models || []).map((m) => <option key={m} value={m}>{m}</option>)}
+          </select>
+          <button disabled={geminiBusy} onClick={() => void geminiAction('save')} className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-bold text-white disabled:opacity-50">Save Key</button>
+          <button disabled={geminiBusy} onClick={() => void geminiAction('test')} className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-bold text-slate-700 disabled:opacity-50">Test Connection</button>
+          {gemini?.configured && <button disabled={geminiBusy} onClick={() => void geminiAction('remove')} className="rounded-lg border border-rose-200 px-3 py-2 text-xs font-bold text-rose-600 disabled:opacity-50">Remove</button>}
+        </div>
+        {geminiMsg && <div className="text-xs font-semibold text-slate-700">{geminiMsg}</div>}
+        <p className="text-[11px] text-slate-400">Auto fetches the latest Gemini model available to your API key directly from Google and selects it automatically — no manual model updates needed. Get a key from Google AI Studio (aistudio.google.com/apikey). Only Owner and Manager can change this setting.</p>
+      </div>
+
 
       {/* Bilingual Copilot Query Box */}
       <div className="rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50/70 to-white p-4 space-y-3">
         <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-900">
-          <Sparkles className="h-4 w-4 text-indigo-600" /> Ask Your Restaurant Data (English / Roman Urdu)
+          <Sparkles className="h-4 w-4 text-indigo-600" /> Ask Anything About Your Restaurant (English / Roman Urdu) — answered from your full database
         </div>
         <div className="flex gap-2">
           <input
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && void askCopilot()}
-            placeholder="e.g. Aaj ki sales kitni hain? / Food cost margin leaks? / 7-day forecast?"
+            placeholder="Koi bhi sawal poochain — e.g. Kal sab se zyada kis table ne sale di? / Chicken ka stock kitna bacha hai? / Supplier ko kitna dena hai?"
             className="flex-1 rounded-xl border border-indigo-200 bg-white px-3.5 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
           />
           <button
@@ -225,12 +278,12 @@ export const AiBusinessIntelligenceHub: React.FC = () => {
         </div>
         <div className="flex flex-wrap gap-1.5">
           {[
-            'Aaj ki sales summary',
-            'Top selling items',
-            'Food cost & margin leaks',
-            'Void aur discount leakage',
-            'Low stock inventory',
-            '7-day demand forecast',
+            'Aaj ki sales kitni hain?',
+            'Sab se zyada bikne wala item konsa hai?',
+            'Kitchen warehouse mein minus stock konsa hai?',
+            'Supplier ko total kitna dena hai?',
+            'Is haftay discount kitna diya gaya?',
+            'Menu mein sab se mehnga item konsa hai?',
           ].map((chip) => (
             <button
               key={chip}
@@ -243,7 +296,12 @@ export const AiBusinessIntelligenceHub: React.FC = () => {
         </div>
         {answer && (
           <div className="rounded-xl border border-indigo-100 bg-white p-3.5 space-y-2">
-            <div className="text-xs font-medium text-slate-800">{answer.answer}</div>
+            <div className="flex items-center gap-2">
+              <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[10px] font-bold text-indigo-700">
+                {answer.source === 'GEMINI' ? `Gemini · ${answer.model || 'latest'} · full database` : 'Database search'}
+              </span>
+            </div>
+            <div className="whitespace-pre-wrap text-xs font-medium leading-relaxed text-slate-800">{answer.answer}</div>
             {answer.highlights.length > 0 && (
               <div className="flex flex-wrap gap-2">
                 {answer.highlights.map((h, i) => (
@@ -326,12 +384,16 @@ export const AiBusinessIntelligenceHub: React.FC = () => {
                 Select your branch city to add the local weather prep signal to this forecast.
               </p>
             )}
-            {report.kpis.totalOrders === 0 ? (
+            {report.kpis.completedOrders === 0 ? (
               <p className="rounded-lg border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-xs text-slate-500">
-                No orders recorded yet, so there is no sales history to forecast from. The 7-day
-                demand and staffing forecast appears once real orders come in.
+                No paid orders recorded yet, so there is no sales history to forecast from. The 7-day
+                demand forecast appears once real paid orders come in — nothing is estimated from sample data.
               </p>
             ) : (
+            <>
+            {report.forecastBasis?.note && (
+              <p className="text-[11px] text-slate-500">{report.forecastBasis.note}</p>
+            )}
             <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-7">
               {report.forecast7Days.map((d) => (
                 <div key={d.dateIso} className="rounded-xl border border-slate-200 p-2.5 text-xs space-y-1">
@@ -350,10 +412,11 @@ export const AiBusinessIntelligenceHub: React.FC = () => {
                     </span>
                   </div>
                   <div className="font-bold text-indigo-700">{formatPKR(d.projectedRevenuePaisa)}</div>
-                  <div className="text-[11px] text-slate-500">{d.projectedOrders} orders · {d.recommendedStaffCount} staff</div>
+                  <div className="text-[11px] text-slate-500">{d.projectedOrders} orders expected</div>
                 </div>
               ))}
             </div>
+            </>
             )}
           </div>
 

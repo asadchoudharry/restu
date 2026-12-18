@@ -76,9 +76,28 @@ export const m06RiderFloatPreCloseCheck: PreCloseCheckFn = ({ m06Active, riders 
   return blockers;
 };
 
+/**
+ * Open-order gate (Shift Phase 1): held/fired (unpaid) orders block
+ * Close-Z. A manager/owner may override with a recorded reason at the
+ * route level; the gate itself never silently passes.
+ */
+export const openOrdersPreCloseCheck: PreCloseCheckFn = ({ orders }) => {
+  const open = orders.filter((o) => o.status === 'HELD' || o.status === 'FIRED');
+  if (open.length === 0) return [];
+  return [{
+    code: 'OPEN_ORDERS_EXIST',
+    moduleId: 'CORE-01',
+    entityId: 'open-orders',
+    entityName: `${open.length} open order(s): ${open.slice(0, 6).map((o) => o.orderNumber).join(', ')}${open.length > 6 ? '…' : ''}`,
+    amountPaisa: open.reduce((s, o) => s + (o.totalPaisa || 0), 0),
+    actionTarget: 'HELD',
+    message: `${open.length} open/held order(s) are still unpaid. Settle or clear them before sealing Close-Z, or a manager may override with a reason.`,
+  }];
+};
+
 export function runCloseZPreChecks(
   ctx: CloseZPreCheckContext,
-  checks: PreCloseCheckFn[] = [m06RiderFloatPreCloseCheck]
+  checks: PreCloseCheckFn[] = [m06RiderFloatPreCloseCheck, openOrdersPreCloseCheck]
 ): PreCloseBlocker[] {
   const all: PreCloseBlocker[] = [];
   for (const fn of checks) {
@@ -117,7 +136,7 @@ export const STRUCTURED_CASH_REASONS: Record<
 };
 
 export function validateCashEventInput(params: {
-  type: 'PAY_IN' | 'PAY_OUT' | 'NO_SALE';
+  type: 'PAY_IN' | 'PAY_OUT' | 'NO_SALE' | 'SAFE_DROP';
   amountPaisa: number;
   reasonCode?: string;
   reason?: string;
@@ -125,13 +144,13 @@ export function validateCashEventInput(params: {
   managerPinVerified: boolean;
 }): { ok: true; reasonCode: string; reasonLabel: string } | { ok: false; status: number; error: string; message: string } {
   const { type, amountPaisa, reasonCode, reason, actorRole, managerPinVerified } = params;
-  const options = STRUCTURED_CASH_REASONS[type];
+  const options = type === 'SAFE_DROP' ? [{ code: 'SAFE_DROP', label: 'Mid-Shift Safe Drop' }] : STRUCTURED_CASH_REASONS[type];
   if (!options) {
     return { ok: false, status: 400, error: 'INVALID_CASH_EVENT', message: 'Unsupported cash event type.' };
   }
 
   const matched =
-    options.find((o) => o.code === reasonCode) ||
+    options.find((o) => o.code === reasonCode) || (type === 'SAFE_DROP' ? options[0] : null) ||
     (reason?.trim() ? { code: options[0].code, label: reason.trim() } : null);
 
   if (!matched) {
@@ -148,7 +167,7 @@ export function validateCashEventInput(params: {
   }
 
   const isPrivileged = actorRole === 'OWNER' || actorRole === 'MANAGER' || actorRole === 'PLATFORM_ADMIN';
-  const requiresPin = !isPrivileged && ((type === 'PAY_OUT' && amountPaisa >= 200000) || type === 'NO_SALE');
+  const requiresPin = !isPrivileged && (((type === 'PAY_OUT' || type === 'SAFE_DROP') && amountPaisa >= 200000) || type === 'NO_SALE');
 
   if (requiresPin && !managerPinVerified) {
     return {

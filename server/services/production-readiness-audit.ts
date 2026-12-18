@@ -17,6 +17,13 @@ export interface RegisteredBankAccount {
   active: boolean;
 }
 
+export interface RegisteredSafe {
+  id: string;
+  name: string;
+  branchName: string;
+  active: boolean;
+}
+
 export interface ProductionCheckItem {
   id: string;
   category: 'DATABASE' | 'SECURITY' | 'AUTH' | 'ACCOUNTING' | 'MODULES';
@@ -29,6 +36,7 @@ export interface ProductionCheckItem {
 
 interface TenantProductionCatalogState {
   bankAccounts: RegisteredBankAccount[];
+  safes?: RegisteredSafe[];
 }
 
 const tenantCatalogs = new DurableTenantStore<TenantProductionCatalogState>('production_readiness_audit');
@@ -46,7 +54,7 @@ export function getTenantProductionCatalog(tenantId: string): TenantProductionCa
     return existing;
   }
   // Phase A trust fix: no invented bank accounts or IBANs.
-  const fresh: TenantProductionCatalogState = { bankAccounts: [] };
+  const fresh: TenantProductionCatalogState = { bankAccounts: [], safes: [] };
   tenantCatalogs.set(tenantId, fresh);
   return tenantCatalogs.get(tenantId)!;
 }
@@ -95,6 +103,29 @@ export function addRegisteredBankAccount(
   return { ok: true, account };
 }
 
+export function addRegisteredSafe(
+  tenantId: string,
+  payload: { name?: string; branchName?: string }
+): { ok: true; safe: RegisteredSafe } | { ok: false; status: number; code: string; error: string } {
+  const name = String(payload.name || '').trim();
+  if (!name) {
+    return { ok: false, status: 400, code: 'INVALID_SAFE', error: 'Safe name is required.' };
+  }
+  const cat = getTenantProductionCatalog(tenantId);
+  cat.safes = cat.safes || [];
+  if (cat.safes.some((s) => s.active && s.name.toLowerCase() === name.toLowerCase())) {
+    return { ok: false, status: 409, code: 'DUPLICATE_SAFE', error: `${name} is already registered.` };
+  }
+  const safe: RegisteredSafe = {
+    id: `safe-${crypto.randomUUID().slice(0, 8)}`,
+    name,
+    branchName: String(payload.branchName || 'Main Branch').trim(),
+    active: true,
+  };
+  cat.safes.push(safe);
+  return { ok: true, safe };
+}
+
 export function buildDropdownCatalog(tenantId: string, db: RektrsDatabase) {
   const cat = getTenantProductionCatalog(tenantId);
   const branches =
@@ -133,8 +164,15 @@ export function buildDropdownCatalog(tenantId: string, db: RektrsDatabase) {
     sourceModule: j.sourceModule,
   }));
 
+  const owners = (db.staff || [])
+    .filter((s) => (s as { hrStatus?: string }).hrStatus !== 'LEFT' && (s as { hrStatus?: string }).hrStatus !== 'TERMINATED')
+    .filter((s) => s.role === 'OWNER' || s.role === 'MANAGER' || /owner/i.test(String((s as { designation?: string }).designation || '')))
+    .map((s) => ({ id: s.id, name: s.name, role: s.role, designation: (s as { designation?: string }).designation || '' }));
+
   return {
     bankAccounts: cat.bankAccounts.filter((b) => b.active),
+    safes: (cat.safes || []).filter((s) => s.active),
+    owners,
     branches,
     coaAccounts,
     staff,

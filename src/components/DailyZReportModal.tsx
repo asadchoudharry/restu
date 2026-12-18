@@ -188,7 +188,7 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
   const [selectedSource, setSelectedSource] = useState<string>(
     initialReportId || (hasOpenShift ? 'LIVE' : ctx.zReports[0]?.id || 'LIVE')
   );
-  const [layoutMode, setLayoutMode] = useState<'A4' | 'THERMAL'>('A4');
+  const [layoutMode, setLayoutMode] = useState<'A4' | 'THERMAL'>('THERMAL');
   const [sealing, setSealing] = useState(false);
   const [sealError, setSealError] = useState<string | null>(null);
 
@@ -223,6 +223,7 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
     let grossSalesPaisa = 0;
     let discountsPaisa = 0;
     let taxPaisa = 0;
+    let serviceChargePaisa = 0;
     let tipPaisa = 0;
     let deliveryFeePaisa = 0;
     let cashSalesPaisa = 0;
@@ -230,7 +231,11 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
     let udhaarSalesPaisa = 0;
 
     for (const ord of paidOrders) {
-      grossSalesPaisa += ord.subtotalPaisa + ord.taxPaisa;
+      // Gross includes service charges (server computeShiftCashSummary
+      // definition) so live preview and sealed Z always reconcile:
+      // Gross - Discount - Tax = Net; Net + Tax = Total Collected.
+      grossSalesPaisa += ord.subtotalPaisa + ord.taxPaisa + (ord.serviceChargePaisa || 0);
+      serviceChargePaisa += ord.serviceChargePaisa || 0;
       discountsPaisa += ord.discountPaisa;
       taxPaisa += ord.taxPaisa;
       tipPaisa += ord.tipPaisa;
@@ -272,6 +277,7 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
       grossSalesPaisa,
       discountsPaisa,
       taxPaisa,
+      serviceChargePaisa,
       netSalesPaisa,
       tipPaisa,
       deliveryFeePaisa,
@@ -371,6 +377,7 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
         openedAt: activeSealed.openedAt,
         closedAt: activeSealed.closedAt,
         grossSalesPaisa: activeSealed.grossSalesPaisa,
+        serviceChargePaisa: ctx.orders.filter((o) => o.shiftId === `shift-${activeSealed.shiftNumber}` && o.status === 'PAID').reduce((sum, o) => sum + (o.serviceChargePaisa || 0), 0),
         discountsPaisa: activeSealed.discountsPaisa,
         netSalesPaisa: activeSealed.netSalesPaisa,
         taxPaisa: activeSealed.taxPaisa,
@@ -675,7 +682,7 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
                 Sales &amp; Payment Tender Summary
               </h4>
               <div className="flex justify-between">
-                <span className="text-slate-600">Gross Sales (Incl. Tax)</span>
+                <span className="text-slate-600">Gross Sales (incl. service charges{display.taxPaisa > 0 ? ' & tax' : ''})</span>
                 <span className="font-mono-tabular font-semibold text-slate-900">
                   {formatPKR(display.grossSalesPaisa)}
                 </span>
@@ -686,14 +693,24 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
                   -{formatPKR(display.discountsPaisa)}
                 </span>
               </div>
+              {display.serviceChargePaisa > 0 && (
+              <div className="flex justify-between">
+                <span className="text-slate-600">of which Service Charges</span>
+                <span className="font-mono-tabular font-semibold text-slate-900">
+                  {formatPKR(display.serviceChargePaisa)}
+                </span>
+              </div>
+              )}
+              {display.taxPaisa > 0 && (
               <div className="flex justify-between">
                 <span className="text-slate-600">Sales Tax / VAT Collected</span>
                 <span className="font-mono-tabular font-semibold text-blue-800">
                   {formatPKR(display.taxPaisa)}
                 </span>
               </div>
+              )}
               <div className="flex justify-between pt-1.5 border-t border-slate-100 font-bold text-slate-900">
-                <span>Net Revenue (Excl. Tax)</span>
+                <span>Net Sales{display.taxPaisa > 0 ? ' (Excl. Tax)' : ''}</span>
                 <span className="font-mono-tabular">{formatPKR(display.netSalesPaisa)}</span>
               </div>
 
@@ -715,6 +732,10 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
                   <span className="font-mono-tabular font-semibold text-amber-800">
                     {formatPKR(display.udhaarSalesPaisa)}
                   </span>
+                </div>
+                <div className="flex justify-between pt-1.5 border-t border-slate-100 font-bold text-slate-900">
+                  <span>Total Collected</span>
+                  <span className="font-mono-tabular">{formatPKR(display.cashSalesPaisa + display.digitalSalesPaisa + display.udhaarSalesPaisa)}</span>
                 </div>
                 {!isSealedView && (
                   <div className="flex justify-between text-[11px] text-slate-500 pt-1">
@@ -819,6 +840,7 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
                 grossSalesPaisa: display.grossSalesPaisa,
                 discountsPaisa: display.discountsPaisa,
                 taxPaisa: display.taxPaisa,
+                serviceChargePaisa: display.serviceChargePaisa,
                 netSalesPaisa: display.netSalesPaisa,
                 cashSalesPaisa: display.cashSalesPaisa,
                 digitalSalesPaisa: display.digitalSalesPaisa,
@@ -867,11 +889,64 @@ export const DailyZReportModal: React.FC<DailyZReportModalProps> = ({
                 </button>
               </>
             )}
-            {isSealedView && (
-              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 px-2">
-                <Receipt className="w-3.5 h-3.5" />
-                <span>Archived &amp; Posted to Ledger</span>
-              </span>
+            {isSealedView && activeSealed && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const res = await fetch(`/api/v1/shifts/${encodeURIComponent(activeSealed.id)}/z-reprint`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ reason: 'Audited Z-Report Copy Reprint' }),
+                      });
+                      const data = await res.json();
+                      if (!res.ok) {
+                        onNotify('err', data.message || 'Could not log audited Z-Report reprint.');
+                        return;
+                      }
+                      const job = await hardwareHub.printZReport({
+                        branchName: ctx.branchName,
+                        layout: layoutMode,
+                        shiftNumber: display.shiftNumber,
+                        cashierName: display.cashierName,
+                        isSealed: true,
+                        fiscalAuthorityLabel,
+                        orderCount: ctx.orders.filter((o) => o.shiftId === `shift-${display.shiftNumber}` && o.status === 'PAID').length || display.taxBreakdown.slabs.reduce((s, r) => s + r.billCount, 0),
+                        grossSalesPaisa: display.grossSalesPaisa,
+                        discountsPaisa: display.discountsPaisa,
+                        taxPaisa: display.taxPaisa,
+                        serviceChargePaisa: display.serviceChargePaisa,
+                        netSalesPaisa: display.netSalesPaisa,
+                        cashSalesPaisa: display.cashSalesPaisa,
+                        digitalSalesPaisa: display.digitalSalesPaisa,
+                        udhaarSalesPaisa: display.udhaarSalesPaisa,
+                        openingFloatPaisa: display.openingFloatPaisa,
+                        payInPaisa: display.payInPaisa,
+                        payOutPaisa: display.payOutPaisa,
+                        expectedCashPaisa: display.expectedCashPaisa,
+                        countedCashPaisa: display.countedCashPaisa,
+                        variancePaisa: display.variancePaisa,
+                        cashDropPaisa: display.cashDropPaisa,
+                        retainedFloatPaisa: display.retainedFloatPaisa,
+                        denominations: display.denominations,
+                        taxSlabs: display.taxBreakdown.slabs,
+                      });
+                      onNotify('ok', `Audited Z-Report Copy #${data.copyNumber} (Shift #${display.shiftNumber}): ${job.statusMessage}`);
+                    } catch {
+                      onNotify('err', 'Network error while requesting audited Z-Report reprint.');
+                    }
+                  }}
+                  className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Audited Reprint Copy</span>
+                </button>
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 px-2">
+                  <Receipt className="w-3.5 h-3.5" />
+                  <span>Archived &amp; Posted to Ledger</span>
+                </span>
+              </div>
             )}
           </div>
         </div>

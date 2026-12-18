@@ -122,6 +122,15 @@ export function TenantHostRouter({ slug: propSlug }: { slug?: string }) {
   const { toast } = useFeedback();
 
   const activeSurfaceId = extractSurfaceId(pathname, slug);
+  // Root hard-refresh returns to the last surface in use (Till stays Till).
+  useEffect(() => {
+    if (activeSurfaceId) return;
+    try {
+      const last = localStorage.getItem(`zb_last_surface_${slug}`);
+      const pathFor: Record<string, string> = { POS: '/pos', ADMIN: '/owner', WAITER: '/waiter', KDS: '/kitchen' };
+      if (last && pathFor[last]) navigate(pathFor[last], { replace: true });
+    } catch { /* storage unavailable */ }
+  }, [activeSurfaceId, slug, navigate]);
   const activeSurface = TENANT_SURFACES.find((s) => s.id === activeSurfaceId) || null;
 
   const [tenant, setTenant] = useState<DashboardTenant | null>(null);

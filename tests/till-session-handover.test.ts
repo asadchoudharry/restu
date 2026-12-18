@@ -3,18 +3,45 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 const server = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
 const till = readFileSync(new URL('../src/components/TillWorkspace.tsx', import.meta.url), 'utf8');
-test('till session open counts denominations and links previous bakaya', () => {
+const gl = readFileSync(new URL('../server/services/accounting-gl-engine.ts', import.meta.url), 'utf8');
+const catalog = readFileSync(new URL('../server/services/production-readiness-audit.ts', import.meta.url), 'utf8');
+test('till session open counts denominations, zero opening float default, professional English', () => {
   assert.match(server, /expectedOpeningPaisa/);
   assert.match(server, /openingDenominations/);
   assert.match(till, /Opening Cash Count/);
-  assert.match(till, /Till mein bakaya \(opening hona chahiye\)/);
+  assert.match(till, /Zero Opening Float/);
+  assert.match(till, /Retained in till \(expected opening float\)/);
+  assert.doesNotMatch(till, /Till mein bakaya|notes gin kar|quick opening float select karein/);
+  assert.doesNotMatch(till, /500000, 1000000, 1500000/);
 });
-test('day close detail, retained float and handover ledger', () => {
+test('day close handover is entity-selected and posts to the actual ledger', () => {
   assert.match(till, /Day Close Detail/);
-  assert.match(till, /Cash Handover/);
-  assert.match(server, /cashDropPaisa = counted - retainedFloat/);
-  assert.match(server, /3101.*Owner Drawings/);
-  assert.match(server, /1010.*Cash in Bank/);
-  assert.match(server, /HANDOVER_RECIPIENT_REQUIRED/);
+  assert.match(till, /Select Owner/);
+  assert.match(till, /Select Bank Account/);
+  assert.match(till, /Select Safe/);
+  assert.match(till, /Add Bank Account/);
+  assert.match(till, /Add Safe/);
+  assert.doesNotMatch(till, /cash kahan ja raha|Kis ke handover|Maslan/);
+  assert.match(server, /HANDOVER_ENTITY_REQUIRED/);
+  assert.match(server, /ensureHandoverLedgerAccount/);
   assert.match(server, /nextOpeningFloatPaisa: retainedFloat/);
+  assert.match(gl, /Owner Drawings/);
+  assert.match(gl, /Cash in Safe/);
+  assert.match(catalog, /addRegisteredSafe/);
+  assert.match(catalog, /owners/);
+});
+test('handover sub-accounts are distinct per entity and journal codes are canonical', async () => {
+  const { ensureHandoverLedgerAccount, getAccountingState } = await import('../server/services/accounting-gl-engine.ts');
+  const tid = `test-handover-${Date.now()}`;
+  const ownerA = ensureHandoverLedgerAccount(tid, 'OWNER', 'Ahsan Siddique');
+  const ownerB = ensureHandoverLedgerAccount(tid, 'OWNER', 'Second Owner');
+  const bank = ensureHandoverLedgerAccount(tid, 'BANK', 'Meezan Bank ****4401');
+  const safe = ensureHandoverLedgerAccount(tid, 'SAFE', 'Main Safe');
+  assert.notEqual(ownerA.code, ownerB.code);
+  assert.equal(ensureHandoverLedgerAccount(tid, 'OWNER', 'Ahsan Siddique').code, ownerA.code);
+  assert.match(bank.name, /Bank — Meezan/);
+  assert.match(safe.name, /Cash in Safe — Main Safe/);
+  assert.ok(getAccountingState(tid).coa.some((a: { code: string }) => a.code === safe.code));
+  assert.match(server, /6601.*Cash Shortage Expense/);
+  assert.doesNotMatch(server, /'1005', name: 'Shift Sealed Safe Deposit'/);
 });

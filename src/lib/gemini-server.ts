@@ -2,10 +2,11 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { Ingredient, MenuItem, Order } from '../types/rektrs.ts';
 import type { MenuEngineeringReport } from './menu-engineering.ts';
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env['GEMINI_API_KEY'];
+export interface GeminiCredsInput { apiKey: string; model?: string }
+function getGeminiClient(creds?: GeminiCredsInput | null): GoogleGenAI {
+  const apiKey = creds?.apiKey || process.env['GEMINI_API_KEY'];
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error('GEMINI_API_KEY is not configured. Please add a valid key in Settings > Secrets.');
+    throw new Error('Gemini API key is not configured. Add your key in Business AI > Gemini API Settings.');
   }
   return new GoogleGenAI({
     apiKey,
@@ -36,9 +37,10 @@ export async function parseWhatsAppOrderWithGemini(
   catalog: MenuItem[],
   branchName: string,
   currency: string,
-  audio?: { base64: string; mimeType: string }
+  audio?: { base64: string; mimeType: string },
+  creds?: GeminiCredsInput | null
 ): Promise<ParsedWhatsAppOrderResult> {
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(creds);
   const menuContext = catalog
     .filter((c) => !c.soldOut86)
     .map((c) => ({
@@ -59,7 +61,7 @@ export async function parseWhatsAppOrderWithGemini(
     : textPrompt;
 
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: creds?.model || 'gemini-flash-latest',
     contents,
     config: {
       systemInstruction:
@@ -129,9 +131,10 @@ export async function generatePrepForecastWithGemini(
   orders: Order[],
   catalog: MenuItem[],
   ingredients: Ingredient[],
-  branchName: string
+  branchName: string,
+  creds?: GeminiCredsInput | null
 ): Promise<AiPrepForecastResult> {
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(creds);
   const itemCounts: Record<string, number> = {};
   for (const ord of orders) {
     if (ord.status === 'VOIDED') continue;
@@ -151,7 +154,7 @@ export async function generatePrepForecastWithGemini(
   };
 
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: creds?.model || 'gemini-flash-latest',
     contents: `Analyze this live restaurant branch snapshot and generate an actionable kitchen morning prep & KDS throttling forecast:\n${JSON.stringify(snapshot)}`,
     config: {
       systemInstruction:
@@ -230,9 +233,10 @@ export async function generateMenuEngineeringAdviceWithGemini(
   report: MenuEngineeringReport,
   ingredients: Ingredient[],
   branchName: string,
-  currency: string
+  currency: string,
+  creds?: GeminiCredsInput | null
 ): Promise<MenuEngineeringAdviceResult> {
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(creds);
 
   const compactSnapshot = {
     branchName,
@@ -266,7 +270,7 @@ export async function generateMenuEngineeringAdviceWithGemini(
   };
 
   const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
+    model: creds?.model || 'gemini-flash-latest',
     contents: `Analyze this branch's live Kasavana & Smith BCG Menu Engineering profitability matrix and produce concrete, commercially realistic pricing, recipe cost-down, combo bundling, and repositioning actions:\n${JSON.stringify(compactSnapshot)}`,
     config: {
       systemInstruction:

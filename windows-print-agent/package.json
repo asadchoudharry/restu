@@ -1,0 +1,25 @@
+{
+  "name": "zillbill-windows-print-agent",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zill Bill Windows Desktop Print Agent — persistent Bluetooth (JP80M_A6CF) and USB/COM printer connector, offline local Wi-Fi KOT intake, and outbound cloud relay.",
+  "author": "Rektrs (Private) Limited",
+  "publisher": "Rektrs (Private) Limited",
+  "companyName": "Rektrs (Private) Limited",
+  "copyright": "Copyright (c) 2026 Rektrs (Private) Limited. All rights reserved.",
+  "license": "UNLICENSED",
+  "main": "dist/index.js",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "start": "node dist/index.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  },
+  "engines": {
+    "node": ">=18.18.0"
+  }
+}

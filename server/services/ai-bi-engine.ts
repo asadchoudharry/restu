@@ -47,13 +47,16 @@ export interface BiInsightsReport {
   topItems: Array<{ menuItemId: string; name: string; qtySold: number; revenuePaisa: number }>;
   marginLeaks: MarginLeakItem[];
   forecast7Days: DemandForecastDay[];
+  forecastBasis: { paidOrders: number; activeDays: number; historyDays: number; note: string };
   anomalies: BiAnomalyAlert[];
   hourlyDemand: Array<{ hour: number; label: string; orders: number; revenuePaisa: number }>;
 }
 
 export function computeBiInsights(db: RektrsDatabase, targetFoodCostPct = 35): BiInsightsReport {
   const orders = db.orders || [];
-  const completed = orders.filter((o) => o.status !== 'VOIDED' && o.status !== 'REFUNDED');
+  // Sales KPIs and forecast use PAID orders only. Open/held/fired orders
+  // are not sales yet and must never inflate AI Business numbers.
+  const completed = orders.filter((o) => ['PAID','SETTLED_EXTERNAL','HANDED_TO_PARTNER'].includes(o.status));
   const voided = orders.filter((o) => o.status === 'VOIDED' || o.status === 'REFUNDED');
 
   let grossSalesPaisa = 0;
@@ -139,36 +142,57 @@ export function computeBiInsights(db: RektrsDatabase, targetFoodCostPct = 35): B
   }
   marginLeaks.sort((a, b) => b.foodCostPct - a.foodCostPct);
 
-  // 7-Day Demand Forecast anchored to live average daily volume + hospitality day-of-week index
-  const baseDailyOrders = Math.max(12, Math.round(completedOrders / 1));
-  const baseTicket = avgTicketPaisa > 0 ? avgTicketPaisa : 145000;
-  const dowMultipliers: Record<number, { mult: number; level: DemandForecastDay['demandLevel'] }> = {
-    0: { mult: 1.35, level: 'PEAK' }, // Sun
-    1: { mult: 0.85, level: 'NORMAL' }, // Mon
-    2: { mult: 0.9, level: 'NORMAL' }, // Tue
-    3: { mult: 0.95, level: 'NORMAL' }, // Wed
-    4: { mult: 1.08, level: 'HIGH' }, // Thu
-    5: { mult: 1.32, level: 'PEAK' }, // Fri
-    6: { mult: 1.42, level: 'PEAK' }, // Sat
-  };
+  // 7-Day Demand Forecast from ACTUAL paid-order history only.
+  // No invented minimums: no floor on daily orders, no assumed ticket,
+  // no made-up day-of-week multipliers, no invented staff count.
+  const dayTotals = new Map<string, { orders: number; revenuePaisa: number; dow: number }>();
+  for (const o of completed) {
+    const dt = o.paidAt || o.createdAt ? new Date(o.paidAt || o.createdAt) : null;
+    if (!dt || Number.isNaN(dt.getTime())) continue;
+    const key = dt.toISOString().slice(0, 10);
+    const cur = dayTotals.get(key) || { orders: 0, revenuePaisa: 0, dow: dt.getDay() };
+    cur.orders += 1;
+    cur.revenuePaisa += Number(o.totalPaisa || 0);
+    dayTotals.set(key, cur);
+  }
+  const activeDays = dayTotals.size;
+  const dowTotals = new Map<number, { days: number; orders: number; revenuePaisa: number }>();
+  for (const d of dayTotals.values()) {
+    const cur = dowTotals.get(d.dow) || { days: 0, orders: 0, revenuePaisa: 0 };
+    cur.days += 1; cur.orders += d.orders; cur.revenuePaisa += d.revenuePaisa;
+    dowTotals.set(d.dow, cur);
+  }
+  const avgDailyOrders = activeDays > 0 ? completedOrders / activeDays : 0;
+  const avgDailyRevenue = activeDays > 0 ? grossSalesPaisa / activeDays : 0;
   const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const forecast7Days: DemandForecastDay[] = [];
   const today = new Date();
   for (let i = 0; i < 7; i++) {
     const d = new Date(today.getTime() + i * 86400000);
     const dow = d.getDay();
-    const cfg = dowMultipliers[dow] || { mult: 1, level: 'NORMAL' as const };
-    const projOrders = Math.max(1, Math.round(baseDailyOrders * cfg.mult));
-    const projRev = projOrders * baseTicket;
+    const dowStat = dowTotals.get(dow);
+    // Same-weekday average only when that weekday has real history;
+    // otherwise the overall actual daily average. Zero history = zero.
+    const projOrders = dowStat ? Math.round(dowStat.orders / dowStat.days) : Math.round(avgDailyOrders);
+    const projRev = dowStat ? Math.round(dowStat.revenuePaisa / dowStat.days) : Math.round(avgDailyRevenue);
+    const ratio = avgDailyOrders > 0 ? projOrders / avgDailyOrders : 0;
     forecast7Days.push({
       dayLabel: `${dayNames[dow]} ${d.getDate()}/${d.getMonth() + 1}`,
       dateIso: d.toISOString().slice(0, 10),
       projectedOrders: projOrders,
       projectedRevenuePaisa: projRev,
-      recommendedStaffCount: Math.max(3, Math.ceil(projOrders / 14)),
-      demandLevel: cfg.level,
+      recommendedStaffCount: 0,
+      demandLevel: ratio >= 1.25 ? 'PEAK' : ratio >= 1.05 ? 'HIGH' : 'NORMAL',
     });
   }
+  const forecastBasis = {
+    paidOrders: completedOrders,
+    activeDays,
+    historyDays: activeDays,
+    note: activeDays === 0
+      ? 'No paid orders yet, so no forecast is shown.'
+      : `Based on ${completedOrders} paid orders across ${activeDays} trading day(s). Same-weekday average where history exists, otherwise your actual daily average.`,
+  };
 
   // Real operational anomaly detection
   const anomalies: BiAnomalyAlert[] = [];
@@ -193,7 +217,7 @@ export function computeBiInsights(db: RektrsDatabase, targetFoodCostPct = 35): B
       impactPaisa: totalDiscountPaisa,
     });
   }
-  const criticalStock = (db.ingredients || []).filter((i) => i.stockQty <= i.reorderLevel);
+  const criticalStock = (db.ingredients || []).filter((i) => i.reorderLevel > 0 && i.stockQty <= i.reorderLevel);
   if (criticalStock.length > 0) {
     anomalies.push({
       id: 'anom-low-stock',
@@ -242,6 +266,7 @@ export function computeBiInsights(db: RektrsDatabase, targetFoodCostPct = 35): B
     topItems,
     marginLeaks,
     forecast7Days,
+    forecastBasis,
     anomalies,
     hourlyDemand,
   };
@@ -269,7 +294,7 @@ export function answerBiQuestion(
   }
 
   if (/(stock|inventory|low|mandi|reorder|khatam)/i.test(q)) {
-    const low = (db.ingredients || []).filter((i) => i.stockQty <= i.reorderLevel);
+    const low = (db.ingredients || []).filter((i) => i.reorderLevel > 0 && i.stockQty <= i.reorderLevel);
     return {
       intent: 'INVENTORY_HEALTH',
       answer:
@@ -313,9 +338,12 @@ export function answerBiQuestion(
   if (/(forecast|next|kal|week|peak|staff)/i.test(q)) {
     const peak = [...report.forecast7Days].sort((a, b) => b.projectedRevenuePaisa - a.projectedRevenuePaisa)[0];
     const weeklyTotal = report.forecast7Days.reduce((s, d) => s + d.projectedRevenuePaisa, 0);
+    if (report.forecastBasis.paidOrders === 0) {
+      return { intent: 'DEMAND_FORECAST', answer: 'Abhi paid orders ki history nahi hai, is liye forecast nahi banaya gaya. Real orders ke baad forecast asal history se bane ga.', highlights: [] };
+    }
     return {
       intent: 'DEMAND_FORECAST',
-      answer: `Agly 7 dinon ka projected revenue ${fmt(weeklyTotal)} hai. Sab sy busy din ${peak.dayLabel} expected hai (${peak.projectedOrders} orders, recommended ${peak.recommendedStaffCount} staff).`,
+      answer: `Agly 7 dinon ka projected revenue ${fmt(weeklyTotal)} hai (${report.forecastBasis.note}) Sab sy busy din ${peak.dayLabel} expected hai (${peak.projectedOrders} orders).`,
       highlights: [
         { label: '7-Day Projected Sales', value: fmt(weeklyTotal) },
         { label: 'Peak Day', value: `${peak.dayLabel} (${peak.projectedOrders} orders)` },

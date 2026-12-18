@@ -290,6 +290,9 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           idempotencyKey: submissionRef.current.key,
+          // Add-on items merge into the table's existing open order.
+          heldOrderId: activeTableSentOrder?.id || undefined,
+          appendItems: Boolean(activeTableSentOrder),
           channel: 'DINE_IN',
           tableId: selectedTable.id,
           guestsCount: persons,
@@ -319,7 +322,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
             channel: data.order.channel,
             tableName: data.order.tableName || selectedTable.name,
             waiterOrCashier: ctx.user?.name || 'Waiter',
-            items: data.order.items,
+            items: Array.isArray(data.kotItems) && data.kotItems.length > 0 ? data.kotItems : data.order.items,
             orderNote: data.order.orderNote,
           },
           ctx.branchName,

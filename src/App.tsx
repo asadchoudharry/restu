@@ -75,6 +75,7 @@ const RecipeCostingCalculator = lazy(() => import('./components/RecipeCostingCal
 const EnterpriseSuiteHubView = lazy(() => import('./components/EnterpriseSuiteHubView.tsx').then((m) => ({ default: m.EnterpriseSuiteHubView })));
 const WarehouseErpConsole = lazy(() => import('./components/WarehouseErpConsole.tsx').then((m) => ({ default: m.WarehouseErpConsole })));
 const AiBusinessIntelligenceHub = lazy(() => import('./components/AiBusinessIntelligenceHub.tsx').then((m) => ({ default: m.AiBusinessIntelligenceHub })));
+const UniversalReportCentre = lazy(() => import('./components/UniversalReportCentre.tsx').then((m) => ({ default: m.UniversalReportCentre })));
 import { useRealtimeSync } from './lib/useRealtimeSync.ts';
 import { installAutoOfflineLanSync } from './utils/offlineQueue.ts';
 import { hardwareHub, useHardwareHub } from './lib/hardware-hub.ts';
@@ -93,6 +94,7 @@ type AdminRoute =
   | 'AI_BI'
   | 'CONSOLIDATED_PNL'
   | 'ACCOUNTING'
+  | 'REPORT_CENTRE'
   | 'MENU_STUDIO'
   | 'RECIPE_BOM'
   | 'WAREHOUSE_ERP'
@@ -219,6 +221,11 @@ export default function App(props: LivePosEmbedProps = {}) {
       ntn: ctx.businessProfile?.ntn || ctx.enterpriseProfile?.ntnNumber || '',
       strn: ctx.businessProfile?.strn || ctx.enterpriseProfile?.strnNumber || '',
     });
+    hardwareHub.setPrintRoutingConfig(
+      ctx.enterpriseProfile?.printers,
+      ctx.enterpriseProfile?.printRouting,
+      ctx.enterpriseProfile?.kitchens
+    );
     hardwareHub.setReceiptBranding({
       businessName: ctx.businessProfile?.businessName || ctx.enterpriseProfile?.brandName || ctx.branchName,
       header: ctx.businessProfile?.receiptHeader || ctx.enterpriseProfile?.receiptHeader || '',
@@ -233,6 +240,11 @@ export default function App(props: LivePosEmbedProps = {}) {
       printFields: ctx.businessProfile?.printFields || {},
       customHeaderFields: ctx.businessProfile?.customHeaderFields || [],
       customFooterFields: ctx.businessProfile?.customFooterFields || [],
+      printDesigner: ctx.businessProfile?.printDesigner || '',
+      googleReviewUrl: ctx.businessProfile?.googleReviewUrl || '',
+      menuUrl: ctx.businessProfile?.menuUrl || '',
+      wifiQrText: ctx.businessProfile?.wifiQrText || '',
+      paymentQrText: ctx.businessProfile?.paymentQrText || '',
     });
   }, [ctx?.businessProfile, ctx?.enterpriseProfile, ctx?.branchName]);
   const [offlineOutbox, setOfflineOutbox] = useState<Record<string, unknown>[]>(() => {
@@ -276,7 +288,7 @@ export default function App(props: LivePosEmbedProps = {}) {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: `${ctx.branchName || 'Main Branch'} Terminal` }),
+        body: JSON.stringify({ name: `${ctx.branchName || 'Main Branch'} Terminal`, terminalId: (() => { try { let id = localStorage.getItem('zillbill_terminal_id'); if (!id) { id = Math.random().toString(36).slice(2, 10) + Date.now().toString(36); localStorage.setItem('zillbill_terminal_id', id); } return id; } catch { return undefined; } })() }),
       }).catch(() => {});
     };
     beat();
@@ -306,9 +318,42 @@ export default function App(props: LivePosEmbedProps = {}) {
     }
   }, []);
 
+  // Visibility safety net: a waiter/mobile order must appear on the POS
+  // Held/Open list even if the SSE pulse was missed (order #1019 was FIRED
+  // server-side but the POS screen never refreshed). Poll + refocus refetch.
+  useEffect(() => {
+    if (!ctx?.user) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void fetchContext();
+    }, 15_000);
+    const onWake = () => {
+      if (document.visibilityState === 'visible') void fetchContext();
+    };
+    window.addEventListener('focus', onWake);
+    document.addEventListener('visibilitychange', onWake);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onWake);
+      document.removeEventListener('visibilitychange', onWake);
+    };
+  }, [ctx?.user?.id, fetchContext]);
+
   useEffect(() => {
     if (initialSurface) setSurface(initialSurface);
   }, [initialSurface]);
+  // Hard refresh must stay on the surface in use (Till stays Till, never
+  // Admin ERP): remember it and keep the tenant URL in sync with it.
+  useEffect(() => {
+    try {
+      const slug = embeddedTenantSlug || window.location.hostname.split('.')[0];
+      localStorage.setItem(`zb_last_surface_${slug}`, surface);
+      const pathFor: Record<string, string> = { POS: '/pos', ADMIN: '/owner', WAITER: '/waiter', KDS: '/kitchen' };
+      const target = pathFor[surface];
+      if (target && ['/', '/pos', '/owner', '/waiter', '/kitchen', '/pay'].includes(window.location.pathname)) {
+        if (window.location.pathname !== target) window.history.replaceState(null, '', target);
+      }
+    } catch { /* storage unavailable */ }
+  }, [surface, embeddedTenantSlug]);
 
   useEffect(() => {
     if (initialPosRoute) setPosRoute(initialPosRoute);
@@ -535,12 +580,11 @@ export default function App(props: LivePosEmbedProps = {}) {
           if (res.ok) {
             const d = await res.json();
             if (Array.isArray(d.syncConflicts) && d.syncConflicts.length > 0) {
-              // OFF-002: Keep conflicted orders pending until explicitly reconciled
+              // Server accepted the order; conflicts are alerts only.
+              // Keeping it queued re-posts and double-prints on every replay.
               allConflicts.push(...d.syncConflicts);
-              remaining.push({ ...payload, _syncConflicts: d.syncConflicts, _needsReconciliation: true });
-            } else {
-              syncedCount++;
             }
+            syncedCount++;
             if (d.context) setCtx(d.context);
           } else {
             const errData = await res.json().catch(() => ({}));
@@ -701,7 +745,8 @@ export default function App(props: LivePosEmbedProps = {}) {
             if (data.sessionToken) setMemorySessionToken(data.sessionToken);
             if (data.context?.tenantId) setActiveTenantHeader(data.context.tenantId);
             setCtx(data.context);
-            setSurface('ADMIN');
+            setSurface(role === 'PLATFORM_ADMIN' ? 'ADMIN' : initialSurface || 'POS');
+            if (!initialSurface || initialSurface === 'POS') setPosRoute('TILL');
             setAdminRoute(role === 'PLATFORM_ADMIN' ? 'PLATFORM_ADMIN' : 'PULSE');
             return { ok: true };
           }}
@@ -719,7 +764,8 @@ export default function App(props: LivePosEmbedProps = {}) {
               if (data.sessionToken) setMemorySessionToken(data.sessionToken);
               if (data.context?.tenantId) setActiveTenantHeader(data.context.tenantId);
               setCtx(data.context);
-              setSurface('ADMIN');
+              setSurface(data.user?.role === 'PLATFORM_ADMIN' ? 'ADMIN' : initialSurface || 'POS');
+              if (!initialSurface || initialSurface === 'POS') setPosRoute('TILL');
               setAdminRoute(data.user?.role === 'PLATFORM_ADMIN' ? 'PLATFORM_ADMIN' : 'PULSE');
               return { ok: true };
             } catch (err) {
@@ -1388,6 +1434,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                   {financeVisible && (
                     <SidebarBtn active={adminRoute === 'FINANCE_TREASURY'} onClick={() => setAdminRoute('FINANCE_TREASURY')} icon={Landmark} label="Finance & Treasury" />
                   )}
+                  <SidebarBtn active={adminRoute === 'REPORT_CENTRE'} onClick={() => setAdminRoute('REPORT_CENTRE')} icon={BarChart3} label="Universal Report Centre" />
                   <SidebarBtn active={adminRoute === 'ACCOUNTING'} onClick={() => setAdminRoute('ACCOUNTING')} icon={BookOpen} label="Journals & Z-Reports" />
                 </div>
               </div>
@@ -1483,6 +1530,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                 { id: 'AI_BI' as const, label: 'AI Business Intelligence', show: true },
                 { id: 'CONSOLIDATED_PNL' as const, label: 'Consolidated P&L', show: canUsePlatform },
                 { id: 'FINANCE_TREASURY' as const, label: 'Finance & Treasury', show: financeVisible },
+                { id: 'REPORT_CENTRE' as const, label: 'Universal Report Centre', show: true },
                 { id: 'ACCOUNTING' as const, label: 'Journals & Z-Reports', show: true },
                 { id: 'MENU_STUDIO' as const, label: 'Menu & Pricing', show: true },
                 { id: 'RECIPE_BOM' as const, label: 'Recipes & BOM Tagger', show: true },
@@ -1561,6 +1609,8 @@ export default function App(props: LivePosEmbedProps = {}) {
                     )
                   }
                 />
+              ) : adminRoute === 'REPORT_CENTRE' ? (
+                <div className="h-full overflow-y-auto p-6"><UniversalReportCentre ctx={ctx} /></div>
               ) : adminRoute === 'AI_BI' ? (
                 <div className="h-full overflow-y-auto p-6"><AiBusinessIntelligenceHub /></div>
               ) : adminRoute === 'CONSOLIDATED_PNL' ? (

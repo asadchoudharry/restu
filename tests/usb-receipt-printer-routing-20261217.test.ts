@@ -11,7 +11,7 @@ test('routed USB receipt printer authoritative, no Bluetooth fallback', () => {
 test('USB selection persists and reconnects', () => {
   assert.ok(hub.includes('usbPrinterName: this.state.usbPrinterName'));
   assert.ok(hub.includes('reconnectUsbPrinter'));
-  assert.ok(!hub.includes("printerTransport === 'USB' || this.state.printerTransport === 'SERIAL'"));
+  assert.ok(hub.includes('writeUsbBytes'));
 });
 test('Bluetooth pairing does not steal USB receipt routing', () => {
   assert.ok(hub.includes('must NOT steal POS receipt'));

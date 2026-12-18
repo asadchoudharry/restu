@@ -64,6 +64,10 @@ function createTrackedProxy<T>(root: T, onMutate: () => void): T {
       },
       set(obj, prop, value, receiver) {
         const cleanVal = unwrapRaw(value);
+        // Same-value assignment (catalog reconcile on every read) is not a
+        // mutation — persisting it caused version churn + concurrency
+        // conflicts on every poll (feature_modules version >10000).
+        if (Object.is(Reflect.get(obj, prop, receiver), cleanVal)) return true;
         const ok = Reflect.set(obj, prop, cleanVal, receiver);
         if (ok) onMutate();
         return ok;
@@ -481,27 +485,47 @@ export class DurableTenantStore<T> {
       this.versions.set(tenantId, nextVer);
       return;
     }
-    // Coalesce rapid synchronous mutations in the same microtask into a single PostgreSQL UPSERT
+    // Serialize saves per tenant: parallel saves with the same expected
+    // version were the ModuleStateConflictError storm in docker logs.
+    // Mutations during an in-flight save just mark dirty and loop once more.
     if (this.dirtySqlKeys.has(tenantId)) return;
     this.dirtySqlKeys.add(tenantId);
-    const p = Promise.resolve().then(async () => {
-      this.dirtySqlKeys.delete(tenantId);
-      const latest = this.cache.get(tenantId) ?? raw;
+    const prev = this.pendingSqlWrites.get(tenantId) || Promise.resolve();
+    const p = prev.then(async () => {
       try {
-        const expected = this.versions.get(tenantId);
-        const { version } = await saveDurableModuleState(tenantId, this.moduleKey, latest, expected);
-        this.versions.set(tenantId, version);
-        this.retryQueue.delete(tenantId);
+        while (this.dirtySqlKeys.has(tenantId)) {
+          this.dirtySqlKeys.delete(tenantId);
+          const latest = this.cache.get(tenantId) ?? raw;
+          try {
+            const expected = this.versions.get(tenantId);
+            const { version } = await saveDurableModuleState(tenantId, this.moduleKey, latest, expected);
+            this.versions.set(tenantId, version);
+            this.retryQueue.delete(tenantId);
+          } catch (err) {
+            if (err instanceof ModuleStateConflictError) {
+              // External writer moved the version: reload it and save the
+              // latest in-memory state once, no error storm.
+              const loaded = await loadDurableModuleState<T>(tenantId, this.moduleKey).catch(() => null);
+              if (loaded) {
+                const { version } = await saveDurableModuleState(tenantId, this.moduleKey, latest, loaded.version);
+                this.versions.set(tenantId, version);
+                this.retryQueue.delete(tenantId);
+                continue;
+              }
+            }
+            throw err;
+          }
+        }
       } catch (err) {
-        const prev = this.retryQueue.get(tenantId);
+        const prevFail = this.retryQueue.get(tenantId);
         this.retryQueue.set(tenantId, {
           tenantId,
           moduleKey: this.moduleKey,
           error: err instanceof Error ? err.message : String(err),
           failedAt: new Date().toISOString(),
-          attempts: (prev?.attempts ?? 0) + 1,
+          attempts: (prevFail?.attempts ?? 0) + 1,
         });
-        console.error(`[DurableTenantStore:${this.moduleKey}] Persist failed for ${tenantId} (queued for retry):`, err);
+        console.error(`[DurableTenantStore:${this.moduleKey}] Persist failed for ${tenantId} (queued for retry): ${err instanceof Error ? err.message : String(err)}`);
       }
     });
     this.pendingSqlWrites.set(tenantId, p);

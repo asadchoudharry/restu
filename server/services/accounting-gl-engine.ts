@@ -2352,6 +2352,45 @@ export function runMonthlyDepreciation(
   return { runCount: journals.length, totalDepreciationPaisa, journals };
 }
 
+/**
+ * Cash handover ledger sub-accounts: each owner, bank account and safe gets
+ * its own postable COA account so the actual ledger balance settles per
+ * entity (Owner Drawings — <name>, Bank — <name>, Cash in Safe — <name>),
+ * never into one generic bucket. Allocation is deterministic by name lookup.
+ */
+export function ensureHandoverLedgerAccount(
+  tenantId: string,
+  kind: 'OWNER' | 'BANK' | 'SAFE',
+  entityName: string
+): { code: string; name: string } {
+  const state = getAccountingState(tenantId);
+  const clean = entityName.trim();
+  const prefix = kind === 'OWNER' ? 'Owner Drawings' : kind === 'BANK' ? 'Bank' : 'Cash in Safe';
+  const name = `${prefix} — ${clean}`;
+  const existing = state.coa.find((a) => a.name.toLowerCase() === name.toLowerCase());
+  if (existing) return { code: existing.code, name: existing.name };
+  const ranges: Record<string, number[]> = {
+    OWNER: [3111, 3112, 3113, 3114, 3115, 3116, 3117, 3118, 3119],
+    BANK: [1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019],
+    SAFE: [1004, 1006, 1007, 1008, 1009],
+  };
+  const used = new Set(state.coa.map((a) => a.code));
+  const codeNum = ranges[kind].find((n) => !used.has(String(n)));
+  if (!codeNum) throw new Error(`No free ledger account code available for ${kind} handover.`);
+  const code = String(codeNum);
+  state.coa.push({
+    code,
+    name,
+    accountType: kind === 'OWNER' ? 'EQUITY' : 'ASSET',
+    normalBalance: 'DEBIT',
+    parentCode: kind === 'OWNER' ? '3101' : kind === 'BANK' ? '1010' : '1002',
+    isSystem: false,
+    isPostable: true,
+    isActive: true,
+  });
+  return { code, name };
+}
+
 export function registerBankAccount(
   tenantId: string,
   input: { branchId: string; bankName: string; accountTitle: string; iban?: string; glAccountCode?: string }

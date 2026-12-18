@@ -215,6 +215,8 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
   );
   const [lanCfg, setLanCfg] = useState(() => getLanHubConfig());
   const [lanPingResult, setLanPingResult] = useState<{ ok: boolean; targetUrl: string; latencyMs: number; error?: string } | null>(null);
+  const [netCfg, setNetCfg] = useState(() => ({ routerIp: ctx.enterprise?.networkSettings?.routerIp || '', hubLanUrl: ctx.enterprise?.networkSettings?.hubLanUrl || '', wanUrl: ctx.enterprise?.networkSettings?.wanUrl || '', dhcpReserved: Boolean(ctx.enterprise?.networkSettings?.dhcpReserved) }));
+  const [wanPingResult, setWanPingResult] = useState<{ ok: boolean; latencyMs: number; error?: string } | null>(null);
   const [enabledFeatureIds, setEnabledFeatureIds] = useState<string[] | null>(null);
 
   useEffect(() => {
@@ -1476,6 +1478,22 @@ export const EnterpriseSuiteHubView: React.FC<EnterpriseSuiteHubViewProps> = ({
                 Flush Browser Offline Queue Now
               </button>
 
+              <div className="pt-3 border-t border-slate-200 space-y-2.5">
+                <span className="text-xs font-bold text-slate-900">Router, LAN &amp; WAN Settings</span>
+                <p className="text-[11px] text-slate-500">Enter the router IP once. Reserve the hub PC IP in the router DHCP settings so it never changes, then every terminal uses the same saved LAN hub address. WAN is your cloud/DDNS hostname — never forward printer port 9100 to the internet; the print agent connects outbound.</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <label className="text-[11px] font-semibold text-slate-700">Router IP<input placeholder="192.168.1.1" value={netCfg.routerIp} onChange={(e) => setNetCfg((v) => ({ ...v, routerIp: e.target.value }))} className="mt-1 w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg" /></label>
+                  <label className="text-[11px] font-semibold text-slate-700">LAN Hub Address (hub PC on same router)<input placeholder="http://192.168.1.50:9123" value={netCfg.hubLanUrl} onChange={(e) => setNetCfg((v) => ({ ...v, hubLanUrl: e.target.value }))} className="mt-1 w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg" /></label>
+                  <label className="text-[11px] font-semibold text-slate-700">WAN Address (cloud / DDNS hostname)<input placeholder="https://sarayenawab.zillbill.com" value={netCfg.wanUrl} onChange={(e) => setNetCfg((v) => ({ ...v, wanUrl: e.target.value }))} className="mt-1 w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg" /></label>
+                  <label className="inline-flex items-end gap-1.5 pb-2 text-xs font-semibold text-slate-700 cursor-pointer"><input type="checkbox" checked={netCfg.dhcpReserved} onChange={(e) => setNetCfg((v) => ({ ...v, dhcpReserved: e.target.checked }))} /> Hub IP reserved in router DHCP</label>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button type="button" className="px-3 py-1.5 rounded-lg bg-slate-950 text-white text-xs font-semibold cursor-pointer" onClick={() => void (async () => { const r = await fetch('/api/v1/network/settings', { method: 'PUT', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(netCfg) }); const j = await r.json().catch(() => ({})); if (!r.ok) { notify('err', j.error || 'Network settings save failed'); return; } setNetCfg(j.settings); if (j.settings.hubLanUrl) { const saved = saveLanHubConfig({ ...lanCfg, enabled: true, lanBaseUrl: j.settings.hubLanUrl }); setLanCfg(saved); } notify('ok', 'Router, LAN and WAN settings saved for all terminals.'); })()}>Save Router / LAN / WAN</button>
+                  <button type="button" className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold cursor-pointer" onClick={() => void pingLanHub(netCfg.hubLanUrl).then((res) => setLanPingResult(res))}>Ping LAN Hub</button>
+                  <button type="button" className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold cursor-pointer" onClick={() => void (async () => { const t0 = performance.now(); try { const base = netCfg.wanUrl.startsWith('http') ? netCfg.wanUrl : `https://${netCfg.wanUrl}`; const r = await fetch(`${base.replace(/\/+$/, '')}/api/health`); setWanPingResult({ ok: r.ok, latencyMs: Math.round(performance.now() - t0), error: r.ok ? undefined : `HTTP ${r.status}` }); } catch (e) { setWanPingResult({ ok: false, latencyMs: Math.round(performance.now() - t0), error: e instanceof Error ? e.message : 'unreachable' }); } })()}>Ping WAN</button>
+                  {wanPingResult && <span className={`text-xs font-semibold ${wanPingResult.ok ? 'text-emerald-700' : 'text-rose-600'}`}>{wanPingResult.ok ? `WAN reachable (${wanPingResult.latencyMs}ms)` : `WAN unreachable (${wanPingResult.error})`}</span>}
+                </div>
+              </div>
               <div className="pt-3 border-t border-slate-200 space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-slate-900">Primary Branch LAN Hub IP (Offline Screen Sync)</span>

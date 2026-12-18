@@ -17,7 +17,17 @@ function getPool() {
   return pool;
 }
 
+let testSqlClientOverride: { query(text: string, values?: unknown[]): Promise<unknown> } | null = null;
+export function setSqlWriteThroughClientForTest(
+  client: { query(text: string, values?: unknown[]): Promise<unknown> } | null
+): void {
+  testSqlClientOverride = client;
+}
+
 async function withClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  if (testSqlClientOverride) {
+    return await fn(testSqlClientOverride as unknown as PoolClient);
+  }
   const client = await getPool().connect();
   try {
     return await fn(client);
@@ -211,6 +221,34 @@ const REGISTRY: Record<string, { flag: string; sync: SyncFn }> = {
       }
     },
   },
+  shift_management_ext: {
+    flag: 'RESTU_SHIFT_SQL_WRITE_THROUGH',
+    sync: async (tenantId, state) => {
+      const repo = await import('./phase01-05-sql-repo.ts');
+      await withClient((client) => repo.persistShiftManagementToSql(client, tenantId, state));
+    },
+  },
+  printer_core_state: {
+    flag: 'RESTU_PRINTER_CORE_SQL_WRITE_THROUGH',
+    sync: async (tenantId, state) => {
+      const repo = await import('./phase01-05-sql-repo.ts');
+      await withClient((client) => repo.persistPrinterCoreToSql(client, tenantId, state));
+    },
+  },
+  print_designer_state: {
+    flag: 'RESTU_PRINT_DESIGNER_SQL_WRITE_THROUGH',
+    sync: async (tenantId, state) => {
+      const repo = await import('./phase01-05-sql-repo.ts');
+      await withClient((client) => repo.persistPrintDesignerToSql(client, tenantId, state));
+    },
+  },
+  report_centre_state: {
+    flag: 'RESTU_REPORT_CENTRE_SQL_WRITE_THROUGH',
+    sync: async (tenantId, state) => {
+      const repo = await import('./phase01-05-sql-repo.ts');
+      await withClient((client) => repo.persistReportCentreToSql(client, tenantId, state));
+    },
+  },
 };
 
 export function isWriteThroughModule(moduleKey: string): boolean {
@@ -224,7 +262,7 @@ export async function dispatchSqlWriteThrough(
 ): Promise<{ synced: boolean; skipped?: boolean; error?: string }> {
   const entry = REGISTRY[moduleKey];
   if (!entry) return { synced: false, skipped: true };
-  if (!flagOn(entry.flag) || !isSqlConfigured()) return { synced: false, skipped: true };
+  if (!flagOn(entry.flag) || (!isSqlConfigured() && !testSqlClientOverride)) return { synced: false, skipped: true };
   try {
     // Clone so later in-place mutations do not change what we replay
     const snapshot = JSON.parse(JSON.stringify(state ?? {}));

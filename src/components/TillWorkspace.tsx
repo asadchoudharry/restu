@@ -1,4 +1,6 @@
 import { sectionTabNames } from '../lib/menu-sections.ts';
+import { renderCanonicalDocument, type DesignerBlock } from '../lib/canonical-print-renderer.ts';
+import { ShiftReconciliationAndDayPanel } from './ShiftReconciliationAndDayPanel';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Search,
@@ -194,7 +196,28 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const [openDenomCounts, setOpenDenomCounts] = useState<Record<number, number>>({});
   const [retainedFloatPkr, setRetainedFloatPkr] = useState<string>('');
   const [handoverDestination, setHandoverDestination] = useState<'OWNER' | 'BANK' | 'SAFE' | 'COUNTER'>('OWNER');
-  const [handoverRecipient, setHandoverRecipient] = useState<string>('');
+  const [handoverEntityId, setHandoverEntityId] = useState<string>('');
+  const [handoverCatalog, setHandoverCatalog] = useState<{
+    owners: Array<{ id: string; name: string; role: string; designation?: string }>;
+    bankAccounts: Array<{ id: string; bankName: string; accountTitle: string; accountLast4: string }>;
+    safes: Array<{ id: string; name: string; branchName?: string }>;
+  }>({ owners: [], bankAccounts: [], safes: [] });
+  const [newBank, setNewBank] = useState({ bankName: '', accountTitle: '', accountLast4: '' });
+  const [newSafeName, setNewSafeName] = useState('');
+  const loadHandoverCatalog = React.useCallback(async () => {
+    try {
+      const res = await fetch('/api/v1/production-readiness/dropdown-catalog', { credentials: 'include' });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data) {
+        setHandoverCatalog({
+          owners: Array.isArray(data.owners) ? data.owners : [],
+          bankAccounts: Array.isArray(data.bankAccounts) ? data.bankAccounts : [],
+          safes: Array.isArray(data.safes) ? data.safes : [],
+        });
+      }
+    } catch { /* catalog reloads when Day Close opens */ }
+  }, []);
+  useEffect(() => { void loadHandoverCatalog(); }, [loadHandoverCatalog]);
 
   // Modifier / Combo Drawer state (Screen 04)
   const [drawerItem, setDrawerItem] = useState<MenuItem | null>(null);
@@ -248,7 +271,13 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const [splitVerifyError, setSplitVerifyError] = useState<string | null>(null);
 
   // Cash Drawer Pay-In/Out state
-  const [cashEventType, setCashEventType] = useState<'PAY_IN' | 'PAY_OUT'>('PAY_OUT');
+  const [cashEventType, setCashEventType] = useState<'PAY_IN' | 'PAY_OUT' | 'SAFE_DROP'>('PAY_OUT');
+  const [drawerName, setDrawerName] = useState('Counter Drawer');
+  const [countInSign, setCountInSign] = useState(false);
+  const [countOutSign, setCountOutSign] = useState(false);
+  const [blindRevealed, setBlindRevealed] = useState(false);
+  const [openOverrideReason, setOpenOverrideReason] = useState('');
+  const [closeManagerPin, setCloseManagerPin] = useState('');
   const [cashEventPkr, setCashEventPkr] = useState('');
   const [cashEventReason, setCashEventReason] = useState('');
 
@@ -285,6 +314,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
 
   // Void & Amend Diff Modal state
   const [voidTargetOrder, setVoidTargetOrder] = useState<Order | null>(null);
+  const [clearingParkedId, setClearingParkedId] = useState<string | null>(null);
   const [amendTargetOrder, setAmendTargetOrder] = useState<Order | null>(null);
   const [amendNote, setAmendNote] = useState('TEZ MIRCH + EXTRA GARLIC');
 
@@ -340,6 +370,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const [tableTransferOpen, setTableTransferOpen] = useState(false);
   const [transferMode, setTransferMode] = useState<'TRANSFER' | 'MERGE'>('TRANSFER');
   const [transferBusy, setTransferBusy] = useState(false);
+  const [transferSourceOrderId, setTransferSourceOrderId] = useState<string | null>(null);
   const [ipnVerifying, setIpnVerifying] = useState(false);
   const [hygieneChefPin, setHygieneChefPin] = useState('');
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -653,7 +684,8 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   };
 
   // Cart totals
-  const activeCartItems = activeHeldOrder ? activeHeldOrder.items : cart;
+  // Edited parked items live in cart; untouched Recall & Pay uses held items.
+  const activeCartItems = cart.length > 0 ? cart : activeHeldOrder ? activeHeldOrder.items : cart;
   const cartSubtotalPaisa = useMemo(() => {
     return activeCartItems.reduce((s, l) => s + Math.max(0, l.unitPricePaisa * l.qty - l.discountPaisa), 0);
   }, [activeCartItems]);
@@ -683,9 +715,11 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const svcSettings = resolveServiceChargeSettings(ctx.businessProfile);
   const configuredSvcBps = serviceChargeBpsForChannel(svcSettings, channel);
   const rawServiceChargePaisa = activeHeldOrder
-    ? netSubtotalPaisa === 0
+    ? netSubtotalPaisa === 0 || serviceChargeWaived
       ? 0
-      : activeHeldOrder.serviceChargePaisa || 0
+      : configuredSvcBps > 0
+        ? computeServiceChargePaisa(netSubtotalPaisa, svcSettings, activeHeldOrder.channel || channel)
+        : activeHeldOrder.serviceChargePaisa || 0
     : serviceChargeWaived
       ? 0
       : configuredSvcBps > 0
@@ -696,7 +730,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       ? 0
       : rawServiceChargePaisa;
   const serviceChargeLabelPct =
-    configuredSvcBps > 0 && !activeHeldOrder ? formatServiceChargePct(configuredSvcBps) : `${serviceChargePct}%`;
+    configuredSvcBps > 0 ? formatServiceChargePct(configuredSvcBps) : `${serviceChargePct}%`;
   // No configured tax: taxExempt stays false so checkout is never blocked
   // by a Manager-authorization rule for a tax that does not exist.
   const effectiveTaxExempt = taxConfigured && (activeHeldOrder ? Boolean(activeHeldOrder.taxExempt) : taxExempt);
@@ -816,7 +850,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
     const res = await fetch('/api/v1/shifts/open', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ openingFloatPaisa: denomTotal > 0 ? denomTotal : openFloatPaisa, denominations: Object.keys(denominations).length ? denominations : undefined }),
+      body: JSON.stringify({ openingFloatPaisa: denomTotal > 0 ? denomTotal : openFloatPaisa, denominations: Object.keys(denominations).length ? denominations : undefined, drawerName, countInSignOff: countInSign }),
     });
     const data = await res.json();
     if (res.ok) {
@@ -829,8 +863,13 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   const submitOrder = async (mode: 'HOLD' | 'FIRE' | 'PAY', overrideTenders?: TenderLine[]) => {
     if (activeCartItems.length === 0 || submittingRef.current) return;
     if (activeHeldOrder && mode === 'FIRE' && activeHeldOrder.status === 'FIRED') {
-      showToast('ok', 'Order already sent to kitchen — no change, KOT not printed again.');
-      return;
+      const fp = (list: typeof activeCartItems) => list.map((c) => `${c.itemId}:${c.qty}:${c.courseNo || 1}:${c.note || ''}`).sort().join('|');
+      if (fp(activeCartItems) === fp(activeHeldOrder.items as typeof activeCartItems)) {
+        showToast('ok', 'Order already sent to kitchen — no change, KOT not printed again.');
+        return;
+      }
+      // Edited fired order: fall through — server updates the SAME order
+      // and KOTs only new/changed items, never a duplicate order.
     }
     submittingRef.current = true;
     const signature = `${mode}|${channel}|${selectedTableId || ''}|${billDiscountPaisa}|${checkoutTotalPaisa}|${activeCartItems.map((c) => `${c.itemId}:${c.qty}:${c.courseNo || 1}:${c.seatNo || 1}:${c.note || ''}`).sort().join('|')}`;
@@ -957,6 +996,21 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
     }
 
     try {
+      // Edited parked bill: save edits onto the same parked order first,
+      // then pay it — otherwise pay-held settles the old items.
+      if (activeHeldOrder && cart.length > 0 && mode === 'PAY') {
+        const saveRes = await fetch('/api/v1/orders', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...payload, mode: 'HOLD', tenders: [] }),
+        });
+        if (!saveRes.ok) {
+          const d = await saveRes.json().catch(() => null);
+          showToast('err', d?.message || 'Edited parked bill save nahi hua.');
+          submittingRef.current = false; setSubmitting(false);
+          return;
+        }
+      }
       const endpoint = activeHeldOrder && mode === 'PAY'
         ? `/api/v1/orders/${activeHeldOrder.id}/pay-held`
         : '/api/v1/orders';
@@ -1078,7 +1132,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             channel: data.order.channel,
             tableName: data.order.tableName,
             waiterOrCashier: ctx.user?.name || 'Till 01',
-            items: data.order.items,
+            items: Array.isArray(data.kotItems) && data.resumed ? data.kotItems : data.order.items,
             orderNote: data.order.orderNote,
           },
           ctx.branchName,
@@ -1286,7 +1340,10 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         denominations: Object.keys(denominations).length > 0 ? denominations : undefined,
         retainedFloatPaisa: retainedFloatPkr.trim() === '' ? (ctx.shift?.openingFloatPaisa || 0) : Math.max(0, Math.round(Number(retainedFloatPkr) * 100)),
         handoverDestination,
-        handoverRecipient: handoverRecipient.trim(),
+        handoverEntityId: handoverDestination === 'COUNTER' ? undefined : handoverEntityId || undefined,
+        countOutSignOff: countOutSign,
+        openOrdersOverrideReason: openOverrideReason.trim() || undefined,
+        managerPin: closeManagerPin || undefined,
         idempotencyKey: ctx.shift ? `close-z-${ctx.shift.id}` : undefined,
       }),
     });
@@ -1372,10 +1429,10 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             <div className="mb-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-sm">
               <div className="flex justify-between"><span className="text-slate-600">Previous Close-Z #{ctx.zReports[0].shiftNumber} counted</span><strong>{formatPKR(ctx.zReports[0].countedCashPaisa)}</strong></div>
               <div className="flex justify-between"><span className="text-slate-600">Safe drop</span><strong>{formatPKR(ctx.zReports[0].cashDropPaisa || 0)}</strong></div>
-              <div className="flex justify-between text-emerald-800"><span>Till mein bakaya (opening hona chahiye)</span><strong>{formatPKR(ctx.zReports[0].retainedFloatPaisa ?? ctx.zReports[0].nextOpeningFloatPaisa ?? 0)}</strong></div>
+              <div className="flex justify-between text-emerald-800"><span>Retained in till (expected opening float)</span><strong>{formatPKR(ctx.zReports[0].retainedFloatPaisa ?? ctx.zReports[0].nextOpeningFloatPaisa ?? 0)}</strong></div>
             </div>
           )}
-          <p className="text-sm font-semibold text-slate-800 mb-2">Opening Cash Count — notes gin kar dalen</p>
+          <p className="text-sm font-semibold text-slate-800 mb-2">Opening Cash Count — count the notes in the till</p>
           <div className="grid grid-cols-2 gap-2 mb-3">
             {DENOMINATIONS.map((d) => (
               <label key={d.valuePaisa} className="flex items-center justify-between gap-2 border border-slate-200 rounded-lg px-2 py-1.5 text-xs">
@@ -1386,24 +1443,12 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
           </div>
           <div className="flex justify-between mb-4 text-sm font-bold"><span>Counted Opening Float</span><span>{formatPKR(DENOMINATIONS.reduce((s, d) => s + (openDenomCounts[d.valuePaisa] || 0) * d.valuePaisa, 0) || openFloatPaisa)}</span></div>
           <p className="text-sm text-slate-600 mb-3">
-            Ya quick opening float select karein:
+            Opening float starts at zero. Enter only the cash physically counted in the till:
           </p>
 
-          <div className="grid grid-cols-4 gap-2 mb-4">
-            {[0, 500000, 1000000, 1500000].map((val) => (
-              <button
-                key={val}
-                type="button"
-                onClick={() => setOpenFloatPaisa(val)}
-                className={`min-h-[48px] px-2 rounded-lg border text-xs font-semibold tabular-nums cursor-pointer transition-colors ${
-                  openFloatPaisa === val
-                    ? 'bg-emerald-600 text-white border-emerald-600'
-                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                }`}
-              >
-                {formatPKR(val)}
-              </button>
-            ))}
+          <div className="grid grid-cols-2 gap-2 mb-4">
+            <button type="button" onClick={() => { setOpenFloatPaisa(0); setOpenDenomCounts({}); }} className={`min-h-[48px] px-2 rounded-lg border text-xs font-semibold cursor-pointer ${openFloatPaisa === 0 ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-700 border-slate-200'}`}>Zero Opening Float</button>
+            <div className="min-h-[48px] px-3 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-600 flex items-center">First shift of the day starts at zero unless cash was retained from the previous close.</div>
           </div>
 
           <label className="block text-xs font-medium text-slate-600 mb-1">Custom Opening Float (PKR)</label>
@@ -1414,6 +1459,11 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
             className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm font-mono-tabular mb-5 focus:outline-none focus:ring-2 focus:ring-emerald-500"
           />
 
+          <label className="block text-xs font-medium text-slate-600 mb-1">Cash Drawer (one drawer, one person)</label>
+          <select value={drawerName} onChange={(e) => setDrawerName(e.target.value)} className="w-full h-11 px-3 border border-slate-300 rounded-lg text-sm mb-3 bg-white">
+            <option>Counter Drawer</option><option>Bar Drawer</option><option>Takeaway Drawer</option>
+          </select>
+          <label className="flex items-center gap-2 text-sm text-slate-700 mb-4"><input type="checkbox" checked={countInSign} onChange={(e) => setCountInSign(e.target.checked)} /> Count-in sign-off — I counted the opening cash and accept this drawer.</label>
           <button
             type="button"
             onClick={() => void handleOpenShift()}
@@ -1438,6 +1488,38 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   }
 
   const heldOrFiredOrders = ctx.orders.filter((o) => o.status === 'HELD' || o.status === 'FIRED');
+  const parkedOnlyOrders = heldOrFiredOrders.filter((o) => o.status === 'HELD');
+  const clearParkedOrder = async (ord: Order) => {
+    if (clearingParkedId) return;
+    if (!window.confirm(ord.status === 'FIRED' ? `Order ${ord.orderNumber} already went to the kitchen. Clear it anyway? Table will be freed.` : `Clear parked order ${ord.orderNumber}? Items will be removed and the table freed.`)) return;
+    setClearingParkedId(ord.id);
+    try {
+      const res = await fetch(`/api/v1/orders/${ord.id}/clear-parked`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirmFiredClear: ord.status === 'FIRED' }) });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) { showToast('err', data?.message || 'Parked order clear nahi hua.'); return; }
+      if (activeHeldOrder?.id === ord.id) { setActiveHeldOrder(null); setCart([]); }
+      onRefresh(data.context);
+      showToast('ok', `Parked order ${ord.orderNumber} cleared`);
+    } catch { showToast('err', 'Network error — parked order clear nahi hua.'); }
+    finally { setClearingParkedId(null); }
+  };
+  const clearAllParked = async () => {
+    if (parkedOnlyOrders.length === 0 || clearingParkedId) return;
+    if (!window.confirm(`Clear all ${parkedOnlyOrders.length} parked orders? Fired kitchen orders will stay.`)) return;
+    setClearingParkedId('ALL');
+    try {
+      let lastContext: any = null; let cleared = 0;
+      for (const ord of parkedOnlyOrders) {
+        const res = await fetch(`/api/v1/orders/${ord.id}/clear-parked`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        const data = await res.json().catch(() => null);
+        if (res.ok) { cleared++; lastContext = data.context; }
+      }
+      if (lastContext) onRefresh(lastContext);
+      setActiveHeldOrder(null); setCart([]);
+      showToast(cleared ? 'ok' : 'err', cleared ? `${cleared} parked orders cleared` : 'Parked orders clear nahi hue.');
+    } catch { showToast('err', 'Network error — parked orders clear nahi hue.'); }
+    finally { setClearingParkedId(null); }
+  };
   // Bill before payment: totals + direct pre-bill print for any held/open order.
   const preBillTotals = (ord: Order) => {
     const sub = ord.items.reduce((sum, it) => sum + Math.max(0, it.unitPricePaisa * it.qty - (it.discountPaisa || 0)), 0);
@@ -1511,6 +1593,16 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 >
                   Clean Duplicate Bills
                 </button>
+                {ordersTab === 'OPEN' && parkedOnlyOrders.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={clearingParkedId !== null}
+                    onClick={() => void clearAllParked()}
+                    className="px-4 py-2 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-lg text-sm font-bold cursor-pointer"
+                  >
+                    {clearingParkedId === 'ALL' ? 'Clearing…' : `Clear All Parked (${parkedOnlyOrders.length})`}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setActiveSubPanel('TILL')}
@@ -1583,24 +1675,26 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 {heldOrFiredOrders.map((ord) => (
                   <div key={ord.id} className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between">
                     <div>
-                      <div className="flex items-center justify-between mb-2">
-                        <span className="font-mono-tabular font-bold text-slate-900">{ord.orderNumber}</span>
-                        <span className="text-xs font-medium text-slate-600">
-                          {ord.channel} {ord.tableName ? `· ${ord.tableName}` : ''} · {ord.status}
+                      <div className="flex items-center justify-between mb-2 gap-2">
+                        <span className="font-mono-tabular text-lg font-extrabold text-slate-900">{ord.orderNumber}</span>
+                        <span className="px-2.5 py-1 rounded-md bg-emerald-700 text-white text-sm font-extrabold">
+                          {ord.tableName || ord.channel}
                         </span>
+                        <span className="text-xs font-bold text-slate-500">{ord.status}</span>
                       </div>
                       <ul className="space-y-1 text-sm text-slate-700 mb-4 border-t border-slate-100 pt-2">
                         {ord.items.map((it) => (
-                          <li key={it.lineId} className="flex justify-between">
-                            <span className="truncate">{it.qty}x {it.name}</span>
+                          <li key={it.lineId} className="flex items-center gap-2">
+                            <span className="min-w-12 text-center px-2 py-0.5 rounded bg-slate-900 text-white text-base font-extrabold tabular-nums">{it.qty}x</span>
+                            <span className="truncate flex-1 font-semibold">{it.name}</span>
                             <span className="tabular-nums text-slate-500">{formatPKR(it.unitPricePaisa * it.qty)}</span>
                           </li>
                         ))}
                       </ul>
                     </div>
-                    <div className="pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-                      <span className="font-bold text-slate-900 tabular-nums">{formatPKR(ord.totalPaisa)}</span>
-                      <div className="flex flex-wrap gap-1.5">
+                    <div className="pt-3 border-t border-slate-100 flex flex-col gap-2">
+                      <span className="text-lg font-extrabold text-slate-900 tabular-nums">{formatPKR(ord.totalPaisa)}</span>
+                      <div className="grid grid-cols-2 gap-2 flex-1 [&>button]:h-11 [&>button]:w-full [&>button]:text-sm [&>button]:font-bold [&>button]:rounded-lg">
                         <button
                           type="button"
                           onClick={() => setBillViewOrder(ord)}
@@ -1615,6 +1709,16 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                         >
                           Print Pre-Bill
                         </button>
+                        <button type="button" onClick={async () => { const r = await fetch(`/api/v1/orders/${ord.id}/reprint-kot`, { method: 'POST' }); showToast(r.ok ? 'ok' : 'err', r.ok ? `KOT queued for ${ord.orderNumber}` : 'KOT queue failed'); }} className="px-3 py-2 text-sm font-bold text-white bg-orange-600 hover:bg-orange-700 rounded-md cursor-pointer">Print KOT</button>
+                        {ord.channel === 'DINE_IN' && (
+                          <button
+                            type="button"
+                            onClick={() => { setTransferSourceOrderId(ord.id); setTransferMode('TRANSFER'); setTableTransferOpen(true); }}
+                            className="px-3 py-2 text-sm font-bold text-white bg-blue-700 hover:bg-blue-800 rounded-md cursor-pointer"
+                          >
+                            Change Table
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -1625,6 +1729,16 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                         >
                           Amend Diff
                         </button>
+                        {ord.status === 'HELD' && (
+                          <button
+                            type="button"
+                            disabled={clearingParkedId !== null}
+                            onClick={() => void clearParkedOrder(ord)}
+                            className="px-3 py-1.5 text-xs font-bold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-md cursor-pointer"
+                          >
+                            {clearingParkedId === ord.id ? 'Clearing…' : 'Clear Parked'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => setVoidTargetOrder(ord)}
@@ -1658,9 +1772,11 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                             if (ord.tableId) setSelectedTableId(ord.tableId);
                             if (ord.customerId) setSelectedCustomerId(ord.customerId);
                             setBillDiscountPaisa(ord.discountPaisa || 0);
-                            setActiveHeldOrder(null);
+                            // Keep the parked order linked: Park/Fire/Pay
+                            // updates this same order, no duplicate copy.
+                            setActiveHeldOrder(ord);
                             setActiveSubPanel('TILL');
-                            showToast('ok', `Loaded ${ord.orderNumber} items into Till`);
+                            showToast('ok', `Editing parked ${ord.orderNumber} — Park, Fire or Pay updates this order`);
                           }}
                           className="px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md cursor-pointer"
                         >
@@ -1669,6 +1785,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                         <button
                           type="button"
                           onClick={() => {
+                            setCart([]);
                             setActiveHeldOrder(ord);
                             setBillDiscountPaisa(ord.discountPaisa || 0);
                             setTenderLines([]);
@@ -1736,6 +1853,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 </button>
               </div>
 
+              <button type="button" onClick={() => setCashEventType('SAFE_DROP')} className={`w-full min-h-[44px] rounded-lg text-sm font-semibold border cursor-pointer ${cashEventType === 'SAFE_DROP' ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-700 border-slate-200'}`}>Safe Drop (mid-shift, to safe)</button>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">Amount (PKR)</label>
@@ -1964,7 +2082,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                   <p className="text-xs font-semibold text-slate-500">Step 1 — Blind PKR Denomination Grid · Step 2 — Variance & Pre-Close Checks</p>
                   <h2 className="text-xl font-bold text-slate-900">Day Close (Z) &amp; Denomination Count</h2>
                   <p className="text-sm text-slate-500">
-                    Shift #{ctx.shift.shiftNumber} · Sale, cash in/out aur expected bakaya neeche detail mein hai
+                    Shift #{ctx.shift.shiftNumber} · Sales, cash in/out and expected cash balance are detailed below
                   </p>
                 </div>
                 <button
@@ -2018,7 +2136,14 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 </div>
               )}
 
-              {(() => {
+              {!blindRevealed && (
+                <div className="border border-amber-200 bg-amber-50 rounded-xl p-4 text-sm space-y-2">
+                  <p className="font-bold text-amber-900">Blind count — expected cash is hidden until you finish counting.</p>
+                  <p className="text-amber-800 text-xs">Count the drawer first. A manager/owner may reveal the session summary after the count; the reveal is shown on this terminal only and X-Report remains PIN-gated.</p>
+                  <button type="button" onClick={() => setBlindRevealed(true)} className="h-9 px-3 bg-slate-900 text-white rounded-lg text-xs font-bold cursor-pointer">I have counted — reveal summary</button>
+                </div>
+              )}
+              {blindRevealed && (() => {
                 const shift = ctx.shift!;
                 const paid = ctx.orders.filter((o) => o.shiftId === shift.id && o.status === 'PAID');
                 const totalSale = paid.reduce((sum, o) => sum + (o.totalPaisa || 0), 0);
@@ -2027,7 +2152,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 const cashIn = shift.cashEvents.filter((e) => e.type === 'PAY_IN').reduce((a, e) => a + e.amountPaisa, 0);
                 const cashOut = shift.cashEvents.filter((e) => e.type !== 'PAY_IN' && e.type !== 'NO_SALE').reduce((a, e) => a + e.amountPaisa, 0);
                 const expected = shift.openingFloatPaisa + cashSale + cashIn - cashOut;
-                const rows: Array<[string, number]> = [['Opening Float', shift.openingFloatPaisa], [`Total Sale (${paid.length} bills)`, totalSale], ['Cash Sale', cashSale], ['Digital / Card Sale', digitalSale], ['Cash In', cashIn], ['Cash Out', -cashOut], ['Expected Bakaya Cash in Till', expected]];
+                const rows: Array<[string, number]> = [['Opening Float', shift.openingFloatPaisa], [`Total Sale (${paid.length} bills)`, totalSale], ['Cash Sale', cashSale], ['Digital / Card Sale', digitalSale], ['Cash In', cashIn], ['Cash Out', -cashOut], ['Expected Cash in Till', expected]];
                 return (
                   <div className="border border-slate-200 rounded-xl p-4 space-y-1.5 text-sm">
                     <h3 className="font-bold text-slate-900 pb-2 border-b border-slate-100">Day Close Detail — Session Summary</h3>
@@ -2094,27 +2219,86 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="block border border-slate-200 rounded-lg p-3">
-                  <span className="text-xs font-semibold text-slate-700 block mb-1">Till mein bakaya rakhen (kal opening float) PKR</span>
-                  <input type="number" min={0} placeholder={String(Math.round((ctx.shift.openingFloatPaisa || 0) / 100))} value={retainedFloatPkr} onChange={(e) => setRetainedFloatPkr(e.target.value)} className="w-full h-11 px-3 border border-slate-300 rounded-lg font-mono-tabular" />
+                  <span className="text-xs font-semibold text-slate-700 block mb-1">Cash retained in till (next opening float) PKR</span>
+                  <input type="number" min={0} placeholder={String(Math.round((ctx.shift.openingFloatPaisa || 0) / 100))} value={handoverDestination === 'COUNTER' ? String(Math.round(DENOMINATIONS.reduce((sum, d) => sum + (denomCounts[d.valuePaisa] || 0) * d.valuePaisa, 0) / 100)) : retainedFloatPkr} disabled={handoverDestination === 'COUNTER'} onChange={(e) => setRetainedFloatPkr(e.target.value)} className="w-full h-11 px-3 border border-slate-300 rounded-lg font-mono-tabular disabled:bg-slate-100" />
                 </label>
                 <div className="border border-emerald-200 bg-emerald-50 rounded-lg p-3">
                   <span className="text-xs font-semibold text-emerald-800 block mb-1">Cash Handover Amount</span>
-                  <span className="text-xl font-bold font-mono-tabular">{formatPKR(Math.max(0, DENOMINATIONS.reduce((sum, d) => sum + (denomCounts[d.valuePaisa] || 0) * d.valuePaisa, 0) - (retainedFloatPkr.trim() === '' ? (ctx.shift.openingFloatPaisa || 0) : Math.max(0, Math.round(Number(retainedFloatPkr) * 100)))))}</span>
+                  <span className="text-xl font-bold font-mono-tabular">{formatPKR(handoverDestination === 'COUNTER' ? 0 : Math.max(0, DENOMINATIONS.reduce((sum, d) => sum + (denomCounts[d.valuePaisa] || 0) * d.valuePaisa, 0) - (retainedFloatPkr.trim() === '' ? (ctx.shift.openingFloatPaisa || 0) : Math.max(0, Math.round(Number(retainedFloatPkr) * 100)))))}</span>
                 </div>
               </div>
 
               <div className="border border-slate-200 rounded-xl p-4 space-y-3">
-                <p className="text-sm font-bold text-slate-900">Cash Handover — cash kahan ja raha hai?</p>
+                <p className="text-sm font-bold text-slate-900">Cash Handover Destination</p>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  {([['OWNER','Owner ko'],['BANK','Bank'],['SAFE','Safe'],['COUNTER','Counter mein']] as const).map(([val,label]) => (
-                    <button key={val} type="button" onClick={() => setHandoverDestination(val)} className={`min-h-[44px] rounded-lg border text-sm font-semibold cursor-pointer ${handoverDestination === val ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-700 border-slate-200'}`}>{label}</button>
+                  {([['OWNER','Owner'],['BANK','Bank Account'],['SAFE','Safe'],['COUNTER','Retain in Counter']] as const).map(([val,label]) => (
+                    <button key={val} type="button" onClick={() => { setHandoverDestination(val); setHandoverEntityId(''); void loadHandoverCatalog(); }} className={`min-h-[44px] rounded-lg border text-sm font-semibold cursor-pointer ${handoverDestination === val ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-700 border-slate-200'}`}>{label}</button>
                   ))}
                 </div>
-                <label className="block">
-                  <span className="text-xs font-semibold text-slate-700 block mb-1">Kis ke handover kiya (naam)</span>
-                  <input type="text" value={handoverRecipient} onChange={(e) => setHandoverRecipient(e.target.value)} placeholder="Maslan: Owner / Manager ka naam" className="w-full h-11 px-3 border border-slate-300 rounded-lg" />
-                </label>
-                <p className="text-xs text-slate-500">Ledger posting har surat hogi: Owner = Owner Drawings, Bank = Cash in Bank, Safe = Safe Deposit, Counter bakaya = kal opening float.</p>
+                {handoverDestination === 'OWNER' && (
+                  <label className="block">
+                    <span className="text-xs font-semibold text-slate-700 block mb-1">Select Owner</span>
+                    <select value={handoverEntityId} onChange={(e) => setHandoverEntityId(e.target.value)} className="w-full h-11 px-3 border border-slate-300 rounded-lg bg-white">
+                      <option value="">Select owner / manager</option>
+                      {handoverCatalog.owners.map((o) => <option key={o.id} value={o.id}>{o.name} — {o.designation || o.role}</option>)}
+                    </select>
+                    <span className="text-xs text-slate-500 block mt-1">Owners and managers are maintained in Human Resources. Add a new owner there and the name will appear here. The amount posts to that owner&apos;s drawings ledger.</span>
+                  </label>
+                )}
+                {handoverDestination === 'BANK' && (
+                  <div className="space-y-2">
+                    <label className="block">
+                      <span className="text-xs font-semibold text-slate-700 block mb-1">Select Bank Account</span>
+                      <select value={handoverEntityId} onChange={(e) => setHandoverEntityId(e.target.value)} className="w-full h-11 px-3 border border-slate-300 rounded-lg bg-white">
+                        <option value="">Select bank account</option>
+                        {handoverCatalog.bankAccounts.map((b) => <option key={b.id} value={b.id}>{b.bankName} ****{b.accountLast4} — {b.accountTitle}</option>)}
+                      </select>
+                    </label>
+                    {handoverCatalog.bankAccounts.length === 0 && <p className="text-xs text-amber-700">No bank account is registered yet. Add the bank account below or under Finance, Bank Accounts. The deposit posts to that bank account&apos;s ledger.</p>}
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                      <input value={newBank.bankName} onChange={(e) => setNewBank({ ...newBank, bankName: e.target.value })} placeholder="Bank name" className="h-10 px-3 border border-slate-300 rounded-lg text-sm" />
+                      <input value={newBank.accountTitle} onChange={(e) => setNewBank({ ...newBank, accountTitle: e.target.value })} placeholder="Account title" className="h-10 px-3 border border-slate-300 rounded-lg text-sm" />
+                      <input value={newBank.accountLast4} onChange={(e) => setNewBank({ ...newBank, accountLast4: e.target.value.replace(/\D/g, '').slice(0, 4) })} placeholder="Last 4 digits" className="h-10 px-3 border border-slate-300 rounded-lg text-sm" />
+                      <button type="button" className="h-10 rounded-lg bg-slate-900 text-white text-sm font-semibold cursor-pointer" onClick={async () => {
+                        const res = await fetch('/api/v1/production-readiness/bank-accounts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify(newBank) });
+                        const data = await res.json().catch(() => null);
+                        if (!res.ok) { showToast('err', data?.error || 'Bank account could not be added.'); return; }
+                        setNewBank({ bankName: '', accountTitle: '', accountLast4: '' });
+                        await loadHandoverCatalog();
+                        if (data.account?.id) setHandoverEntityId(data.account.id);
+                        showToast('ok', 'Bank account added');
+                      }}>Add Bank Account</button>
+                    </div>
+                  </div>
+                )}
+                {handoverDestination === 'SAFE' && (
+                  <div className="space-y-2">
+                    <label className="block">
+                      <span className="text-xs font-semibold text-slate-700 block mb-1">Select Safe</span>
+                      <select value={handoverEntityId} onChange={(e) => setHandoverEntityId(e.target.value)} className="w-full h-11 px-3 border border-slate-300 rounded-lg bg-white">
+                        <option value="">Select safe</option>
+                        {handoverCatalog.safes.map((s) => <option key={s.id} value={s.id}>{s.name}{s.branchName ? ` — ${s.branchName}` : ''}</option>)}
+                      </select>
+                    </label>
+                    {handoverCatalog.safes.length === 0 && <p className="text-xs text-amber-700">No safe is registered yet. Add the safe below. The amount posts to that safe&apos;s ledger.</p>}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input value={newSafeName} onChange={(e) => setNewSafeName(e.target.value)} placeholder="Safe name, for example Main Safe" className="h-10 px-3 border border-slate-300 rounded-lg text-sm" />
+                      <button type="button" className="h-10 rounded-lg bg-slate-900 text-white text-sm font-semibold cursor-pointer" onClick={async () => {
+                        const res = await fetch('/api/v1/production-readiness/safes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify({ name: newSafeName, branchName: ctx.branchName }) });
+                        const data = await res.json().catch(() => null);
+                        if (!res.ok) { showToast('err', data?.error || 'Safe could not be added.'); return; }
+                        setNewSafeName('');
+                        await loadHandoverCatalog();
+                        if (data.safe?.id) setHandoverEntityId(data.safe.id);
+                        showToast('ok', 'Safe added');
+                      }}>Add Safe</button>
+                    </div>
+                  </div>
+                )}
+                {handoverDestination === 'COUNTER' && (
+                  <p className="text-xs text-slate-600">All counted cash remains in the counter till and becomes the next opening float. No handover journal is posted.</p>
+                )}
+                <p className="text-xs text-slate-500">A balanced journal is posted for every handover: debit the selected owner, bank account or safe ledger, and credit Cash in Till. Cash retained in the till becomes the next opening float.</p>
               </div>
 
               <div>
@@ -2143,6 +2327,15 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                 </div>
               </div>
 
+              {(() => { const open = ctx.orders.filter((o) => o.status === 'HELD' || o.status === 'FIRED'); return open.length ? (
+                <div className="border border-red-200 bg-red-50 rounded-xl p-4 text-sm space-y-2">
+                  <p className="font-bold text-red-900">Open-order gate — {open.length} unpaid order(s): {open.slice(0, 8).map((o) => o.orderNumber).join(', ')}</p>
+                  <p className="text-xs text-red-800">Settle or clear these before sealing. Manager override requires a reason (and manager PIN if you are not manager/owner); the override is recorded on the Z report.</p>
+                  <input value={openOverrideReason} onChange={(e) => setOpenOverrideReason(e.target.value)} placeholder="Manager override reason" className="w-full h-10 px-3 border border-red-200 rounded-lg text-sm bg-white" />
+                  <input type="password" value={closeManagerPin} onChange={(e) => setCloseManagerPin(e.target.value)} placeholder="Manager PIN (if required)" className="w-full h-10 px-3 border border-red-200 rounded-lg text-sm bg-white" />
+                </div>) : null; })()}
+              <ShiftReconciliationAndDayPanel shiftId={ctx.shift.id} onNotify={(tone, msg) => showToast(tone, msg)} />
+              <label className="flex items-center gap-2 text-sm text-slate-700"><input type="checkbox" checked={countOutSign} onChange={(e) => setCountOutSign(e.target.checked)} /> Count-out sign-off — I counted the closing cash{ctx.shift.drawerName ? ` (${ctx.shift.drawerName})` : ''} and hand over as selected above.</label>
               <button
                 type="button"
                 onClick={() => void handleCloseZ()}
@@ -2710,6 +2903,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                       type="button"
                       onClick={() => {
                         setCart([]);
+                        setActiveHeldOrder(null);
                         setBillDiscountPaisa(0);
                         setEditingLineId(null);
                       }}
@@ -3096,7 +3290,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                           const disc = cart.length > 0 ? billDiscountPaisa : activeTableOrder?.discountPaisa || 0;
                           const netSub = Math.max(0, sub - disc);
                           const svc = activeTableOrder && cart.length === 0
-                            ? (serviceChargeWaived ? 0 : activeTableOrder.serviceChargePaisa || 0)
+                            ? (serviceChargeWaived ? 0 : configuredSvcBps > 0 ? computeServiceChargePaisa(netSub, svcSettings, activeTableOrder.channel || channel) : activeTableOrder.serviceChargePaisa || 0)
                             : serviceChargeWaived
                               ? 0
                               : configuredSvcBps > 0
@@ -5329,6 +5523,72 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                       return;
                     }
                     const pf = receiptPf;
+                    // Phase 04: saved Print Designer layout governs WhatsApp bill too
+                    // (same canonical renderer as preview + thermal). Legacy lines below
+                    // remain the fallback when no designer bundle is saved.
+                    let designerSummary = '';
+                    try {
+                      const rawDesigner = ctx.businessProfile?.printDesigner;
+                      if (typeof rawDesigner === 'string' && rawDesigner.trim()) {
+                        const parsed = JSON.parse(rawDesigner);
+                        const receiptBlocks: DesignerBlock[] | null =
+                          parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.RECEIPT?.blocks)
+                            ? parsed.RECEIPT.blocks
+                            : Array.isArray(parsed) && parsed.length > 0
+                              ? parsed
+                              : null;
+                        if (receiptBlocks && receiptBlocks.length > 0) {
+                          const bp = ctx.businessProfile as unknown as Record<string, unknown>;
+                          const rendered = renderCanonicalDocument({
+                            blocks: receiptBlocks,
+                            paperWidthMm: parsed?.RECEIPT?.paperWidthMm || 80,
+                            snapshot: {
+                              documentType: 'RECEIPT',
+                              orderNumber: receiptOrder.orderNumber,
+                              channel: receiptOrder.channel,
+                              createdAt: receiptOrder.paidAt || receiptOrder.createdAt,
+                              tableName: receiptOrder.tableName,
+                              customerName: receiptOrder.customerName,
+                              businessName: ctx.businessProfile?.businessName || ctx.branchName,
+                              address: ctx.businessProfile?.address,
+                              phone: ctx.businessProfile?.phone,
+                              logoDataUrl: ctx.businessProfile?.logoDataUrl,
+                              taxConfigured: taxConfigured && receiptOrder.taxPaisa > 0,
+                              taxRateLabel: receiptOrder.taxRateLabel,
+                              fiscalProvider: receiptOrder.fiscalProvider,
+                              fiscalInvoiceNo: receiptOrder.fiscalInvoiceNo,
+                              subtotalPaisa: receiptOrder.subtotalPaisa,
+                              discountPaisa: receiptOrder.discountPaisa,
+                              serviceChargePaisa: receiptOrder.serviceChargePaisa || 0,
+                              taxPaisa: receiptOrder.taxPaisa,
+                              deliveryFeePaisa: receiptOrder.deliveryFeePaisa || 0,
+                              tipPaisa: receiptOrder.tipPaisa || 0,
+                              totalPaisa: receiptOrder.totalPaisa,
+                              tenders: receiptOrder.tenders,
+                              changeDuePaisa: receiptOrder.changeDuePaisa || 0,
+                              items: receiptOrder.items.map((it) => ({
+                                itemId: it.itemId,
+                                lineId: it.lineId,
+                                name: it.name,
+                                urduName: it.urduName,
+                                qty: it.qty,
+                                unitPricePaisa: it.unitPricePaisa,
+                                courseNo: it.courseNo || 1,
+                                station: it.station,
+                                modifiers: it.modifiers,
+                                note: it.note,
+                              })),
+                              qrReviewUrl: typeof bp.googleReviewUrl === 'string' ? bp.googleReviewUrl : undefined,
+                              qrMenuUrl: typeof bp.menuUrl === 'string' ? bp.menuUrl : undefined,
+                              qrWifiSsid: typeof bp.wifiQrText === 'string' ? bp.wifiQrText : undefined,
+                              qrPaymentRaastId: typeof bp.paymentQrText === 'string' ? bp.paymentQrText : undefined,
+                              thankYouText: ctx.businessProfile?.receiptFooter || undefined,
+                            },
+                          });
+                          if (rendered.ok) designerSummary = rendered.whatsappText;
+                        }
+                      }
+                    } catch { designerSummary = ''; }
                     const lines = [
                       ...(pf.businessName ? [ctx.businessProfile?.businessName || ctx.branchName] : []),
                       ...(ctx.businessProfile?.receiptHeader ? [ctx.businessProfile.receiptHeader] : []),
@@ -5356,7 +5616,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                         recipient: receiptOrder.customerName || 'Guest',
                         phone,
                         template: 'RECEIPT',
-                        summary: lines.join('\n'),
+                        summary: designerSummary || lines.join('\n'),
                       }),
                     });
                     const d = await res.json().catch(() => ({}));
@@ -5663,9 +5923,11 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
 
               {(() => {
                 const activeTableObj = ctx.tables.find((t) => t.id === selectedTableId);
-                const sourceOrder = activeTableObj?.activeOrderId
+                const sourceOrder = (transferSourceOrderId
+                  ? ctx.orders.find((o) => o.id === transferSourceOrderId && (o.status === 'HELD' || o.status === 'FIRED'))
+                  : undefined) || (activeTableObj?.activeOrderId
                   ? ctx.orders.find((o) => o.id === activeTableObj.activeOrderId && (o.status === 'HELD' || o.status === 'FIRED'))
-                  : heldOrFiredOrders[0];
+                  : heldOrFiredOrders[0]);
 
                 if (!sourceOrder) {
                   return <p className="text-xs text-slate-500 py-4 text-center">No active open Dine-In check selected to transfer or merge.</p>;

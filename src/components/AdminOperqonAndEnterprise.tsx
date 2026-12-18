@@ -3807,7 +3807,7 @@ export const AdminOperqonAndEnterprise: React.FC<AdminOperqonAndEnterpriseProps>
                 <div key={node.id} className="p-3.5 border border-slate-200 rounded-lg flex items-center justify-between">
                   <div>
                     <p className="text-sm font-semibold text-slate-900">{node.name}</p>
-                    <p className="text-xs font-mono-tabular text-slate-500">LAN IP: {node.ip} · Heartbeat {node.lastHeartbeatSec}s</p>
+                    <p className="text-xs font-mono-tabular text-slate-500">IP: {node.ip} · {node.role === 'OFFLINE' ? `Offline — last seen ${node.lastHeartbeatSec}s ago` : `Connected — heartbeat ${node.lastHeartbeatSec}s ago`}</p>
                   </div>
                   <span
                     className={`px-2.5 py-1 rounded text-xs font-bold ${

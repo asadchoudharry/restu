@@ -1,4 +1,5 @@
 import { validateSeatSelection } from './server/services/seat-selection.ts';
+import { dedupeLanNodes, stableNodeId, validateNetworkSettings, EMPTY_NETWORK_SETTINGS } from './server/services/network-settings.ts';
 import { distributedBus } from './server/services/distributed-bus.ts';
 import { isDemoResetAllowed, productionResetRefusal } from './server/services/production-tenant-guard.ts';
 import { getDurableStoreMetrics, hydrateTenantAcrossAllModules } from './server/services/durable-module-store.ts';
@@ -54,6 +55,28 @@ import { createOperationalIntelligenceRouter } from './server/routes/operational
 import { createGatedDifferentiatorsRouter } from './server/routes/gated-differentiators.ts';
 import { createTreasuryReconciliationRouter } from './server/routes/treasury-reconciliation.ts';
 import { createShiftHandoverAuditRouter } from './server/routes/shift-handover-audit.ts';
+import {
+  acquireDrawerLease,
+  buildBlindSafeCurrentShiftPayload,
+  buildBusinessDaySummary,
+  buildFoodpandaSettlementJournalLines,
+  buildOpeningFloatJournalLines,
+  computeShiftFinancialSummary,
+  createXReadSnapshot,
+  evaluateBusinessDayAutoClose,
+  getTenantShiftExtState,
+  processOfflineShiftSyncBatch,
+  reconcileShiftTender,
+  recordBlindCountDeclaration,
+  recordZReportReprint,
+  releaseDrawerLease,
+  resolveBusinessDate,
+  sanitizeStaffForRole,
+  verifyMakerCheckerApproval,
+} from './server/services/shift-management-engine.ts';
+import { createPrinterCoreRouter } from './server/routes/printer-core.ts';
+import { createPrintDesignerRouter } from './server/routes/print-designer.ts';
+import { createReportCentreRouter } from './server/routes/report-centre.ts';
 import { createStaffPerformanceLaborRouter } from './server/routes/staff-performance-labor.ts';
 import { createMarginContractAuditRouter } from './server/routes/margin-contract-audit.ts';
 import { createCrmChurnLoyaltyRouter } from './server/routes/crm-churn-loyalty.ts';
@@ -82,7 +105,9 @@ import {
   postJournal as postNormalizedGlJournal,
   reverseJournal as reverseGlJournal,
   recordGlPostingFailure,
+  ensureHandoverLedgerAccount,
 } from './server/services/accounting-gl-engine.ts';
+import { getTenantProductionCatalog } from './server/services/production-readiness-audit.ts';
 import { computeSlaMetrics, listIncidents, setSlaWhatsappDispatcher, slaTelemetryMiddleware } from './server/services/sla-and-whatsapp-reports.ts';
 import { emitPushNotification } from './server/services/auth-security-and-push.ts';
 import { computeCorporateOrderPerks } from './server/services/corporate-b2b.ts';
@@ -215,6 +240,7 @@ import {
   generatePrepForecastWithGemini,
   parseWhatsAppOrderWithGemini,
 } from './src/lib/gemini-server.ts';
+import { resolveGeminiCreds } from './server/services/gemini-tenant.ts';
 import {
   broadcastTenantEvent,
   getTenantPresence,
@@ -624,6 +650,53 @@ function ensureSecurityMigrations(snapshot: RektrsDatabase, tenantId?: string): 
   }
   if (!Array.isArray(snapshot.fiscalOutbox)) {
     snapshot.fiscalOutbox = [];
+  }
+  // Fiscal queue hygiene (owner 2026-12-17): a No-Tax tenant must never
+  // carry pending fiscal entries (grandfathered fiscal modules alone do
+  // not create a tax obligation), voided orders' entries are cancelled,
+  // and KDS tickets of paid/voided orders are closed. SYNCED history and
+  // genuinely tax-configured tenants' pending entries are preserved.
+  {
+    const snapModules = Array.isArray(snapshot.modules) ? snapshot.modules : [];
+    const snapModuleOn = (id: string) =>
+      snapModules.some((m) => m.id === id && m.active);
+    const snapTaxChargeable = isOrderTaxChargeable({
+      taxConfig: snapshot.taxConfig || { cashTaxBps: 0, digitalTaxBps: 0, dualTaxEnabled: false, taxAuthority: 'NONE' },
+      profile: snapshot.enterpriseProfile || null,
+      dualTaxEnabled: snapModuleOn('P-01') || snapModuleOn('P-02') || snapModuleOn('P-03'),
+      zatcaEnabled: snapModuleOn('P-09'),
+    });
+    const orderStatusById = new Map((snapshot.orders || []).map((o) => [o.id, o.status]));
+    const keptFiscal = snapshot.fiscalOutbox.filter((f) => {
+      if (f.status === 'SYNCED') return true;
+      if (!snapTaxChargeable) return false;
+      const fst = orderStatusById.get(f.orderId);
+      if (fst === 'VOIDED' || fst === 'REFUNDED') return false;
+      return true;
+    });
+    if (keptFiscal.length !== snapshot.fiscalOutbox.length) {
+      snapshot.fiscalOutbox = keptFiscal;
+      mutated = true;
+    }
+    if (!snapTaxChargeable) {
+      for (const o of snapshot.orders || []) {
+        if (o.fiscalInvoiceNo && String(o.fiscalInvoiceNo).startsWith('PROVISIONAL-')) {
+          o.fiscalInvoiceNo = undefined;
+          o.fiscalProvider = undefined;
+          mutated = true;
+        }
+      }
+    }
+    if (Array.isArray(snapshot.kdsTickets)) {
+      const keptKds = snapshot.kdsTickets.filter((k) => {
+        const st = orderStatusById.get(k.orderId);
+        return st !== 'PAID' && st !== 'VOIDED' && st !== 'REFUNDED';
+      });
+      if (keptKds.length !== snapshot.kdsTickets.length) {
+        snapshot.kdsTickets = keptKds;
+        mutated = true;
+      }
+    }
   }
   // Phase A trust fix: invented seed rows must not survive on a real
   // tenant. The demo/sandbox tenant may keep its demo data.
@@ -1053,7 +1126,7 @@ function enqueueKotPrintJobs(base: {
   tableName?: string;
   waiterOrCashier: string;
   orderNote?: string;
-}, items: OrderItem[]): KotPrintJob[] {
+}, items: OrderItem[], force = false): KotPrintJob[] {
   const profile = db.enterpriseProfile;
   if (!profile?.printStationEnabled) return [];
   if (!Array.isArray(db.kotPrintJobs)) db.kotPrintJobs = [];
@@ -1063,7 +1136,7 @@ function enqueueKotPrintJobs(base: {
   const created: KotPrintJob[] = [];
   const push = (kitchenId: string, kitchenName: string, jobItems: OrderItem[], printerId?: string) => {
     if (jobItems.length === 0) return;
-    const dedupeKey = `${base.orderId}:${kitchenId}:${base.orderNumber}`;
+    const dedupeKey = force ? `${base.orderId}:${kitchenId}:${base.orderNumber}:reprint-${Date.now()}` : `${base.orderId}:${kitchenId}:${base.orderNumber}`;
     if (db.kotPrintJobs!.some((j) => j.dedupeKey === dedupeKey && j.status !== 'FAILED')) return;
     const job: KotPrintJob = {
       id: `kpj-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -1264,6 +1337,30 @@ function addAudit(
   }
 }
 
+// When a bill is paid/refunded, identical open copies (same table+items)
+// must not stay standing in Open/Parked — void them with audit.
+function voidDuplicateOpenOrders(canonical: Order, actorName: string, actorRole: string): string[] {
+  const sig = (o: Order) => (o.items || []).map((i) => `${i.itemId}:${i.qty}`).sort().join('|');
+  const voided: string[] = [];
+  for (const dup of db.orders) {
+    if (dup.id === canonical.id || (dup.status !== 'HELD' && dup.status !== 'FIRED')) continue;
+    if ((dup.tableId || '') !== (canonical.tableId || '')) continue;
+    const canonQty = new Map<string, number>();
+    for (const i of canonical.items || []) canonQty.set(i.itemId, (canonQty.get(i.itemId) || 0) + i.qty);
+    const isSubset = (dup.items || []).length > 0 && (dup.items || []).every((i) => (canonQty.get(i.itemId) || 0) >= i.qty);
+    if (sig(dup) !== sig(canonical) && !isSubset) continue;
+    dup.status = 'VOIDED';
+    dup.voidReason = `Duplicate open copy of settled ${canonical.orderNumber}`;
+    dup.voidReasonCode = 'DUPLICATE';
+    db.kdsTickets = db.kdsTickets.filter((k) => k.orderId !== dup.id);
+    if (Array.isArray(db.fiscalOutbox)) db.fiscalOutbox = db.fiscalOutbox.filter((f) => f.orderId !== dup.id || f.status === 'SYNCED');
+    if (dup.tableId) { const t = db.tables.find((x) => x.id === dup.tableId); if (t && t.activeOrderId === dup.id) { t.status='FREE'; t.activeOrderId=undefined; t.billPaisa=undefined; t.guestsCount=undefined; t.occupiedSeatNos=undefined; } }
+    voided.push(dup.orderNumber);
+    addAudit(actorName, actorRole, 'DUPLICATE_OPEN_ORDER_VOIDED', `${dup.orderNumber} open duplicate voided after ${canonical.orderNumber} settled (${canonical.status}).`, 'WARNING');
+  }
+  return voided;
+}
+
 function addBalancedJournal(
   ref: string,
   sourceModule: string,
@@ -1331,17 +1428,29 @@ function postOrderRecipeCogsToGl(
   const scope = getRequestScopeOrNull();
   if (!scope?.tenantId || !orderItems.length) return { cogsPaisa: 0, costNotMapped: true };
   const db = scope.db;
-  let totalCogs = 0;
-  let unmapped = false;
-  for (const line of orderItems) {
-    const qty = Math.max(0, Number(line.qty || 0));
-    if (qty <= 0) continue;
-    const menuItem = db.catalog.find((m) => m.id === line.itemId);
-    const unitCost = Math.round(Number((menuItem as { costPaisa?: number } | undefined)?.costPaisa || 0));
-    if (unitCost > 0) {
-      totalCogs += unitCost * qty;
-    } else {
-      unmapped = true;
+  // Governing COGS = actual recipe stock deducted for this order
+  // (Kitchen Warehouse RECIPE_DEPLETION logs with real avg-cost paisa).
+  // Catalog costPaisa is often unset on imported menus, so trusting it
+  // silently skipped COGS posting while stock still deducted.
+  let totalCogs = (db.stockLogs || [])
+    .filter(
+      (l) =>
+        l.type === 'RECIPE_DEPLETION' &&
+        typeof l.reason === 'string' &&
+        l.reason.includes(orderNumber)
+    )
+    .reduce((s, l) => s + Math.round(Number(l.costPaisa || 0)), 0);
+  let unmapped = totalCogs <= 0;
+  if (totalCogs <= 0) {
+    for (const line of orderItems) {
+      const qty = Math.max(0, Number(line.qty || 0));
+      if (qty <= 0) continue;
+      const menuItem = db.catalog.find((m) => m.id === line.itemId);
+      const unitCost = Math.round(Number((menuItem as { costPaisa?: number } | undefined)?.costPaisa || 0));
+      if (unitCost > 0) {
+        totalCogs += unitCost * qty;
+        unmapped = false;
+      }
     }
   }
   if (totalCogs > 0) {
@@ -1356,7 +1465,9 @@ function postOrderRecipeCogsToGl(
         createdBy: getCurrentUser()?.name || 'System',
         lines: [
           { accountCode: '5001', debitPaisa: totalCogs, creditPaisa: 0, channel },
-          { accountCode: '1301', debitPaisa: 0, creditPaisa: totalCogs, channel },
+          // Recipe stock deducts from Kitchen Warehouse (minus allowed,
+          // Main replenish settles) — credit Kitchen/WIP, never Main.
+          { accountCode: '1302', debitPaisa: 0, creditPaisa: totalCogs, channel },
         ],
       });
     } catch (glErr) {
@@ -1381,36 +1492,46 @@ function computeShiftCashSummary() {
       udhaarSalesPaisa: 0,
       payInPaisa: 0,
       payOutPaisa: 0,
+      safeDropPaisa: 0,
+      noSaleCount: 0,
       expectedCashPaisa: 0,
       grossSalesPaisa: 0,
+      subtotalPaisa: 0,
+      grossSalesBeforeRefundPaisa: 0,
       discountsPaisa: 0,
+      serviceChargePaisa: 0,
       taxPaisa: 0,
+      refundsTotalPaisa: 0,
+      cashRefundsPaisa: 0,
+      nonCashRefundsPaisa: 0,
       netSalesPaisa: 0,
+      netSalesAfterRefundPaisa: 0,
       cogsPaisa: 0,
       orderCount: 0,
+      tenders: {
+        cashAppliedPaisa: 0,
+        cashReceivedPaisa: 0,
+        cashChangePaisa: 0,
+        cardPaisa: 0,
+        raastPaisa: 0,
+        foodpandaPaisa: 0,
+        jazzcashPaisa: 0,
+        easypaisaPaisa: 0,
+        udhaarPaisa: 0,
+        otherDigitalPaisa: 0,
+        totalAppliedPaisa: 0,
+      },
     };
   }
 
+  const fin = computeShiftFinancialSummary({ shift, orders: db.orders });
   const shiftOrders = db.orders.filter(
     (o) =>
       o.shiftId === shift.id &&
       (o.status === 'PAID' || o.status === 'SETTLED_EXTERNAL' || o.status === 'HANDED_TO_PARTNER')
   );
-
-  let cashSalesPaisa = 0;
-  let digitalSalesPaisa = 0;
-  let udhaarSalesPaisa = 0;
-  let grossSalesPaisa = 0;
-  let discountsPaisa = 0;
-  let taxPaisa = 0;
   let cogsPaisa = 0;
-
   for (const ord of shiftOrders) {
-    grossSalesPaisa += ord.subtotalPaisa + ord.taxPaisa + (ord.serviceChargePaisa || 0);
-    discountsPaisa += ord.discountPaisa;
-    taxPaisa += ord.taxPaisa;
-
-    // Compute COGS from yield-adjusted recipe + combo sub-items if M-04 active
     for (const item of ord.items) {
       const cat = db.catalog.find((c) => c.id === item.itemId);
       if (cat) {
@@ -1444,42 +1565,11 @@ function computeShiftCashSummary() {
         }
       }
     }
-
-    for (const t of ord.tenders) {
-      if (t.method === 'CASH') {
-        cashSalesPaisa += Math.max(0, t.amountPaisa - ord.changeDuePaisa);
-      } else if (t.method === 'UDHAAR' || t.method === 'CORPORATE_KHATA') {
-        udhaarSalesPaisa += t.amountPaisa;
-      } else {
-        digitalSalesPaisa += t.amountPaisa;
-      }
-    }
   }
-
-  let payInPaisa = 0;
-  let payOutPaisa = 0;
-  for (const ev of shift.cashEvents) {
-    if (ev.type === 'PAY_IN') payInPaisa += ev.amountPaisa;
-    else payOutPaisa += ev.amountPaisa;
-  }
-
-  const expectedCashPaisa =
-    shift.openingFloatPaisa + cashSalesPaisa + payInPaisa - payOutPaisa;
 
   return {
-    openingFloatPaisa: shift.openingFloatPaisa,
-    cashSalesPaisa,
-    digitalSalesPaisa,
-    udhaarSalesPaisa,
-    payInPaisa,
-    payOutPaisa,
-    expectedCashPaisa,
-    grossSalesPaisa,
-    discountsPaisa,
-    taxPaisa,
-    netSalesPaisa: grossSalesPaisa - discountsPaisa - taxPaisa,
+    ...fin,
     cogsPaisa,
-    orderCount: shiftOrders.length,
   };
 }
 
@@ -1666,10 +1756,10 @@ function getPublicContext() {
     journals: canSeeFinance ? mergedTenantJournals(tid) : [],
     zReports: canSeeFinance ? db.zReports : [],
     auditLogs: canSeeFinance ? db.auditLogs : [],
-    staff: db.staff.map((s) => ({ ...s, pin: undefined, pinHash: undefined })), // Never expose PINs or hashes to client
+    staff: sanitizeStaffForRole(db.staff, user.role) as StaffMember[], // Never expose PINs, hashes, or salary to non-privileged roles
     aggregators: isModuleActive('M-10') || isModuleActive('P-08') ? db.aggregators : [],
     feedbacks: isModuleActive('M-14') ? db.feedbacks : [],
-    enterprise: canSeeFinance ? db.enterprise : { ...db.enterprise, whatsappAiOrders: [], commissaryTransfers: [], franchises: [], cateringEvents: [], prepForecasts: [], supplierPOs: [] },
+    enterprise: { ...(canSeeFinance ? db.enterprise : { ...db.enterprise, whatsappAiOrders: [], commissaryTransfers: [], franchises: [], cateringEvents: [], prepForecasts: [], supplierPOs: [] }), lanMeshNodes: dedupeLanNodes((db.enterprise.lanMeshNodes || []).map((n) => ({ ...n }))), networkSettings: db.enterprise.networkSettings || EMPTY_NETWORK_SETTINGS },
     happyHourActive: db.happyHourActive,
     sendqonOutbox: canSeeFinance ? tenantSendqonCache.get(tid) || [] : [],
     intercomPings: isModuleActive('M-01') ? db.intercomPings || [] : [],
@@ -1711,12 +1801,47 @@ function getPublicContext() {
   };
 }
 
+function fiscalTaxConfigured(): boolean {
+  // A fiscal obligation exists only when tax is actually configured
+  // (authority + rate, registered profile). A grandfathered fiscal
+  // module being ON for a No-Tax tenant creates no stamp and no queue.
+  return isOrderTaxChargeable({
+    taxConfig: db.taxConfig || { cashTaxBps: 0, digitalTaxBps: 0, dualTaxEnabled: false, taxAuthority: 'NONE' },
+    profile: db.enterpriseProfile || buildDefaultBusinessProfile(db.branchName),
+    dualTaxEnabled: isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03'),
+    zatcaEnabled: isModuleActive('P-09'),
+  });
+}
+
+// Business Settings service charge is applied by the SERVER on every order
+// path (POS, waiter, QR, held settlement) — never trusted from the client,
+// so a waiter-fired dine-in bill carries it even though the waiter app
+// sends no serviceChargePaisa. Returns null when not configured for the
+// channel (manual cashier 0/5/10% then applies as before).
+function configuredServiceChargePaisa(netSubtotalPaisa: number, channel?: string | null): number | null {
+  const profile = resolveBusinessProfile(db);
+  if (profile.serviceChargeEnabled !== true) return null;
+  const bps = Math.max(0, Math.min(3000, Math.round(Number(profile.serviceChargeBps ?? 1000))));
+  if (bps <= 0) return null;
+  const applies =
+    channel === 'DINE_IN' || channel === 'QR_GUEST'
+      ? profile.serviceChargeApplyDineIn !== false
+      : channel === 'TAKEAWAY' || channel === 'WEBSTORE'
+        ? profile.serviceChargeApplyTakeaway === true
+        : channel === 'DELIVERY'
+          ? profile.serviceChargeApplyDelivery === true
+          : false;
+  if (!applies) return null;
+  return Math.round((Math.max(0, netSubtotalPaisa) * bps) / 10000);
+}
+
 function resolveFiscalStamp(seqLabel: string | number): {
   fiscalInvoiceNo?: string;
   fiscalProvider?: string;
   fiscalModuleId?: ModuleId;
 } {
-  // Always issue an explicit PROVISIONAL local reference until a configured tax authority endpoint returns a real authority invoice number.
+  if (!fiscalTaxConfigured()) return {};
+  // Tax-configured tenant: explicit PROVISIONAL local reference until a configured tax authority endpoint returns a real authority invoice number.
   if (isModuleActive('P-09')) {
     return { fiscalInvoiceNo: `PROVISIONAL-ZATCA-0${seqLabel}`, fiscalProvider: 'ZATCA Phase 2 (Pending Sync)', fiscalModuleId: 'P-09' };
   }
@@ -1734,6 +1859,13 @@ function resolveFiscalStamp(seqLabel: string | number): {
 
 function enqueueFiscalSync(order: Order, moduleId?: ModuleId): void {
   if (!order.fiscalInvoiceNo || !order.fiscalProvider) return;
+  // No configured tax (or voided order): never queue a fiscal sync, and
+  // strip any provisional stamp an earlier module-only path attached.
+  if (!fiscalTaxConfigured() || order.status === 'VOIDED') {
+    order.fiscalInvoiceNo = undefined;
+    order.fiscalProvider = undefined;
+    return;
+  }
   const tid = getActiveTenantId();
   const resolvedModId: ModuleId =
     moduleId ||
@@ -2299,7 +2431,11 @@ async function startServer() {
           req.path === '/tenant-portal/domain-allowed' ||
           req.path.startsWith('/super-admin/crm/webhooks/') ||
           req.path.startsWith('/pipeline/public/') ||
-          req.path.startsWith('/pipeline/inbox/webhooks/');
+          req.path.startsWith('/pipeline/inbox/webhooks/') ||
+          req.path === '/agents/enroll' ||
+          req.path === '/agents/heartbeat' ||
+          req.path === '/agents/config' ||
+          req.path.startsWith('/agents/jobs/');
 
         if (!isPublicApiPath && !req.sessionUser) {
           res.status(401).json({
@@ -2461,7 +2597,13 @@ async function startServer() {
       p === '/super-admin/leads/facebook-webhook' ||
       p === '/leads/facebook-webhook' ||
       p.startsWith('/pipeline/public/') ||
-      p.startsWith('/pipeline/inbox/webhooks/');
+      p.startsWith('/pipeline/inbox/webhooks/') ||
+      // Phase 03 Windows Print Agent: Bearer-token / enrollment-code
+      // auth inside the printer-core router (no browser cookie on cashier PC).
+      p === '/agents/enroll' ||
+      p === '/agents/heartbeat' ||
+      p === '/agents/config' ||
+      p.startsWith('/agents/jobs/');
     if (isPublicAllowlisted) {
       next();
       return;
@@ -2584,6 +2726,11 @@ async function startServer() {
   app.use('/api/v1/shifts/no-sale', tillRoles);
   app.use('/api/v1/shifts/x-report', tillRoles);
   app.use('/api/v1/shifts/close-z', tillRoles);
+  app.use('/api/v1/shifts/current', tillRoles);
+  app.use('/api/v1/shifts/drawer-lease', tillRoles);
+  app.use('/api/v1/shifts/:id', tillRoles);
+  app.use('/api/v1/business-days', tillRoles);
+  app.use('/api/v1/shift-events/sync', tillRoles);
   app.use('/api/v1/hardware/drawer-kick', tillRoles);
   app.use('/api/v1/hardware/network-print', tillRoles);
   app.use('/api/v1/hardware/print-queue', tillRoles);
@@ -2640,6 +2787,7 @@ async function startServer() {
       receiptHeader: String(b.receiptHeader ?? current.receiptHeader ?? '').trim().slice(0, 300),
       receiptTemplateDesign: (['CLASSIC','CENTERED','MINIMAL'].includes(String(b.receiptTemplateDesign)) ? b.receiptTemplateDesign : current.receiptTemplateDesign) as 'CLASSIC' | 'CENTERED' | 'MINIMAL' | undefined,
       receiptFooter: String(b.receiptFooter ?? current.receiptFooter).trim().slice(0, 300),
+      printDesigner: typeof b.printDesigner === 'string' ? b.printDesigner.slice(0, 20000) : current.printDesigner,
       a4TemplateDesign: (['CLASSIC','MODERN','MINIMAL'].includes(String(b.a4TemplateDesign)) ? b.a4TemplateDesign : current.a4TemplateDesign) as 'CLASSIC' | 'MODERN' | 'MINIMAL' | undefined,
       a4HeaderText: String(b.a4HeaderText ?? current.a4HeaderText ?? '').slice(0, 300),
       a4FooterText: String(b.a4FooterText ?? current.a4FooterText ?? '').slice(0, 300),
@@ -2659,6 +2807,11 @@ async function startServer() {
       cashTaxBps: Number.isFinite(Number(b.cashTaxBps)) ? Math.max(0, Math.min(3000, Math.round(Number(b.cashTaxBps)))) : current.cashTaxBps,
       digitalTaxBps: Number.isFinite(Number(b.digitalTaxBps)) ? Math.max(0, Math.min(3000, Math.round(Number(b.digitalTaxBps)))) : current.digitalTaxBps,
       taxAuthority: String(b.taxAuthority ?? current.taxAuthority).trim() || current.taxAuthority,
+      serviceChargeEnabled: typeof b.serviceChargeEnabled === 'boolean' ? b.serviceChargeEnabled : current.serviceChargeEnabled,
+      serviceChargeBps: Number.isFinite(Number(b.serviceChargeBps)) && b.serviceChargeBps !== undefined ? Math.max(0, Math.min(3000, Math.round(Number(b.serviceChargeBps)))) : current.serviceChargeBps,
+      serviceChargeApplyDineIn: typeof b.serviceChargeApplyDineIn === 'boolean' ? b.serviceChargeApplyDineIn : current.serviceChargeApplyDineIn,
+      serviceChargeApplyTakeaway: typeof b.serviceChargeApplyTakeaway === 'boolean' ? b.serviceChargeApplyTakeaway : current.serviceChargeApplyTakeaway,
+      serviceChargeApplyDelivery: typeof b.serviceChargeApplyDelivery === 'boolean' ? b.serviceChargeApplyDelivery : current.serviceChargeApplyDelivery,
       googleReviewUrl: (() => {
         const raw = String(b.googleReviewUrl ?? current.googleReviewUrl ?? '').trim().slice(0, 300);
         return /^https:\/\//i.test(raw) ? raw : '';
@@ -3316,7 +3469,7 @@ async function startServer() {
 
   // 3. Shifts, Pay-In/Out & Blind Close-Z (R-19 / R-27 / R-28 / R-34)
   app.post('/api/v1/shifts/open', async (req, res) => {
-    const { openingFloatPaisa, denominations } = req.body as { openingFloatPaisa: number; denominations?: Record<string, number> };
+    const { openingFloatPaisa, denominations, drawerName, countInSignOff } = req.body as { openingFloatPaisa: number; denominations?: Record<string, number>; drawerName?: string; countInSignOff?: boolean };
     let openingDenominations: Record<string, number> | undefined;
     let countedOpening: number | null = null;
     if (denominations && typeof denominations === 'object' && Object.keys(denominations).length > 0) {
@@ -3331,20 +3484,57 @@ async function startServer() {
       res.status(409).json({ error: 'SHIFT_ALREADY_OPEN', message: 'A shift is already open.' });
       return;
     }
+    const resolvedDrawer = ['Counter Drawer', 'Bar Drawer', 'Takeaway Drawer'].includes(String(drawerName)) ? String(drawerName) : 'Counter Drawer';
+    const resolvedFloat = countedOpening ?? Math.max(0, Math.round(openingFloatPaisa || 0));
+    const openingFundingSource = (req.body as any)?.openingFundingSource as 'SAFE' | 'BANK' | 'OWNER' | 'RETAINED_COUNTER' | undefined;
+    const extState = getTenantShiftExtState(getActiveTenantId());
+    const activeBranchId = (req as any).sessionUser?.branchId || db.branchName || 'main';
     const shiftNo = db.nextShiftNumber++;
+    const newShiftId = `shift-${shiftNo}`;
+    const leaseRes = acquireDrawerLease(extState, {
+      tenantId: getActiveTenantId(),
+      branchId: activeBranchId,
+      drawerName: resolvedDrawer,
+      cashierId: getCurrentUser()?.id ?? 'system',
+      cashierName: getCurrentUser()?.name ?? 'System',
+      terminalId: String((req.body as any)?.terminalId || 'Counter-01'),
+      shiftId: newShiftId,
+    });
+    if (!leaseRes.ok) {
+      db.nextShiftNumber--;
+      res.status(leaseRes.status).json({ error: leaseRes.error, message: leaseRes.message });
+      return;
+    }
+    if (resolvedFloat > 0 && openingFundingSource) {
+      const floatJrn = buildOpeningFloatJournalLines({ openingFloatPaisa: resolvedFloat, fundingSource: openingFundingSource });
+      if (floatJrn.ok && floatJrn.lines.length > 0) {
+        addBalancedJournal(`SHIFT-${shiftNo}-OPEN-FLOAT`, 'Core Till Engine', `Opening float funding (${openingFundingSource}) for Shift #${shiftNo}`, floatJrn.lines);
+      }
+    }
+    const openedIso = new Date().toISOString();
+    const bizDate = resolveBusinessDate(openedIso, extState.businessDayConfig.timezone, extState.businessDayConfig.cutoffTime);
     db.currentShift = {
-      id: `shift-${shiftNo}`,
+      id: newShiftId,
       shiftNumber: shiftNo,
       tillName: 'Counter Till 01',
       cashierName: getCurrentUser()?.name ?? 'System',
-      openedAt: new Date().toISOString(),
-      openingFloatPaisa: countedOpening ?? Math.max(0, Math.round(openingFloatPaisa || 0)),
+      openedAt: openedIso,
+      openingFloatPaisa: resolvedFloat,
       openingDenominations,
       expectedOpeningPaisa,
-      openingVariancePaisa: expectedOpeningPaisa === null ? null : (countedOpening ?? Math.max(0, Math.round(openingFloatPaisa || 0))) - expectedOpeningPaisa,
+      openingVariancePaisa: expectedOpeningPaisa === null ? null : resolvedFloat - expectedOpeningPaisa,
       status: 'OPEN',
       cashEvents: [],
       hygieneChecklistDone: false,
+      drawerName: resolvedDrawer,
+      assignedTo: getCurrentUser()?.name ?? 'System',
+      countInSignedBy: countInSignOff ? (getCurrentUser()?.name ?? 'System') : undefined,
+      countInAt: countInSignOff ? openedIso : undefined,
+      xReportCount: 0,
+      version: 1,
+      leaseId: leaseRes.lease.leaseId,
+      businessDate: bizDate,
+      openingFundingSource,
     };
     addAudit(getCurrentUser()?.name ?? 'System', getCurrentUser()?.role ?? 'SYSTEM', 'SHIFT_OPENED', `Opened Shift #${shiftNo} with float Rs ${(db.currentShift.openingFloatPaisa / 100).toLocaleString()}`);
     await withTenantLock(getActiveTenantId(), () => saveDbAsync('SHIFT_OPENED'));
@@ -3357,7 +3547,7 @@ async function startServer() {
       return;
     }
     const { type, amountPaisa = 0, reasonCode, reason, managerPin, riderId } = req.body as {
-      type: 'PAY_IN' | 'PAY_OUT' | 'NO_SALE';
+      type: 'PAY_IN' | 'PAY_OUT' | 'NO_SALE' | 'SAFE_DROP';
       amountPaisa?: number;
       reasonCode?: string;
       reason?: string;
@@ -3401,13 +3591,13 @@ async function startServer() {
     const bookmarkId = `CAM-01-${new Date().toTimeString().slice(0, 8)}`;
     const cleanAmt = type === 'NO_SALE' ? 0 : Math.round(Number(amountPaisa) || 0);
     let eventJournalId: string | undefined;
-    if ((type === 'PAY_IN' || type === 'PAY_OUT') && cleanAmt > 0) {
-      const cashLines = buildCashEventJournalLines(type, cleanAmt);
+    if ((type === 'PAY_IN' || type === 'PAY_OUT' || type === 'SAFE_DROP') && cleanAmt > 0) {
+      const cashLines = buildCashEventJournalLines(type === 'SAFE_DROP' ? 'PAY_OUT' : type, cleanAmt);
       if (cashLines.length > 0) {
         const cashJrn = addBalancedJournal(
           `SHIFT-${db.currentShift.shiftNumber}-${type}`,
           'Core Till Engine',
-          `${type === 'PAY_IN' ? 'Cash-In' : 'Cash-Out'} [${check.reasonCode}]: ${check.reasonLabel}`,
+          `${type === 'PAY_IN' ? 'Cash-In' : type === 'SAFE_DROP' ? 'Safe Drop' : 'Cash-Out'} [${check.reasonCode}]: ${check.reasonLabel}`,
           cashLines
         );
         eventJournalId = cashJrn.id;
@@ -3567,6 +3757,7 @@ async function startServer() {
     }
     const approverName = mgr?.name ?? activeActor?.name ?? 'Owner';
     const approverRole = mgr?.role ?? activeActor?.role ?? 'OWNER';
+    db.currentShift.xReportCount = (db.currentShift.xReportCount || 0) + 1;
     const summary = computeShiftCashSummary();
     const orderCount = db.orders.filter((o) => o.shiftId === db.currentShift!.id && o.status === 'PAID').length;
     addAudit(approverName, approverRole, 'X_REPORT_VIEWED', `Viewed mid-shift X-Report for Shift #${db.currentShift.shiftNumber}.`);
@@ -3592,16 +3783,25 @@ async function startServer() {
       orders: db.orders,
       shiftId: db.currentShift.id,
     });
-    if (preCloseBlockers.length > 0) {
+    const openOverrideReason = String((req.body as any)?.openOrdersOverrideReason || '').trim();
+    const openOverrideMgr = verifyManagerOrOwnerPin((req.body as any)?.managerPin);
+    const openOverrideActor = getCurrentUser();
+    const openOverrideOk = Boolean(openOverrideReason) && (Boolean(openOverrideMgr) || Boolean(openOverrideActor && ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(openOverrideActor.role)));
+    const effectiveBlockers = openOverrideOk
+      ? preCloseBlockers.filter((b) => b.code !== 'OPEN_ORDERS_EXIST')
+      : preCloseBlockers;
+    if (effectiveBlockers.length > 0) {
       res.status(409).json({
-        error: preCloseBlockers[0].code,
-        message: `Cannot seal Close-Z: ${preCloseBlockers.map((b) => b.entityName).join(', ')} hold unsettled opening float or COD cash. Settle in-house riders in Delivery Dispatch first.`,
-        blockers: preCloseBlockers,
+        error: effectiveBlockers[0].code,
+        message: effectiveBlockers[0].code === 'OPEN_ORDERS_EXIST'
+          ? effectiveBlockers[0].message
+          : `Cannot seal Close-Z: ${effectiveBlockers.map((b) => b.entityName).join(', ')} hold unsettled opening float or COD cash. Settle in-house riders in Delivery Dispatch first.`,
+        blockers: effectiveBlockers,
       });
       return;
     }
 
-    const { countedCashPaisa, varianceReason, denominations, managerPin, idempotencyKey, retainedFloatPaisa, handoverDestination, handoverRecipient } = req.body as {
+    const { countedCashPaisa, varianceReason, denominations, managerPin, idempotencyKey, retainedFloatPaisa, handoverDestination, handoverRecipient, handoverEntityId, countOutSignOff } = req.body as { countOutSignOff?: boolean;
       countedCashPaisa?: number;
       varianceReason?: string;
       denominations?: Record<string, number>;
@@ -3610,6 +3810,7 @@ async function startServer() {
       retainedFloatPaisa?: number;
       handoverDestination?: 'OWNER' | 'BANK' | 'SAFE' | 'COUNTER';
       handoverRecipient?: string;
+      handoverEntityId?: string;
     };
 
     if (idempotencyKey) {
@@ -3634,14 +3835,45 @@ async function startServer() {
 
     const summary = computeShiftCashSummary();
     const variancePaisa = counted - summary.expectedCashPaisa;
-    const retainedFloat = Math.min(counted, Math.max(0, Math.round(retainedFloatPaisa ?? summary.openingFloatPaisa)));
-    const cashDropPaisa = counted - retainedFloat;
     const handoverDest = handoverDestination && ['OWNER','BANK','SAFE','COUNTER'].includes(handoverDestination) ? handoverDestination : 'SAFE';
-    if (cashDropPaisa > 0 && handoverDest !== 'COUNTER' && !handoverRecipient?.trim()) {
-      res.status(400).json({ error: 'HANDOVER_RECIPIENT_REQUIRED', message: 'Cash kis ke handover kar rahe hain, naam likhen.' });
-      return;
+    // Counter retention means every counted rupee stays in the till as the
+    // next opening float; nothing is handed over and no drop journal posts.
+    const retainedFloat = handoverDest === 'COUNTER'
+      ? counted
+      : Math.min(counted, Math.max(0, Math.round(retainedFloatPaisa ?? summary.openingFloatPaisa)));
+    const cashDropPaisa = counted - retainedFloat;
+    // Logic-based handover: the destination entity must be selected from its
+    // master record (HR owner/manager, registered bank account, registered
+    // safe). Free-text names are not accepted, so the ledger always settles
+    // into the actual entity account.
+    let handoverEntity: { id: string; name: string } | null = null;
+    if (cashDropPaisa > 0 && handoverDest !== 'COUNTER') {
+      const entityId = String(handoverEntityId || '').trim();
+      if (!entityId) {
+        const label = handoverDest === 'OWNER' ? 'owner' : handoverDest === 'BANK' ? 'bank account' : 'safe';
+        res.status(400).json({ error: 'HANDOVER_ENTITY_REQUIRED', message: `Select the ${label} receiving the cash handover.` });
+        return;
+      }
+      if (handoverDest === 'OWNER') {
+        const person = (db.staff || []).find((s) => s.id === entityId && s.hrStatus !== 'LEFT' && s.hrStatus !== 'TERMINATED' && (s.role === 'OWNER' || s.role === 'MANAGER' || /owner/i.test(String(s.designation || ''))));
+        if (!person) { res.status(400).json({ error: 'HANDOVER_OWNER_INVALID', message: 'Selected owner was not found in Human Resources. Add the owner in Human Resources first.' }); return; }
+        handoverEntity = { id: person.id, name: person.name };
+      } else {
+        const catalog = getTenantProductionCatalog(getActiveTenantId());
+        if (handoverDest === 'BANK') {
+          const bank = catalog.bankAccounts.find((b) => b.id === entityId && b.active);
+          if (!bank) { res.status(400).json({ error: 'HANDOVER_BANK_INVALID', message: 'Selected bank account is not registered. Add it under Finance, Bank Accounts first.' }); return; }
+          handoverEntity = { id: bank.id, name: `${bank.bankName} ****${bank.accountLast4}` };
+        } else {
+          const safe = (catalog.safes || []).find((s) => s.id === entityId && s.active);
+          if (!safe) { res.status(400).json({ error: 'HANDOVER_SAFE_INVALID', message: 'Selected safe is not registered. Add the safe first.' }); return; }
+          handoverEntity = { id: safe.id, name: safe.name };
+        }
+      }
     }
-    const dropAccount = handoverDest === 'BANK' ? { code: '1010', name: 'Cash in Bank' } : handoverDest === 'OWNER' ? { code: '3101', name: 'Owner Drawings' } : { code: '1005', name: 'Shift Sealed Safe Deposit' };
+    const dropAccount = handoverEntity && handoverDest !== 'COUNTER'
+      ? ensureHandoverLedgerAccount(getActiveTenantId(), handoverDest, handoverEntity.name)
+      : { code: '1002', name: 'Cash in Safe' };
 
     if (variancePaisa !== 0 && !varianceReason?.trim()) {
       res.status(400).json({
@@ -3669,11 +3901,11 @@ async function startServer() {
       jrnLines.push({ accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: 0, creditPaisa: cashDropPaisa });
     }
     if (variancePaisa < 0) {
-      jrnLines.push({ accountCode: '5401', accountName: 'Cash Till Shortage Expense', debitPaisa: Math.abs(variancePaisa), creditPaisa: 0 });
+      jrnLines.push({ accountCode: '6601', accountName: 'Cash Shortage Expense', debitPaisa: Math.abs(variancePaisa), creditPaisa: 0 });
       jrnLines.push({ accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: 0, creditPaisa: Math.abs(variancePaisa) });
     } else if (variancePaisa > 0) {
       jrnLines.push({ accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: variancePaisa, creditPaisa: 0 });
-      jrnLines.push({ accountCode: '4901', accountName: 'Cash Overage Income', debitPaisa: 0, creditPaisa: variancePaisa });
+      jrnLines.push({ accountCode: '4090', accountName: 'Other Income', debitPaisa: 0, creditPaisa: variancePaisa });
     }
     if (jrnLines.length === 0) {
       jrnLines.push({ accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: 0, creditPaisa: 0 });
@@ -3682,7 +3914,7 @@ async function startServer() {
     const jrn = addBalancedJournal(
       `CLOSE-Z-#${db.currentShift.shiftNumber}`,
       'Core Close-Z Engine',
-      `Blind Close-Z Seal for Shift #${db.currentShift.shiftNumber} (${db.currentShift.cashierName})`,
+      `Day Close (Z) for Shift #${db.currentShift.shiftNumber} (${db.currentShift.cashierName})${cashDropPaisa > 0 && handoverEntity ? ` — Cash handover to ${handoverDest === 'OWNER' ? 'owner' : handoverDest === 'BANK' ? 'bank account' : 'safe'}: ${handoverEntity.name}` : ' — Cash retained in counter till'}`,
       jrnLines
     );
 
@@ -3714,11 +3946,36 @@ async function startServer() {
       retainedFloatPaisa: retainedFloat,
       nextOpeningFloatPaisa: retainedFloat,
       cashEvents: [...db.currentShift.cashEvents],
-      cashHandover: { destination: handoverDest, recipientName: handoverRecipient?.trim() || (handoverDest === 'COUNTER' ? 'Counter Till' : ''), amountPaisa: cashDropPaisa, retainedPaisa: retainedFloat },
+      cashHandover: { destination: handoverDest, recipientName: handoverEntity?.name || (handoverDest === 'COUNTER' ? 'Counter Till' : handoverRecipient?.trim() || ''), entityId: handoverEntity?.id, entityName: handoverEntity?.name, accountCode: cashDropPaisa > 0 ? dropAccount.code : undefined, accountName: cashDropPaisa > 0 ? dropAccount.name : undefined, amountPaisa: cashDropPaisa, retainedPaisa: retainedFloat },
       approvedBy: closeMgr ? closeMgr.name : getCurrentUser()?.name ?? db.currentShift.cashierName,
+      drawerName: db.currentShift.drawerName || db.currentShift.tillName,
+      countInSignedBy: db.currentShift.countInSignedBy,
+      countOutSignedBy: countOutSignOff ? (getCurrentUser()?.name ?? db.currentShift.cashierName) : undefined,
+      noSaleCount: db.currentShift.cashEvents.filter((e) => e.type === 'NO_SALE').length,
+      safeDropMidShiftPaisa: db.currentShift.cashEvents.filter((e) => e.type === 'SAFE_DROP' || e.reasonCode === 'SAFE_DROP').reduce((s, e) => s + e.amountPaisa, 0),
+      openOrdersOverride: openOverrideOk && preCloseBlockers.some((b) => b.code === 'OPEN_ORDERS_EXIST') ? openOverrideReason : undefined,
       idempotencyKey,
       journalId: jrn.id,
+      serviceChargePaisa: summary.serviceChargePaisa,
+      refundsTotalPaisa: summary.refundsTotalPaisa,
+      cashRefundsPaisa: summary.cashRefundsPaisa,
+      grossSalesBeforeRefundPaisa: summary.grossSalesBeforeRefundPaisa,
+      netSalesAfterRefundPaisa: summary.netSalesAfterRefundPaisa,
+      businessDate: db.currentShift.businessDate || resolveBusinessDate(db.currentShift.openedAt, getTenantShiftExtState(getActiveTenantId()).businessDayConfig.timezone, getTenantShiftExtState(getActiveTenantId()).businessDayConfig.cutoffTime),
+      reprintCount: 0,
+      tendersBreakdown: {
+        cashAppliedPaisa: summary.tenders.cashAppliedPaisa,
+        cardPaisa: summary.tenders.cardPaisa,
+        raastPaisa: summary.tenders.raastPaisa,
+        foodpandaPaisa: summary.tenders.foodpandaPaisa,
+        jazzcashPaisa: summary.tenders.jazzcashPaisa,
+        easypaisaPaisa: summary.tenders.easypaisaPaisa,
+        udhaarPaisa: summary.tenders.udhaarPaisa,
+        otherDigitalPaisa: summary.tenders.otherDigitalPaisa,
+      },
+      tenderReconciliations: [...(getTenantShiftExtState(getActiveTenantId()).reconciliationsByShiftId[db.currentShift.id] || [])],
     };
+    releaseDrawerLease(getTenantShiftExtState(getActiveTenantId()), { shiftId: db.currentShift.id, leaseId: db.currentShift.leaseId });
 
     db.zReports.unshift(zSnap);
     // Queue native Zero-Quota Visual Close-Z Sales Chart to Sendqon WhatsApp Outbox
@@ -3760,6 +4017,391 @@ async function startServer() {
     db.currentShift = null;
     await withTenantLock(getActiveTenantId(), () => saveDbAsync('BLIND_CLOSE_Z_SEALED'));
     res.json({ zReport: zSnap, context: getPublicContext() });
+  });
+
+  // Phase 01 — Complete Shift Reconciliation, X-Read, Business-Day Summary & Offline Sync APIs
+  app.get('/api/v1/shifts/current', (req, res) => {
+    const extState = getTenantShiftExtState(getActiveTenantId());
+    const actor = getCurrentUser();
+    const summary = db.currentShift ? computeShiftCashSummary() : null;
+    const payload = buildBlindSafeCurrentShiftPayload({
+      shift: db.currentShift,
+      actorRole: actor?.role ?? 'CASHIER',
+      actorName: actor?.name ?? 'Cashier',
+      extState,
+      summary,
+    });
+    res.json({ ok: true, branchId: (req as any).sessionUser?.branchId || db.branchName || 'main', ...payload });
+  });
+
+  app.get('/api/v1/shifts/:id/close-blockers', (req, res) => {
+    if (!db.currentShift || db.currentShift.id !== req.params.id) {
+      res.status(404).json({ error: 'SHIFT_NOT_FOUND', message: 'Active shift not found.' });
+      return;
+    }
+    const blockers = runCloseZPreChecks({
+      m06Active: isModuleActive('M-06'),
+      riders: db.riders,
+      orders: db.orders,
+      shiftId: db.currentShift.id,
+    });
+    res.json({ ok: true, shiftId: db.currentShift.id, canSeal: blockers.length === 0, blockers });
+  });
+
+  app.get('/api/v1/shifts/:id/x-read', (req, res) => {
+    if (!db.currentShift || db.currentShift.id !== req.params.id || db.currentShift.status !== 'OPEN') {
+      res.status(409).json({ error: 'NO_OPEN_SHIFT', message: 'Open shift not found for X-Read.' });
+      return;
+    }
+    const managerPin = String(req.headers['x-manager-pin'] || req.query.managerPin || '').trim() || undefined;
+    const mgr = verifyManagerOrOwnerPin(managerPin);
+    const activeActor = getCurrentUser();
+    const hasPrivilegedSession = Boolean(activeActor && ['OWNER', 'MANAGER', 'ACCOUNTANT', 'PLATFORM_ADMIN'].includes(activeActor.role));
+    if (!mgr && !hasPrivilegedSession) {
+      res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Manager or Owner authorization required for mid-shift X-Read.' });
+      return;
+    }
+    const extState = getTenantShiftExtState(getActiveTenantId());
+    const approverName = mgr?.name ?? activeActor?.name ?? 'Owner';
+    const approverRole = mgr?.role ?? activeActor?.role ?? 'OWNER';
+    const snap = createXReadSnapshot(extState, {
+      shift: db.currentShift,
+      branchId: (req as any).sessionUser?.branchId || db.branchName || 'main',
+      orders: db.orders,
+      generatedBy: approverName,
+      generatedRole: approverRole,
+    });
+    db.currentShift.xReportCount = snap.readNumber;
+    addAudit(approverName, approverRole, 'X_READ_GENERATED', `Generated non-sealing X-Read #${snap.readNumber} for Shift #${db.currentShift.shiftNumber}.`);
+    saveDb();
+    res.json({ ok: true, xRead: snap, historyCount: snap.readNumber });
+  });
+
+  app.post('/api/v1/shifts/drawer-lease', (req, res) => {
+    const extState = getTenantShiftExtState(getActiveTenantId());
+    const actor = getCurrentUser();
+    const { drawerName = 'Counter Drawer', terminalId = 'Counter-01' } = (req.body || {}) as { drawerName?: string; terminalId?: string };
+    const result = acquireDrawerLease(extState, {
+      tenantId: getActiveTenantId(),
+      branchId: (req as any).sessionUser?.branchId || db.branchName || 'main',
+      drawerName,
+      cashierId: actor?.id ?? 'system',
+      cashierName: actor?.name ?? 'System',
+      terminalId,
+      shiftId: db.currentShift?.id,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error, message: result.message });
+      return;
+    }
+    res.status(201).json({ ok: true, lease: result.lease });
+  });
+
+  app.post('/api/v1/shifts/:id/movements', async (req, res) => {
+    if (!db.currentShift || db.currentShift.id !== req.params.id || db.currentShift.status !== 'OPEN') {
+      res.status(409).json({ error: 'NO_OPEN_SHIFT', message: 'Matching open shift not found.' });
+      return;
+    }
+    const extState = getTenantShiftExtState(getActiveTenantId());
+    const { type, amountPaisa = 0, reasonCode, reason, managerPin, idempotencyKey } = (req.body || {}) as {
+      type: 'PAY_IN' | 'PAY_OUT' | 'NO_SALE' | 'SAFE_DROP';
+      amountPaisa?: number;
+      reasonCode?: string;
+      reason?: string;
+      managerPin?: string;
+      idempotencyKey?: string;
+    };
+    if (idempotencyKey && extState.processedMovementIdempotencyKeys[idempotencyKey]) {
+      const existingId = extState.processedMovementIdempotencyKeys[idempotencyKey];
+      const existingEv = db.currentShift.cashEvents.find((e) => e.id === existingId);
+      res.json({ ok: true, idempotentHit: true, movement: existingEv || null, shiftId: db.currentShift.id });
+      return;
+    }
+    const mgr = verifyManagerOrOwnerPin(managerPin);
+    const check = validateCashEventInput({
+      type,
+      amountPaisa: Math.round(Number(amountPaisa) || 0),
+      reasonCode,
+      reason,
+      actorRole: getCurrentUser()?.role,
+      managerPinVerified: Boolean(mgr),
+    });
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error, message: check.message });
+      return;
+    }
+    const cleanAmt = type === 'NO_SALE' ? 0 : Math.round(Number(amountPaisa) || 0);
+    let journalId: string | undefined;
+    if ((type === 'PAY_IN' || type === 'PAY_OUT' || type === 'SAFE_DROP') && cleanAmt > 0) {
+      const cashLines = buildCashEventJournalLines(type === 'SAFE_DROP' ? 'PAY_OUT' : type, cleanAmt);
+      if (cashLines.length > 0) {
+        const jrn = addBalancedJournal(
+          `SHIFT-${db.currentShift.shiftNumber}-${type}`,
+          'Core Till Engine',
+          `${type} [${check.reasonCode}]: ${check.reasonLabel}`,
+          cashLines
+        );
+        journalId = jrn.id;
+      }
+    }
+    const ev = {
+      id: `ce-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      type,
+      amountPaisa: cleanAmt,
+      reason: check.reasonLabel,
+      reasonCode: check.reasonCode,
+      authorizedBy: mgr ? mgr.name : getCurrentUser()?.name ?? 'System',
+      journalId,
+      createdBy: getCurrentUser()?.name ?? 'System',
+      createdAt: new Date().toISOString(),
+    };
+    db.currentShift.cashEvents.push(ev);
+    db.currentShift.version = (db.currentShift.version || 1) + 1;
+    if (idempotencyKey) extState.processedMovementIdempotencyKeys[idempotencyKey] = ev.id;
+    addAudit(getCurrentUser()?.name ?? 'System', getCurrentUser()?.role ?? 'SYSTEM', `SHIFT_MOVEMENT_${type}`, `${type} Rs ${Math.round(cleanAmt / 100)} [${check.reasonCode}]: ${check.reasonLabel}`);
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('SHIFT_MOVEMENT'));
+    res.status(201).json({ ok: true, movement: ev, version: db.currentShift.version });
+  });
+
+  app.post('/api/v1/shifts/:id/no-sale', async (req, res) => {
+    if (!db.currentShift || db.currentShift.id !== req.params.id || db.currentShift.status !== 'OPEN') {
+      res.status(409).json({ error: 'NO_OPEN_SHIFT', message: 'Matching open shift not found.' });
+      return;
+    }
+    const { reasonCode = 'MAKE_CHANGE', reason, managerPin } = (req.body || {}) as { reasonCode?: string; reason?: string; managerPin?: string };
+    const mgr = verifyManagerOrOwnerPin(managerPin);
+    const check = validateCashEventInput({
+      type: 'NO_SALE',
+      amountPaisa: 0,
+      reasonCode,
+      reason,
+      actorRole: getCurrentUser()?.role,
+      managerPinVerified: Boolean(mgr),
+    });
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error, message: check.message });
+      return;
+    }
+    const ev = {
+      id: `ce-ns-${Date.now()}`,
+      type: 'NO_SALE' as const,
+      amountPaisa: 0,
+      reason: check.reasonLabel,
+      reasonCode: check.reasonCode,
+      authorizedBy: mgr ? mgr.name : getCurrentUser()?.name ?? 'System',
+      createdBy: getCurrentUser()?.name ?? 'System',
+      createdAt: new Date().toISOString(),
+    };
+    db.currentShift.cashEvents.push(ev);
+    addAudit(getCurrentUser()?.name ?? 'System', getCurrentUser()?.role ?? 'SYSTEM', 'NO_SALE_DRAWER_OPEN', `No-Sale drawer kick [${check.reasonCode}]: ${check.reasonLabel}`, 'WARNING');
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('NO_SALE_DRAWER_OPEN'));
+    res.status(201).json({ ok: true, event: ev, noSaleCount: db.currentShift.cashEvents.filter((e) => e.type === 'NO_SALE').length });
+  });
+
+  app.post('/api/v1/shifts/:id/declare-count', async (req, res) => {
+    if (!db.currentShift || db.currentShift.id !== req.params.id || db.currentShift.status !== 'OPEN') {
+      res.status(409).json({ error: 'NO_OPEN_SHIFT', message: 'Matching open shift not found.' });
+      return;
+    }
+    const { denominations, countedCashPaisa, managerPin } = (req.body || {}) as {
+      denominations?: Record<string, number>;
+      countedCashPaisa?: number;
+      managerPin?: string;
+    };
+    let normalizedDenoms: Record<string, number> = {};
+    let counted = Math.max(0, Math.round(countedCashPaisa || 0));
+    if (denominations && typeof denominations === 'object' && Object.keys(denominations).length > 0) {
+      const denomRes = computeDenominationTotalPaisa(denominations);
+      if (!denomRes.ok) {
+        res.status(400).json({ error: denomRes.error, message: denomRes.message });
+        return;
+      }
+      counted = denomRes.totalPaisa;
+      normalizedDenoms = denomRes.normalized;
+    }
+    const actor = getCurrentUser();
+    const mgr = verifyManagerOrOwnerPin(managerPin);
+    const extState = getTenantShiftExtState(getActiveTenantId());
+    const declRes = recordBlindCountDeclaration(extState, {
+      shiftId: db.currentShift.id,
+      denominations: normalizedDenoms,
+      countedCashPaisa: counted,
+      declaredBy: actor?.name ?? 'Cashier',
+      declaredByRole: actor?.role ?? 'CASHIER',
+      supervisorApprovedBy: mgr?.name ?? (actor && ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(actor.role) && actor.name !== db.currentShift.cashierName ? actor.name : undefined),
+    });
+    if (!declRes.ok) {
+      res.status(declRes.status).json({ error: declRes.error, message: declRes.message });
+      return;
+    }
+    const summary = computeShiftCashSummary();
+    const variancePaisa = counted - summary.expectedCashPaisa;
+    addAudit(actor?.name ?? 'Cashier', actor?.role ?? 'CASHIER', 'BLIND_COUNT_DECLARED', `Declared blind count v${declRes.declaration.recountVersion} for Shift #${db.currentShift.shiftNumber}: Rs ${(counted / 100).toLocaleString()}.`);
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('BLIND_COUNT_DECLARED'));
+    res.status(201).json({
+      ok: true,
+      declaration: declRes.declaration,
+      expectedCashPaisa: summary.expectedCashPaisa,
+      variancePaisa,
+    });
+  });
+
+  app.post('/api/v1/shifts/:id/reconcile', async (req, res) => {
+    if (!db.currentShift || db.currentShift.id !== req.params.id || db.currentShift.status !== 'OPEN') {
+      res.status(409).json({ error: 'NO_OPEN_SHIFT', message: 'Matching open shift not found.' });
+      return;
+    }
+    const { method, declaredPaisa, commissionPaisa, netSettlementPaisa, settlementRef, postSettlementJournal } = (req.body || {}) as {
+      method: 'CARD' | 'RAAST' | 'FOODPANDA' | 'JAZZCASH' | 'EASYPAISA';
+      declaredPaisa: number;
+      commissionPaisa?: number;
+      netSettlementPaisa?: number;
+      settlementRef?: string;
+      postSettlementJournal?: boolean;
+    };
+    if (!['CARD', 'RAAST', 'FOODPANDA', 'JAZZCASH', 'EASYPAISA'].includes(method)) {
+      res.status(400).json({ error: 'INVALID_TENDER_METHOD', message: 'Supported reconciliation methods: CARD, RAAST, FOODPANDA, JAZZCASH, EASYPAISA.' });
+      return;
+    }
+    const summary = computeShiftCashSummary();
+    const expectedMap: Record<typeof method, number> = {
+      CARD: summary.tenders.cardPaisa,
+      RAAST: summary.tenders.raastPaisa,
+      FOODPANDA: summary.tenders.foodpandaPaisa,
+      JAZZCASH: summary.tenders.jazzcashPaisa,
+      EASYPAISA: summary.tenders.easypaisaPaisa,
+    };
+    const expectedPaisa = expectedMap[method];
+    let journalId: string | undefined;
+    if (method === 'FOODPANDA' && postSettlementJournal && expectedPaisa > 0) {
+      const comm = Math.max(0, Math.round(commissionPaisa ?? 0));
+      const net = Math.max(0, Math.round(netSettlementPaisa ?? (expectedPaisa - comm)));
+      const jLines = buildFoodpandaSettlementJournalLines({ grossPaisa: expectedPaisa, commissionPaisa: comm, netSettlementPaisa: net });
+      if (!jLines.ok) {
+        res.status(400).json({ error: jLines.error, message: jLines.message });
+        return;
+      }
+      const jrn = addBalancedJournal(
+        `FP-SETTLE-SHIFT-${db.currentShift.shiftNumber}`,
+        'Shift Tender Reconciliation',
+        `Foodpanda settlement clearing for Shift #${db.currentShift.shiftNumber}${settlementRef ? ` (${settlementRef})` : ''}`,
+        jLines.lines
+      );
+      journalId = jrn.id;
+    }
+    const extState = getTenantShiftExtState(getActiveTenantId());
+    const item = reconcileShiftTender(extState, {
+      shiftId: db.currentShift.id,
+      method,
+      expectedPaisa,
+      declaredPaisa,
+      commissionPaisa,
+      netSettlementPaisa,
+      settlementRef,
+      journalId,
+      reconciledBy: getCurrentUser()?.name ?? 'System',
+    });
+    addAudit(getCurrentUser()?.name ?? 'System', getCurrentUser()?.role ?? 'SYSTEM', 'TENDER_RECONCILED', `Reconciled ${method} for Shift #${db.currentShift.shiftNumber}: expected Rs ${(expectedPaisa / 100).toLocaleString()}, declared Rs ${(item.declaredPaisa / 100).toLocaleString()}, variance Rs ${(item.variancePaisa / 100).toLocaleString()}.`);
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('TENDER_RECONCILED'));
+    res.status(201).json({ ok: true, reconciliation: item, allReconciliations: extState.reconciliationsByShiftId[db.currentShift.id] || [] });
+  });
+
+  app.post('/api/v1/shifts/:id/approve', (req, res) => {
+    const extState = getTenantShiftExtState(getActiveTenantId());
+    const actor = getCurrentUser();
+    const { managerPin, requesterId, approvalType = 'SHIFT_CLOSE' } = (req.body || {}) as {
+      managerPin?: string;
+      requesterId?: string;
+      approvalType?: string;
+    };
+    const mgr = verifyManagerOrOwnerPin(managerPin);
+    const approverId = mgr?.id ?? actor?.id ?? '';
+    const approverRole = mgr?.role ?? actor?.role ?? 'CASHIER';
+    const approverName = mgr?.name ?? actor?.name ?? 'Unknown';
+    const check = verifyMakerCheckerApproval({
+      makerCheckerEnabled: extState.businessDayConfig.makerCheckerEnabled,
+      requesterId: requesterId || actor?.id || '',
+      approverId,
+      approverRole,
+    });
+    if (!check.ok) {
+      res.status(check.status).json({ error: check.error, message: check.message });
+      return;
+    }
+    addAudit(approverName, approverRole, 'SHIFT_APPROVAL_GRANTED', `Approved ${approvalType} for shift ${req.params.id}.`);
+    res.json({ ok: true, shiftId: req.params.id, approvalType, approvedBy: approverName, approvedRole: approverRole, approvedAt: new Date().toISOString() });
+  });
+
+  app.post('/api/v1/shifts/:id/z-reprint', async (req, res) => {
+    const target = db.zReports.find((z) => z.id === req.params.id || `shift-${z.shiftNumber}` === req.params.id);
+    if (!target) {
+      res.status(404).json({ error: 'Z_REPORT_NOT_FOUND', message: 'Sealed Z-Report not found.' });
+      return;
+    }
+    const actor = getCurrentUser();
+    const reason = String((req.body as any)?.reason || 'Audited Z-Report Copy Reprint').trim();
+    const extState = getTenantShiftExtState(getActiveTenantId());
+    const entry = recordZReportReprint(extState, {
+      shiftId: `shift-${target.shiftNumber}`,
+      reprintedBy: actor?.name ?? 'System',
+      reprintedRole: actor?.role ?? 'CASHIER',
+      reason,
+    });
+    target.reprintCount = entry.copyNumber;
+    addAudit(actor?.name ?? 'System', actor?.role ?? 'SYSTEM', 'Z_REPORT_REPRINTED', `Audited Z-Report reprint copy #${entry.copyNumber} for Shift #${target.shiftNumber} (USB/COM only, no new seal). Reason: ${entry.reason}`);
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('Z_REPORT_REPRINTED'));
+    res.json({ ok: true, copyNumber: entry.copyNumber, auditEntry: entry, zReport: target, printerRoute: 'USB_COM_ONLY', newSealCreated: false });
+  });
+
+  app.get('/api/v1/business-days/:id/summary', (req, res) => {
+    const extState = getTenantShiftExtState(getActiveTenantId());
+    const branchId = (req as any).sessionUser?.branchId || db.branchName || 'main';
+    const businessDate = req.params.id === 'current'
+      ? resolveBusinessDate(new Date().toISOString(), extState.businessDayConfig.timezone, extState.businessDayConfig.cutoffTime)
+      : req.params.id;
+    const summary = buildBusinessDaySummary({
+      businessDate,
+      branchId,
+      zReports: db.zReports,
+      openShifts: db.currentShift ? [db.currentShift] : [],
+      extState,
+    });
+    res.json({ ok: true, summary });
+  });
+
+  app.post('/api/v1/business-days/auto-close-check', (req, res) => {
+    const extState = getTenantShiftExtState(getActiveTenantId());
+    const branchId = (req as any).sessionUser?.branchId || db.branchName || 'main';
+    const nowIso = String((req.body as any)?.nowIso || new Date().toISOString());
+    const blockers = db.currentShift
+      ? runCloseZPreChecks({ m06Active: isModuleActive('M-06'), riders: db.riders, orders: db.orders, shiftId: db.currentShift.id })
+      : [];
+    const result = evaluateBusinessDayAutoClose(extState, {
+      branchId,
+      currentShift: db.currentShift,
+      nowIso,
+      blockers,
+      hasSupervisorApproval: Boolean((req.body as any)?.hasSupervisorApproval),
+    });
+    if (result.task) {
+      addAudit('System', 'SYSTEM', 'AUTO_CLOSE_REVIEW_CREATED', `Business-day cut-off review task created for Shift #${result.task.shiftNumber}: ${result.task.reasons.join('; ')}`, 'WARNING');
+    }
+    res.json({ ok: true, ...result });
+  });
+
+  app.post('/api/v1/shift-events/sync', async (req, res) => {
+    const extState = getTenantShiftExtState(getActiveTenantId());
+    const authorizedBranchId = (req as any).sessionUser?.branchId || db.branchName || 'main';
+    const events = Array.isArray((req.body as any)?.events) ? (req.body as any).events : [];
+    const result = processOfflineShiftSyncBatch(extState, {
+      authorizedBranchId,
+      events,
+    });
+    if (result.conflicts.length > 0) {
+      addAudit(getCurrentUser()?.name ?? 'System', getCurrentUser()?.role ?? 'SYSTEM', 'OFFLINE_SHIFT_SYNC_CONFLICT', `${result.conflicts.length} offline shift sync conflict(s) flagged for manual review.`, 'WARNING');
+    }
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('OFFLINE_SHIFT_SYNC'));
+    res.json({ ok: true, ...result });
   });
 
   // 4. Catalog, Cached Open Food Facts Barcode Lookup & Multi-Surface 86 Control (CORE-04)
@@ -4348,6 +4990,8 @@ async function startServer() {
   app.post('/api/v1/orders', async (req, res) => {
     const {
       idempotencyKey,
+      heldOrderId,
+      appendItems = false,
       channel,
       tableId,
       customerId,
@@ -4360,6 +5004,7 @@ async function startServer() {
       items,
       discountPaisa = 0,
       serviceChargePaisa = 0,
+      serviceChargeWaived = false,
       taxExempt = false,
       guestsCount,
       occupiedSeatNos,
@@ -4375,6 +5020,8 @@ async function startServer() {
       priceLevel,
     } = req.body as {
       idempotencyKey?: string;
+      heldOrderId?: string;
+      appendItems?: boolean;
       channel: OrderChannel;
       tableId?: string;
       customerId?: string;
@@ -4387,6 +5034,7 @@ async function startServer() {
       items: OrderItem[];
       discountPaisa?: number;
       serviceChargePaisa?: number;
+      serviceChargeWaived?: boolean;
       taxExempt?: boolean;
       guestsCount?: number;
       occupiedSeatNos?: number[];
@@ -4425,7 +5073,7 @@ async function startServer() {
       }
     }
 
-    const recentDuplicate = findRecentDuplicateOrder(db.orders, { channel, tableId, mode, items });
+    const recentDuplicate = heldOrderId ? undefined : findRecentDuplicateOrder(db.orders, { channel, tableId, mode, items });
     if (recentDuplicate) {
       res.json({ order: recentDuplicate, context: getPublicContext(), idempotentHit: true, duplicate: true, kotItems: [], syncConflicts: [] });
       return;
@@ -4534,11 +5182,16 @@ async function startServer() {
     const effectiveDiscount =
       cleanDiscountPaisa + appliedLoyalty + appliedCouponDiscountPaisa + appliedCorpDiscountPaisa;
     const netSubtotal = Math.max(0, subtotalPaisa - effectiveDiscount);
-    const cleanServiceChargePaisa = netSubtotal === 0
+    const configuredSvcPaisa = configuredServiceChargePaisa(netSubtotal, channel);
+    const cleanServiceChargePaisa = netSubtotal === 0 || serviceChargeWaived
       ? 0
-      : corpPerks && corpPerks.eligible
-        ? corpPerks.effectiveServiceChargePaisa
-        : rawServiceChargePaisa;
+      : corpPerks && corpPerks.eligible && corpPerks.serviceChargeWaivedPaisa > 0
+        ? 0
+        : configuredSvcPaisa !== null
+          ? configuredSvcPaisa
+          : corpPerks && corpPerks.eligible
+            ? corpPerks.effectiveServiceChargePaisa
+            : rawServiceChargePaisa;
     const cleanDeliveryFeePaisa = corpPerks && corpPerks.eligible
       ? corpPerks.effectiveDeliveryFeePaisa
       : rawDeliveryFeePaisa;
@@ -4555,6 +5208,72 @@ async function startServer() {
     const taxRateLabel = orderTaxChargeable ? dualTaxResult.taxRateLabel : '';
     const totalPaisa = netSubtotal + taxPaisa + cleanServiceChargePaisa + cleanDeliveryFeePaisa + cleanTipPaisa;
     const syncConflicts: string[] = [];
+
+    // Resume a parked (HELD) order in place: Edit-in-Till then Park/Fire
+    // must update the SAME order, never create a duplicate while the parked
+    // copy stays open (owner: "park items clear nahi ho rahe").
+    if (heldOrderId && (mode === 'HOLD' || mode === 'FIRE')) {
+      const held = db.orders.find((o) => o.id === heldOrderId);
+      if (!held || (held.status !== 'HELD' && held.status !== 'FIRED')) {
+        res.status(404).json({ error: 'PARKED_ORDER_NOT_FOUND', message: 'Parked order is no longer open.' });
+        return;
+      }
+      const prevByKey = new Map<string, number>();
+      for (const it of held.items) prevByKey.set(`${it.itemId}|${it.courseNo || 1}|${it.note || ''}`, (prevByKey.get(`${it.itemId}|${it.courseNo || 1}|${it.note || ''}`) || 0) + it.qty);
+      const kotItems = appendItems ? sanitizedItems : sanitizedItems
+        .map((it) => {
+          const k = `${it.itemId}|${it.courseNo || 1}|${it.note || ''}`;
+          const prev = prevByKey.get(k) || 0;
+          prevByKey.set(k, 0);
+          return it.qty > prev ? { ...it, qty: Math.round((it.qty - prev) * 100) / 100 } : null;
+        })
+        .filter(Boolean) as OrderItem[];
+      const wasFired = held.status === 'FIRED';
+      if (appendItems) {
+        const merged = held.items.map((it) => ({ ...it }));
+        for (const it of sanitizedItems) {
+          const ex = merged.find((m) => m.itemId === it.itemId && (m.courseNo || 1) === (it.courseNo || 1) && (m.note || '') === (it.note || '') && (m.seatNo || 1) === (it.seatNo || 1));
+          if (ex) { ex.qty = Math.round((ex.qty + it.qty) * 100) / 100; }
+          else merged.push({ ...it });
+        }
+        held.items = merged;
+        held.subtotalPaisa = merged.reduce((sum, it) => sum + Math.round(it.unitPricePaisa * it.qty) - (it.discountPaisa || 0), 0);
+      } else {
+        held.items = sanitizedItems;
+        held.subtotalPaisa = subtotalPaisa;
+      }
+      held.channel = channel;
+      held.discountPaisa = appendItems ? held.discountPaisa : effectiveDiscount;
+      held.serviceChargePaisa = cleanServiceChargePaisa || undefined;
+      held.taxPaisa = taxPaisa;
+      held.cashTaxPaisa = cashTaxPaisa;
+      held.digitalTaxPaisa = digitalTaxPaisa;
+      held.taxRateLabel = taxRateLabel;
+      held.totalPaisa = appendItems ? Math.max(0, held.subtotalPaisa - held.discountPaisa) + taxPaisa + (held.serviceChargePaisa || 0) : totalPaisa;
+      held.orderNote = orderNote?.trim() || held.orderNote;
+      held.status = mode === 'HOLD' ? 'HELD' : 'FIRED';
+      const tbl2 = held.tableId ? db.tables.find((t) => t.id === held.tableId) : undefined;
+      if (tbl2) { tbl2.status = 'OCCUPIED'; tbl2.activeOrderId = held.id; tbl2.billPaisa = totalPaisa; }
+      if (mode === 'FIRE') {
+        // Refresh KDS tickets to the edited items; print only new/changed.
+        db.kdsTickets = db.kdsTickets.filter((k) => k.orderId !== held.id);
+        if (isModuleActive('M-01')) {
+          pushKdsTicketsSplitByKitchen(
+            { id: `kds-${held.id.replace('ord-', '')}-r${Date.now()}`, orderId: held.id, orderNumber: held.orderNumber, channel, tableName: held.tableName, waiterOrCashier: getCurrentUser()?.name ?? 'System', status: 'ACTIVE', courseNo: 1, createdAt: new Date().toISOString(), virtualBrand: held.virtualBrand },
+            held.items.filter((it) => (it.courseNo || 1) <= 1)
+          );
+        }
+        const printItems = wasFired ? kotItems : sanitizedItems.filter((it) => (it.courseNo || 1) <= 1);
+        if (printItems.length > 0) {
+          enqueueKotPrintJobs({ orderId: held.id, orderNumber: held.orderNumber, channel, tableName: held.tableName, waiterOrCashier: getCurrentUser()?.name ?? 'System', orderNote: held.orderNote }, printItems);
+        }
+        if (!wasFired || appendItems) depleteOrderInventory(sanitizedItems, channel, held.orderNumber, offlineSyncReplay);
+      }
+      addAudit(getCurrentUser()?.name || 'Till', getCurrentUser()?.role || 'CASHIER', 'PARKED_ORDER_RESUMED', `Parked order ${held.orderNumber} ${mode === 'HOLD' ? 're-parked' : 'fired'} with ${sanitizedItems.length} item lines (same order, no duplicate).`);
+      await withTenantLock(activeTid, () => saveDbAsync('PARKED_ORDER_RESUMED'));
+      res.json({ order: held, context: getPublicContext(), kotItems, syncConflicts, resumed: true });
+      return;
+    }
 
     // 3. Two-phase atomic tender validation: validate ALL balances & tender coverage BEFORE mutating any balance
     const udhaarOverridePin =
@@ -4817,7 +5536,7 @@ async function startServer() {
 
     // Cashier Print Station: queue KOT jobs server-side (course 1 on FIRE,
     // everything on direct PAY); cashier terminal auto-prints per kitchen.
-    if (mode !== 'HOLD') {
+    if (mode !== 'HOLD' && !offlineSyncReplay) {
       const printItems = mode === 'PAY' ? sanitizedItems : sanitizedItems.filter((it) => (it.courseNo || 1) <= 1);
       enqueueKotPrintJobs(
         {
@@ -4907,6 +5626,7 @@ async function startServer() {
     }
 
     await withTenantLock(activeTid, async () => {
+      if (mode === 'PAY') voidDuplicateOpenOrders(order, getCurrentUser()?.name || 'Till', getCurrentUser()?.role || 'CASHIER');
       await saveDbAsync('ORDER_CREATED');
       await recordNormalizedPosTransaction({
         tenantId: activeTid,
@@ -4993,6 +5713,7 @@ async function startServer() {
       tipPaisa = 0,
       loyaltyRedeemPaisa = 0,
       serviceChargePaisa,
+      serviceChargeWaived,
       taxExempt,
       managerPin,
       customerId,
@@ -5004,6 +5725,7 @@ async function startServer() {
       tipPaisa?: number;
       loyaltyRedeemPaisa?: number;
       serviceChargePaisa?: number;
+      serviceChargeWaived?: boolean;
       taxExempt?: boolean;
       managerPin?: string;
       customerId?: string;
@@ -5032,12 +5754,15 @@ async function startServer() {
     }
     const effectiveDiscount = Math.min(order.subtotalPaisa, checkoutDiscount + appliedLoyalty);
     const netSubtotal = Math.max(0, order.subtotalPaisa - effectiveDiscount);
-    const effServiceChargePaisa = netSubtotal === 0
+    const configuredHeldSvcPaisa = configuredServiceChargePaisa(netSubtotal, order.channel);
+    const effServiceChargePaisa = netSubtotal === 0 || serviceChargeWaived
       ? 0
-      : Math.max(
-          0,
-          Math.round(typeof serviceChargePaisa === 'number' ? serviceChargePaisa : order.serviceChargePaisa || 0)
-        );
+      : configuredHeldSvcPaisa !== null
+        ? configuredHeldSvcPaisa
+        : Math.max(
+            0,
+            Math.round(typeof serviceChargePaisa === 'number' ? serviceChargePaisa : order.serviceChargePaisa || 0)
+          );
     const effTipPaisa = Math.max(0, Math.round(tipPaisa || 0));
     const zatcaActiveHeld = isModuleActive('P-09');
     const dualActiveHeld = isModuleActive('P-01') || isModuleActive('P-02') || isModuleActive('P-03');
@@ -5219,8 +5944,57 @@ async function startServer() {
       }
     }
 
+    voidDuplicateOpenOrders(order, getCurrentUser()?.name || 'Till', getCurrentUser()?.role || 'CASHIER');
     await withTenantLock(getActiveTenantId(), () => saveDbAsync('ORDER_PAID_HELD'));
     res.json({ order, context: getPublicContext() });
+  });
+
+  // Queue a paid bill's receipt on the cashier Print Station (POS receipt
+  // printer). Deduped per order so a double tap never prints twice; a
+  // FAILED job may be re-queued.
+  app.post('/api/v1/orders/:id/queue-receipt-print', tillRoles, async (req, res) => {
+    const order = db.orders.find((o) => o.id === req.params.id);
+    if (!order) {
+      res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+      return;
+    }
+    if (order.status !== 'PAID') {
+      res.status(409).json({ error: 'ORDER_NOT_PAID', message: `Order ${order.orderNumber} is ${order.status}; receipt prints after payment.` });
+      return;
+    }
+    if (!Array.isArray(db.kotPrintJobs)) db.kotPrintJobs = [];
+    const dedupeKey = `${order.id}:receipt:${order.orderNumber}`;
+    const existing = db.kotPrintJobs.find((j) => j.dedupeKey === dedupeKey && j.status !== 'FAILED' && j.status !== 'CANCELLED');
+    if (existing) {
+      res.json({ job: existing, duplicate: true });
+      return;
+    }
+    const now = new Date().toISOString();
+    const job: KotPrintJob = {
+      id: `rpj-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      kind: 'RECEIPT',
+      receiptOrder: JSON.parse(JSON.stringify(order)),
+      dedupeKey,
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      kitchenId: 'receipt',
+      kitchenName: 'POS Receipt',
+      printerId: db.enterpriseProfile?.printRouting?.receiptPrinterId,
+      channel: order.channel,
+      tableName: order.tableName,
+      waiterOrCashier: getCurrentUser()?.name ?? 'System',
+      items: order.items,
+      branchName: db.branchName,
+      status: 'QUEUED',
+      attempts: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.kotPrintJobs.push(job);
+    if (db.kotPrintJobs.length > 300) db.kotPrintJobs = db.kotPrintJobs.slice(-300);
+    addAudit(getCurrentUser()?.name || 'Till', getCurrentUser()?.role || 'CASHIER', 'RECEIPT_PRINT_QUEUED', `Receipt for ${order.orderNumber} queued on Print Station.`, 'INFO');
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('RECEIPT_PRINT_QUEUED'));
+    res.json({ job });
   });
 
   // Duplicate-bill cleanup: one canonical bill survives (earliest PAID),
@@ -5249,6 +6023,10 @@ async function startServer() {
         dup.voidReason = `Duplicate of ${canonical.orderNumber} (same bill) — dedupe cleanup`;
         dup.voidReasonCode = 'DUPLICATE';
         db.kdsTickets = db.kdsTickets.filter((k) => k.orderId !== dup.id);
+        // Voided duplicate: cancel its pending fiscal sync entry.
+        if (Array.isArray(db.fiscalOutbox)) {
+          db.fiscalOutbox = db.fiscalOutbox.filter((f) => f.orderId !== dup.id || f.status === 'SYNCED');
+        }
         if (dup.tableId) {
           const tbl = db.tables.find((t) => t.id === dup.tableId);
           if (tbl && tbl.activeOrderId === dup.id) {
@@ -5283,6 +6061,41 @@ async function startServer() {
     }
     await withTenantLock(getActiveTenantId(), () => saveDbAsync('DUPLICATE_CLEANUP'));
     res.json({ kept, voided, context: getPublicContext() });
+  });
+
+  // Clear a parked (HELD, not yet fired to kitchen) order in one tap.
+  // FIRED orders already reached the kitchen, so they still go through
+  // the Manager-PIN Void path — never a silent clear.
+  app.post('/api/v1/orders/:id/clear-parked', tillRoles, async (req, res) => {
+    const order = db.orders.find((o) => o.id === req.params.id);
+    if (!order) { res.status(404).json({ error: 'ORDER_NOT_FOUND', message: 'Order not found.' }); return; }
+    const confirmFiredClear = Boolean((req.body as { confirmFiredClear?: boolean })?.confirmFiredClear);
+    if (order.status === 'FIRED' && !confirmFiredClear) {
+      res.status(409).json({ error: 'ORDER_ALREADY_FIRED', needsConfirm: true, message: 'This order already went to the kitchen. Confirm to clear it.' });
+      return;
+    }
+    if (order.status !== 'HELD' && order.status !== 'FIRED') {
+      res.status(409).json({ error: 'ORDER_NOT_PARKED', message: `Order is ${order.status}, not parked.` });
+      return;
+    }
+    const wasFiredClear = order.status === 'FIRED';
+    order.status = 'VOIDED';
+    order.voidReason = wasFiredClear ? 'Fired order cleared (confirmed)' : 'Parked order cleared';
+    order.voidReasonCode = 'PARKED_CLEARED';
+    db.kdsTickets = db.kdsTickets.filter((k) => k.orderId !== order.id);
+    if (Array.isArray(db.fiscalOutbox)) {
+      db.fiscalOutbox = db.fiscalOutbox.filter((f) => f.orderId !== order.id || f.status === 'SYNCED');
+    }
+    if (order.tableId) {
+      const tbl = db.tables.find((t) => t.id === order.tableId);
+      if (tbl && tbl.activeOrderId === order.id) {
+        tbl.status = 'FREE'; tbl.activeOrderId = undefined; tbl.billPaisa = undefined;
+        tbl.guestsCount = undefined; tbl.occupiedSeatNos = undefined;
+      }
+    }
+    addAudit(getCurrentUser()?.name || 'Till', getCurrentUser()?.role || 'CASHIER', wasFiredClear ? 'FIRED_ORDER_CLEARED' : 'PARKED_ORDER_CLEARED', `${wasFiredClear ? 'Fired' : 'Parked'} order ${order.orderNumber} (Rs ${Math.round(order.totalPaisa / 100)}) cleared from Open/Parked.`, 'WARNING');
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('PARKED_ORDER_CLEARED'));
+    res.json({ order, context: getPublicContext() });
   });
 
   app.post('/api/v1/orders/:id/void', tillRoles, async (req, res) => {
@@ -5341,6 +6154,9 @@ async function startServer() {
     order.voidReasonCode = authResult.reasonCode;
     order.voidAuthMode = authResult.authMode;
     db.kdsTickets = db.kdsTickets.filter((k) => k.orderId !== order.id);
+    if (Array.isArray(db.fiscalOutbox)) {
+      db.fiscalOutbox = db.fiscalOutbox.filter((f) => f.orderId !== order.id || f.status === 'SYNCED');
+    }
     if (order.tableId) {
       const tbl = db.tables.find((t) => t.id === order.tableId);
       if (tbl) {
@@ -5579,6 +6395,7 @@ async function startServer() {
       'CRITICAL',
       `CAM-01-${new Date().toTimeString().slice(0, 8)}`
     );
+    if (allLinesExhausted) voidDuplicateOpenOrders(order, approverName, approverRole);
     await withTenantLock(getActiveTenantId(), () => saveDbAsync('ORDER_REFUNDED'));
     res.json({
       order,
@@ -10305,8 +11122,9 @@ async function startServer() {
       return;
     }
     if (!Array.isArray(db.enterprise.lanMeshNodes)) db.enterprise.lanMeshNodes = [];
+    db.enterprise.lanMeshNodes = dedupeLanNodes(db.enterprise.lanMeshNodes);
     const nodes = db.enterprise.lanMeshNodes;
-    const nodeId = `edge-${session.deviceSessionId || session.id}`;
+    const nodeId = stableNodeId(req.body?.terminalId, session.deviceSessionId || session.id);
     const nowIso = new Date().toISOString();
     let node = nodes.find((n) => n.id === nodeId);
     if (!node) {
@@ -10322,10 +11140,30 @@ async function startServer() {
     } else {
       node.lastHeartbeatAt = nowIso;
       node.lastHeartbeatSec = 0;
+      node.ip = resolveTrustedClientIp(req);
+      if (req.body?.name) node.name = String(req.body.name).slice(0, 80);
       if (node.role === 'OFFLINE') node.role = 'STANDBY';
     }
     saveDb();
     res.json({ ok: true, edgeBridgeOnline: true, node: { id: node.id, role: node.role, lastHeartbeatAt: nowIso } });
+  });
+
+  // Router / LAN / WAN network settings: one saved place for every terminal.
+  app.get('/api/v1/network/settings', (req: AuthedRequest, res) => {
+    if (!req.sessionUser) { res.status(401).json({ error: 'AUTH_REQUIRED' }); return; }
+    res.json({ ok: true, settings: db.enterprise?.networkSettings || EMPTY_NETWORK_SETTINGS, terminals: dedupeLanNodes((db.enterprise?.lanMeshNodes || []).map((n) => ({ ...n }))) });
+  });
+  app.put('/api/v1/network/settings', (req: AuthedRequest, res) => {
+    const session = req.sessionUser;
+    if (!session) { res.status(401).json({ error: 'AUTH_REQUIRED' }); return; }
+    if (!['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(session.role)) { res.status(403).json({ error: 'OWNER_OR_MANAGER_ONLY' }); return; }
+    const v = validateNetworkSettings(req.body || {});
+    if (!v.ok) { res.status(400).json({ error: v.error }); return; }
+    if (!db.enterprise) { res.status(409).json({ error: 'ENTERPRISE_NOT_AVAILABLE' }); return; }
+    db.enterprise.networkSettings = v.settings;
+    addAudit(session.name, session.role, 'NETWORK_SETTINGS_UPDATED', `Router ${v.settings.routerIp || '-'} · LAN hub ${v.settings.hubLanUrl || '-'} · WAN ${v.settings.wanUrl || '-'} · DHCP reserved ${v.settings.dhcpReserved ? 'yes' : 'no'}`);
+    saveDb();
+    res.json({ ok: true, settings: v.settings });
   });
 
   // Active Device Sessions & Remote Force Logout
@@ -10743,7 +11581,8 @@ async function startServer() {
         db.currency,
         hasAudio && audioBase64
           ? { base64: audioBase64, mimeType: (audioMimeType || 'audio/webm').split(';')[0].trim() }
-          : undefined
+          : undefined,
+        await resolveGeminiCreds(getRequestScopeOrNull()?.tenantId || DEFAULT_TENANT_ID)
       );
       let subtotalPaisa = 0;
       const summaryParts: string[] = [];
@@ -10797,7 +11636,8 @@ async function startServer() {
         db.orders,
         db.catalog,
         db.ingredients,
-        db.branchName
+        db.branchName,
+        await resolveGeminiCreds(getRequestScopeOrNull()?.tenantId || DEFAULT_TENANT_ID)
       );
 
       db.enterprise.prepForecasts = result.prepItems.map((f, idx) => ({
@@ -10835,7 +11675,8 @@ async function startServer() {
         report,
         db.ingredients,
         db.branchName,
-        db.currency
+        db.currency,
+        await resolveGeminiCreds(getRequestScopeOrNull()?.tenantId || DEFAULT_TENANT_ID)
       );
       addAudit(
         getCurrentUser()?.name ?? 'System',
@@ -11165,18 +12006,64 @@ async function startServer() {
   // Cashier Print Station queue: cashier terminal claims + ACKs KOT jobs.
   const getKotPrintJobs = (): KotPrintJob[] => {
     if (!Array.isArray(db.kotPrintJobs)) db.kotPrintJobs = [];
+    // Backfill: a FIRED order with no KOT job at all (e.g. #1021 fired
+    // during a deploy restart) must not lose its KOT — enqueue it now.
+    if (db.enterpriseProfile?.printStationEnabled) {
+      for (const o of db.orders || []) {
+        const ord = o as { id: string; orderNumber: string; status: string; channel: string; tableName?: string; waiterName?: string; orderNote?: string; createdAt?: string; items: OrderItem[] };
+        if (ord.status !== 'FIRED') continue;
+        if (ord.createdAt && Date.parse(ord.createdAt) < Date.now() - 2 * 60 * 60_000) continue;
+        if (db.kotPrintJobs.some((j) => j.orderId === ord.id)) continue;
+        enqueueKotPrintJobs(
+          { orderId: ord.id, orderNumber: ord.orderNumber, channel: ord.channel, tableName: ord.tableName, waiterOrCashier: ord.waiterName || 'System', orderNote: ord.orderNote },
+          (ord.items || []).filter((it) => (it.courseNo || 1) <= 1)
+        );
+      }
+    }
     // Stale claims (station closed mid-print) return to the queue.
     const staleBefore = Date.now() - 90_000;
     for (const j of db.kotPrintJobs) {
+      // A long-settled order's stuck job (e.g. confirmed paid #1017) must
+      // not loop QUEUED/FAILED forever showing a print-station error.
+      // Fresh jobs for just-paid orders still print; only >30min old
+      // jobs on PAID/VOIDED/REFUNDED orders are cancelled. Order itself
+      // is never touched.
+      if (j.kind !== 'RECEIPT' && (j.status === 'QUEUED' || j.status === 'FAILED') && Date.parse(j.createdAt) < Date.now() - 30 * 60_000) {
+        const ord = (db.orders || []).find((o: { id?: string }) => o.id === j.orderId) as { status?: string } | undefined;
+        if (ord && ['PAID', 'VOIDED', 'REFUNDED'].includes(String(ord.status))) {
+          j.status = 'CANCELLED';
+          j.lastError = undefined;
+          j.claimedBy = undefined;
+          j.claimedAt = undefined;
+          j.updatedAt = new Date().toISOString();
+          continue;
+        }
+      }
       if (j.status === 'CLAIMED' && j.claimedAt && Date.parse(j.claimedAt) < staleBefore) {
         j.status = 'QUEUED';
         j.claimedBy = undefined;
         j.claimedAt = undefined;
         j.updatedAt = new Date().toISOString();
       }
+      // A FAILED job is never dead: the printer may reconnect later, so it
+      // requeues after 60s with a fresh attempt budget (order #1019 KOT
+      // died FAILED while its Bluetooth printer was disconnected).
+      if (j.status === 'FAILED' && j.updatedAt && Date.parse(j.updatedAt) < Date.now() - 60_000) {
+        j.status = 'QUEUED';
+        j.attempts = 0;
+        j.updatedAt = new Date().toISOString();
+      }
     }
     return db.kotPrintJobs;
   };
+
+  app.post('/api/v1/orders/:id/reprint-kot', (req, res) => {
+    const ord = (db.orders || []).find((o: { id?: string }) => o.id === req.params.id) as any;
+    if (!ord) { res.status(404).json({ error: 'ORDER_NOT_FOUND' }); return; }
+    const jobs = enqueueKotPrintJobs({ orderId: ord.id, orderNumber: ord.orderNumber, channel: ord.channel, tableName: ord.tableName, waiterOrCashier: getCurrentUser()?.name ?? ord.waiterName ?? 'System', orderNote: ord.orderNote }, ord.items || [], true);
+    saveDb('KOT_REPRINT_QUEUED');
+    res.json({ ok: true, queued: jobs.length, jobs: jobs.map((j) => j.id) });
+  });
 
   app.get('/api/v1/hardware/print-station/jobs', (_req, res) => {
     const jobs = getKotPrintJobs();
@@ -11191,9 +12078,51 @@ async function startServer() {
   app.post('/api/v1/hardware/print-station/claim', (req, res) => {
     const stationId = String((req.body || {}).stationId || 'cashier').slice(0, 80);
     const jobs = getKotPrintJobs();
-    const job = jobs.find((j) => j.status === 'QUEUED');
+    // A terminal only claims a Bluetooth KOT when that printer is connected
+    // on it; otherwise the job waits QUEUED instead of burning attempts.
+    const readyRaw = (req.body || {}).readyPrinterNames;
+    const readyNames = Array.isArray(readyRaw)
+      ? readyRaw.map((n: unknown) => String(n).slice(0, 80))
+      : null;
+    // Older bundles do not know RECEIPT jobs and would print them as a
+    // kitchen ticket — only hand a receipt to a terminal that declares
+    // support (hard-refreshed bundle).
+    const supportsReceipt = (req.body || {}).supportsReceipt === true;
+    // Receipt jobs print on the terminal's USB printer: do not claim one
+    // while USB is disconnected (job waits instead of failing/retrying).
+    // Absent field (older bundle) keeps the previous behaviour.
+    const usbReady = (req.body || {}).usbReady;
+    const profile = db.enterpriseProfile;
+    const jobPrinterName = (j: KotPrintJob): string | undefined => {
+      const kitchen = (profile?.kitchens || []).find((k) => k.id === j.kitchenId);
+      if (kitchen?.kotTransport && kitchen.kotTransport !== 'BLUETOOTH') return undefined;
+      const printer = (profile?.printers || []).find((p) => p.id === j.printerId);
+      if (printer?.transport && printer.transport !== 'BLUETOOTH') return undefined;
+      return kitchen?.bluetoothPrinterName || printer?.bluetoothPrinterName || undefined;
+    };
+    let waiting: KotPrintJob | undefined;
+    let waitingUsb: KotPrintJob | undefined;
+    const job = jobs.find((j) => {
+      if (j.status !== 'QUEUED') return false;
+      if (j.kind === 'RECEIPT' && !supportsReceipt) return false;
+      if (j.kind === 'RECEIPT' && usbReady === false) {
+        waitingUsb = waitingUsb || j;
+        return false;
+      }
+      if (!readyNames) return true;
+      const name = jobPrinterName(j);
+      if (!name || readyNames.includes(name)) return true;
+      waiting = waiting || j;
+      return false;
+    });
     if (!job) {
-      res.json({ job: null });
+      res.json(
+        waitingUsb
+          ? { job: null, waitingUsb: true, waitingOrderNumber: waitingUsb.orderNumber }
+          : waiting
+            ? { job: null, waitingPrinter: jobPrinterName(waiting), waitingOrderNumber: waiting.orderNumber }
+            : { job: null }
+      );
       return;
     }
     job.status = 'CLAIMED';
@@ -11219,7 +12148,14 @@ async function startServer() {
       job.lastError = undefined;
     } else {
       job.lastError = String(error || 'Print failed').slice(0, 300);
-      job.status = job.attempts >= 5 ? 'FAILED' : 'QUEUED';
+      // Printer simply not connected is not a print failure: keep the job
+      // queued without consuming its attempt budget.
+      if (/not connected/i.test(job.lastError)) {
+        job.attempts = Math.max(0, job.attempts - 1);
+        job.status = 'QUEUED';
+      } else {
+        job.status = job.attempts >= 5 ? 'FAILED' : 'QUEUED';
+      }
     }
     job.claimedBy = undefined;
     job.claimedAt = undefined;
@@ -11284,6 +12220,64 @@ async function startServer() {
       timestamp: new Date().toISOString(),
     });
   });
+
+  // Phase 02 Printer Core & Phase 03 Windows Print Agent Cloud Protocol
+  app.use(
+    '/api/v1',
+    createPrinterCoreRouter({
+      getTenantId: () => getActiveTenantId(),
+      getBranchId: () => getCurrentUser()?.branchId || 'branch-main',
+      getActor: () => {
+        const u = getCurrentUser();
+        return u ? { id: u.id, name: u.name, role: u.role } : null;
+      },
+      recordAudit: (action, details) => {
+        const u = getCurrentUser();
+        if (typeof addAudit === 'function') {
+          addAudit(action, 'HARDWARE', 'print-core', details, 'INFO', u?.name || 'System');
+        }
+      },
+    })
+  );
+
+  // Phase 04 Print Designer Studio (authenticated + role-guarded)
+  app.use(
+    '/api/v1',
+    createPrintDesignerRouter({
+      getTenantId: () => getActiveTenantId(),
+      getBranchId: () => getCurrentUser()?.branchId || 'branch-main',
+      getActor: () => {
+        const u = getCurrentUser();
+        return u ? { id: u.id, name: u.name, role: u.role } : null;
+      },
+      recordAudit: (action, details) => {
+        const u = getCurrentUser();
+        if (typeof addAudit === 'function') {
+          addAudit(action, 'HARDWARE', 'print-designer', details, 'INFO', u?.name || 'System');
+        }
+      },
+    })
+  );
+
+  // Phase 05 Universal Report Centre (authenticated + role-guarded, Owner/HR-only payroll)
+  app.use(
+    '/api/v1',
+    createReportCentreRouter({
+      getTenantId: () => getActiveTenantId(),
+      getBranchId: () => getCurrentUser()?.branchId || 'branch-main',
+      getDb: () => db,
+      getActor: () => {
+        const u = getCurrentUser();
+        return u ? { id: u.id, name: u.name, role: u.role } : null;
+      },
+      recordAudit: (action, details) => {
+        const u = getCurrentUser();
+        if (typeof addAudit === 'function') {
+          addAudit(action, 'FINANCE', 'report-centre', details, 'INFO', u?.name || 'System');
+        }
+      },
+    })
+  );
 
   // 17D. Real-Time KDS Station Intercom Pings (M-01)
   app.post('/api/v1/kds/intercom', requireModule('M-01'), (req, res) => {

@@ -14,8 +14,12 @@ export const PrintStationRunner: React.FC<{ ctx: SystemContextPayload }> = ({ ct
   const [status, setStatus] = useState<'idle' | 'printing' | 'error'>('idle');
   const [lastMsg, setLastMsg] = useState('');
   const busyRef = useRef(false);
+  const nextTickAtRef = useRef(0);
+  const lastReconnectKickRef = useRef(0);
   const ctxRef = useRef(ctx);
   ctxRef.current = ctx;
+  const hwRef = useRef(hw);
+  hwRef.current = hw;
 
   const active = Boolean(ctx.enterpriseProfile?.printStationEnabled) && hw.printStationTerminal;
 
@@ -25,36 +29,83 @@ export const PrintStationRunner: React.FC<{ ctx: SystemContextPayload }> = ({ ct
     const stationId = `cashier-${ctxRef.current.user?.id || 'terminal'}`;
 
     const tick = async () => {
-      if (cancelled || busyRef.current) return;
+      if (cancelled || busyRef.current || Date.now() < nextTickAtRef.current) return;
       busyRef.current = true;
       try {
+        // Only claim a job whose Bluetooth printer is actually connected on
+        // THIS terminal — claiming while disconnected burned all 5 attempts
+        // in a minute and the KOT died FAILED (order #1019, 2026-12-17).
+        // Keep both printers alive from the station loop itself: a dropped
+        // Bluetooth KOT printer or USB receipt printer reconnects here
+        // instead of waiting for a page refresh (owner: mobile order print
+        // nahi, printer disconnect).
+        if (Date.now() - lastReconnectKickRef.current > 15_000) {
+          lastReconnectKickRef.current = Date.now();
+          if (hwRef.current.bluetoothPrinters.some((b) => !b.connected)) void hardwareHub.reconnectAllBluetoothPrinters();
+          if (!hwRef.current.usbPrinterConnected) void hardwareHub.reconnectUsbPrinter();
+        }
+        const readyPrinterNames = hwRef.current.bluetoothPrinters
+          .filter((b) => b.connected)
+          .map((b) => b.name);
         const res = await fetch('/api/v1/hardware/print-station/claim', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ stationId }),
+          body: JSON.stringify({ stationId, readyPrinterNames, supportsReceipt: true, usbReady: hwRef.current.usbPrinterConnected }),
         });
         if (!res.ok) return;
-        const data = (await res.json()) as { job: KotPrintJob | null };
-        if (!data.job || cancelled) return;
+        const data = (await res.json()) as {
+          job: KotPrintJob | null;
+          waitingPrinter?: string;
+          waitingOrderNumber?: string;
+          waitingUsb?: boolean;
+        };
+        if (!data.job || cancelled) {
+          if (data.waitingUsb) {
+            setStatus('error');
+            setLastMsg(`${data.waitingOrderNumber || 'Receipt'} waiting — connect USB receipt printer on this terminal`);
+          } else if (data.waitingPrinter) {
+            setStatus('error');
+            setLastMsg(
+              `${data.waitingOrderNumber || 'KOT'} waiting — connect printer ${data.waitingPrinter} on this terminal`
+            );
+          }
+          return;
+        }
         const job = data.job;
         setStatus('printing');
-        setLastMsg(`Printing ${job.orderNumber} → ${job.kitchenName}`);
+        const isReceipt = job.kind === 'RECEIPT' && Boolean(job.receiptOrder);
+        setLastMsg(
+          isReceipt
+            ? `Printing receipt ${job.orderNumber}`
+            : `Printing ${job.orderNumber} → ${job.kitchenName}`
+        );
         const kitchens = resolveKitchens(ctxRef.current.enterpriseProfile?.kitchens);
         const kitchen = kitchens.find((k) => k.id === job.kitchenId);
-        const printed = await hardwareHub.printKitchenKot(
-          {
-            orderNumber: job.orderNumber,
-            channel: job.channel,
-            tableName: job.tableName,
-            waiterOrCashier: job.waiterOrCashier,
-            items: job.items,
-            orderNote: job.orderNote,
-          },
-          kitchens.filter((k) => k.enabled).length > 1
-            ? `${job.branchName} · ${job.kitchenName}`
-            : job.branchName,
-          { kitchen, noOsFallback: true }
-        );
+        const printed = isReceipt
+          ? await hardwareHub.printOrderReceipt(job.receiptOrder!, job.branchName, {
+              businessName:
+                ctxRef.current.businessProfile?.businessName ||
+                ctxRef.current.enterpriseProfile?.legalName ||
+                job.branchName,
+              receiptFooter: ctxRef.current.businessProfile?.receiptFooter || '',
+              logoUrl:
+                ctxRef.current.businessProfile?.logoDataUrl ||
+                ctxRef.current.enterpriseProfile?.logoUrl ||
+                '',
+            })
+          : await hardwareHub.printKitchenKot(
+              {
+                orderNumber: job.orderNumber,
+                channel: job.channel,
+                tableName: job.tableName,
+                tableLocation: job.tableLocation,
+                waiterOrCashier: job.waiterOrCashier,
+                items: job.items,
+                orderNote: job.orderNote,
+              },
+              job.branchName,
+              { kitchen, noOsFallback: true }
+            );
         const ok = printed.printStatus === 'PRINTED';
         await fetch(`/api/v1/hardware/print-station/jobs/${job.id}/ack`, {
           method: 'POST',
@@ -67,9 +118,11 @@ export const PrintStationRunner: React.FC<{ ctx: SystemContextPayload }> = ({ ct
             ? `Printed ${job.orderNumber} on ${job.kitchenName} printer`
             : `${job.orderNumber} (${job.kitchenName}) failed — queued for retry`
         );
-        // Drain the queue immediately instead of waiting for the next poll.
+        // Drain immediately on success; back off 15s on failure so a
+        // disconnected printer cannot burn every retry attempt at once.
+        if (!ok) nextTickAtRef.current = Date.now() + 15_000;
         busyRef.current = false;
-        if (!cancelled) void tick();
+        if (!cancelled && ok) void tick();
         return;
       } catch {
         // Server unreachable: jobs stay queued server-side, next poll retries.

@@ -2,6 +2,7 @@ import express, { type Request, type RequestHandler, type Response } from 'expre
 import { getRequestScope } from '../context.ts';
 import {
   addRegisteredBankAccount,
+  addRegisteredSafe,
   buildDropdownCatalog,
 } from '../services/production-readiness-audit.ts';
 
@@ -25,6 +26,16 @@ export function createProductionReadinessRouter(deps: {
   router.post('/bank-accounts', deps.adminOnly, (req: Request, res: Response) => {
     const scope = getRequestScope();
     const result = addRegisteredBankAccount(scope.tenantId, req.body || {});
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, code: result.code, error: result.error });
+      return;
+    }
+    res.status(201).json(result);
+  });
+
+  router.post('/safes', deps.adminOnly, (req: Request, res: Response) => {
+    const scope = getRequestScope();
+    const result = addRegisteredSafe(scope.tenantId, req.body || {});
     if (!result.ok) {
       res.status(result.status).json({ ok: false, code: result.code, error: result.error });
       return;
