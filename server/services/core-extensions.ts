@@ -120,6 +120,7 @@ export const STRUCTURED_CASH_REASONS: Record<
     { code: 'RIDER_FLOAT_RETURN', label: 'In-House Rider Float Return' },
   ],
   PAY_OUT: [
+    { code: 'GENERAL_EXPENSE', label: 'General Expense' },
     { code: 'RIDER_FLOAT_ISSUE', label: 'Rider Float Issue' },
     { code: 'MANDI_QUICK_BUY', label: 'Mandi Quick Purchase (M-04)' },
     { code: 'ICE_AND_GAS', label: 'Ice Blocks / Cylinder / Diesel' },
@@ -150,9 +151,19 @@ export function validateCashEventInput(params: {
     return { ok: false, status: 400, error: 'INVALID_CASH_EVENT', message: 'Unsupported cash event type.' };
   }
 
+  // Free-text reason (no structured code selected) is a general cash
+  // movement, never a rider float: the fallback code is fixed per type,
+  // NOT options[0] — when Rider Float Issue was added at the top of the
+  // PAY_OUT list, every general pay-out (e.g. "Delivery Charges") was
+  // misread as rider float and demanded a rider (owner screenshot
+  // 2026-12-18). Rider float requires the explicit structured code.
+  const freeTextFallbackCode =
+    type === 'PAY_OUT' ? 'GENERAL_EXPENSE' : type === 'PAY_IN' ? 'FLOAT_TOPUP' : type === 'SAFE_DROP' ? 'SAFE_DROP' : 'MAKE_CHANGE';
   const matched =
     options.find((o) => o.code === reasonCode) || (type === 'SAFE_DROP' ? options[0] : null) ||
-    (reason?.trim() ? { code: options[0].code, label: reason.trim() } : null);
+    (reason?.trim()
+      ? options.find((o) => o.code === freeTextFallbackCode) || { code: freeTextFallbackCode, label: reason.trim() }
+      : null);
 
   if (!matched) {
     return {

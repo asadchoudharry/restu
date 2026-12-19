@@ -33,6 +33,9 @@ services:
       APP_URL: https://zillbill.com
       ENGINE_URL: https://zillbill.com
       VITE_REKTRS_APP_URL: https://zillbill.com
+      DESKTOP_APP_RELEASE_DIR: /app/desktop-releases
+      MOBILE_APP_RELEASE_DIR: /app/mobile-releases
+    volumes: ["/opt/restu-zillbill/desktop-releases:/app/desktop-releases", "/opt/restu-zillbill/mobile-releases:/app/mobile-releases"]
     ports: ["127.0.0.1:13010:3000"]
     depends_on: {postgres: {condition: service_healthy}}
     networks: [restu_internal]

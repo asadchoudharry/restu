@@ -6,6 +6,21 @@ import type { KdsTicket, KitchenProfile, Order, OrderItem, PrintRoutingConfig, P
 
 export const ALL_KITCHEN_STATIONS = ['Grill', 'BBQ', 'Tandoor', 'Fryer', 'Karahi', 'Chinese', 'Rice & Biryani', 'Fast Food', 'Continental', 'Soup', 'Salad & Raita', 'Drinks', 'Dessert', 'Tea & Juice'];
 
+/**
+ * Every printer connect step gets a hard timeout. A hung
+ * getPrimaryServices()/getDevices()/USB open used to leave the
+ * single-flight reconnect promise pending forever, so auto-reconnect
+ * never ran again and the cashier had to re-pair from Admin
+ * (owner 2026-12-19). A timed-out attempt must settle so the next
+ * automatic retry can run.
+ */
+export function withPrinterTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`${label} timeout (${Math.round(ms / 1000)}s) — printer on aur range mein hai?`)), ms)),
+  ]);
+}
+
 export function defaultKitchens(): KitchenProfile[] {
   return [
     {
@@ -1126,11 +1141,16 @@ export function buildEscPosKot(
   },
   branchName: string,
   width: '80mm' | '72mm' | '58mm' = '80mm',
-  urduRasterByItem?: Map<string, Uint8Array>
+  urduRasterByItem?: Map<string, Uint8Array>,
+  // Server-side callers (mobile print payload) pass the tenant branding
+  // saved on the server, so the APK prints the exact same saved Print
+  // Designer template as the web — never its own layout. Browser callers
+  // omit it and keep reading the locally synced branding.
+  branding?: ReceiptBranding
 ): { bytes: Uint8Array; textPreview: string } {
   // Phase 04 Binding: if a saved Print Designer KOT template exists, use the canonical renderer
   // while strictly preserving KOT rules (bold ~12pt non-stretched items, Urdu raster, no sheet/branch/kitchen number).
-  const kotBranding = loadReceiptBranding() as unknown as { printDesigner?: string };
+  const kotBranding = (branding ?? loadReceiptBranding()) as unknown as { printDesigner?: string };
   if (typeof kotBranding?.printDesigner === 'string' && kotBranding.printDesigner.trim()) {
     try {
       const parsed = JSON.parse(kotBranding.printDesigner);
@@ -1323,6 +1343,76 @@ export interface StockTransferChallanParams {
 
 function formatTransferQty(qty: number): string {
   return String(Number((Number(qty) || 0).toFixed(3)));
+}
+
+export interface ZReportPrintParams {
+  branchName: string;
+  shiftNumber: number;
+  cashierName: string;
+  isSealed: boolean;
+  orderCount: number;
+  grossSalesPaisa: number;
+  discountsPaisa: number;
+  taxPaisa: number;
+  serviceChargePaisa?: number;
+  netSalesPaisa: number;
+  cashSalesPaisa: number;
+  digitalSalesPaisa: number;
+  udhaarSalesPaisa: number;
+  openingFloatPaisa: number;
+  payInPaisa: number;
+  payOutPaisa: number;
+  cashDropPaisa?: number;
+  retainedFloatPaisa?: number;
+  denominations?: Record<string, number>;
+  expectedCashPaisa: number;
+  countedCashPaisa: number | null;
+  variancePaisa: number | null;
+}
+
+/**
+ * Z-Report ESC/POS builder — ek hi template web aur mobile (APK) ke liye.
+ * Web printZReport bhi yahi chalata hai; server mobile print-payload bhi
+ * yahi bytes bhejta hai, APK apna layout nahi banati (Assad 2026-12-19).
+ */
+export function buildEscPosZReport(params: ZReportPrintParams): { bytes: Uint8Array; textPreview: string } {
+  const cols = 42;
+  const rule = '-'.repeat(cols);
+  const textPreview = [
+    centerLine(`DAILY Z-REPORT SHIFT #${params.shiftNumber}`, cols),
+    centerLine(params.branchName, cols),
+    rule,
+    padRow('Status', params.isSealed ? 'SEALED' : 'LIVE X-SNAPSHOT', cols),
+    padRow('Cashier', params.cashierName, cols),
+    padRow('Paid Bills', String(params.orderCount), cols),
+    rule,
+    padRow('Gross Sales (incl. service)', formatPKR(params.grossSalesPaisa), cols),
+    padRow('Discounts', `-${formatPKR(params.discountsPaisa)}`, cols),
+    ...(params.serviceChargePaisa ? [padRow('incl. Service Charges', formatPKR(params.serviceChargePaisa), cols)] : []),
+    ...(params.taxPaisa ? [padRow('Fiscal Tax', formatPKR(params.taxPaisa), cols)] : []),
+    padRow('Net Sales', formatPKR(params.netSalesPaisa), cols),
+    padRow('Total Collected', formatPKR(params.cashSalesPaisa + params.digitalSalesPaisa + params.udhaarSalesPaisa), cols),
+    rule,
+    padRow('Cash Sales', formatPKR(params.cashSalesPaisa), cols),
+    padRow('Digital Sales', formatPKR(params.digitalSalesPaisa), cols),
+    padRow('Udhaar/Corp', formatPKR(params.udhaarSalesPaisa), cols),
+    padRow('Opening Float', formatPKR(params.openingFloatPaisa), cols),
+    padRow('Cash In', formatPKR(params.payInPaisa), cols),
+    padRow('Cash Out', `-${formatPKR(params.payOutPaisa)}`, cols),
+    padRow('Expected Drawer', formatPKR(params.expectedCashPaisa), cols),
+    ...(params.cashDropPaisa ? [padRow('Safe/Bank Drop', formatPKR(params.cashDropPaisa), cols)] : []),
+    ...(params.retainedFloatPaisa ? [padRow('Till Bakaya Next Open', formatPKR(params.retainedFloatPaisa), cols)] : []),
+    ...(params.denominations ? Object.entries(params.denominations).sort((a, b) => Number(b[0]) - Number(a[0])).map(([v, c]) => padRow(`Rs ${Number(v).toLocaleString()} x ${c}`, formatPKR(Number(v) * c * 100), cols)) : []),
+    ...(params.countedCashPaisa !== null ? [padRow('Counted Cash', formatPKR(params.countedCashPaisa || 0), cols)] : []),
+    ...(params.variancePaisa !== null ? [padRow('Variance', formatPKR(params.variancePaisa || 0), cols)] : []),
+    rule,
+  ].join('\n');
+  const bytes = concatBytes([
+    new Uint8Array([ESC, 0x40]),
+    encoder.encode(`${textPreview}\n\n\n`),
+    new Uint8Array([GS, 0x56, 0x42, 0x00]),
+  ]);
+  return { bytes, textPreview };
 }
 
 /** Thermal stock transfer challan (Store Issue Note) — same header/footer design as the receipt. */
@@ -1670,6 +1760,18 @@ class HardwareHubController {
   private bleReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private bleReconnectAttempts = 0;
   private bleReconnectInFlight = new Map<string, Promise<boolean>>();
+  // Pairing ke dauran background reconnect/keepalive/advertisement kicks
+  // band (owner 2026-12-19: pair karte hue browser "not responding").
+  // Wajah: picker/gatt.connect ke sath 10s interval, focus kicks,
+  // PrintStation loop aur advertisementreceived (har chand sau ms)
+  // sab ek hi GATT device par concurrent connect/disconnect chala rahe
+  // thay; Windows Chrome BLE stack is race par renderer wedge kar deta
+  // hai. Timeout sirf promise settle karta tha, race khatam nahi karta tha.
+  private blePairingInProgress = false;
+  private bleAttachInFlight = new Map<string, Promise<void>>();
+  private bleNextReconnectAt = new Map<string, number>();
+  private bleReconnectFailures = new Map<string, number>();
+  private lastEmitSerialized = new Map<string, string>();
   private bleLastWriteAt = 0;
   private bleWriteQueue: Promise<unknown> = Promise.resolve();
   private scaleReaderActive = false;
@@ -1769,8 +1871,13 @@ class HardwareHubController {
 
   private emit() {
     if (typeof window !== 'undefined') {
+      const writeOnce = (key: string, value: string) => {
+        if (this.lastEmitSerialized.get(key) === value) return;
+        this.lastEmitSerialized.set(key, value);
+        try { localStorage.setItem(key, value); } catch { /* ignore storage quota */ }
+      };
       try {
-        localStorage.setItem(
+        writeOnce(
           scopedKey(STORAGE_KEY),
           JSON.stringify({
             printerTransport:
@@ -1795,12 +1902,8 @@ class HardwareHubController {
       } catch {
         // ignore storage quota
       }
-      try { localStorage.setItem(scopedKey(BLE_PRINTERS_KEY), JSON.stringify(this.state.bluetoothPrinters.map((b) => b.name))); } catch { /* ignore */ }
-      try {
-        localStorage.setItem(scopedKey(FAILED_KOT_KEY), JSON.stringify(this.state.failedKotQueue));
-      } catch {
-        // ignore storage quota
-      }
+      writeOnce(scopedKey(BLE_PRINTERS_KEY), JSON.stringify(this.state.bluetoothPrinters.map((b) => b.name)));
+      writeOnce(scopedKey(FAILED_KOT_KEY), JSON.stringify(this.state.failedKotQueue));
     }
     for (const fn of this.listeners) fn();
   }
@@ -1873,6 +1976,7 @@ class HardwareHubController {
   }
 
   private async bleKeepalive(): Promise<void> {
+    if (this.blePairingInProgress) return;
     if (Date.now() - this.bleLastWriteAt < 15000) return;
     for (const [name, entry] of this.bleDevices) {
       if (!entry.writeChar || !entry.device.gatt?.connected) continue;
@@ -1886,7 +1990,7 @@ class HardwareHubController {
           // Use writeWithoutResponse when available; otherwise skip —
           // never force an acked write just to keep the link warm.
           if (entry.writeChar.writeValueWithoutResponse) {
-            await entry.writeChar.writeValueWithoutResponse(new Uint8Array([0]));
+            await withPrinterTimeout(entry.writeChar.writeValueWithoutResponse(new Uint8Array([0])), 3000, 'Bluetooth keepalive');
             this.bleLastWriteAt = Date.now();
           }
         } catch {
@@ -1908,6 +2012,31 @@ class HardwareHubController {
   }
 
   private async attachBlePrinter(device: BleDeviceLike): Promise<void> {
+    const key = device.name || 'Bluetooth Kitchen Printer';
+    const inFlight = this.bleAttachInFlight.get(key);
+    if (inFlight) return inFlight;
+    const attempt = this.attachBlePrinterGuarded(device).finally(() => {
+      if (this.bleAttachInFlight.get(key) === attempt) this.bleAttachInFlight.delete(key);
+    });
+    this.bleAttachInFlight.set(key, attempt);
+    return attempt;
+  }
+
+  private async attachBlePrinterGuarded(device: BleDeviceLike): Promise<void> {
+    // Overall deadline (owner 2026-12-19: Bluetooth connect timeout par
+    // web app hang ho jati thi): har step ka apna timeout tha lekin sab
+    // mil kar 40s+ "Connecting..." mein phansa dete thay aur panel poori
+    // POS rok deta tha. Ab poora connect zyada se zyada 15s, phir saaf
+    // error + retry, UI responsive rehti hai.
+    try {
+      await withPrinterTimeout(this.attachBlePrinterNow(device), 15000, 'Bluetooth connect');
+    } catch (err) {
+      try { device.gatt?.disconnect(); } catch { /* already gone */ }
+      throw err;
+    }
+  }
+
+  private async attachBlePrinterNow(device: BleDeviceLike): Promise<void> {
     if (!device.gatt) throw new Error('Bluetooth printer has no GATT service.');
     // Already connected with a live characteristic: do not re-run
     // gatt.connect()/service discovery — racing reconnects are what made
@@ -1922,15 +2051,19 @@ class HardwareHubController {
       });
       return;
     }
-    const server = await Promise.race([
-      device.gatt.connect(),
-      new Promise<never>((_, rej) => setTimeout(() => rej(new Error('Bluetooth connect timeout (10s) — printer on/range mein hai?')), 10000)),
-    ]);
-    const services = await server.getPrimaryServices();
+    let server: { getPrimaryServices(): Promise<BleServiceLike[]> };
+    try {
+      server = await withPrinterTimeout(device.gatt.connect(), 10000, 'Bluetooth connect');
+    } catch (err) {
+      // Clear a half-open link so the next automatic attempt starts clean.
+      try { device.gatt.disconnect(); } catch { /* already gone */ }
+      throw err;
+    }
+    const services = await withPrinterTimeout(server.getPrimaryServices(), 8000, 'Bluetooth service discovery');
     let writeChar: BleCharacteristicLike | null = null;
     for (const svc of services) {
       try {
-        const chars = await svc.getCharacteristics();
+        const chars = await withPrinterTimeout(svc.getCharacteristics(), 5000, 'Bluetooth characteristics');
         // Prefer write-WITH-response: ack flow control stops the printer
         // detaching mid-bill on large jobs (writeWithoutResponse floods it).
         writeChar =
@@ -1989,9 +2122,13 @@ class HardwareHubController {
       return {
         ok: false,
         message:
-          'Web Bluetooth is unavailable in this browser. Use Chrome/Edge, or pair the printer in OS Bluetooth settings and choose OS Print for KOT.',
+          'Web Bluetooth is browser mein available nahi. Chrome/Edge use karein, ya desktop app se printer pair karein — wo khud connected rakhta hai.',
       };
     }
+    if (this.blePairingInProgress) {
+      return { ok: false, message: 'Bluetooth pairing pehle se chal rahi hai. Ek lamha ruk kar dobara try karein.' };
+    }
+    this.blePairingInProgress = true;
     try {
       // Pair-once profile: when the saved printer name is known, the
       // browser picker shows ONLY that exact printer, so the POS/USB
@@ -2009,14 +2146,22 @@ class HardwareHubController {
       const name = device.name || this.state.bluetoothPrinterName;
       return { ok: true, name, message: `Bluetooth printer connected: ${name}` };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Bluetooth pairing cancelled.';
+      const raw = err instanceof Error ? err.message : '';
+      const msg = /cancel|user cancelled|no device selected/i.test(raw)
+        ? 'Bluetooth pairing cancel ho gayi. Printer on karke Pair / Connect dobara dabayein.'
+        : /timeout/i.test(raw)
+          ? 'Bluetooth printer connect nahi hua (timeout). Printer on aur qareeb rakhein, phir Pair / Connect dobara dabayein. POS use karte rahein, app hang nahi hogi.'
+          : raw || 'Bluetooth pairing fail ho gayi. Dobara try karein.';
       return { ok: false, message: msg };
+    } finally {
+      this.blePairingInProgress = false;
     }
   }
 
   private scheduleBleReconnect() {
+    if (this.blePairingInProgress) return;
     if (this.bleReconnectTimer || this.state.bluetoothPrinters.length === 0) return;
-    const delays = [500, 1000, 2000, 5000, 10000];
+    const delays = [2000, 5000, 10000, 20000, 30000];
     const delay = delays[Math.min(this.bleReconnectAttempts, delays.length - 1)];
     this.bleReconnectAttempts += 1;
     this.bleReconnectTimer = setTimeout(() => {
@@ -2036,6 +2181,13 @@ class HardwareHubController {
   public registerBluetoothPrinters(names: string[]) {
     const clean = [...new Set(names.filter(Boolean))];
     if (clean.length === 0) return;
+    // Same saved names as before (every context refresh re-registers):
+    // no state churn, just retry the ones still disconnected.
+    const currentNames = this.state.bluetoothPrinters.map((b) => b.name);
+    if (currentNames.length === clean.length && clean.every((n) => currentNames.includes(n))) {
+      if (this.state.bluetoothPrinters.some((b) => !b.connected)) void this.reconnectAllBluetoothPrinters();
+      return;
+    }
     for (const [name, entry] of [...this.bleDevices]) {
       if (!clean.includes(name)) {
         try { entry.device.gatt?.disconnect(); } catch { /* already gone */ }
@@ -2061,20 +2213,34 @@ class HardwareHubController {
   public async reconnectAllBluetoothPrinters(): Promise<boolean> {
     const names = this.state.bluetoothPrinters.map((b) => b.name);
     if (names.length === 0) return false;
-    let any = false;
-    for (const name of names) {
-      if (await this.reconnectBluetoothPrinter(name)) any = true;
-    }
-    return any;
+    // Parallel: ek slow printer doosre ko aur panel ko na rokay.
+    const results = await Promise.all(names.map((name) => this.reconnectBluetoothPrinter(name).catch(() => false)));
+    return results.some(Boolean);
   }
 
   /** Reconnect one previously paired BLE printer without a picker, when the browser allows it. Single-flight: focus/interval/disconnect kicks share one attempt instead of racing gatt.connect() calls that flap the link. */
-  public async reconnectBluetoothPrinter(name?: string): Promise<boolean> {
+  public async reconnectBluetoothPrinter(name?: string, opts?: { force?: boolean }): Promise<boolean> {
     const target = name || this.state.bluetoothPrinterName;
     if (!target) return false;
+    if (this.blePairingInProgress) return false;
+    // Failure ke baad cooldown: interval/focus/advertisement kicks har
+    // chand second mein naya gatt.connect na chalayein (storm = browser
+    // not responding). Manual Pair/Connect force se bypass karta hai.
+    if (!opts?.force && Date.now() < (this.bleNextReconnectAt.get(target) || 0)) return false;
     const inFlight = this.bleReconnectInFlight.get(target);
     if (inFlight) return inFlight;
-    const attempt = this.reconnectBluetoothPrinterNow(target).finally(() => {
+    const attempt = this.reconnectBluetoothPrinterNow(target).then((ok) => {
+      if (ok) {
+        this.bleReconnectFailures.delete(target);
+        this.bleNextReconnectAt.delete(target);
+      } else {
+        const fails = (this.bleReconnectFailures.get(target) || 0) + 1;
+        this.bleReconnectFailures.set(target, fails);
+        const cooldown = Math.min(60000, 10000 * 2 ** Math.min(fails - 1, 3));
+        this.bleNextReconnectAt.set(target, Date.now() + cooldown);
+      }
+      return ok;
+    }).finally(() => {
       if (this.bleReconnectInFlight.get(target) === attempt) this.bleReconnectInFlight.delete(target);
     });
     this.bleReconnectInFlight.set(target, attempt);
@@ -2090,12 +2256,20 @@ class HardwareHubController {
     const nav = navigator as unknown as {
       bluetooth?: { getDevices?: () => Promise<BleDeviceLike[]> };
     };
-    if (!nav.bluetooth?.getDevices) { this.noteBleReconnect(target, 'Is browser mein auto-reconnect support nahi — Chrome/Edge use karein, ek dafa Pair karein.'); return false; }
+    if (!nav.bluetooth?.getDevices) {
+      // Edge mein Web Bluetooth hai lekin silent getDevices() nahi
+      // (owner screenshot 2026-12-19: Edge par "not supported in this
+      // browser" ghalat lag raha tha). Sach ye hai: page reload ke baad
+      // silent reconnect nahi hoga, Pair / Connect se select karna
+      // parega — ya desktop app, jo printer khud connected rakhta hai.
+      this.noteBleReconnect(target, 'Is browser (Edge) mein silent auto-reconnect nahi hai. Pair / Connect dabakar printer select karein, ya desktop app use karein — wo printer khud connected rakhta hai.');
+      return false;
+    }
     try {
-      const devices = await nav.bluetooth.getDevices();
+      const devices = await withPrinterTimeout(nav.bluetooth.getDevices(), 5000, 'Bluetooth device list');
       // Exact saved name only: never grab a different printer.
       const match = devices.find((d) => d.name && d.name === target);
-      if (!match) { this.noteBleReconnect(target, 'Browser ke paas is site ke liye printer permission nahi hai — Hardware mein ek dafa Pair/Change Printer se select karein, phir auto-reconnect chalega.'); return false; }
+      if (!match) { this.noteBleReconnect(target, 'This browser has no saved permission for the printer yet — tap Pair / Connect here once, after that it reconnects automatically.'); return false; }
       // Wake on advertisement: when the printer powers back on it
       // advertises, and we reconnect without any manual re-pair/select.
       try {
@@ -2103,10 +2277,14 @@ class HardwareHubController {
           if (!this.bleAdvertisementDevices.has(match)) {
             this.bleAdvertisementDevices.add(match);
             match.addEventListener?.('advertisementreceived', () => {
+              // Advertisement har chand sau ms aata hai; cooldown/pairing
+              // guard ke baghair ye reconnect storm bana deta tha.
+              if (this.blePairingInProgress) return;
+              if (Date.now() < (this.bleNextReconnectAt.get(target) || 0)) return;
               if (!match.gatt?.connected) void this.reconnectBluetoothPrinter(target);
             });
           }
-          await match.watchAdvertisements();
+          await withPrinterTimeout(match.watchAdvertisements(), 3000, 'Bluetooth advertisement watch');
         }
       } catch { /* optional API */ }
       await this.attachBlePrinter(match);
@@ -2157,12 +2335,15 @@ class HardwareHubController {
         const CHUNK = 100;
         for (let i = 0; i < bytes.length; i += CHUNK) {
           const chunk = bytes.slice(i, i + CHUNK);
+          // Har chunk par hard timeout: ek atka hua writeValue pehle
+          // poori print queue aur POS screen ko hamesha ke liye hang
+          // kar deta tha (owner 2026-12-19).
           if (writeChar.properties?.write) {
-            await writeChar.writeValue(chunk);
+            await withPrinterTimeout(writeChar.writeValue(chunk), 5000, 'Bluetooth print');
           } else if (writeChar.writeValueWithoutResponse) {
-            await writeChar.writeValueWithoutResponse(chunk);
+            await withPrinterTimeout(writeChar.writeValueWithoutResponse(chunk), 5000, 'Bluetooth print');
           } else {
-            await writeChar.writeValue(chunk);
+            await withPrinterTimeout(writeChar.writeValue(chunk), 5000, 'Bluetooth print');
           }
           bytesWritten += chunk.length;
           this.bleLastWriteAt = Date.now();
@@ -2294,10 +2475,10 @@ class HardwareHubController {
     const nav = navigator as unknown as { serial?: { getPorts(): Promise<SerialPortLike[]> } };
     if (!nav.serial?.getPorts) return false;
     try {
-      const ports = await nav.serial.getPorts();
+      const ports = await withPrinterTimeout(nav.serial.getPorts(), 5000, 'Serial port list');
       for (const port of ports) {
         try {
-          if (!port.writable) await port.open({ baudRate: 9600 });
+          if (!port.writable) await withPrinterTimeout(port.open({ baudRate: 9600 }), 5000, 'Serial port open');
           if (!port.writable) continue;
           this.serialPrinter = port;
           this.usbPrinter = null;
@@ -2315,7 +2496,18 @@ class HardwareHubController {
     return false;
   }
 
+  private usbReconnectInFlight: Promise<boolean> | null = null;
+
   public async reconnectUsbPrinter(): Promise<boolean> {
+    if (this.usbReconnectInFlight) return this.usbReconnectInFlight;
+    const attempt = this.reconnectUsbPrinterNow().finally(() => {
+      if (this.usbReconnectInFlight === attempt) this.usbReconnectInFlight = null;
+    });
+    this.usbReconnectInFlight = attempt;
+    return attempt;
+  }
+
+  private async reconnectUsbPrinterNow(): Promise<boolean> {
     if (this.usbPrinter && !this.usbPrinter.opened) this.usbPrinter = null;
     if (this.serialPrinter && !this.serialPrinter.writable) this.serialPrinter = null;
     if (this.usbPrinter || this.serialPrinter?.writable) return true;
@@ -2324,10 +2516,10 @@ class HardwareHubController {
     const nav = navigator as unknown as { usb?: { getDevices(): Promise<UsbDeviceLike[]> } };
     if (nav.usb?.getDevices) {
       try {
-        const devices = await nav.usb.getDevices();
+        const devices = await withPrinterTimeout(nav.usb.getDevices(), 5000, 'USB device list');
         const device = (this.state.usbPrinterName && !preferSerial ? devices.find((d) => d.productName && d.productName === this.state.usbPrinterName) : undefined) || devices[0];
         if (device) {
-          await this.openUsbDevice(device);
+          await withPrinterTimeout(this.openUsbDevice(device), 8000, 'USB printer open');
           return true;
         }
       } catch { /* fall through to serial */ }
@@ -3302,43 +3494,8 @@ class HardwareHubController {
     taxSlabs: Array<{ label: string; rateLabel: string; billCount: number; taxableBasePaisa: number; taxPaisa: number }>;
   }): Promise<EscPosJob> {
     const width: '80mm' | 'A4' = params.layout === 'THERMAL' ? '80mm' : 'A4';
-    const cols = 42;
-    const rule = '-'.repeat(cols);
-    const textPreview = [
-      centerLine(`DAILY Z-REPORT SHIFT #${params.shiftNumber}`, cols),
-      centerLine(params.branchName, cols),
-      rule,
-      padRow('Status', params.isSealed ? 'SEALED' : 'LIVE X-SNAPSHOT', cols),
-      padRow('Cashier', params.cashierName, cols),
-      padRow('Paid Bills', String(params.orderCount), cols),
-      rule,
-      padRow('Gross Sales (incl. service)', formatPKR(params.grossSalesPaisa), cols),
-      padRow('Discounts', `-${formatPKR(params.discountsPaisa)}`, cols),
-      ...(params.serviceChargePaisa ? [padRow('incl. Service Charges', formatPKR(params.serviceChargePaisa), cols)] : []),
-      ...(params.taxPaisa ? [padRow('Fiscal Tax', formatPKR(params.taxPaisa), cols)] : []),
-      padRow('Net Sales', formatPKR(params.netSalesPaisa), cols),
-      padRow('Total Collected', formatPKR(params.cashSalesPaisa + params.digitalSalesPaisa + params.udhaarSalesPaisa), cols),
-      rule,
-      padRow('Cash Sales', formatPKR(params.cashSalesPaisa), cols),
-      padRow('Digital Sales', formatPKR(params.digitalSalesPaisa), cols),
-      padRow('Udhaar/Corp', formatPKR(params.udhaarSalesPaisa), cols),
-      padRow('Opening Float', formatPKR(params.openingFloatPaisa), cols),
-      padRow('Cash In', formatPKR(params.payInPaisa), cols),
-      padRow('Cash Out', `-${formatPKR(params.payOutPaisa)}`, cols),
-      padRow('Expected Drawer', formatPKR(params.expectedCashPaisa), cols),
-      ...(params.cashDropPaisa ? [padRow('Safe/Bank Drop', formatPKR(params.cashDropPaisa), cols)] : []),
-      ...(params.retainedFloatPaisa ? [padRow('Till Bakaya Next Open', formatPKR(params.retainedFloatPaisa), cols)] : []),
-      ...(params.denominations ? Object.entries(params.denominations).sort((a,b)=>Number(b[0])-Number(a[0])).map(([v,c])=>padRow(`Rs ${Number(v).toLocaleString()} x ${c}`, formatPKR(Number(v)*c*100), cols)) : []),
-      ...(params.countedCashPaisa !== null ? [padRow('Counted Cash', formatPKR(params.countedCashPaisa || 0), cols)] : []),
-      ...(params.variancePaisa !== null ? [padRow('Variance', formatPKR(params.variancePaisa || 0), cols)] : []),
-      rule,
-    ].join('\n');
-
-    const bytes = concatBytes([
-      new Uint8Array([ESC, 0x40]),
-      encoder.encode(`${textPreview}\n\n\n`),
-      new Uint8Array([GS, 0x56, 0x42, 0x00]),
-    ]);
+    // Ek hi Z template: web aur server mobile payload dono yahi builder.
+    const { bytes, textPreview } = buildEscPosZReport(params);
 
     // Z-Report owner-set Z/receipt printer par pehle print hota hai;
     // wo na mile aur fallback ON ho to doosra available printer

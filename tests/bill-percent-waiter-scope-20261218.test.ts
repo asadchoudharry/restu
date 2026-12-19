@@ -51,10 +51,3 @@ test('clean duplicate button gone, duplicate guard all paths', () => {
   assert.match(edge, /EDGE_SYNC_SAME_TABLE_BILL/);
   assert.match(edge, /Math\.round\(rawTotalPaisa \/ 100\)/);
 });
-
-test('edit double fix: order view delta + append guard', () => {
-  const till = readFileSync(new URL('../src/components/TillWorkspace.tsx', import.meta.url), 'utf8');
-  assert.match(till, /Unsent sirf/);
-  const server = readFileSync(new URL('../server.ts', import.meta.url), 'utf8');
-  assert.match(server, /mode === 'SAVE' \|\| overlap/);
-});

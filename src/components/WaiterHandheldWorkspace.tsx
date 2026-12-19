@@ -32,6 +32,12 @@ import {
   postEdgeOrder,
   pushMenuSnapshotThrottled,
 } from '../lib/edge-hub.ts';
+import {
+  listPendingWaiterOrders,
+  notePendingAttempt,
+  queuePendingWaiterOrder,
+  removePendingWaiterOrder,
+} from '../lib/waiter-pending-queue.ts';
 
 interface Props {
   ctx: SystemContextPayload;
@@ -72,6 +78,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
   const [sentDraft, setSentDraft] = useState<OrderItem[] | null>(null);
   const [sentDraftOrderId, setSentDraftOrderId] = useState<string | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
+  const [pendingPhoneCount, setPendingPhoneCount] = useState(() => listPendingWaiterOrders().length);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -85,6 +92,47 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ctx.snapshotVersion]);
 
+  // P08: orders queued on this phone (cloud + hub both unreachable)
+  // retry automatically every 30s and when the browser comes back
+  // online. Same UUID everywhere — a retry can never duplicate.
+  useEffect(() => {
+    let cancelled = false;
+    const retryPending = async () => {
+      for (const pending of listPendingWaiterOrders()) {
+        if (cancelled) return;
+        notePendingAttempt(pending.uuid);
+        try {
+          await postEdgeOrder(ctx, {
+            uuid: pending.uuid,
+            tableId: pending.tableId,
+            tableName: pending.tableName,
+            items: pending.items as OrderItem[],
+            waiterName: pending.waiterName,
+            orderType: 'DINE_IN',
+          });
+          removePendingWaiterOrder(pending.uuid);
+          if (!cancelled) {
+            setPendingPhoneCount(listPendingWaiterOrders().length);
+            showToast(`Queued order for ${pending.tableName} sent to the Cashier PC.`);
+          }
+        } catch {
+          /* hub still unreachable — stays queued on the phone */
+        }
+      }
+      if (!cancelled) setPendingPhoneCount(listPendingWaiterOrders().length);
+    };
+    void retryPending();
+    const timer = window.setInterval(() => void retryPending(), 30000);
+    const onOnline = () => void retryPending();
+    window.addEventListener('online', onOnline);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener('online', onOnline);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // User-gesture LAN health call: this is what makes Chrome show the
   // Local Network Access permission prompt before an offline order
   // depends on it.
@@ -94,13 +142,13 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
     try {
       await connectToRestaurantNetwork(ctx);
       setEdgeConnectState('connected');
-      showToast('Restaurant network se connect ho gaya — Cashier PC mil gaya (offline order chalega).');
+      showToast('Connected to the restaurant network — Cashier PC found. Offline orders will work.');
     } catch (err) {
       setEdgeConnectState('error');
       showToast(
         err instanceof EdgeHubError
           ? err.message
-          : 'Cashier PC se rabta nahi hua — restaurant Wi-Fi check karein.'
+          : 'Could not reach the Cashier PC — check the restaurant Wi-Fi.'
       );
     }
   };
@@ -437,18 +485,31 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
         setOrderViewOpen(false);
         showToast(
           edge.offNumber
-            ? `Cashier PC ko bhej diya (offline) · ${edge.offNumber}`
-            : 'Cashier PC ko bhej diya (offline)'
+            ? `Sent to the Cashier PC (offline) · ${edge.offNumber}`
+            : 'Sent to the Cashier PC (offline)'
         );
         return true;
       } catch (err) {
-        // Cart stays on the pad with the same UUID — retry cannot duplicate.
+        // P08: cloud AND hub unreachable — save the order on this phone
+        // with the same UUID. It retries automatically and can never
+        // duplicate. The pad clears so the waiter can keep working.
+        queuePendingWaiterOrder({
+          uuid: orderUuid,
+          tableId: selectedTable.id,
+          tableName: selectedTable.name,
+          items: cart,
+          waiterName: ctx.user?.name || 'Waiter',
+        });
+        setPendingPhoneCount(listPendingWaiterOrders().length);
+        submissionRef.current = null;
+        setCart([]);
+        setActiveCourse(1);
+        setOrderViewOpen(false);
         showToast(
-          err instanceof EdgeHubError
-            ? `Order nahi gaya — ${err.message}`
-            : 'Order nahi gaya — Cashier PC se rabta nahi. "Connect to Restaurant Network" dabayein.'
+          'Cashier PC unreachable — order saved on this phone and will send automatically when the Cashier PC or internet is back. Do not re-enter it.'
         );
-        return false;
+        void err;
+        return true;
       }
     };
 
@@ -709,7 +770,7 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
                   ? 'bg-red-500/15 text-red-300 border border-red-500/40'
                   : 'bg-slate-800 text-slate-200 hover:bg-slate-700 border border-slate-700'
             }`}
-            title="Cashier PC (Edge Hub) se LAN par connect karein — Chrome Local Network permission mangega"
+            title="Connect to the Cashier PC on the restaurant LAN — Chrome will ask for Local Network permission"
           >
             {edgeConnectState === 'connecting'
               ? 'Connecting…'
@@ -717,6 +778,11 @@ export const WaiterHandheldWorkspace: React.FC<Props> = ({
                 ? 'Restaurant Network: Connected'
                 : 'Connect to Restaurant Network'}
           </button>
+          {pendingPhoneCount > 0 && (
+            <span className="flex min-h-[38px] items-center rounded-xl border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-extrabold text-amber-300">
+              {pendingPhoneCount} order{pendingPhoneCount === 1 ? '' : 's'} queued on this phone
+            </span>
+          )}
           <button
             type="button"
             onClick={() => setOrderViewOpen(true)}

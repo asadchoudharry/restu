@@ -2,6 +2,7 @@ import { sectionTabNames } from '../lib/menu-sections.ts';
 import { PAKISTAN_BANK_CATALOG, accountsForTenderMethod, bankAccountLabel } from '../lib/pakistan-banks.ts';
 import { renderCanonicalDocument, type DesignerBlock } from '../lib/canonical-print-renderer.ts';
 import { discountLabel, serviceChargeLabel, roundOffSigned, roundBillTotalPaisa } from '../lib/bill-labels.ts';
+import { classifyOfflinePayment, computeProvisionalZ } from '../lib/offline-money.ts';
 import { ShiftReconciliationAndDayPanel } from './ShiftReconciliationAndDayPanel';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -988,11 +989,32 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       mode,
       virtualBrand: darkKitchenActive ? activeVirtualBrand : undefined,
       udhaarOverridePin: udhaarOverridePin.trim() || undefined,
+      paymentState: undefined as string | undefined,
     };
 
     // Internet/router down: order is queued locally for auto-sync AND the KOT
     // prints locally (Bluetooth/LAN/OS) so the kitchen never waits for internet.
     const queueOfflineAndPrintKot = (reason: string) => {
+      // P07 paisa rule har offline raste par (offlineMode ho ya request
+      // timeout): sirf cash PAID banta hai. Card/digital reference ke
+      // sath PENDING_RECONCILE, bina reference band; gift/loyalty/
+      // wallet/coupon offline band. Cart mehfooz rehta hai.
+      let offlinePayState: string | undefined;
+      if (mode === 'PAY') {
+        const verdict = classifyOfflinePayment({
+          tenders: overrideTenders || tenderLines,
+          loyaltyRedeemPaisa: payload.loyaltyRedeemPaisa,
+          couponCode: payload.couponCode,
+        });
+        if (verdict.state === 'BLOCKED') {
+          submittingRef.current = false;
+          setSubmitting(false);
+          showToast('err', verdict.reason || 'This payment cannot be taken offline. Take cash instead.');
+          return;
+        }
+        offlinePayState = verdict.state;
+        payload.paymentState = verdict.state;
+      }
       onQueueOfflineOrder(payload);
       if (mode === 'PAY') {
         // Offline cash pay must PROCESS here: receipt prints now,
@@ -1005,7 +1027,8 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
           channel,
           tableId: selectedTableId || undefined,
           tableName: payload.tableName,
-          status: 'PAID',
+          // P07: pending digital PAID nahi dikhta — receipt par bhi nahi.
+          status: offlinePayState === 'PENDING_RECONCILE' ? 'HELD' : 'PAID',
           items: activeCartItems,
           subtotalPaisa: netSubtotalPaisa + billDiscountPaisa,
           discountPaisa: billDiscountPaisa,
@@ -1080,7 +1103,11 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       submittingRef.current = false;
       setSubmitting(false);
       submissionRef.current = null;
-      showToast('ok', mode === 'PAY' ? 'Paid offline — cash pay local queue mein save ho gaya, internet aane par sync ho jayega. Dobara pay na karein.' : reason);
+      showToast('ok', mode === 'PAY'
+        ? offlinePayState === 'PENDING_RECONCILE'
+          ? 'Payment pending — reference save ho gaya hai, bill PAID nahi bana. Internet aane par reconcile hoga. Dobara pay na karein.'
+          : 'Paid offline — cash pay local queue mein save ho gaya, internet aane par sync ho jayega. Dobara pay na karein.'
+        : reason);
     };
 
     // Stale offline flag (deploy/restart/health-probe miss) must never queue
@@ -1490,10 +1517,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
       const cnt = denomCounts[d.valuePaisa] || 0;
       if (cnt > 0) denominations[String(Math.round(d.valuePaisa / 100))] = cnt;
     }
-    const res = await fetch('/api/v1/shifts/close-z', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const closeBody = {
         countedCashPaisa,
         varianceReason,
         denominations: Object.keys(denominations).length > 0 ? denominations : undefined,
@@ -1504,8 +1528,46 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
         openOrdersOverrideReason: openOverrideReason.trim() || undefined,
         managerPin: closeManagerPin || undefined,
         idempotencyKey: ctx.shift ? `close-z-${ctx.shift.id}` : undefined,
-      }),
-    });
+    };
+    // P07: offline shift close = provisional Z. Ginti queue mein jaati
+    // hai, final Z internet par server se banta aur is se milta hai.
+    const queueProvisionalZ = () => {
+      const prov = computeProvisionalZ({
+        shiftNumber: ctx.shift?.shiftNumber,
+        openingFloatPaisa: ctx.shift?.openingFloatPaisa || 0,
+        paidOrders: ctx.orders.filter((o) => o.shiftId === ctx.shift?.id && o.status === 'PAID'),
+        offlineQueue: offlineOutbox as Array<{ mode?: string; tenders?: Array<{ method?: string; amountPaisa?: number }>; paymentState?: string }>,
+        cashEvents: ctx.shift?.cashEvents || [],
+        countedCashPaisa,
+      });
+      onQueueOfflineOrder({
+        mode: 'CLOSE_Z',
+        idempotencyKey: closeBody.idempotencyKey || `close-z-offline-${Date.now()}`,
+        closeZBody: closeBody,
+        provisionalZ: prov,
+        queuedAt: new Date().toISOString(),
+      });
+      setZResult({
+        expected: prov.expectedCashPaisa,
+        counted: prov.countedCashPaisa,
+        variance: prov.variancePaisa,
+        shiftNumber: prov.shiftNumber || 0,
+      });
+      showToast('ok', `Provisional Z saved offline — expected ${formatPKR(prov.expectedCashPaisa)}, counted ${formatPKR(prov.countedCashPaisa)}. Final Z internet aane par server se banega aur is ginti se milega.`);
+    };
+    if (offlineMode) { queueProvisionalZ(); return; }
+    let res: Response;
+    try {
+      res = await fetch('/api/v1/shifts/close-z', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(closeBody),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch {
+      queueProvisionalZ();
+      return;
+    }
     const data = await res.json();
     if (!res.ok) {
       if (Array.isArray(data.blockers) && data.blockers.length > 0) {
@@ -1650,7 +1712,8 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
   // Held/Open = cloud + Cashier PC Edge Hub local orders, merged with
   // uuid dedupe (a synced local order never shows twice).
   const heldOrFiredOrders = mergeHeldOrders(cloudHeldOrFiredOrders, edgeOrders);
-  const paidOfflineIds = new Set(offlineOutbox.filter((e:any)=>e.mode==='PAY'&&e.heldOrderId).map((e:any)=>String(e.heldOrderId)));
+  const paidOfflineIds = new Set(offlineOutbox.filter((e:any)=>e.mode==='PAY'&&e.heldOrderId&&e.paymentState!=='PENDING_RECONCILE').map((e:any)=>String(e.heldOrderId)));
+  const pendingOfflineIds = new Set(offlineOutbox.filter((e:any)=>e.mode==='PAY'&&e.heldOrderId&&e.paymentState==='PENDING_RECONCILE').map((e:any)=>String(e.heldOrderId)));
   const parkedOnlyOrders = cloudHeldOrFiredOrders.filter((o) => o.status === 'HELD');
   const clearParkedOrder = async (ord: Order) => {
     if (clearingParkedId) return;
@@ -1924,6 +1987,11 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                             PAID OFFLINE · Sync Pending
                           </span>
                         )}
+                        {pendingOfflineIds.has(ord.id) && (
+                          <span className="px-2 py-0.5 rounded-md bg-amber-500 text-white text-[11px] font-extrabold" title="Card/digital reference save hai — PAID nahi, internet par reconcile hoga">
+                            PAYMENT PENDING · Reconcile
+                          </span>
+                        )}
                         <span className="px-2.5 py-1 rounded-md bg-emerald-700 text-white text-sm font-extrabold">
                           {ord.tableName || ord.channel}
                         </span>
@@ -2056,9 +2124,9 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                         </button>
                         <button
                           type="button"
-                          disabled={paidOfflineIds.has(ord.id)}
+                          disabled={paidOfflineIds.has(ord.id) || pendingOfflineIds.has(ord.id)}
                           onClick={() => {
-                            if (paidOfflineIds.has(ord.id)) { showToast('ok', 'Ye bill offline pay ho chuka hai — sync pending hai, dobara pay na karein.'); return; }
+                            if (paidOfflineIds.has(ord.id) || pendingOfflineIds.has(ord.id)) { showToast('ok', 'Ye bill offline pay/pending hai — sync pending hai, dobara pay na karein.'); return; }
                             setCart([]);
                             setActiveHeldOrder(ord);
                             setBillDiscountPaisa(ord.discountPaisa || 0); setBillDiscountPercentBps(ord.discountPercentBps || 0);
@@ -2067,7 +2135,7 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                           }}
                           className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 rounded-md cursor-pointer"
                         >
-                          {paidOfflineIds.has(ord.id) ? 'Paid Offline' : 'Recall & Pay'}
+                          {paidOfflineIds.has(ord.id) ? 'Paid Offline' : pendingOfflineIds.has(ord.id) ? 'Payment Pending' : 'Recall & Pay'}
                         </button>
                           </>
                         )}
@@ -2163,7 +2231,18 @@ export const TillWorkspace: React.FC<TillWorkspaceProps> = ({
                       body: JSON.stringify({
                         type: cashEventType,
                         amountPaisa: Math.round(Number(cashEventPkr) * 100),
+                        // Cash Drawer Operations is the general expense form:
+                        // always send an explicit non-rider reason code so a
+                        // pay-out is never misread as Rider Float Issue
+                        // (rider float lives in the Touch Drawer Sheet).
+                        reasonCode:
+                          cashEventType === 'PAY_OUT'
+                            ? 'GENERAL_EXPENSE'
+                            : cashEventType === 'PAY_IN'
+                              ? 'FLOAT_TOPUP'
+                              : 'SAFE_DROP',
                         reason: cashEventReason,
+                        idempotencyKey: `ce-till-${cashEventType}-${Math.round(Number(cashEventPkr) * 100)}-${cashEventReason.trim()}-${Math.floor(Date.now() / 10000)}`,
                       }),
                     });
                     const data = await res.json();

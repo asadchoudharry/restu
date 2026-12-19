@@ -103,6 +103,34 @@ export function edgeHubBaseUrlFromCtx(ctx: SystemContextPayload): string {
 }
 
 /**
+ * P06 stable local name (mDNS): http://<tenant>-pos.local:18181.
+ * Survives router IP changes; used as the automatic fallback when the
+ * IP address does not answer. Same UUID on retry = no duplicate order.
+ */
+export function edgeHubNameUrlFromCtx(ctx: SystemContextPayload): string {
+  const name = String(ctx.enterprise?.networkSettings?.hubLocalName || '').trim().toLowerCase();
+  return /^[a-z0-9][a-z0-9-]{0,62}\.local$/.test(name) ? `http://${name}:${EDGE_HUB_PORT}` : '';
+}
+
+/** IP first, stable name second — only on unreachable, never on HTTP errors. */
+async function edgeFetchWithNameFallback(
+  ctx: SystemContextPayload,
+  path: string,
+  init: RequestInit & { timeoutMs?: number } = {}
+): Promise<Response> {
+  const baseUrl = edgeHubBaseUrlFromCtx(ctx);
+  try {
+    return await edgeFetch(baseUrl, path, init, ctx);
+  } catch (err) {
+    const nameUrl = edgeHubNameUrlFromCtx(ctx);
+    if (err instanceof EdgeHubError && err.kind === 'UNREACHABLE' && nameUrl && nameUrl !== baseUrl) {
+      return edgeFetch(nameUrl, path, init, ctx);
+    }
+    throw err;
+  }
+}
+
+/**
  * Edge token provisioning (no owner copy-paste in the normal path):
  * the cloud derives the Edge device token from the enrolled cashier-PC
  * station record and provisions it to every signed-in terminal in ctx
@@ -200,7 +228,7 @@ export async function connectToRestaurantNetwork(
   ctx: SystemContextPayload
 ): Promise<{ ok: true; baseUrl: string }> {
   const baseUrl = edgeHubBaseUrlFromCtx(ctx);
-  await edgeFetch(baseUrl, '/edge/health', { method: 'GET', timeoutMs: 8000 }, ctx);
+  await edgeFetchWithNameFallback(ctx, '/edge/health', { method: 'GET', timeoutMs: 8000 });
   return { ok: true, baseUrl };
 }
 
@@ -217,9 +245,8 @@ export async function postEdgeOrder(
   ctx: SystemContextPayload,
   input: PostEdgeOrderInput
 ): Promise<{ uuid: string; offNumber?: string; duplicate?: boolean }> {
-  const baseUrl = edgeHubBaseUrlFromCtx(ctx);
-  const res = await edgeFetch(
-    baseUrl,
+  const res = await edgeFetchWithNameFallback(
+    ctx,
     '/edge/orders',
     {
       method: 'POST',
@@ -244,8 +271,7 @@ export async function postEdgeOrder(
         })),
       }),
       timeoutMs: 8000,
-    },
-    ctx
+    }
   );
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   const order = (data.order || data) as Record<string, unknown>;
@@ -266,7 +292,7 @@ export async function fetchEdgeOrders(ctx: SystemContextPayload): Promise<Order[
       'Cashier PC ka LAN address set nahi hai — Admin mein Router/LAN settings mein hub address likhein.'
     );
   }
-  const res = await edgeFetch(baseUrl, '/edge/orders?status=HELD,FIRED', { method: 'GET' }, ctx);
+  const res = await edgeFetchWithNameFallback(ctx, '/edge/orders?status=HELD,FIRED', { method: 'GET' });
   const data = (await res.json().catch(() => ({}))) as { orders?: EdgeOrderRaw[] } | EdgeOrderRaw[];
   const list = Array.isArray(data) ? data : Array.isArray(data.orders) ? data.orders : [];
   return list
@@ -281,16 +307,14 @@ export async function payEdgeOrder(
   amountPaisa: number,
   reference?: string
 ): Promise<void> {
-  const baseUrl = edgeHubBaseUrlFromCtx(ctx);
-  await edgeFetch(
-    baseUrl,
+  await edgeFetchWithNameFallback(
+    ctx,
     `/edge/orders/${encodeURIComponent(uuid)}/pay`,
     {
       method: 'POST',
       body: JSON.stringify({ method, amountPaisa, ...(reference ? { reference } : {}) }),
       timeoutMs: 8000,
-    },
-    ctx
+    }
   );
 }
 

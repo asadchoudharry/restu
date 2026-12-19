@@ -67,6 +67,54 @@ interface DrilldownResponse {
   records: Array<Record<string, string | number | null>>;
 }
 
+const DIMENSION_KEYS = ['date', 'branch', 'shift', 'channel'] as const;
+type DimensionKey = (typeof DIMENSION_KEYS)[number];
+
+// Server catalogue sends supportedDimensions as an object map
+// ({ date: true, branch: true, shift: false, channel: false }) while this
+// screen works with an array. Accept both shapes (and missing/garbage
+// values) so the Reports screen can never crash on `.includes`.
+export const normalizeSupportedDimensions = (raw: unknown): DimensionKey[] => {
+  if (Array.isArray(raw)) {
+    return DIMENSION_KEYS.filter((k) => raw.includes(k));
+  }
+  if (raw && typeof raw === 'object') {
+    const map = raw as Record<string, unknown>;
+    return DIMENSION_KEYS.filter((k) => map[k] === true);
+  }
+  return ['date', 'branch'];
+};
+
+export const dimensionSupported = (
+  item: { supportedDimensions?: unknown } | null | undefined,
+  key: DimensionKey
+): boolean => normalizeSupportedDimensions(item?.supportedDimensions).includes(key);
+
+const normalizeCatalogueItem = (raw: any): CatalogueReportItem => ({
+  id: String(raw?.id ?? ''),
+  legacyId: raw?.legacyId,
+  category: String(raw?.category ?? 'Reports'),
+  name: String(raw?.name ?? raw?.id ?? 'Report'),
+  formula: String(raw?.formula ?? ''),
+  sourceFields: Array.isArray(raw?.sourceFields) ? raw.sourceFields.map(String) : [],
+  supportedDimensions: normalizeSupportedDimensions(raw?.supportedDimensions),
+  roleScope:
+    raw?.roleScope ??
+    (raw?.salaryRestricted || raw?.accessScope === 'OWNER_HR_ONLY'
+      ? 'OWNER_HR_ONLY'
+      : raw?.accessScope === 'OWNER_ADMIN_ONLY'
+        ? 'OWNER_ADMIN_ONLY'
+        : 'STANDARD'),
+  availability: raw?.availability === 'BLOCKED_MISSING_SOURCE' ? 'BLOCKED_MISSING_SOURCE' : 'LIVE',
+  blockedReason: raw?.blockedReason ?? raw?.unavailableReason,
+  supportsDrilldown: raw?.supportsDrilldown ?? true,
+  supportsThermalExport:
+    raw?.supportsThermalExport ??
+    (Array.isArray(raw?.exportCapabilities) ? raw.exportCapabilities.includes('THERMAL_USB') : true),
+  permittedForRole: raw?.permittedForRole ?? true,
+  isFavourite: raw?.isFavourite ?? false,
+});
+
 const rs = (p: number) => Math.round((p || 0) / 100);
 const inRange = (iso: string | undefined, from: number, to: number) => {
   const t = Date.parse(iso || '');
@@ -181,7 +229,7 @@ export const UniversalReportCentre: React.FC<{ ctx: SystemContextPayload }> = ({
       if (!res.ok) return;
       const data = await res.json();
       if (Array.isArray(data.reports) && data.reports.length > 0) {
-        setCatalogue(data.reports);
+        setCatalogue(data.reports.map(normalizeCatalogueItem));
       }
     } catch {
       // Fallback to local REPORTS if offline
@@ -253,8 +301,8 @@ export const UniversalReportCentre: React.FC<{ ctx: SystemContextPayload }> = ({
       });
       if (branchId === 'ALL') params.set('consolidated', 'true');
       else if (branchId && branchId !== 'CURRENT') params.set('branchId', branchId);
-      if (shiftId && activeDef.supportedDimensions.includes('shift')) params.set('shiftId', shiftId);
-      if (channel && channel !== 'ALL' && activeDef.supportedDimensions.includes('channel')) {
+      if (shiftId && dimensionSupported(activeDef, 'shift')) params.set('shiftId', shiftId);
+      if (channel && channel !== 'ALL' && dimensionSupported(activeDef, 'channel')) {
         params.set('channel', channel);
       }
 
@@ -466,9 +514,9 @@ export const UniversalReportCentre: React.FC<{ ctx: SystemContextPayload }> = ({
 
   const rows = reportData?.rows || [];
   const cols = rows.length > 0 ? Object.keys(rows[0]) : [];
-  const branchSupported = activeDef?.supportedDimensions.includes('branch') ?? true;
-  const shiftSupported = activeDef?.supportedDimensions.includes('shift') ?? false;
-  const channelSupported = activeDef?.supportedDimensions.includes('channel') ?? false;
+  const branchSupported = activeDef ? dimensionSupported(activeDef, 'branch') : true;
+  const shiftSupported = dimensionSupported(activeDef, 'shift');
+  const channelSupported = dimensionSupported(activeDef, 'channel');
 
   return (
     <div className="space-y-4">
@@ -840,7 +888,7 @@ export const UniversalReportCentre: React.FC<{ ctx: SystemContextPayload }> = ({
               <div>
                 <span className="font-bold text-slate-800">Authoritative Source Fields:</span>{' '}
                 <code className="font-mono text-[10px] bg-white px-1.5 py-0.5 rounded border border-slate-200">
-                  {activeDef.sourceFields.join(', ')}
+                  {(activeDef.sourceFields || []).join(', ')}
                 </code>
               </div>
             </div>

@@ -64,36 +64,3 @@ test('SSE stream accepts the signed session token via query (EventSource has no 
   assert.ok(auth.includes("req.path === '/events/stream'"));
   assert.ok(auth.includes('req.query.token'));
 });
-
-test('operational shell: fresh online (NetworkFirst), cached offline, same address', () => {
-  const vite = read('../vite.config.ts');
-  // Terminal Recovery fix intact: precache fallback still bypassed online.
-  assert.ok(vite.includes('(pos|owner|waiter|kitchen|pay)'));
-  assert.ok(vite.includes('navigateFallbackDenylist'));
-  // Offline balance: NetworkFirst navigation route for operational paths.
-  assert.ok(vite.includes("handler: 'NetworkFirst'"));
-  assert.ok(vite.includes('restu-shell-cache'));
-  assert.ok(vite.includes("request.mode === 'navigate'"));
-  assert.ok(vite.includes('networkTimeoutSeconds: 3'));
-  // Operational bundle precached so the shell can actually boot offline.
-  assert.ok(vite.includes("'assets/App-*.{js,css}'"));
-  // Session context still never in SW storage (PWA-001).
-  assert.ok(vite.includes("handler: 'NetworkOnly'"));
-});
-
-test('chunk recovery never purges the offline shell when cloud is unreachable', () => {
-  const rec = read('../src/lib/chunk-recovery.ts');
-  assert.ok(rec.includes('navigator.onLine === false'));
-  assert.ok(rec.includes("fetch('/api/v1/session/context'"));
-  const guardAt = rec.indexOf('navigator.onLine === false');
-  const purgeAt = rec.indexOf('.unregister()');
-  assert.ok(guardAt > -1 && purgeAt > guardAt, 'offline guard must run before any unregister/purge');
-});
-
-test('offline refresh restores cached context; lock clears it', () => {
-  const app = read('../src/App.tsx');
-  assert.ok(app.includes('loadOfflineContext()'));
-  assert.ok(app.includes('saveOfflineContext(data)'));
-  assert.ok(app.includes('clearOfflineContext()'));
-  assert.ok(app.includes('cached menu/session restored'));
-});

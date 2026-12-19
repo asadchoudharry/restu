@@ -5,10 +5,12 @@ import {
   CheckCircle2,
   KeyRound,
   Lock,
+  Download,
   Monitor,
   Printer,
   RefreshCw,
   ShieldAlert,
+  Upload,
   Usb,
   WifiOff,
 } from 'lucide-react';
@@ -63,6 +65,18 @@ interface DurableJobRow {
   updatedAt: string;
 }
 
+interface DesktopAppReleaseRow {
+  id: string;
+  version: string;
+  fileName: string;
+  sizeBytes: number;
+  sha256: string;
+  notes: string;
+  uploadedBy: string;
+  uploadedAt: string;
+  downloadUrl: string;
+}
+
 interface PrintAgentStatusPanelProps {
   userRole?: string;
 }
@@ -91,15 +105,26 @@ export const PrintAgentStatusPanel: React.FC<PrintAgentStatusPanelProps> = ({ us
   const [enrollmentCode, setEnrollmentCode] = useState<{ code: string; expiresAt: string } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [printerFallbackOn, setPrinterFallbackOn] = useState<boolean>(true);
+  const [releases, setReleases] = useState<DesktopAppReleaseRow[]>([]);
+  const [uploadVersion, setUploadVersion] = useState('');
+  const [uploadNotes, setUploadNotes] = useState('');
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const isMasterAdmin = userRole.toUpperCase() === 'PLATFORM_ADMIN';
 
   const loadStatus = useCallback(async () => {
     setLoading(true);
     try {
-      const [devRes, stnRes, jobRes] = await Promise.all([
+      const [devRes, stnRes, jobRes, relRes] = await Promise.all([
         fetch('/api/v1/print/devices'),
         fetch('/api/v1/agents/stations'),
         fetch('/api/v1/print/jobs'),
+        fetch('/api/v1/agents/desktop-app/releases'),
       ]);
+      if (relRes.ok) {
+        const r = await relRes.json();
+        setReleases(Array.isArray(r.releases) ? r.releases : []);
+      }
       if (devRes.ok) {
         const d = await devRes.json();
         setDevices(Array.isArray(d.devices) ? d.devices : []);
@@ -184,6 +209,36 @@ export const PrintAgentStatusPanel: React.FC<PrintAgentStatusPanelProps> = ({ us
       }
     } catch {
       setMessage('Could not update print job status.');
+    }
+  };
+
+  const handleUploadRelease = async () => {
+    if (!uploadFile || !uploadVersion.trim()) {
+      setMessage('Version likhein aur installer zip select karein.');
+      return;
+    }
+    setUploading(true);
+    setMessage(null);
+    try {
+      const form = new FormData();
+      form.append('version', uploadVersion.trim());
+      form.append('notes', uploadNotes.trim());
+      form.append('installer', uploadFile);
+      const res = await fetch('/api/v1/agents/desktop-app/releases', { method: 'POST', body: form });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setMessage(data.message || 'Desktop app update upload nahi ho saka.');
+        return;
+      }
+      setMessage(`Desktop app v${data.release?.version} upload ho gaya. Ab yahi se download karke install karein.`);
+      setUploadFile(null);
+      setUploadVersion('');
+      setUploadNotes('');
+      void loadStatus();
+    } catch {
+      setMessage('Server tak upload nahi pohanch saka.');
+    } finally {
+      setUploading(false);
     }
   };
 
@@ -385,6 +440,83 @@ export const PrintAgentStatusPanel: React.FC<PrintAgentStatusPanelProps> = ({ us
           </div>
         </div>
       )}
+
+      {/* Desktop App Download / Update — jo bhi update ho yahi milega */}
+      <div className="border-t border-slate-100 pt-4 space-y-3">
+        <div className="text-xs font-bold text-slate-700 uppercase tracking-wide flex items-center gap-1.5">
+          <Download className="w-3.5 h-3.5" /> Desktop App Download / Update
+        </div>
+        {releases.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-slate-300 p-4 text-xs text-slate-500">
+            Abhi koi desktop app update upload nahi hua.
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {releases.map((rel, idx) => (
+              <div key={rel.id} className="rounded-lg border border-slate-200 p-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-900">
+                    ZillBill Print Agent v{rel.version}
+                    {idx === 0 && (
+                      <span className="ml-2 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">Latest</span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    {(rel.sizeBytes / (1024 * 1024)).toFixed(1)} MB • {formatTimestamp(rel.uploadedAt)} • {rel.uploadedBy}
+                    {rel.notes ? ` • ${rel.notes}` : ''}
+                  </div>
+                </div>
+                <a
+                  href={rel.downloadUrl}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
+                >
+                  <Download className="w-3.5 h-3.5" /> Download Installer
+                </a>
+              </div>
+            ))}
+          </div>
+        )}
+        <p className="text-[11px] text-slate-500">
+          Cashier PC par zip download karke Install.bat chalayein. Purana version khud delete ho jata hai, settings mehfooz rehti hain.
+        </p>
+        {isMasterAdmin && (
+          <div className="rounded-lg bg-slate-50 border border-slate-200 p-3.5 space-y-2.5">
+            <div className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+              <Upload className="w-3.5 h-3.5 text-slate-600" /> Naya Update Upload Karein (Master Admin)
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={uploadVersion}
+                onChange={(e) => setUploadVersion(e.target.value)}
+                placeholder="Version e.g. 1.2.7"
+                className="w-32 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
+              />
+              <input
+                type="text"
+                value={uploadNotes}
+                onChange={(e) => setUploadNotes(e.target.value)}
+                placeholder="Note (optional)"
+                className="flex-1 min-w-[160px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
+              />
+              <input
+                type="file"
+                accept=".zip"
+                onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
+                className="text-xs text-slate-700"
+              />
+              <button
+                type="button"
+                onClick={() => void handleUploadRelease()}
+                disabled={uploading}
+                className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-semibold"
+              >
+                {uploading ? 'Upload ho raha hai…' : 'Upload Update'}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
 
       {/* Paired Windows Print Agent Stations & Enrollment */}
       <div className="border-t border-slate-100 pt-4 space-y-3">

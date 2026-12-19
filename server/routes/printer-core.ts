@@ -13,6 +13,28 @@
  */
 
 import { Router, type Request, type Response } from 'express';
+import { validLocalName, validMacAddress } from '../services/network-settings.ts';
+import multer from 'multer';
+import {
+  DESKTOP_APP_MAX_BYTES,
+  desktopAppReleaseFilePath,
+  desktopAppUpdateCheck,
+  findDesktopAppRelease,
+  listDesktopAppReleases,
+  saveDesktopAppRelease,
+} from '../services/desktop-app-releases.ts';
+import {
+  MOBILE_APP_MAX_BYTES,
+  findMobileAppRelease,
+  latestMobileAppRelease,
+  listMobileAppReleases,
+  mobileAppLatestPayload,
+  mobileAppReleaseFilePath,
+  saveMobileAppRelease,
+  signMobileDownload,
+  verifyMobileDownloadSignature,
+  type MobileAppRelease,
+} from '../services/mobile-app-releases.ts';
 import {
   ackDurablePrintJob,
   authenticateAgentStation,
@@ -38,6 +60,7 @@ import {
   type PrintDocumentType,
   type PrintTransportType,
 } from '../services/printer-core-engine.ts';
+import { evaluateStationStatus } from '../services/system-status.ts';
 
 export interface PrinterCoreRouterDeps {
   getTenantId: () => string;
@@ -46,6 +69,8 @@ export interface PrinterCoreRouterDeps {
   getPrinterFallbackEnabled?: () => boolean;
   getActor: () => { id: string; name: string; role: string } | null;
   recordAudit?: (action: string, details: string) => void;
+  /** P02: desktop agent ack/fail par asal queue record mirror. */
+  onAgentJobSettled?: (sourceId: string, outcome: 'ACKED' | 'UNKNOWN' | 'FAILED', errorMessage?: string) => void;
 }
 
 const VALID_DOC_TYPES = new Set<PrintDocumentType>(['BILL', 'PRE_BILL', 'Z_REPORT', 'DOCUMENT', 'KOT']);
@@ -312,29 +337,12 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
   });
 
   router.post('/print/jobs/claim', (req, res) => {
-    const actor = deps.getActor();
-    if (!actor || !STATION_ROLES.has(actor.role)) {
-      res.status(403).json({ error: 'FORBIDDEN', message: 'Authorized print station role required.' });
-      return;
-    }
-    const tenantId = deps.getTenantId();
-    const branchId = deps.getBranchId();
-    const body = (req.body || {}) as Record<string, unknown>;
-    const stationId = String(body.stationId || `web-station-${actor.id}`).trim();
-    const state = getTenantPrinterCoreState(tenantId);
-    const connectedDeviceIds = Array.isArray(body.connectedDeviceIds)
-      ? body.connectedDeviceIds.map((id) => String(id))
-      : state.devices
-          .filter((d) => d.branchId === branchId && evaluateDeviceLiveStatus(d).status === 'CONNECTED')
-          .map((d) => d.id);
-
-    const result = claimNextPrintJob(state, {
-      branchId,
-      stationId,
-      connectedDeviceIds,
-      fallbackEnabled: fallbackEnabled(tenantId),
+    // P02 print ka ek malik: browser/web station durable job claim nahi
+    // kar sakta — sirf enrolled desktop agent (/agents/jobs/claim).
+    res.status(403).json({
+      error: 'PRINT_OWNER_DESKTOP_APP',
+      message: 'Printing is owned by the desktop app. Browser print is disabled.',
     });
-    res.json(result);
   });
 
   router.post('/print/jobs/:id/send-intent', (req, res) => {
@@ -512,15 +520,28 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
     const stations = state.stations
       .filter((s) => s.branchId === branchId)
       .map((s) => {
-        const ageSec = s.lastHeartbeatAt ? (nowMs - Date.parse(s.lastHeartbeatAt)) / 1000 : Infinity;
-        const connected = s.status === 'ENROLLED' && ageSec <= s.heartbeatTtlSec;
+        // P03 ek sach: same thresholds as header badge (RUNNING
+        // <=20s, STALE <=40s, NOT_RUNNING after) + heartbeat age.
+        const stationStatus = evaluateStationStatus({
+          enrolled: s.status === 'ENROLLED',
+          lastHeartbeatAt: s.lastHeartbeatAt,
+          stationName: s.stationName,
+          nowMs,
+        });
+        const connected = stationStatus.running;
         return {
           id: s.id,
           branchId: s.branchId,
           stationName: s.stationName,
           status: s.status,
           liveStatus: connected ? 'CONNECTED' : 'NOT_CONNECTED',
+          statusState: stationStatus.state,
+          heartbeatAgeSec: stationStatus.heartbeatAgeSec,
           lanEndpointUrl: s.lanEndpointUrl || null,
+          lanLocalName: s.lanLocalName || null,
+          hostname: s.hostname || null,
+          macAddress: s.macAddress || null,
+          dhcpEnabled: s.dhcpEnabled ?? null,
           agentVersion: s.agentVersion,
           osPlatform: s.osPlatform,
           lastHeartbeatAt: s.lastHeartbeatAt,
@@ -571,12 +592,16 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
       agentVersion?: string;
       osPlatform?: string;
       lanEndpointUrl?: string;
+      machineId?: string;
+      hostname?: string;
     };
     const result = enrollAgentStation(state, {
       enrollmentCode: String(body.enrollmentCode || ''),
       agentVersion: body.agentVersion,
       osPlatform: body.osPlatform,
       lanEndpointUrl: body.lanEndpointUrl,
+      machineId: body.machineId,
+      hostname: body.hostname,
     });
     if (!result.ok) {
       res.status(result.status).json({ error: result.error, message: result.message });
@@ -590,6 +615,13 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
       agentToken: result.agentToken,
       lanSharedSecret: result.lanSharedSecret,
       heartbeatTtlSec: result.station.heartbeatTtlSec,
+      reEnrolled: result.reEnrolled,
+      // P08: setup is not complete until every ON slot passes its own
+      // test print (P05 gate) — enrollment alone never means ready.
+      setupGate: {
+        testPrintRequired: true,
+        message: 'Enrollment complete. Set each printer slot in the desktop app and run a test print on every ON slot; setup is complete only when each slot prints on its own printer.',
+      },
       routingPolicy: { ...routingPolicy(tenantId), forbiddenKotNames: [] },
     });
   });
@@ -615,10 +647,19 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
     const state = getTenantPrinterCoreState(tenantId);
     const body = (req.body || {}) as {
       lanEndpointUrl?: string;
+      lanLocalName?: string;
+      macAddress?: string;
+      dhcpEnabled?: boolean | null;
       agentVersion?: string;
       devices?: Parameters<typeof processAgentHeartbeat>[1]['devices'];
     };
     if (typeof body.lanEndpointUrl === 'string') station.lanEndpointUrl = body.lanEndpointUrl;
+    // P06: stable name + identity, validated — never trusted raw.
+    const localName = validLocalName(body.lanLocalName);
+    if (localName) station.lanLocalName = localName;
+    const mac = validMacAddress(body.macAddress);
+    if (mac) station.macAddress = mac;
+    if (body.dhcpEnabled === true || body.dhcpEnabled === false) station.dhcpEnabled = body.dhcpEnabled;
     if (typeof body.agentVersion === 'string') station.agentVersion = body.agentVersion;
 
     fallbackEnabled(tenantId);
@@ -689,6 +730,7 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
       res.status(result.status).json({ error: result.error, message: result.message });
       return;
     }
+    deps.onAgentJobSettled?.(result.job.sourceId, 'ACKED');
     res.json({ job: result.job });
   });
 
@@ -717,6 +759,11 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
       res.status(result.status).json({ error: result.error, message: result.message });
       return;
     }
+    deps.onAgentJobSettled?.(
+      result.job.sourceId,
+      result.job.state === 'UNKNOWN' ? 'UNKNOWN' : 'FAILED',
+      result.job.lastError
+    );
     res.json({ job: result.job });
   });
 
@@ -776,6 +823,259 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
     }
 
     res.json({ ok: true, syncedCount: synced.length, synced });
+  });
+
+  // =========================================================================
+  // DESKTOP APP DOWNLOAD / UPDATE (admin panel ke andar)
+  // Assad order 2026-12-19: jo bhi update ho yahi upload ho, yahi se
+  // download karke install ho. Upload sirf PLATFORM_ADMIN (master
+  // admin) — installer sab tenants ko jata hai. Download admin roles.
+  // =========================================================================
+  const desktopAppUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: DESKTOP_APP_MAX_BYTES, files: 1 },
+  });
+
+  router.get('/agents/desktop-app/releases', (_req, res) => {
+    if (!requireActorRole(deps, res, ADMIN_ROLES, 'Owner or Manager role is required to view desktop app downloads.')) return;
+    const releases = listDesktopAppReleases();
+    res.json({
+      releases: releases.map((r) => ({ ...r, downloadUrl: `/api/v1/agents/desktop-app/releases/${r.id}/download` })),
+      latest: releases[0]
+        ? { ...releases[0], downloadUrl: `/api/v1/agents/desktop-app/releases/${releases[0].id}/download` }
+        : null,
+    });
+  });
+
+  router.post('/agents/desktop-app/releases', (req, res) => {
+    const actor = deps.getActor();
+    if (!actor || actor.role !== 'PLATFORM_ADMIN') {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'Only the master admin can upload a desktop app update.' });
+      return;
+    }
+    desktopAppUpload.single('installer')(req, res, (err: unknown) => {
+      if (err) {
+        res.status(400).json({ error: 'UPLOAD_FAILED', message: 'Installer upload failed. Keep the zip under 80 MB.' });
+        return;
+      }
+      const file = (req as Request & { file?: Express.Multer.File }).file;
+      const body = (req.body || {}) as { version?: string; notes?: string };
+      if (!file) {
+        res.status(400).json({ error: 'MISSING_FILE', message: 'Select the installer zip file.' });
+        return;
+      }
+      try {
+        const release = saveDesktopAppRelease({
+          version: String(body.version || ''),
+          fileName: file.originalname,
+          notes: String(body.notes || ''),
+          uploadedBy: actor.name,
+          buffer: file.buffer,
+        });
+        deps.recordAudit?.('DESKTOP_APP_RELEASE_UPLOADED', `v${release.version} ${release.fileName} by ${actor.name}`);
+        res.status(201).json({
+          release: { ...release, downloadUrl: `/api/v1/agents/desktop-app/releases/${release.id}/download` },
+        });
+      } catch (e) {
+        const code = e instanceof Error ? e.message : 'UPLOAD_FAILED';
+        const message =
+          code === 'INVALID_VERSION' ? 'Write the version like this: 1.3.0'
+          : code === 'NOT_A_ZIP' ? 'This is not a zip file. Upload the installer zip.'
+          : code === 'INVALID_FILE_NAME' ? 'Only a .zip installer can be uploaded.'
+          : 'The installer could not be uploaded.';
+        res.status(400).json({ error: code, message });
+      }
+    });
+  });
+
+  // P08 auto-update: the enrolled desktop app checks for a newer
+  // installer with its own agent token (no browser login on the PC).
+  router.get('/agents/desktop-app/update-check', (req, res) => {
+    const tenantId = deps.getTenantId();
+    const station = requireAgentAuth(req, res, tenantId);
+    if (!station) return;
+    const current = String(req.query.current || station.agentVersion || '');
+    res.json({ ...desktopAppUpdateCheck(current), stationId: station.id });
+  });
+
+  router.get('/agents/desktop-app/releases/:id/download', (req, res) => {
+    // Admin browser download OR enrolled-agent auto-update download.
+    const actor = deps.getActor();
+    if (!actor || !ADMIN_ROLES.has(actor.role)) {
+      const tenantId = deps.getTenantId();
+      const state = getTenantPrinterCoreState(tenantId);
+      const station = authenticateAgentStation(state, extractBearerToken(req));
+      if (!station) {
+        res.status(403).json({ error: 'FORBIDDEN', message: 'Owner or Manager role, or an enrolled desktop app, is required to download the desktop app.' });
+        return;
+      }
+    }
+    const release = findDesktopAppRelease(String(req.params.id || ''));
+    if (!release) {
+      res.status(404).json({ error: 'RELEASE_NOT_FOUND', message: 'Desktop app release not found.' });
+      return;
+    }
+    res.download(desktopAppReleaseFilePath(release), release.fileName);
+  });
+
+  // =========================================================================
+  // MOBILE APP (ZillBill Go APK) DOWNLOAD / UPDATE — desktop ka mirror.
+  // Assad order 2026-12-19: upload sirf PLATFORM_ADMIN (master admin),
+  // update-check har authenticated tenant session, download session ya
+  // signed URL (APK browser ACTION_VIEW ke liye, 1 ghanta).
+  // =========================================================================
+  const mobileAppUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: MOBILE_APP_MAX_BYTES, files: 1 },
+  });
+
+  function mobileDownloadUrl(req: Request, release: MobileAppRelease): string {
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'zillbill.com')
+      .split(',')[0]
+      .trim();
+    const proto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim();
+    const base = `${proto === 'http' && host.startsWith('localhost') ? 'http' : 'https'}://${host}`;
+    const signed = signMobileDownload(release);
+    const query = signed ? `?exp=${signed.exp}&sig=${signed.sig}` : '';
+    return `${base}/api/v1/agents/mobile-app/releases/${release.id}/download${query}`;
+  }
+
+  function sendMobileLatest(req: Request, res: Response): void {
+    const actor = deps.getActor();
+    if (!actor) {
+      res.status(401).json({ error: 'UNAUTHENTICATED', message: 'Please sign in first.' });
+      return;
+    }
+    const latest = latestMobileAppRelease();
+    if (!latest) {
+      res.status(404).json({
+        error: 'NO_MOBILE_RELEASE',
+        message: 'No mobile app update has been uploaded yet.',
+        versionName: null,
+        versionCode: 0,
+        downloadUrl: '',
+        notes: '',
+      });
+      return;
+    }
+    res.json(mobileAppLatestPayload(latest, mobileDownloadUrl(req, latest)));
+  }
+
+  // APK v0.5.0 yahi path check karti hai; agents wala path bhi wahi jawab.
+  router.get('/mobile/latest', sendMobileLatest);
+  router.get('/agents/mobile-app/update-check', sendMobileLatest);
+
+  router.get('/agents/mobile-app/releases', (req, res) => {
+    if (!requireActorRole(deps, res, ADMIN_ROLES, 'Owner or Manager role is required to view mobile app releases.')) return;
+    const releases = listMobileAppReleases();
+    res.json({
+      releases: releases.map((r) => mobileAppLatestPayload(r, mobileDownloadUrl(req, r))),
+      latest: releases[0] ? mobileAppLatestPayload(releases[0], mobileDownloadUrl(req, releases[0])) : null,
+    });
+  });
+
+  router.post('/agents/mobile-app/releases', (req, res) => {
+    const actor = deps.getActor();
+    if (!actor || actor.role !== 'PLATFORM_ADMIN') {
+      res.status(403).json({ error: 'FORBIDDEN', message: 'Only the master admin can upload a mobile app update.' });
+      return;
+    }
+    const saveAndReply = (input: {
+      versionName: string;
+      versionCode: number;
+      fileName: string;
+      notes: string;
+      buffer: Buffer;
+    }) => {
+      try {
+        const release = saveMobileAppRelease({ ...input, uploadedBy: actor.name });
+        deps.recordAudit?.(
+          'MOBILE_APP_RELEASE_UPLOADED',
+          `v${release.versionName} (${release.versionCode}) ${release.fileName} sha256=${release.sha256} by ${actor.name}`
+        );
+        res.status(201).json({ release: mobileAppLatestPayload(release, mobileDownloadUrl(req, release)) });
+      } catch (e) {
+        const code = e instanceof Error ? e.message : 'UPLOAD_FAILED';
+        const message =
+          code === 'INVALID_VERSION_NAME' ? 'Write the version name like this: 0.5.0'
+          : code === 'INVALID_VERSION_CODE' ? 'Version code must be a positive whole number.'
+          : code === 'NOT_AN_APK' ? 'This is not an APK file. Upload the signed APK.'
+          : code === 'INVALID_FILE_NAME' ? 'Only a .apk file can be uploaded.'
+          : code === 'FILE_TOO_LARGE' ? 'APK is too large. Keep it under 120 MB.'
+          : 'The mobile app update could not be uploaded.';
+        res.status(400).json({ error: code, message });
+      }
+    };
+
+    const contentType = String(req.headers['content-type'] || '');
+    if (contentType.includes('application/json')) {
+      // Base64 fallback (choti file / script seeding). Asal rasta multipart.
+      const body = (req.body || {}) as {
+        versionName?: string; version?: string; versionCode?: number | string;
+        fileName?: string; notes?: string; apkBase64?: string; fileBase64?: string;
+      };
+      const b64 = String(body.apkBase64 || body.fileBase64 || '');
+      if (!b64) {
+        res.status(400).json({ error: 'MISSING_FILE', message: 'Send the APK as multipart field "apk", or apkBase64 in JSON.' });
+        return;
+      }
+      saveAndReply({
+        versionName: String(body.versionName || body.version || ''),
+        versionCode: Number(body.versionCode),
+        fileName: String(body.fileName || 'zillbill-go.apk'),
+        notes: String(body.notes || ''),
+        buffer: Buffer.from(b64, 'base64'),
+      });
+      return;
+    }
+
+    mobileAppUpload.fields([
+      { name: 'apk', maxCount: 1 },
+      { name: 'installer', maxCount: 1 },
+      { name: 'file', maxCount: 1 },
+    ])(req, res, (err: unknown) => {
+      if (err) {
+        res.status(400).json({ error: 'UPLOAD_FAILED', message: 'APK upload failed. Keep the APK under 120 MB.' });
+        return;
+      }
+      const files = (req as Request & { files?: Record<string, Express.Multer.File[]> }).files || {};
+      const file = files.apk?.[0] || files.installer?.[0] || files.file?.[0];
+      const body = (req.body || {}) as {
+        versionName?: string; version?: string; versionCode?: string; notes?: string;
+      };
+      if (!file) {
+        res.status(400).json({ error: 'MISSING_FILE', message: 'Select the APK file (multipart field "apk").' });
+        return;
+      }
+      saveAndReply({
+        versionName: String(body.versionName || body.version || ''),
+        versionCode: Number(body.versionCode),
+        fileName: file.originalname,
+        notes: String(body.notes || ''),
+        buffer: file.buffer,
+      });
+    });
+  });
+
+  router.get('/agents/mobile-app/releases/:id/download', (req, res) => {
+    const release = findMobileAppRelease(String(req.params.id || ''));
+    if (!release) {
+      res.status(404).json({ error: 'RELEASE_NOT_FOUND', message: 'Mobile app release not found.' });
+      return;
+    }
+    // Authenticated tenant session YA sahi signed URL (browser download).
+    const actor = deps.getActor();
+    const signedOk = verifyMobileDownloadSignature(release, req.query.exp, req.query.sig);
+    if (!actor && !signedOk) {
+      res.status(401).json({
+        error: 'UNAUTHENTICATED',
+        message: 'Please sign in, or use a fresh download link from the app update check.',
+      });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('X-Content-Sha256', release.sha256);
+    res.download(mobileAppReleaseFilePath(release), release.fileName);
   });
 
   return router;

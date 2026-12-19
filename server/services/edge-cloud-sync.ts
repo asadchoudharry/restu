@@ -92,6 +92,15 @@ export interface EdgeSyncDeps {
   now?: () => Date;
 }
 
+export interface EdgeSyncAck {
+  order: boolean;
+  payment: boolean;
+  stock: boolean;
+  gl: boolean;
+  normalized: boolean;
+  complete: boolean;
+}
+
 export interface EdgeSyncResult {
   uuid: string;
   cloudOrderId: string | null;
@@ -101,6 +110,10 @@ export interface EdgeSyncResult {
   totalPaisa?: number;
   taxPaisa?: number;
   serviceChargePaisa?: number;
+  revision?: number;
+  conflict?: boolean;
+  conflicts?: string[];
+  ack?: EdgeSyncAck;
   error?: string;
   message?: string;
 }
@@ -183,6 +196,12 @@ function parseTenders(input: Raw): { tenders: ParsedTender[]; error?: string } {
     if (!OFFLINE_TENDERS.has(method)) {
       return { tenders: [], error: `OFFLINE_TENDER_NOT_SUPPORTED:${method}` };
     }
+    // P07: offline sirf cash PAID banta hai. Card/digital bina
+    // reference (saboot) ke sync par PAID nahi banta — order agent
+    // par queued rehta hai, wajah saaf milti hai.
+    if (method !== 'CASH' && !str(t.reference)) {
+      return { tenders: [], error: `OFFLINE_REFERENCE_REQUIRED:${method}` };
+    }
     tenders.push({
       // MANUAL = manual-reference digital payment recorded offline; it
       // settles through the digital clearing account like CARD, with the
@@ -226,6 +245,8 @@ interface ParsedOrder {
   roundOffPaisa?: number;
   tenders: TenderLine[];
   paidSum: number;
+  revision?: number;
+  updatedAt?: string;
   createdAt: string;
   paidAt?: string;
   priceVariances: string[];
@@ -250,8 +271,11 @@ function parseOrder(
   const { tenders: parsedTenders, error: tenderError } = parseTenders(input);
   if (tenderError) {
     return fail(
-      tenderError.startsWith('OFFLINE_TENDER') ? 'OFFLINE_TENDER_NOT_SUPPORTED' : tenderError,
-      tenderError.startsWith('OFFLINE_TENDER')
+      tenderError.startsWith('OFFLINE_REFERENCE') ? 'OFFLINE_REFERENCE_REQUIRED'
+        : tenderError.startsWith('OFFLINE_TENDER') ? 'OFFLINE_TENDER_NOT_SUPPORTED' : tenderError,
+      tenderError.startsWith('OFFLINE_REFERENCE')
+        ? 'Offline card/digital payment has no transaction reference, so it cannot settle as PAID. Add the reference on the cashier PC or take cash; the order stays queued.'
+        : tenderError.startsWith('OFFLINE_TENDER')
         ? 'Only cash and manual-reference payments can sync from offline; udhaar/gift-card/corporate need a live balance check.'
         : 'Payment amount is invalid.'
     );
@@ -452,6 +476,13 @@ function parseOrder(
           : t;
       }),
       paidSum,
+      revision: (() => {
+        const raw = Number(input.revision ?? input.syncRevision ?? input.version);
+        if (Number.isFinite(raw) && raw > 0) return Math.round(raw);
+        const upd = Date.parse(str(input.updatedAt));
+        return Number.isFinite(upd) ? upd : undefined;
+      })(),
+      updatedAt: validIso(input.updatedAt, now) || undefined,
       createdAt: validIso(input.createdAt ?? input.placedAt, now) || now.toISOString(),
       paidAt: validIso(input.paidAt, now) || undefined,
       priceVariances,
@@ -467,6 +498,9 @@ type EdgeOrder = Order & {
   edgeStationId?: string;
   edgeSyncedAt?: string;
   edgeDepletedQty?: Record<string, number>;
+  appliedOpUuids?: string[];
+  edgeRevision?: number;
+  edgeConflicts?: Array<{ uuid: string; at: string; detail: string; resolved?: boolean }>;
 };
 
 function findExisting(db: RektrsDatabase, uuid: string): EdgeOrder | undefined {
@@ -477,11 +511,32 @@ function findExisting(db: RektrsDatabase, uuid: string): EdgeOrder | undefined {
       o.idempotencyKey === uuid ||
       o.idempotencyKey === `${EDGE_IDEMPOTENCY_PREFIX}${uuid}` ||
       (o as EdgeOrder).edgeUuid === uuid ||
-      (o as EdgeOrder).edgeLocalUuid === uuid
+      (o as EdgeOrder).edgeLocalUuid === uuid ||
+      ((o as EdgeOrder).appliedOpUuids || []).includes(uuid)
   ) as EdgeOrder | undefined;
 }
 
-function resultFor(order: Order, uuid: string, duplicate: boolean): EdgeSyncResult {
+function ackProof(db: RektrsDatabase, order: EdgeOrder): EdgeSyncAck {
+  const paidSum = (order.tenders || []).reduce((sum, t) => sum + t.amountPaisa, 0);
+  const payment = order.status !== 'PAID' || order.totalPaisa === 0 || paidSum >= order.totalPaisa;
+  const depleted = order.edgeDepletedQty || {};
+  const stock =
+    order.status === 'HELD' ||
+    order.items.every((it) => (depleted[it.itemId] || 0) >= it.qty);
+  const gl =
+    order.status !== 'PAID' ||
+    order.totalPaisa === 0 ||
+    db.journals.some((j) => j.ref === `ORD-${order.orderNumber}`);
+  return { order: true, payment, stock, gl, normalized: false, complete: false };
+}
+
+function resultFor(
+  db: RektrsDatabase,
+  order: Order,
+  uuid: string,
+  duplicate: boolean,
+  extra?: Partial<EdgeSyncResult>
+): EdgeSyncResult {
   return {
     uuid,
     cloudOrderId: order.id,
@@ -491,7 +546,86 @@ function resultFor(order: Order, uuid: string, duplicate: boolean): EdgeSyncResu
     totalPaisa: order.totalPaisa,
     taxPaisa: order.taxPaisa,
     serviceChargePaisa: order.serviceChargePaisa || 0,
+    revision: (order as EdgeOrder).edgeRevision,
+    ack: ackProof(db, order as EdgeOrder),
+    ...extra,
   };
+}
+
+const lineKey = (it: OrderItem) =>
+  [
+    it.itemId,
+    it.courseNo || 1,
+    it.seatNo || 0,
+    it.note || '',
+    it.unitPricePaisa,
+    (it.modifiers || []).map((m) => `${m.groupId}:${m.optionId}`).sort().join(','),
+  ].join('|');
+
+/**
+ * P01 merge (owner contract 2026-12-19): replace nahi, merge.
+ * - snapshot (same local order progressing): union of cloud + edge lines,
+ *   qty = max; a line only on one side is kept, never silently dropped.
+ *   Qty decrease / cloud-only line = conflict note for the manager queue.
+ * - append (add-on delta onto the table's open bill): qty sums.
+ */
+function mergeItems(
+  existing: OrderItem[],
+  incoming: OrderItem[],
+  mode: 'snapshot' | 'append'
+): { items: OrderItem[]; conflicts: string[] } {
+  const conflicts: string[] = [];
+  const merged = existing.map((it) => ({ ...it }));
+  const byKey = new Map<string, OrderItem>();
+  for (const it of merged) byKey.set(lineKey(it), it);
+  const incomingKeys = new Set<string>();
+  for (const inc of incoming) {
+    const k = lineKey(inc);
+    incomingKeys.add(k);
+    const ex = byKey.get(k);
+    if (!ex) {
+      const copy = { ...inc };
+      merged.push(copy);
+      byKey.set(k, copy);
+      continue;
+    }
+    if (mode === 'append') {
+      ex.qty = Math.round((ex.qty + inc.qty) * 100) / 100;
+    } else if (inc.qty > ex.qty) {
+      ex.qty = inc.qty;
+    } else if (inc.qty < ex.qty) {
+      conflicts.push(
+        `${inc.name}: offline qty ${inc.qty} cloud qty ${ex.qty} se kam hai — cloud qty rakhi, manager check kare.`
+      );
+    }
+  }
+  if (mode === 'snapshot') {
+    for (const ex of existing) {
+      if (!incomingKeys.has(lineKey(ex))) {
+        conflicts.push(
+          `${ex.name}: sirf cloud bill par hai, offline snapshot mein nahi — item rakha gaya, manager check kare.`
+        );
+      }
+    }
+  }
+  return { items: merged, conflicts };
+}
+
+function recordConflicts(order: EdgeOrder, uuid: string, conflicts: string[], deps: EdgeSyncDeps, now: Date): void {
+  if (conflicts.length === 0) return;
+  order.edgeConflicts = [
+    ...(order.edgeConflicts || []),
+    ...conflicts.map((detail) => ({ uuid, at: now.toISOString(), detail })),
+  ].slice(-50);
+  for (const detail of conflicts) {
+    deps.addAudit(
+      deps.agent.stationName,
+      'EDGE_AGENT',
+      'EDGE_SYNC_CONFLICT',
+      `Order ${order.orderNumber}: ${detail}`,
+      'WARNING'
+    );
+  }
 }
 
 /** Deplete only the quantity delta not yet depleted for this order. */
@@ -513,37 +647,126 @@ function depleteDelta(db: RektrsDatabase, order: EdgeOrder, deps: EdgeSyncDeps):
   void db;
 }
 
-function applyParsed(order: EdgeOrder, p: ParsedOrder, deps: EdgeSyncDeps, now: Date): void {
+/**
+ * Apply a parsed edge order onto a cloud order by MERGE, never replace
+ * (P01). Totals recompute from the merged lines with the same tax /
+ * service rules as parseOrder; a No-Tax tenant stays exactly 0.
+ * Returns conflict notes for the manager queue.
+ */
+function applyParsed(
+  db: RektrsDatabase,
+  order: EdgeOrder,
+  p: ParsedOrder,
+  deps: EdgeSyncDeps,
+  now: Date,
+  mode: 'snapshot' | 'append' | 'new' = 'snapshot'
+): string[] {
+  const prevSubtotal = order.subtotalPaisa || 0;
+  const prevDiscount = order.discountPaisa || 0;
+  const prevService = order.serviceChargePaisa || 0;
+  const { items, conflicts } =
+    mode === 'new'
+      ? { items: p.items, conflicts: [] as string[] }
+      : mergeItems(order.items || [], p.items, mode);
+
   order.channel = p.channel;
-  order.tableId = p.tableId;
-  order.tableName = p.tableName;
-  order.customerId = p.customerId;
-  order.customerName = p.customerName;
-  order.guestsCount = p.guestsCount;
-  order.orderNote = p.orderNote;
+  order.tableId = p.tableId || order.tableId;
+  order.tableName = p.tableName || order.tableName;
+  order.customerId = p.customerId || order.customerId;
+  order.customerName = p.customerName || order.customerName;
+  order.guestsCount = p.guestsCount || order.guestsCount;
+  order.orderNote = p.orderNote || order.orderNote;
   order.waiterName = p.waiterName || order.waiterName;
-  order.items = p.items;
-  order.subtotalPaisa = p.subtotalPaisa;
-  order.discountPaisa = p.discountPaisa;
-  order.serviceChargePaisa = p.serviceChargePaisa || undefined;
-  order.taxPaisa = p.taxPaisa;
-  order.cashTaxPaisa = p.cashTaxPaisa;
-  order.digitalTaxPaisa = p.digitalTaxPaisa;
-  order.tenderTaxAllocations = p.tenderTaxAllocations;
-  order.taxRateLabel = p.taxRateLabel;
-  order.deliveryFeePaisa = p.deliveryFeePaisa;
-  order.tipPaisa = p.tipPaisa;
-  order.totalPaisa = p.totalPaisa;
-  order.roundOffPaisa = p.roundOffPaisa;
-  order.edgeUuid = p.uuid;
-  order.edgeLocalUuid = p.uuid;
+  order.items = items;
+  order.subtotalPaisa = items.reduce(
+    (sum, it) => sum + Math.round(it.unitPricePaisa * it.qty) - (it.discountPaisa || 0),
+    0
+  );
+  order.discountPaisa = Math.min(
+    order.subtotalPaisa,
+    mode === 'append' ? prevDiscount : Math.max(prevDiscount, p.discountPaisa)
+  );
+  const netSubtotal = Math.max(0, order.subtotalPaisa - order.discountPaisa);
+  const configuredSvc = deps.configuredServiceChargePaisa(netSubtotal, p.channel);
+  const prevNet = Math.max(0, prevSubtotal - prevDiscount);
+  order.serviceChargePaisa =
+    netSubtotal === 0
+      ? undefined
+      : configuredSvc !== null
+        ? configuredSvc || undefined
+        : mode === 'new'
+          ? p.serviceChargePaisa || undefined
+          : prevNet > 0 && prevService > 0
+            ? Math.round((netSubtotal * prevService) / prevNet) || undefined
+            : p.serviceChargePaisa || undefined;
+
+  const zatcaEnabled = deps.isModuleActive('P-09');
+  const dualTaxEnabled = deps.isModuleActive('P-01') || deps.isModuleActive('P-02') || deps.isModuleActive('P-03');
+  const taxCfg = db.taxConfig || { cashTaxBps: 0, digitalTaxBps: 0, dualTaxEnabled: false, taxAuthority: 'NONE' };
+  const profile = db.enterpriseProfile || buildDefaultBusinessProfile(db.branchName);
+  const taxChargeable = isOrderTaxChargeable({ taxConfig: taxCfg, profile, dualTaxEnabled, zatcaEnabled });
+  const flatVatBps =
+    profile.taxMode === 'VAT_FLAT'
+      ? Math.round(Math.max(0, Math.min(30, Number(profile.flatTaxRatePct ?? 15))) * 100)
+      : null;
+  const tax = computeDualTax(
+    netSubtotal,
+    p.tenders,
+    dualTaxEnabled && taxChargeable,
+    zatcaEnabled && taxChargeable,
+    false,
+    {
+      cashTaxBps: flatVatBps !== null ? flatVatBps : taxCfg.cashTaxBps,
+      digitalTaxBps: flatVatBps !== null ? flatVatBps : taxCfg.digitalTaxBps,
+    }
+  );
+  order.taxPaisa = taxChargeable ? tax.taxPaisa : 0;
+  order.cashTaxPaisa = taxChargeable ? tax.cashTaxPaisa : 0;
+  order.digitalTaxPaisa = taxChargeable ? tax.digitalTaxPaisa : 0;
+  order.tenderTaxAllocations = taxChargeable ? tax.allocations : [];
+  order.taxRateLabel = taxChargeable ? tax.taxRateLabel : '';
+  order.deliveryFeePaisa = Math.max(order.deliveryFeePaisa || 0, p.deliveryFeePaisa);
+  order.tipPaisa = Math.max(order.tipPaisa || 0, p.tipPaisa);
+  const rawTotal =
+    netSubtotal + order.taxPaisa + (order.serviceChargePaisa || 0) + order.deliveryFeePaisa + order.tipPaisa;
+  order.totalPaisa = Math.round(rawTotal / 100) * 100;
+  order.roundOffPaisa = order.totalPaisa - rawTotal || undefined;
+
+  // Keep the parsed snapshot in step with the merged bill so settlePaid
+  // journals the merged total, never the pre-merge offline total.
+  p.items = items;
+  p.subtotalPaisa = order.subtotalPaisa;
+  p.discountPaisa = order.discountPaisa;
+  p.serviceChargePaisa = order.serviceChargePaisa || 0;
+  p.taxPaisa = order.taxPaisa;
+  p.cashTaxPaisa = order.cashTaxPaisa;
+  p.digitalTaxPaisa = order.digitalTaxPaisa;
+  p.taxRateLabel = order.taxRateLabel;
+  p.deliveryFeePaisa = order.deliveryFeePaisa;
+  p.tipPaisa = order.tipPaisa;
+  p.totalPaisa = order.totalPaisa;
+  p.roundOffPaisa = order.roundOffPaisa;
+
+  if (mode !== 'append') {
+    order.edgeUuid = p.uuid;
+    order.edgeLocalUuid = p.uuid;
+  }
+  order.appliedOpUuids = Array.from(new Set([...(order.appliedOpUuids || []), p.uuid])).slice(-100);
+  if (p.revision) order.edgeRevision = Math.max(order.edgeRevision || 0, p.revision);
   order.edgeLocalNumber = p.localNumber || order.edgeLocalNumber;
   order.edgeStationId = deps.agent.stationId;
   order.edgeSyncedAt = now.toISOString();
+  recordConflicts(order, p.uuid, conflicts, deps, now);
+  return conflicts;
 }
 
 function settlePaid(db: RektrsDatabase, order: EdgeOrder, p: ParsedOrder, deps: EdgeSyncDeps, now: Date): void {
   order.tenders = p.tenders;
+  // P07: reference wala offline digital settle hota hai lekin
+  // reconcile pending rehta hai jab tak bank/wallet se milan na ho.
+  if (p.tenders.some((t) => t.method !== 'CASH')) {
+    order.paymentReconcileState = 'PENDING_RECONCILE';
+  }
   order.changeDuePaisa = Math.max(0, p.paidSum - p.totalPaisa);
   order.status = 'PAID';
   order.paidAt = p.paidAt || now.toISOString();
@@ -658,7 +881,7 @@ export function syncEdgeOrders(
     // never re-post. This is the idempotent re-sync path.
     if (existing && (existing.status === 'PAID' || existing.status === 'VOIDED' || existing.status === 'REFUNDED')) {
       outcome.duplicates += 1;
-      outcome.results.push(resultFor(existing, uuid, true));
+      outcome.results.push(resultFor(db, existing, uuid, true));
       continue;
     }
 
@@ -682,20 +905,62 @@ export function syncEdgeOrders(
     }
 
     if (existing) {
+      // Operation UUID already applied to a DIFFERENT bill (waiter add-on
+      // that reached cloud, then timed out and fell back to Edge): the
+      // delta is already on that bill — duplicate, never append twice.
+      const isOwnOrder =
+        existing.idempotencyKey === uuid ||
+        existing.idempotencyKey === `${EDGE_IDEMPOTENCY_PREFIX}${uuid}` ||
+        existing.edgeUuid === uuid ||
+        existing.edgeLocalUuid === uuid;
+      if (!isOwnOrder) {
+        outcome.duplicates += 1;
+        outcome.results.push(resultFor(db, existing, uuid, true));
+        continue;
+      }
+      // Version check (P01): an older snapshot never overwrites a newer
+      // synced state. It is already superseded, so ack it as duplicate.
+      if (p.revision && existing.edgeRevision && p.revision < existing.edgeRevision) {
+        outcome.duplicates += 1;
+        outcome.results.push(
+          resultFor(db, existing, uuid, true, {
+            conflict: true,
+            conflicts: [`Stale offline revision ${p.revision} ignored; cloud revision ${existing.edgeRevision} is newer.`],
+          })
+        );
+        continue;
+      }
       // Same local order progressing (HELD -> FIRED -> PAID) or an exact
       // re-sync of an open order. No downgrade of a fired order.
       const rank = { HELD: 1, FIRED: 2, PAID: 3 } as const;
       const existingRank = existing.status === 'HELD' ? 1 : 2;
       if (rank[p.status] < existingRank) {
         outcome.duplicates += 1;
-        outcome.results.push(resultFor(existing, uuid, true));
+        outcome.results.push(resultFor(db, existing, uuid, true));
         continue;
       }
-      const changed =
-        rank[p.status] > existingRank ||
-        existing.totalPaisa !== p.totalPaisa ||
-        existing.items.length !== p.items.length;
-      applyParsed(existing, p, deps, now);
+      const beforeTotal = existing.totalPaisa;
+      const beforeItems = JSON.stringify(existing.items.map((it) => [lineKey(it), it.qty]));
+      const conflicts = applyParsed(db, existing, p, deps, now, 'snapshot');
+      // Merged bill exceeds the offline payment: do NOT settle short.
+      // Bill stays open, conflict queue + ack incomplete, local copy kept.
+      if (p.status === 'PAID' && p.paidSum < existing.totalPaisa) {
+        const detail = `Merged total ${existing.totalPaisa} paisa offline payment ${p.paidSum} paisa se zyada hai — bill open rakha, manager reconcile kare.`;
+        recordConflicts(existing, uuid, [detail], deps, now);
+        existing.status = 'FIRED';
+        depleteDelta(db, existing, deps);
+        occupyTable(db, existing, deps);
+        outcome.updated.push(existing);
+        outcome.results.push(
+          resultFor(db, existing, uuid, false, {
+            conflict: true,
+            conflicts: [...conflicts, detail],
+            error: 'SYNC_CONFLICT',
+            message: detail,
+          })
+        );
+        continue;
+      }
       if (p.status === 'PAID') {
         settlePaid(db, existing, p, deps, now);
       } else {
@@ -703,6 +968,11 @@ export function syncEdgeOrders(
         if (p.status === 'FIRED') depleteDelta(db, existing, deps);
         occupyTable(db, existing, deps);
       }
+      const changed =
+        rank[p.status] > existingRank ||
+        beforeTotal !== existing.totalPaisa ||
+        beforeItems !== JSON.stringify(existing.items.map((it) => [lineKey(it), it.qty])) ||
+        conflicts.length > 0;
       if (changed) {
         outcome.updated.push(existing);
         deps.addAudit(
@@ -714,7 +984,12 @@ export function syncEdgeOrders(
       } else {
         outcome.duplicates += 1;
       }
-      outcome.results.push(resultFor(existing, uuid, !changed));
+      outcome.results.push(
+        resultFor(db, existing, uuid, !changed, {
+          conflict: conflicts.length > 0,
+          conflicts: conflicts.length ? conflicts : undefined,
+        })
+      );
       continue;
     }
 
@@ -724,7 +999,26 @@ export function syncEdgeOrders(
       ? db.orders.find((o) => o.tableId === p.tableId && (o.status === 'HELD' || o.status === 'FIRED'))
       : undefined;
     if (openForTable) {
-      applyParsed(openForTable as EdgeOrder, p, deps, now);
+      // Add-on delta onto the table's open bill: APPEND merge (qty sums),
+      // never replace the cloud bill with only the offline delta (P01).
+      const conflicts = applyParsed(db, openForTable as EdgeOrder, p, deps, now, 'append');
+      if (p.status === 'PAID' && p.paidSum < openForTable.totalPaisa) {
+        const detail = `Merged total ${openForTable.totalPaisa} paisa offline payment ${p.paidSum} paisa se zyada hai — bill open rakha, manager reconcile kare.`;
+        recordConflicts(openForTable as EdgeOrder, uuid, [detail], deps, now);
+        if (openForTable.status !== 'FIRED') openForTable.status = 'FIRED';
+        depleteDelta(db, openForTable as EdgeOrder, deps);
+        occupyTable(db, openForTable as EdgeOrder, deps);
+        outcome.updated.push(openForTable);
+        outcome.results.push(
+          resultFor(db, openForTable, uuid, false, {
+            conflict: true,
+            conflicts: [...conflicts, detail],
+            error: 'SYNC_CONFLICT',
+            message: detail,
+          })
+        );
+        continue;
+      }
       if (p.status === 'PAID') {
         settlePaid(db, openForTable as EdgeOrder, p, deps, now);
       } else {
@@ -734,8 +1028,13 @@ export function syncEdgeOrders(
       }
       outcome.updated.push(openForTable);
       deps.addAudit(deps.agent.stationName, 'EDGE_AGENT', 'EDGE_SYNC_SAME_TABLE_BILL',
-        `Local order ${p.localNumber || p.uuid} table ke open bill ${openForTable.orderNumber} par laga, duplicate nahi bana.`);
-      outcome.results.push(resultFor(openForTable, uuid, false));
+        `Local order ${p.localNumber || p.uuid} table ke open bill ${openForTable.orderNumber} par merge laga, duplicate nahi bana.`);
+      outcome.results.push(
+        resultFor(db, openForTable, uuid, false, {
+          conflict: conflicts.length > 0,
+          conflicts: conflicts.length ? conflicts : undefined,
+        })
+      );
       continue;
     }
 
@@ -762,7 +1061,7 @@ export function syncEdgeOrders(
       changeDuePaisa: 0,
       createdAt: p.createdAt,
     };
-    applyParsed(order, p, deps, now);
+    applyParsed(db, order, p, deps, now, 'new');
     db.orders.unshift(order);
     if (p.status === 'PAID') {
       settlePaid(db, order, p, deps, now);
@@ -779,7 +1078,7 @@ export function syncEdgeOrders(
       'EDGE_ORDER_SYNCED',
       `Local order ${p.localNumber || p.uuid} synced as ${order.orderNumber} (${order.status}, Rs ${(order.totalPaisa / 100).toFixed(2)}${p.status === 'PAID' ? `, paid ${p.tenders.map((t) => t.method).join('+')}` : ''}).`
     );
-    outcome.results.push(resultFor(order, uuid, false));
+    outcome.results.push(resultFor(db, order, uuid, false));
   }
 
   return outcome;

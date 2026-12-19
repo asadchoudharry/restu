@@ -41,9 +41,15 @@ export function validateNetworkSettings(
     try {
       const u = new URL(url);
       if (!u.hostname) throw new Error('no host');
-      // Raw printer port on WAN is unsafe: refuse :9100 in WAN address.
-      if (label === 'WAN address' && u.port === '9100') {
-        return { ok: false, error: 'WAN address must not expose printer port 9100. Use the cloud/DDNS hostname; the print agent connects outbound.' };
+      // P06: port-forwarding the Edge Hub (18181) or a printer (9100) to
+      // the internet is always forbidden — the agent connects outbound.
+      if (label === 'WAN address' && (u.port === '9100' || u.port === '18181')) {
+        return { ok: false, error: `WAN address must not expose port ${u.port}. Never port-forward 18181 or 9100; the print agent connects outbound to the cloud.` };
+      }
+      // LAN hub must be a private address or the stable .local name —
+      // a public hub address means someone forwarded the hub port.
+      if (label === 'LAN hub address' && !isPrivateLanHost(u.hostname)) {
+        return { ok: false, error: 'LAN hub address must be a private LAN address (192.168.x.x / 10.x.x.x / 172.16-31.x.x) or the stable local name (e.g. sarayenawab-pos.local). Never port-forward 18181 to the internet.' };
       }
     } catch { return { ok: false, error: `${label} is not a valid address` }; }
   }
@@ -95,4 +101,52 @@ export function dedupeLanNodes(nodes: LanNode[], nowMs = Date.now()): LanNode[] 
 export function stableNodeId(terminalId: unknown, fallback: string): string {
   const t = String(terminalId || '').trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64);
   return t ? `edge-term-${t}` : `edge-${fallback}`;
+}
+
+/** Private LAN host: RFC1918, loopback, or mDNS .local stable name. */
+export function isPrivateLanHost(hostname: string): boolean {
+  const h = String(hostname || '').trim().toLowerCase();
+  if (!h) return false;
+  if (h === 'localhost' || h.endsWith('.local')) return true;
+  const m = IPV4.exec(h);
+  if (!m) return false;
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  return a === 10 || a === 127 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+/**
+ * P06 effective hub address: a fresh agent heartbeat is the truth.
+ * Router gave the cashier PC a new IP -> heartbeat carries it ->
+ * waiter/Till follow automatically, no owner copy-paste, saved
+ * manual address is only the fallback when the agent is silent.
+ * Only private LAN addresses from heartbeat are ever trusted.
+ */
+export function effectiveHubLanUrl(params: {
+  storedHubLanUrl?: string | null;
+  stationLanEndpointUrl?: string | null;
+  heartbeatAgeSec?: number | null;
+}): { hubLanUrl: string; source: 'agent' | 'manual' | 'none' } {
+  const stored = normalizeHostUrl(String(params.storedHubLanUrl || ''));
+  const fromAgent = normalizeHostUrl(String(params.stationLanEndpointUrl || ''));
+  const fresh = params.heartbeatAgeSec !== null && params.heartbeatAgeSec !== undefined
+    && params.heartbeatAgeSec <= 40;
+  if (fresh && fromAgent) {
+    try {
+      const u = new URL(fromAgent);
+      if (isPrivateLanHost(u.hostname)) return { hubLanUrl: fromAgent, source: 'agent' };
+    } catch { /* fall through to manual */ }
+  }
+  if (stored) return { hubLanUrl: stored, source: 'manual' };
+  return { hubLanUrl: '', source: 'none' };
+}
+
+/** P06 stable local name validation (heartbeat-reported, mDNS). */
+export function validLocalName(raw: unknown): string {
+  const name = String(raw || '').trim().toLowerCase();
+  return /^[a-z0-9][a-z0-9-]{0,62}\.local$/.test(name) ? name : '';
+}
+
+export function validMacAddress(raw: unknown): string {
+  const mac = String(raw || '').trim().toUpperCase().replace(/-/g, ':');
+  return /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac) ? mac : '';
 }

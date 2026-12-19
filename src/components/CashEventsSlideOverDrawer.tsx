@@ -14,6 +14,7 @@ const REASON_CHIPS: Record<DrawerTab, Array<{ code: string; label: string }>> = 
     { code: 'RIDER_FLOAT_RETURN', label: 'Rider Float Return' },
   ],
   PAY_OUT: [
+    { code: 'GENERAL_EXPENSE', label: 'General Expense' },
     { code: 'RIDER_FLOAT_ISSUE', label: 'Rider Float Issue (daily)' },
     { code: 'MANDI_QUICK_BUY', label: 'Mandi Quick Purchase' },
     { code: 'ICE_AND_GAS', label: 'Ice / Gas / Diesel' },
@@ -46,7 +47,7 @@ export const CashEventsSlideOverDrawer: React.FC<CashEventsSlideOverDrawerProps>
 }) => {
   const [tab, setTab] = useState<DrawerTab>('PAY_OUT');
   const [amountPkr, setAmountPkr] = useState('');
-  const [reasonCode, setReasonCode] = useState('MANDI_QUICK_BUY');
+  const [reasonCode, setReasonCode] = useState('GENERAL_EXPENSE');
   const [managerPin, setManagerPin] = useState('');
   const [pinFocus, setPinFocus] = useState(false);
   const [submitting, setSubmitting] = useState(false);

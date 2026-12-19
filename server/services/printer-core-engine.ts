@@ -89,6 +89,13 @@ export interface EnrolledAgentStation {
   lanSharedSecret: string;
   status: 'ENROLLED' | 'REVOKED';
   lanEndpointUrl?: string;
+  /** P06 stable mDNS name + identity for DHCP reservation guidance. */
+  lanLocalName?: string;
+  /** P08 station identity: same PC re-enrolling reuses its station. */
+  machineId?: string;
+  hostname?: string;
+  macAddress?: string;
+  dhcpEnabled?: boolean | null;
   agentVersion: string;
   osPlatform: string;
   heartbeatTtlSec: number;
@@ -987,20 +994,54 @@ export function createAgentEnrollmentCode(
 
 export function enrollAgentStation(
   state: TenantPrinterCoreState,
-  params: { enrollmentCode: string; agentVersion?: string; osPlatform?: string; lanEndpointUrl?: string }
-): { ok: true; station: EnrolledAgentStation; agentToken: string; lanSharedSecret: string } | { ok: false; status: number; error: string; message: string } {
+  params: {
+    enrollmentCode: string;
+    agentVersion?: string;
+    osPlatform?: string;
+    lanEndpointUrl?: string;
+    machineId?: string;
+    hostname?: string;
+  }
+): { ok: true; station: EnrolledAgentStation; agentToken: string; lanSharedSecret: string; reEnrolled: boolean } | { ok: false; status: number; error: string; message: string } {
   const hash = sha256Hex(String(params.enrollmentCode || '').trim().toUpperCase());
-  const rec = state.enrollmentCodes.find((c) => c.codeHash === hash && !c.used);
+  const rec = state.enrollmentCodes.find((c) => c.codeHash === hash);
   if (!rec) {
-    return { ok: false, status: 401, error: 'INVALID_ENROLLMENT_CODE', message: 'Enrollment code is invalid or already used.' };
+    return { ok: false, status: 401, error: 'INVALID_ENROLLMENT_CODE', message: 'Enrollment code is not recognised. Generate a new code in Hardware Settings and enter it within 15 minutes.' };
+  }
+  if (rec.used) {
+    return { ok: false, status: 401, error: 'ENROLLMENT_CODE_USED', message: 'This enrollment code has already been used. Generate a new code in Hardware Settings.' };
   }
   if (Date.parse(rec.expiresAt) <= Date.now()) {
-    return { ok: false, status: 401, error: 'ENROLLMENT_CODE_EXPIRED', message: 'Enrollment code has expired. Generate a new code in Hardware Settings.' };
+    return { ok: false, status: 401, error: 'ENROLLMENT_CODE_EXPIRED', message: 'Enrollment code has expired (codes last 15 minutes). Generate a new code in Hardware Settings and enroll immediately.' };
   }
   rec.used = true;
   const agentToken = `zbagent_${crypto.randomBytes(24).toString('hex')}`;
   const lanSharedSecret = crypto.randomBytes(24).toString('hex');
   const nowIso = new Date().toISOString();
+  const machineId = String(params.machineId || '').trim().slice(0, 128) || undefined;
+  const hostname = String(params.hostname || '').trim().slice(0, 128) || undefined;
+  // P08 station identity: the same PC re-enrolling (reinstall, token
+  // rotation) reuses its station record instead of piling up duplicate
+  // stations that split print ownership and status.
+  const existing = machineId
+    ? state.stations.find(
+        (s) => s.machineId === machineId && s.tenantId === rec.tenantId && s.branchId === rec.branchId
+      )
+    : undefined;
+  if (existing) {
+    existing.stationName = rec.stationName;
+    existing.tokenHash = sha256Hex(agentToken);
+    existing.lanSharedSecret = lanSharedSecret;
+    existing.status = 'ENROLLED';
+    existing.revokedAt = undefined;
+    if (params.lanEndpointUrl) existing.lanEndpointUrl = params.lanEndpointUrl;
+    existing.hostname = hostname || existing.hostname;
+    existing.agentVersion = params.agentVersion || existing.agentVersion;
+    existing.osPlatform = params.osPlatform || existing.osPlatform;
+    existing.lastHeartbeatAt = nowIso;
+    existing.enrolledAt = nowIso;
+    return { ok: true, station: existing, agentToken, lanSharedSecret, reEnrolled: true };
+  }
   const station: EnrolledAgentStation = {
     id: `stn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     tenantId: rec.tenantId,
@@ -1010,6 +1051,8 @@ export function enrollAgentStation(
     lanSharedSecret,
     status: 'ENROLLED',
     lanEndpointUrl: params.lanEndpointUrl,
+    machineId,
+    hostname,
     agentVersion: params.agentVersion || '1.0.0',
     osPlatform: params.osPlatform || 'win32',
     heartbeatTtlSec: state.defaultHeartbeatTtlSec,
@@ -1017,7 +1060,7 @@ export function enrollAgentStation(
     enrolledAt: nowIso,
   };
   state.stations.push(station);
-  return { ok: true, station, agentToken, lanSharedSecret };
+  return { ok: true, station, agentToken, lanSharedSecret, reEnrolled: false };
 }
 
 export function authenticateAgentStation(

@@ -1,5 +1,5 @@
 import { validateSeatSelection } from './server/services/seat-selection.ts';
-import { dedupeLanNodes, stableNodeId, validateNetworkSettings, EMPTY_NETWORK_SETTINGS } from './server/services/network-settings.ts';
+import { dedupeLanNodes, stableNodeId, validateNetworkSettings, EMPTY_NETWORK_SETTINGS, effectiveHubLanUrl } from './server/services/network-settings.ts';
 import { distributedBus } from './server/services/distributed-bus.ts';
 import { isDemoResetAllowed, productionResetRefusal } from './server/services/production-tenant-guard.ts';
 import { getDurableStoreMetrics, hydrateTenantAcrossAllModules } from './server/services/durable-module-store.ts';
@@ -355,8 +355,23 @@ import {
 } from './server/services/edge-cloud-sync.ts';
 import {
   authenticateAgentStation,
+  evaluateDeviceLiveStatus,
   getTenantPrinterCoreState,
 } from './server/services/printer-core-engine.ts';
+import { evaluateStationStatus, type StationStatus } from './server/services/system-status.ts';
+import {
+  buildKotEscPos,
+  buildReceiptEscPos,
+  desktopAgentRunning,
+  desktopPrintReady,
+  enqueueDesktopOwnerJob,
+  settleMobilePrintedKotJobs,
+} from './server/services/print-owner.ts';
+import {
+  buildMobilePrintPayload,
+  buildMobileZPrintPayload,
+  type MobilePrintDocumentType,
+} from './server/services/mobile-print-payload.ts';
 import {
   buildCashEventJournalLines,
   computeAllDayPrepTotals,
@@ -1203,6 +1218,30 @@ function enqueueKotPrintJobs(base: {
     };
     db.kotPrintJobs!.push(job);
     created.push(job);
+    // P02 print ka ek malik: wahi KOT desktop app ki durable queue mein
+    // bhi jata hai (sourceId = dedupeKey). Agent running ho to browser
+    // station claim band hai — ek KOT, ek print, ek record.
+    try {
+      enqueueDesktopOwnerJob({
+        tenantId: getActiveTenantId(),
+        documentType: 'KOT',
+        sourceId: dedupeKey,
+        kitchenId,
+        kitchenName,
+        payload: buildKotEscPos({
+          orderNumber: base.orderNumber,
+          channel: base.channel,
+          tableName: base.tableName,
+          waiterOrCashier: base.waiterOrCashier,
+          kitchenName,
+          items: jobItems,
+          orderNote: base.orderNote,
+          branchName: db.branchName,
+        }),
+      });
+    } catch {
+      // Mirror fail ho to asal queue job mehfooz hai; print ruke nahi.
+    }
   };
   if (kitchens.length === 0) {
     if (kdsOff) push('kitchen-1', 'Kitchen 1', items);
@@ -1658,24 +1697,61 @@ function mergedTenantJournals(tid: string): JournalEntry[] {
  */
 function resolveNetworkSettingsForCtx(tenantId: string) {
   const stored = db.enterprise?.networkSettings || EMPTY_NETWORK_SETTINGS;
-  if (stored.edgeToken) return { ...stored, edgeTokenSource: 'override' as const };
+  // Edge Hub running status for the cashier header badge (owner
+  // 2026-12-19): enrolled desktop agent heartbeat within its TTL =
+  // running; enrolled but stale / never enrolled = not running.
+  // Honest server evidence only — never a fake Online.
+  // P03 status ka ek sach: one heartbeat, same thresholds everywhere
+  // (RUNNING <=20s, STALE <=40s amber, NOT_RUNNING after) + age +
+  // printer truth from the desktop app's own device reports.
+  let edgeHubStatus: StationStatus = evaluateStationStatus({ enrolled: false });
   try {
-    const stations = (getTenantPrinterCoreState(tenantId).stations || [])
-      .filter((st) => st.status === 'ENROLLED' && st.tenantId === tenantId && st.lanSharedSecret)
+    const printerState = getTenantPrinterCoreState(tenantId);
+    const stations = (printerState.stations || [])
+      .filter((st) => st.status === 'ENROLLED' && st.tenantId === tenantId)
       .sort((a, b) => String(b.lastHeartbeatAt || b.enrolledAt).localeCompare(String(a.lastHeartbeatAt || a.enrolledAt)));
     const station = stations[0];
     if (station) {
-      const derived = crypto
-        .createHmac('sha256', station.lanSharedSecret)
-        .update('zillbill-edge-hub-v1')
-        .digest('hex');
-      return { ...stored, edgeToken: derived, edgeTokenSource: 'auto' as const };
+      const devices = (printerState.devices || []).filter((d) => d.stationId === station.id && d.active !== false);
+      const nowMs = Date.now();
+      edgeHubStatus = evaluateStationStatus({
+        enrolled: true,
+        lastHeartbeatAt: station.lastHeartbeatAt || null,
+        stationName: station.stationName || null,
+        printersConnected: devices.filter((d) => evaluateDeviceLiveStatus(d, nowMs).status === 'CONNECTED').length,
+        printersTotal: devices.length,
+        nowMs,
+      });
+      // P06: fresh heartbeat address is the truth — IP change follows
+      // terminals automatically; manual setting is only the fallback.
+      const effective = effectiveHubLanUrl({
+        storedHubLanUrl: stored.hubLanUrl,
+        stationLanEndpointUrl: station.lanEndpointUrl,
+        heartbeatAgeSec: edgeHubStatus.heartbeatAgeSec,
+      });
+      const p06 = {
+        hubLanUrl: effective.hubLanUrl,
+        hubLanUrlSource: effective.source,
+        hubLocalName: station.lanLocalName || '',
+        hubMacAddress: station.macAddress || '',
+        hubDhcpEnabled: station.dhcpEnabled ?? null,
+      };
+      if (!stored.edgeToken && station.lanSharedSecret) {
+        const derived = crypto
+          .createHmac('sha256', station.lanSharedSecret)
+          .update('zillbill-edge-hub-v1')
+          .digest('hex');
+        return { ...stored, ...p06, edgeToken: derived, edgeTokenSource: 'auto' as const, edgeHubStatus };
+      }
+      if (stored.edgeToken) return { ...stored, ...p06, edgeTokenSource: 'override' as const, edgeHubStatus };
+      return { ...stored, ...p06, edgeToken: '', edgeTokenSource: 'none' as const, edgeHubStatus };
     }
   } catch {
     // Printer-core state unavailable: terminals simply have no token
     // yet (same as before enrollment); never break context loading.
   }
-  return { ...stored, edgeToken: '', edgeTokenSource: 'none' as const };
+  if (stored.edgeToken) return { ...stored, edgeTokenSource: 'override' as const, edgeHubStatus };
+  return { ...stored, edgeToken: '', edgeTokenSource: 'none' as const, edgeHubStatus };
 }
 
 // Waiter scoping (owner 2026-12-18): order booker/waiter ko sirf apne
@@ -2155,6 +2231,26 @@ async function startServer() {
     })
   );
 
+  // Offline replay ack must be tiny: the full context is ~1.6MB and a
+  // slow terminal aborted the download, so its queue never cleared and
+  // it re-posted every few seconds (owner report 2026-12-18 21:51).
+  // Replay callers treat context as optional and refetch it separately.
+  app.use((req, res, next) => {
+    const isReplay =
+      (req.method === 'POST' && req.path === '/api/v1/orders' && (req.body as any)?.offlineSyncReplay === true) ||
+      (req.method === 'POST' && /^\/api\/v1\/orders\/[^/]+\/pay-held$/.test(req.path) && req.headers['x-offline-replay'] === '1');
+    if (!isReplay) { next(); return; }
+    const origJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      if (body && typeof body === 'object' && 'context' in (body as Record<string, unknown>)) {
+        const { context: _stripped, ...rest } = body as Record<string, unknown>;
+        return origJson({ ...rest, replayAck: true });
+      }
+      return origJson(body);
+    }) as Response['json'];
+    next();
+  });
+
   // Observability correlation IDs, structured JSON request logs & iframe-safe security headers
   app.use(requestCorrelationMiddleware);
   app.use(securityHeadersMiddleware);
@@ -2432,6 +2528,10 @@ async function startServer() {
         // 'rektrs' default) must fall back + repair the cookie here too,
         // otherwise the workspace banner traps even Super Admin pages.
         req.path === '/session/context' ||
+        // Mobile APK signed download browser mein bina tenant cookie ke
+        // khulta hai — fallback tenant load ho, asal check handler mein
+        // session ya signature hai, tenant data yahan nahi milta.
+        (req.path.startsWith('/agents/mobile-app/releases/') && req.path.endsWith('/download')) ||
         req.path.startsWith('/auth/');
       if (req.crossTenantBlocked && !isPortalPath && !req.path.startsWith('/onboarding/')) {
         res.status(403).json({
@@ -2576,6 +2676,11 @@ async function startServer() {
           req.path === '/agents/heartbeat' ||
           req.path === '/agents/config' ||
           req.path.startsWith('/agents/jobs/') ||
+          // P08 auto-update: enrolled-agent Bearer auth in the handler.
+          req.path === '/agents/desktop-app/update-check' ||
+          (req.path.startsWith('/agents/desktop-app/releases/') && req.path.endsWith('/download')) ||
+          // Mobile APK download: session ya signed URL handler mein check hota hai.
+          (req.path.startsWith('/agents/mobile-app/releases/') && req.path.endsWith('/download')) ||
           // Edge Hub cloud sync: enrolled-agent Bearer token auth in the
           // handler (cashier PC has no browser session cookie).
           req.path === '/edge/sync/orders' ||
@@ -2748,6 +2853,9 @@ async function startServer() {
       p === '/agents/heartbeat' ||
       p === '/agents/config' ||
       p.startsWith('/agents/jobs/') ||
+      p === '/agents/desktop-app/update-check' ||
+      (p.startsWith('/agents/desktop-app/releases/') && p.endsWith('/download')) ||
+      (p.startsWith('/agents/mobile-app/releases/') && p.endsWith('/download')) ||
       // Edge Hub cloud sync: enrolled-agent Bearer token auth in the
       // handler (cashier PC has no browser session cookie). BOTH
       // allowlists must carry these or the agent gets 401.
@@ -2867,6 +2975,7 @@ async function startServer() {
   app.use('/api/v1/floor/tables/positions', adminOnly);
   app.use('/api/v1/orders/:id/amend', floorRoles);
   app.use('/api/v1/orders/:id/split', floorRoles);
+  app.use('/api/v1/orders/:id/split-shares', tillRoles);
   app.use('/api/v1/orders/:id/reprint', tillRoles);
   app.use('/api/v1/orders/:id/transfer-table', floorRoles);
   app.use('/api/v1/orders/merge', floorRoles);
@@ -2875,6 +2984,7 @@ async function startServer() {
   app.use('/api/v1/shifts/no-sale', tillRoles);
   app.use('/api/v1/shifts/x-report', tillRoles);
   app.use('/api/v1/shifts/close-z', tillRoles);
+  app.use('/api/v1/shifts/z-print-payload', tillRoles);
   app.use('/api/v1/shifts/current', tillRoles);
   app.use('/api/v1/shifts/drawer-lease', tillRoles);
   app.use('/api/v1/shifts/:id', tillRoles);
@@ -2882,6 +2992,7 @@ async function startServer() {
   app.use('/api/v1/shift-events/sync', tillRoles);
   app.use('/api/v1/hardware/drawer-kick', tillRoles);
   app.use('/api/v1/hardware/network-print', tillRoles);
+  app.use('/api/v1/hardware/printer-pair-save', tillRoles);
   app.use('/api/v1/hardware/print-queue', tillRoles);
   app.use('/api/v1/hardware/scale-parse', tillRoles);
   app.use('/api/v1/hardware/diagnostics', tillRoles);
@@ -3061,8 +3172,20 @@ async function startServer() {
   });
 
   // 1. Session Context
-  app.get('/api/v1/session/context', (_req, res) => {
-    res.json(getPublicContext());
+  app.get('/api/v1/session/context', (req, res) => {
+    const ctx = getPublicContext();
+    // Poll ETag: unchanged snapshot version + same user = 304, so the
+    // 10s visibility poll stops re-downloading ~1.6MB every cycle.
+    // P03: heartbeat status must never hide behind a 304 — the badge
+    // truth (state + age bucket + printer) is part of the ETag, so a
+    // stale/running change always re-downloads on the 10s poll.
+    const hub = (ctx as any).enterprise?.networkSettings?.edgeHubStatus;
+    const hubKey = hub ? `${hub.state}-${Math.floor((hub.heartbeatAgeSec ?? 9999) / 10)}-${hub.printerConnected ? 1 : 0}` : 'none';
+    const etag = `W/"ctx-${ctx.snapshotVersion}-${(ctx as any).user?.id || 'anon'}-${(ctx as any).user?.role || ''}-${hubKey}"`;
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'no-store');
+    if (req.headers['if-none-match'] === etag) { res.status(304).end(); return; }
+    res.json(ctx);
   });
 
   // 2. Dual-Mode Auth (R-16 + Unified 4–6 Digit Individual Staff PIN + Per-Staff/IP R-35 Lockout + Device Sessions)
@@ -3998,7 +4121,7 @@ async function startServer() {
     if (idempotencyKey) {
       const dupZ = db.zReports.find((z) => z.idempotencyKey === idempotencyKey);
       if (dupZ) {
-        res.json({ zReport: dupZ, context: getPublicContext(), idempotentHit: true });
+        res.json({ zReport: dupZ, zPrintPayload: buildMobileZPrintPayload({ zReport: dupZ, branchName: db.branchName }), context: getPublicContext(), idempotentHit: true });
         return;
       }
     }
@@ -4198,7 +4321,7 @@ async function startServer() {
     );
     db.currentShift = null;
     await withTenantLock(getActiveTenantId(), () => saveDbAsync('BLIND_CLOSE_Z_SEALED'));
-    res.json({ zReport: zSnap, context: getPublicContext() });
+    res.json({ zReport: zSnap, zPrintPayload: buildMobileZPrintPayload({ zReport: zSnap, branchName: db.branchName }), context: getPublicContext() });
   });
 
   // Phase 01 — Complete Shift Reconciliation, X-Read, Business-Day Summary & Offline Sync APIs
@@ -4514,6 +4637,38 @@ async function startServer() {
     res.json({ ok: true, shiftId: req.params.id, approvalType, approvedBy: approverName, approvedRole: approverRole, approvedAt: new Date().toISOString() });
   });
 
+  // Z_REPORT server template payload (APK): sealed Z ke tayyar ESC/POS
+  // bytes + preview, wahi web builder. Body: {zReportId?|shiftId?|
+  // shiftNumber?} — khali body par sab se latest sealed Z.
+  app.post('/api/v1/shifts/z-print-payload', (req, res) => {
+    const body = (req.body || {}) as { zReportId?: string; shiftId?: string; shiftNumber?: number };
+    const wanted = String(body.zReportId || body.shiftId || '').trim();
+    const target = wanted
+      ? db.zReports.find(
+          (z) =>
+            z.id === wanted ||
+            `shift-${z.shiftNumber}` === wanted ||
+            `z-${z.shiftNumber}` === wanted ||
+            String(z.shiftNumber) === wanted
+        )
+      : typeof body.shiftNumber === 'number'
+        ? db.zReports.find((z) => z.shiftNumber === body.shiftNumber)
+        : db.zReports[0];
+    if (!target) {
+      res.status(404).json({ error: 'Z_REPORT_NOT_FOUND', message: 'Sealed Z-Report not found.' });
+      return;
+    }
+    try {
+      const payload = buildMobileZPrintPayload({ zReport: target, branchName: db.branchName });
+      res.json({ ok: true, zReport: target, ...payload });
+    } catch (err) {
+      res.status(500).json({
+        error: 'PRINT_PAYLOAD_FAILED',
+        message: err instanceof Error ? err.message : 'Server Z template render failed.',
+      });
+    }
+  });
+
   app.post('/api/v1/shifts/:id/z-reprint', async (req, res) => {
     const target = db.zReports.find((z) => z.id === req.params.id || `shift-${z.shiftNumber}` === req.params.id);
     if (!target) {
@@ -4532,7 +4687,7 @@ async function startServer() {
     target.reprintCount = entry.copyNumber;
     addAudit(actor?.name ?? 'System', actor?.role ?? 'SYSTEM', 'Z_REPORT_REPRINTED', `Audited Z-Report reprint copy #${entry.copyNumber} for Shift #${target.shiftNumber} (USB/COM only, no new seal). Reason: ${entry.reason}`);
     await withTenantLock(getActiveTenantId(), () => saveDbAsync('Z_REPORT_REPRINTED'));
-    res.json({ ok: true, copyNumber: entry.copyNumber, auditEntry: entry, zReport: target, printerRoute: 'USB_COM_ONLY', newSealCreated: false });
+    res.json({ ok: true, copyNumber: entry.copyNumber, auditEntry: entry, zReport: target, zPrintPayload: buildMobileZPrintPayload({ zReport: target, branchName: db.branchName }), printerRoute: 'USB_COM_ONLY', newSealCreated: false });
   });
 
   app.get('/api/v1/business-days/:id/summary', (req, res) => {
@@ -5168,6 +5323,9 @@ async function startServer() {
   app.use('/api/v1/orders', idempotencyGuard);
   app.use('/api/v1/payments', idempotencyGuard);
   app.use('/api/v1/cash/close-z', idempotencyGuard);
+  // Offline khata collection replay: wahi idempotencyKey dobara collect
+  // nahi karega (wahi jawab replay), mukhtalif payload par 409.
+  app.use('/api/v1/customers/collect-due', idempotencyGuard);
 
   app.post('/api/v1/orders', async (req, res) => {
     const {
@@ -5454,6 +5612,13 @@ async function startServer() {
         res.status(404).json({ error: 'PARKED_ORDER_NOT_FOUND', message: 'Bill is no longer open — paid bills cannot be edited.' });
         return;
       }
+      // P01 ek pehchan: ye operation UUID pehle hi is bill par lag chuka
+      // hai (cloud add-on ke baad timeout -> Edge fallback, ya dobara
+      // submit) to delta dobara nahi lagega, KOT dobara nahi niklega.
+      if (idempotencyKey && ((held as { appliedOpUuids?: string[] }).appliedOpUuids || []).includes(idempotencyKey)) {
+        res.json({ order: held, context: getPublicContext(), idempotentHit: true, duplicate: true, kotItems: [], syncConflicts: [] });
+        return;
+      }
       const actor = getCurrentUser();
       if (actor?.role === 'WAITER' && !waiterOwnsOrder(actor, held)) {
         res.status(403).json({ error: 'NOT_YOUR_ORDER', message: 'Ye order kisi aur waiter ka hai — aap sirf apne orders edit kar sakte hain.' });
@@ -5516,6 +5681,10 @@ async function startServer() {
       }
       const kotItems = wasFired ? [...increaseItems, ...cancelItems] : increaseItems;
 
+      if (idempotencyKey) {
+        const heldOps = held as { appliedOpUuids?: string[] };
+        heldOps.appliedOpUuids = Array.from(new Set([...(heldOps.appliedOpUuids || []), idempotencyKey])).slice(-100);
+      }
       held.items = finalItems;
       held.subtotalPaisa = finalItems.reduce(
         (sum, it) => sum + Math.round(it.unitPricePaisa * it.qty) - (it.discountPaisa || 0),
@@ -6039,7 +6208,16 @@ async function startServer() {
       event: 'order:created',
       payload: { orderId: order.id, orderNumber: order.orderNumber, status: order.status },
     });
-    res.json({ order, context: getPublicContext(), syncConflicts });
+    // Single-printer sach: desktop app + connected printer tayyar hai ya
+    // nahi. Nahi hai to mobile app apne Bluetooth/USB printer par KOT
+    // nikaal kar /kot-printed se confirm karegi — KOT queue mein atka
+    // nahi rahega aur desktop baad mein duplicate nahi nikaalega.
+    res.json({
+      order,
+      context: getPublicContext(),
+      syncConflicts,
+      kotPrint: { desktopReady: desktopPrintReady(getActiveTenantId()) },
+    });
   });
 
   app.post('/api/v1/orders/:id/pay-held', tillRoles, async (req, res) => {
@@ -6085,6 +6263,12 @@ async function startServer() {
       corporateEmployeeId?: string;
     };
 
+    if ((order.splitShares || []).some((sh) => sh.status === 'PAID')) {
+      res.status(409).json({ error: 'SPLIT_IN_PROGRESS', message: 'Split shares are partly paid. Pay the remaining shares to close this bill.' });
+      return;
+    }
+    order.splitShares = undefined;
+    order.splitPaidPaisa = undefined;
     const wasHeld = order.status === 'HELD';
     const appliedLoyalty = Math.max(0, Math.round(loyaltyRedeemPaisa || 0));
     // Checkout discount (incl. 100% complimentary) must settle the held bill —
@@ -6349,6 +6533,21 @@ async function startServer() {
     };
     db.kotPrintJobs.push(job);
     if (db.kotPrintJobs.length > 300) db.kotPrintJobs = db.kotPrintJobs.slice(-300);
+    // P02: receipt bhi desktop app ki durable queue mein (ek malik).
+    try {
+      const payload = buildReceiptEscPos(order, db.branchName, db.enterpriseProfile?.legalName || db.branchName);
+      if (payload) {
+        enqueueDesktopOwnerJob({
+          tenantId: getActiveTenantId(),
+          documentType: 'BILL',
+          sourceId: dedupeKey,
+          payload,
+          totalPaisa: order.totalPaisa,
+        });
+      }
+    } catch {
+      // Mirror fail ho to asal queue job mehfooz hai.
+    }
     addAudit(getCurrentUser()?.name || 'Till', getCurrentUser()?.role || 'CASHIER', 'RECEIPT_PRINT_QUEUED', `Receipt for ${order.orderNumber} queued on Print Station.`, 'INFO');
     await withTenantLock(getActiveTenantId(), () => saveDbAsync('RECEIPT_PRINT_QUEUED'));
     res.json({ job });
@@ -6799,6 +6998,147 @@ async function startServer() {
       return;
     }
     res.json({ mode, items: order.items });
+  });
+
+  // C4 asal split: shares final payable (totalPaisa) par bante hain, har
+  // hissa alag pay hota hai. Sab pay hon to order PAID + journal ek dafa.
+  app.post('/api/v1/orders/:id/split-shares', requireModule('M-03'), async (req, res) => {
+    const order = db.orders.find((o) => o.id === req.params.id);
+    if (!order) { res.status(404).json({ error: 'ORDER_NOT_FOUND' }); return; }
+    if (order.status === 'PAID' || order.status === 'VOIDED' || order.status === 'REFUNDED') {
+      res.status(409).json({ error: 'ORDER_NOT_SPLITTABLE', message: `Order ${order.orderNumber} is already ${order.status}.` });
+      return;
+    }
+    const guestCount = Math.max(2, Math.min(12, Math.floor(Number(req.body?.guestCount) || 2)));
+    const existing = order.splitShares || [];
+    const paidExisting = existing.filter((sh) => sh.status === 'PAID');
+    if (paidExisting.length > 0) {
+      if (existing.length === guestCount) {
+        res.json({ splitShares: existing, order, context: getPublicContext() });
+        return;
+      }
+      res.status(409).json({ error: 'SPLIT_IN_PROGRESS', message: 'Some split shares are already paid. Pay the remaining shares; the split cannot be changed now.' });
+      return;
+    }
+    if (!(order.totalPaisa > 0)) {
+      res.status(409).json({ error: 'ORDER_NOT_SPLITTABLE', message: 'A zero-value bill cannot be split.' });
+      return;
+    }
+    const amounts = splitNWayPaisa(order.totalPaisa, guestCount);
+    order.splitShares = amounts.map((amountPaisa, idx) => ({
+      id: `share-${idx + 1}`,
+      label: `Guest ${idx + 1}`,
+      amountPaisa,
+      status: 'UNPAID' as const,
+    }));
+    order.splitPaidPaisa = 0;
+    addAudit(getCurrentUser()?.name ?? 'System', getCurrentUser()?.role ?? 'SYSTEM', 'ORDER_SPLIT_CREATED',
+      `Split ${order.orderNumber} into ${guestCount} shares of final payable.`);
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('ORDER_SPLIT_CREATED'));
+    res.json({ splitShares: order.splitShares, order, context: getPublicContext() });
+  });
+
+  app.post('/api/v1/orders/:id/split-shares/cancel', requireModule('M-03'), async (req, res) => {
+    const order = db.orders.find((o) => o.id === req.params.id);
+    if (!order) { res.status(404).json({ error: 'ORDER_NOT_FOUND' }); return; }
+    if ((order.splitShares || []).some((sh) => sh.status === 'PAID')) {
+      res.status(409).json({ error: 'SPLIT_IN_PROGRESS', message: 'Paid split shares exist; the split cannot be cancelled.' });
+      return;
+    }
+    order.splitShares = undefined;
+    order.splitPaidPaisa = undefined;
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync('ORDER_SPLIT_CANCELLED'));
+    res.json({ order, context: getPublicContext() });
+  });
+
+  app.post('/api/v1/orders/:id/split-shares/:shareId/pay', requireModule('M-03'), async (req, res) => {
+    const order = db.orders.find((o) => o.id === req.params.id);
+    if (!order) { res.status(404).json({ error: 'ORDER_NOT_FOUND' }); return; }
+    const share = (order.splitShares || []).find((sh) => sh.id === req.params.shareId);
+    if (!share) { res.status(404).json({ error: 'SPLIT_SHARE_NOT_FOUND', message: 'Create the split shares first.' }); return; }
+    if (share.status === 'PAID') {
+      res.json({ order, splitShares: order.splitShares, duplicate: true, idempotentHit: true, context: getPublicContext() });
+      return;
+    }
+    if (order.status === 'PAID' || order.status === 'VOIDED' || order.status === 'REFUNDED') {
+      res.status(409).json({ error: 'ORDER_NOT_PAYABLE', message: `Order ${order.orderNumber} is already ${order.status}.` });
+      return;
+    }
+    const tenders = (req.body?.tenders || []) as TenderLine[];
+    const managerPin = req.body?.managerPin as string | undefined;
+    const overrideMgr = verifyManagerOrOwnerPin(managerPin);
+    const tenderPlan = validateAndPlanTenderMutations({
+      tenders,
+      totalPaisa: share.amountPaisa,
+      appliedLoyalty: 0,
+      customerId: order.customerId,
+      corporateId: order.corporateId,
+      corporateEmployeeId: order.corporateEmployeeId,
+      customers: db.customers,
+      giftCards: db.giftCards,
+      corporates: db.corporates,
+      m07Active: isModuleActive('M-07'),
+      udhaarManagerOverride: overrideMgr ? { verified: true, managerName: overrideMgr.name } : undefined,
+    });
+    if (!tenderPlan.ok) {
+      res.status(tenderPlan.status).json({ error: tenderPlan.error, message: tenderPlan.message });
+      return;
+    }
+    tenderPlan.commit();
+    share.tenders = stampTenderBankAccounts(tenders);
+    share.changeDuePaisa = Math.max(0, tenderPlan.paidSum - share.amountPaisa);
+    share.status = 'PAID';
+    share.paidAt = new Date().toISOString();
+    share.paidByName = getCurrentUser()?.name ?? 'Till';
+    const shares = order.splitShares || [];
+    order.splitPaidPaisa = shares.filter((sh) => sh.status === 'PAID').reduce((sum, sh) => sum + sh.amountPaisa, 0);
+    order.tenders = shares.flatMap((sh) => sh.tenders || []);
+    order.changeDuePaisa = shares.reduce((sum, sh) => sum + (sh.changeDuePaisa || 0), 0);
+    const allPaid = shares.every((sh) => sh.status === 'PAID');
+    addAudit(share.paidByName, getCurrentUser()?.role ?? 'CASHIER', 'ORDER_SPLIT_SHARE_PAID',
+      `${order.orderNumber} ${share.label} share paid; ${order.splitPaidPaisa}/${order.totalPaisa} paisa collected.`);
+    if (allPaid) {
+      const wasHeld = order.status === 'HELD';
+      order.status = 'PAID';
+      order.paidAt = new Date().toISOString();
+      const fiscal = resolveFiscalStamp(order.orderNumber.replace('#', ''));
+      order.fiscalInvoiceNo = fiscal.fiscalInvoiceNo;
+      order.fiscalProvider = fiscal.fiscalProvider;
+      enqueueFiscalSync(order, fiscal.fiscalModuleId);
+      if (wasHeld) depleteOrderInventory(order.items, order.channel, order.orderNumber, false);
+      if (order.tableId) {
+        const tbl = db.tables.find((t) => t.id === order.tableId);
+        if (tbl) {
+          tbl.status = 'FREE'; tbl.activeOrderId = undefined; tbl.billPaisa = undefined;
+          tbl.guestsCount = undefined; tbl.occupiedSeatNos = undefined; tbl.seatedMinutes = undefined;
+          tbl.qrApprovalPending = false;
+        }
+      }
+      const journalLines: JournalEntry['lines'] = [];
+      let rem = order.totalPaisa;
+      for (const t of order.tenders) {
+        const applied = Math.min(t.amountPaisa, rem);
+        if (applied <= 0) continue;
+        rem -= applied;
+        if (t.method === 'CASH') journalLines.push({ accountCode: '1001', accountName: 'Cash in Till Drawer', debitPaisa: applied, creditPaisa: 0 });
+        else if (t.method === 'UDHAAR' || t.method === 'CORPORATE_KHATA') journalLines.push({ accountCode: '1101', accountName: 'Accounts Receivable (Khata)', debitPaisa: applied, creditPaisa: 0 });
+        else if (t.method === 'GIFT_CARD') journalLines.push({ accountCode: '2305', accountName: 'Gift Card Liability Redeemed', debitPaisa: applied, creditPaisa: 0 });
+        else journalLines.push(tenderJournalLine(t, applied));
+      }
+      const taxTotal = Math.max(0, order.taxPaisa || 0);
+      journalLines.push({ accountCode: '4001', accountName: 'Food & Beverage Revenue', debitPaisa: 0, creditPaisa: Math.max(0, order.totalPaisa - taxTotal) });
+      if (taxTotal > 0) {
+        const cashTax = Math.min(taxTotal, Math.max(0, order.cashTaxPaisa || 0));
+        const digitalTax = taxTotal - cashTax;
+        if (cashTax > 0) journalLines.push({ accountCode: '2210-CASH', accountName: 'Output Tax Payable (Cash)', debitPaisa: 0, creditPaisa: cashTax });
+        if (digitalTax > 0) journalLines.push({ accountCode: '2210-DIGITAL', accountName: 'Output Tax Payable (Digital)', debitPaisa: 0, creditPaisa: digitalTax });
+      }
+      addBalancedJournal(`ORD-${order.orderNumber}`, 'Core POS Settlement', `Settled ${order.orderNumber} via split shares`, journalLines);
+      postOrderRecipeCogsToGl(order.orderNumber, order.channel, order.items);
+      voidDuplicateOpenOrders(order, share.paidByName, getCurrentUser()?.role ?? 'CASHIER');
+    }
+    await withTenantLock(getActiveTenantId(), () => saveDbAsync(allPaid ? 'ORDER_PAID_SPLIT' : 'ORDER_SPLIT_SHARE_PAID'));
+    res.json({ order, splitShares: shares, allPaid, remainingPaisa: Math.max(0, order.totalPaisa - (order.splitPaidPaisa || 0)), context: getPublicContext() });
   });
 
   app.post('/api/v1/orders/:id/transfer-table', requireModule('M-02'), (req, res) => {
@@ -10526,56 +10866,76 @@ async function startServer() {
         });
         if (result.created.length > 0 || result.updated.length > 0) {
           await saveDbAsync('EDGE_ORDER_SYNC');
-          for (const order of [...result.created, ...result.updated]) {
-            try {
-              await recordNormalizedPosTransaction({
+        }
+        // P01 ack = poora saboot: order + payment + stock + GL +
+        // normalized SQL. Normalized record har result ke liye dobara
+        // try hota hai (duplicate/conflict par bhi, idempotent upsert),
+        // taake pehle fail hua ack retry par mukammal ho sake. Koi hissa
+        // fail ho to ack.complete=false aur error ACK_INCOMPLETE — agent
+        // local copy mehfooz rakhega, khamoshi se synced nahi manega.
+        for (const r of result.results) {
+          if (!r.cloudOrderId || !r.ack) continue;
+          const order = db.orders.find((o) => o.id === r.cloudOrderId);
+          if (!order) {
+            r.ack.complete = false;
+            if (!r.error) r.error = 'ACK_INCOMPLETE';
+            continue;
+          }
+          try {
+            await recordNormalizedPosTransaction({
+              tenantId: auth.tenantId,
+              order: {
+                id: order.id,
                 tenantId: auth.tenantId,
-                order: {
-                  id: order.id,
-                  tenantId: auth.tenantId,
-                  branchId: auth.station.branchId || auth.tenantId,
-                  orderNumber: order.orderNumber,
-                  channel: order.channel,
-                  status: order.status,
-                  tableId: order.tableId ?? null,
-                  customerId: order.customerId ?? null,
-                  subtotalPaisa: order.subtotalPaisa,
-                  discountPaisa: order.discountPaisa,
-                  taxPaisa: order.taxPaisa,
-                  serviceChargePaisa: order.serviceChargePaisa || 0,
-                  tipPaisa: order.tipPaisa || 0,
-                  totalPaisa: order.totalPaisa,
-                  createdAt: order.createdAt,
-                },
-                items: order.items.map((it, idx) => ({
-                  id: `${order.id}_it_${idx + 1}`,
-                  orderId: order.id,
-                  menuItemId: it.itemId,
-                  name: it.name,
-                  qty: it.qty,
-                  unitPricePaisa: it.unitPricePaisa,
-                  lineTotalPaisa: Math.round(it.unitPricePaisa * it.qty),
-                  modifiers: it.modifiers || [],
-                })),
-                payments: (order.tenders || []).map((t, idx) => ({
-                  id: `${order.id}_pay_${idx + 1}`,
-                  orderId: order.id,
-                  method: t.method,
-                  amountPaisa: t.amountPaisa,
-                  reference: t.reference || null,
-                  status: order.status === 'PAID' ? 'CAPTURED' : 'PENDING',
-                })),
-              });
-            } catch (normErr) {
-              // Governing tenant snapshot already persisted above; a
-              // normalized-ledger miss is logged, never a fake sync failure
-              // that would make the agent re-push a settled order.
-              logJson('ERROR', 'edge_sync_normalized_record_failed', {
-                tenantId: auth.tenantId,
+                branchId: auth.station.branchId || auth.tenantId,
+                orderNumber: order.orderNumber,
+                channel: order.channel,
+                status: order.status,
+                tableId: order.tableId ?? null,
+                customerId: order.customerId ?? null,
+                subtotalPaisa: order.subtotalPaisa,
+                discountPaisa: order.discountPaisa,
+                taxPaisa: order.taxPaisa,
+                serviceChargePaisa: order.serviceChargePaisa || 0,
+                tipPaisa: order.tipPaisa || 0,
+                totalPaisa: order.totalPaisa,
+                createdAt: order.createdAt,
+              },
+              items: order.items.map((it, idx) => ({
+                id: `${order.id}_it_${idx + 1}`,
                 orderId: order.id,
-                error: normErr instanceof Error ? normErr.message : String(normErr),
-              });
-            }
+                menuItemId: it.itemId,
+                name: it.name,
+                qty: it.qty,
+                unitPricePaisa: it.unitPricePaisa,
+                lineTotalPaisa: Math.round(it.unitPricePaisa * it.qty),
+                modifiers: it.modifiers || [],
+              })),
+              payments: (order.tenders || []).map((t, idx) => ({
+                id: `${order.id}_pay_${idx + 1}`,
+                orderId: order.id,
+                method: t.method,
+                amountPaisa: t.amountPaisa,
+                reference: t.reference || null,
+                status: order.status === 'PAID' ? 'CAPTURED' : 'PENDING',
+              })),
+            });
+            r.ack.normalized = true;
+          } catch (normErr) {
+            r.ack.normalized = false;
+            logJson('ERROR', 'edge_sync_normalized_record_failed', {
+              tenantId: auth.tenantId,
+              orderId: order.id,
+              error: normErr instanceof Error ? normErr.message : String(normErr),
+            });
+          }
+          r.ack.complete =
+            r.ack.order && r.ack.payment && r.ack.stock && r.ack.gl && r.ack.normalized && !r.error;
+          if (!r.ack.complete && !r.error) {
+            r.error = 'ACK_INCOMPLETE';
+            r.message = 'Cloud ack incomplete (order/payment/stock/GL/normalized); local copy stays queued for retry.';
+          }
+          if (result.created.includes(order) || result.updated.includes(order)) {
             void appendTenantDeltaEvent({
               tenantId: auth.tenantId,
               entityType: 'ORDER',
@@ -10588,7 +10948,7 @@ async function startServer() {
         return result;
       });
       res.json({
-        ok: true,
+        ok: outcome.results.every((r) => !r.error && r.ack?.complete !== false),
         tenantId: auth.tenantId,
         branchId: auth.station.branchId,
         stationId: auth.station.id,
@@ -12347,6 +12707,47 @@ async function startServer() {
     });
   }
 
+  // Cashier printer pairing from the POS side menu (owner 2026-12-19):
+  // a till-role user may save ONLY the Bluetooth device name for an
+  // existing printer slot, so re-pairing never needs Admin. Every
+  // other business-profile field stays admin-only.
+  app.post('/api/v1/hardware/printer-pair-save', (req, res) => {
+    const { printerId, bluetoothPrinterName } = (req.body || {}) as {
+      printerId?: string;
+      bluetoothPrinterName?: string;
+    };
+    const cleanName = String(bluetoothPrinterName || '').trim().slice(0, 80);
+    if (!printerId || !cleanName || /[\u0000-\u001f\u007f]/.test(cleanName)) {
+      res.status(400).json({ ok: false, error: 'PRINTER_NAME_REQUIRED', message: 'Printer name is required.' });
+      return;
+    }
+    const tid = getActiveTenantId();
+    const current = getTenantProfile(tid);
+    const printers = Array.isArray(current.printers) ? current.printers : [];
+    const target = printers.find((p) => p.id === printerId);
+    if (!target) {
+      res.status(404).json({ ok: false, error: 'PRINTER_NOT_FOUND', message: 'Printer slot not found.' });
+      return;
+    }
+    if (target.transport !== 'BLUETOOTH') {
+      res.status(400).json({ ok: false, error: 'PRINTER_NOT_BLUETOOTH', message: 'Only a Bluetooth printer slot can save a paired device name.' });
+      return;
+    }
+    const nextPrinters = printers.map((p) => (p.id === printerId ? { ...p, bluetoothPrinterName: cleanName } : p));
+    const kitchens = (Array.isArray(current.kitchens) ? current.kitchens : []).map((k) =>
+      k.printerId === printerId ? { ...k, bluetoothPrinterName: cleanName } : k
+    );
+    db.enterpriseProfile = { ...current, printers: nextPrinters, kitchens };
+    saveDb();
+    addAudit(
+      getCurrentUser()?.name ?? 'System',
+      getCurrentUser()?.role ?? 'SYSTEM',
+      'PRINTER_PAIRED_FROM_POS',
+      `Paired Bluetooth printer ${cleanName} for ${target.name} from the POS side menu.`
+    );
+    res.json({ ok: true, printerId, bluetoothPrinterName: cleanName, printers: nextPrinters });
+  });
+
   app.post('/api/v1/hardware/network-print', async (req, res) => {
     const { host, port = 9100, bytesBase64, label } = (req.body || {}) as {
       host?: string;
@@ -12620,9 +13021,74 @@ async function startServer() {
   app.post('/api/v1/orders/:id/reprint-kot', (req, res) => {
     const ord = (db.orders || []).find((o: { id?: string }) => o.id === req.params.id) as any;
     if (!ord) { res.status(404).json({ error: 'ORDER_NOT_FOUND' }); return; }
+    // Single Bluetooth printer mobile par connected hai aur desktop app
+    // print ke liye tayyar nahi (band hai ya koi slot connected nahi):
+    // KOT queue mein mat daalo — mobile wahi printer par nikaale, phir
+    // /kot-printed confirm kare. Warna KOT QUEUED atka rehta tha aur
+    // "KOT queued" ka jhoota toast aata tha (live 2026-12-19, 28 jobs).
+    const mobilePrinterConnected = (req.body as { mobilePrinterConnected?: boolean })?.mobilePrinterConnected === true;
+    if (mobilePrinterConnected && !desktopPrintReady(getActiveTenantId())) {
+      res.json({ ok: true, printOnMobile: true, queued: 0, jobs: [], reason: 'DESKTOP_PRINT_NOT_READY' });
+      return;
+    }
     const jobs = enqueueKotPrintJobs({ orderId: ord.id, orderNumber: ord.orderNumber, channel: ord.channel, tableName: ord.tableName, waiterOrCashier: getCurrentUser()?.name ?? ord.waiterName ?? 'System', orderNote: ord.orderNote }, ord.items || [], true);
     saveDb('KOT_REPRINT_QUEUED');
-    res.json({ ok: true, queued: jobs.length, jobs: jobs.map((j) => j.id) });
+    res.json({ ok: true, printOnMobile: false, queued: jobs.length, jobs: jobs.map((j) => j.id) });
+  });
+
+  // Mobile printer ne KOT nikaal diya: wahi order ke QUEUED KOT jobs
+  // PRINTED/ACKED kar do taake desktop app baad mein duplicate na
+  // nikaale. CLAIMED job ko haath nahi lagta.
+  app.post('/api/v1/orders/:id/kot-printed', (req, res) => {
+    const ord = (db.orders || []).find((o: { id?: string }) => o.id === req.params.id) as any;
+    if (!ord) { res.status(404).json({ error: 'ORDER_NOT_FOUND' }); return; }
+    if (!Array.isArray(db.kotPrintJobs)) db.kotPrintJobs = [];
+    const now = new Date().toISOString();
+    let marked = 0;
+    for (const job of db.kotPrintJobs) {
+      if (job.orderId !== ord.id || job.status !== 'QUEUED') continue;
+      job.status = 'PRINTED';
+      job.printedAt = now;
+      job.printedOnPrinter = `Mobile printer (${getCurrentUser()?.name ?? 'Staff'})`;
+      job.updatedAt = now;
+      marked += 1;
+    }
+    const settled = settleMobilePrintedKotJobs(getActiveTenantId(), ord.id);
+    if (marked > 0 || settled > 0) saveDb('KOT_PRINTED_MOBILE');
+    res.json({ ok: true, marked, settled });
+  });
+
+  // Mobile APK print: template server wala hi hoga (Assad 2026-12-19).
+  // APK apna layout nahi banati — server wahi builders chalata hai jo web
+  // chalata hai, tenant ki saved branding + Print Designer template ke
+  // sath, aur tayyar ESC/POS bytes + wahi preview bhej deta hai. APK sirf
+  // wohi bytes Bluetooth/USB printer ko bhejti hai.
+  app.post('/api/v1/orders/:id/print-payload', (req, res) => {
+    const ord = (db.orders || []).find((o: { id?: string }) => o.id === req.params.id) as any;
+    if (!ord) { res.status(404).json({ error: 'ORDER_NOT_FOUND' }); return; }
+    const rawType = String((req.body as { documentType?: string })?.documentType || 'RECEIPT').toUpperCase();
+    const documentType: MobilePrintDocumentType =
+      rawType === 'KOT' ? 'KOT' : rawType === 'PRE_BILL' || rawType === 'PREBILL' ? 'PRE_BILL' : 'RECEIPT';
+    const table = (db.tables || []).find(
+      (t: { id?: string; name?: string }) => t.id === ord.tableId || (ord.tableName && t.name === ord.tableName)
+    ) as { section?: string; zone?: string } | undefined;
+    try {
+      const payload = buildMobilePrintPayload({
+        order: ord,
+        branchName: db.branchName,
+        businessProfile: resolveBusinessProfile(db),
+        enterpriseProfile: db.enterpriseProfile,
+        documentType,
+        waiterOrCashier: getCurrentUser()?.name ?? ord.waiterName ?? 'Staff',
+        tableLocation: table?.section || table?.zone,
+      });
+      res.json({ ok: true, orderId: ord.id, orderNumber: ord.orderNumber, ...payload });
+    } catch (err) {
+      res.status(500).json({
+        error: 'PRINT_PAYLOAD_FAILED',
+        message: err instanceof Error ? err.message : 'Server print template render failed.',
+      });
+    }
   });
 
   app.get('/api/v1/hardware/print-station/jobs', (_req, res) => {
@@ -12637,6 +13103,17 @@ async function startServer() {
 
   app.post('/api/v1/hardware/print-station/claim', (req, res) => {
     const stationId = String((req.body || {}).stationId || 'cashier').slice(0, 80);
+    // P02 print ka ek malik: desktop app chal raha ho to browser station
+    // claim band hai — wahi job desktop app print karega, duplicate band.
+    // Agent band ho to legacy browser rasta KOT bachata hai.
+    if (desktopAgentRunning(getActiveTenantId())) {
+      res.json({
+        job: null,
+        printOwner: 'DESKTOP_APP',
+        waitingReason: 'Printer desktop app se chal raha hai — browser print band hai.',
+      });
+      return;
+    }
     const jobs = getKotPrintJobs();
     // A terminal only claims a Bluetooth KOT when that printer is connected
     // on it; otherwise the job waits QUEUED instead of burning attempts.
@@ -12819,6 +13296,32 @@ async function startServer() {
         if (typeof addAudit === 'function') {
           addAudit(action, 'HARDWARE', 'print-core', details, 'INFO', u?.name || 'System');
         }
+      },
+      // P02: desktop app ack/fail par wahi kotPrintJobs record update —
+      // ek job, ek record, dono queue mein sach ek.
+      onAgentJobSettled: (sourceId, outcome, errorMessage) => {
+        if (!Array.isArray(db.kotPrintJobs)) return;
+        const job = db.kotPrintJobs.find((j) => j.dedupeKey === sourceId);
+        if (!job) return;
+        const now = new Date().toISOString();
+        if (outcome === 'ACKED') {
+          job.status = 'PRINTED';
+          job.printedAt = now;
+          job.lastError = undefined;
+          job.outcomeUnknown = false;
+          job.printStatusMessage = 'Printed by desktop app';
+        } else if (outcome === 'UNKNOWN') {
+          job.status = 'FAILED';
+          job.outcomeUnknown = true;
+          job.lastError = String(errorMessage || 'Print outcome unknown — paper check karein').slice(0, 300);
+        } else {
+          job.lastError = String(errorMessage || 'Desktop app print failed').slice(0, 300);
+          job.status = 'QUEUED';
+        }
+        job.claimedBy = undefined;
+        job.claimedAt = undefined;
+        job.updatedAt = now;
+        saveDb(outcome === 'ACKED' ? 'KOT_PRINTED_DESKTOP' : 'KOT_PRINT_DESKTOP_SETTLED');
       },
     })
   );

@@ -51,9 +51,12 @@ import { setActiveCurrency } from './utils/money.ts';
 import type { ModuleId, SystemContextPayload } from './types/rektrs.ts';
 import { safeLazy } from './lib/safe-lazy.ts';
 import { clearOfflineContext, loadOfflineContext, saveOfflineContext } from './lib/offline-context.ts';
+import { screenMode } from './lib/screen-mode.ts';
+import { clockSkew } from './lib/offline-money.ts';
 import { AuthLockScreen } from './components/AuthLockScreen.tsx';
 import { RealtimeNotificationBell } from './components/RealtimeNotificationBell.tsx';
 import { PrintStationRunner } from './components/PrintStationRunner.tsx';
+import { PosPrinterPairPanel } from './components/PosPrinterPairPanel.tsx';
 import { TillWorkspace } from './components/TillWorkspace.tsx';
 import { KdsWorkspace } from './components/KdsWorkspace.tsx';
 import { FloorAndWaitlistView } from './components/FloorAndWaitlistView.tsx';
@@ -184,6 +187,9 @@ export default function App(props: LivePosEmbedProps = {}) {
 
   // POS Rail navigation
   const [posRoute, setPosRoute] = useState<PosRoute>(initialPosRoute || 'TILL');
+  // Cashier printer pairing from the POS side menu (owner 2026-12-19):
+  // re-pair/reconnect without going into Admin.
+  const [printerPanelOpen, setPrinterPanelOpen] = useState(false);
   const [preselectedTableId, setPreselectedTableId] = useState<string | null>(null);
   const [preselectSplit, setPreselectSplit] = useState(false);
 
@@ -193,6 +199,9 @@ export default function App(props: LivePosEmbedProps = {}) {
 
   // Offline Edge Bridge Outbox Simulation
   const [offlineMode, setOfflineMode] = useState(false);
+  const offlineModeRef = useRef(offlineMode);
+  offlineModeRef.current = offlineMode;
+  const replayRef = useRef<() => Promise<void>>(async () => {});
   const hardwareState = useHardwareHub();
   // KDS on/off persists on the server (Business Settings / Hardware).
   // Sync it into this terminal on load/refresh so KDS never reappears
@@ -275,11 +284,18 @@ export default function App(props: LivePosEmbedProps = {}) {
     }
   });
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [clockSkewWarning, setClockSkewWarning] = useState<string | null>(null);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
 
   // Feature-module switches drive sidebar visibility: a department whose
   // features are all switched off disappears from the menu entirely.
   const [enabledFeatureIds, setEnabledFeatureIds] = useState<string[] | null>(null);
+  // P03 status age tick — hooks before every early return (React #310).
+  const [, setStatusTick] = useState(0);
+  useEffect(() => {
+    const t = window.setInterval(() => setStatusTick((v) => v + 1), 5000);
+    return () => window.clearInterval(t);
+  }, []);
   // Fullscreen hooks MUST stay before every early return (React #310).
   const [isFullscreen, setIsFullscreen] = useState(false);
   useEffect(() => { const f=()=>setIsFullscreen(Boolean(document.fullscreenElement)); document.addEventListener('fullscreenchange',f); return ()=>document.removeEventListener('fullscreenchange',f); },[]);
@@ -324,13 +340,27 @@ export default function App(props: LivePosEmbedProps = {}) {
     }
   });
 
+  const contextEtagRef = useRef<string | null>(null);
+  const contextInFlightRef = useRef(false);
   const fetchContext = useCallback(async () => {
+    if (contextInFlightRef.current) return;
+    contextInFlightRef.current = true;
     try {
-      const res = await fetch('/api/v1/session/context', { cache: 'no-store', credentials: 'include', signal: AbortSignal.timeout(10000) });
+      const res = await fetch('/api/v1/session/context', { cache: 'no-store', credentials: 'include', signal: AbortSignal.timeout(20000), headers: contextEtagRef.current ? { 'If-None-Match': contextEtagRef.current } : undefined });
+      if (res.status === 304) { setOfflineMode(false); return; }
       if (!res.ok) throw new Error(`context HTTP ${res.status}`);
+      contextEtagRef.current = res.headers.get('etag');
       const data = (await res.json()) as SystemContextPayload;
       setActiveCurrency(data.currency);
       setCtx(data);
+      // A successful context poll IS proof the server is reachable
+      // (owner 2026-12-18 21:51: orders #1052-#1054 FIRED and KOTs
+      // acked PRINTED while the badge still said LAN Offline).
+      // Never keep showing LAN Offline while context loads fine.
+      if (offlineModeRef.current) {
+        setOfflineMode(false);
+        void replayRef.current();
+      }
       // Offline same-address refresh: keep the trimmed signed-in
       // context (menu/tables/Edge Hub) on this device; a locked or
       // logged-out answer clears it so cache never resurrects a session.
@@ -350,6 +380,7 @@ export default function App(props: LivePosEmbedProps = {}) {
         window.setTimeout(() => setSyncNotice(null), 8000);
       }
     } finally {
+      contextInFlightRef.current = false;
       setLoading(false);
     }
   }, []);
@@ -361,7 +392,7 @@ export default function App(props: LivePosEmbedProps = {}) {
     if (!ctx?.user) return;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') void fetchContext();
-    }, 5_000);
+    }, 10_000);
     const onWake = () => {
       if (document.visibilityState === 'visible') void fetchContext();
     };
@@ -499,9 +530,6 @@ export default function App(props: LivePosEmbedProps = {}) {
   // "online" while every order hangs. Watchdog probes the server; a failed
   // probe flips offline mode (orders queue + KOT prints locally), and a
   // successful probe after offline auto-replays the outbox.
-  const offlineModeRef = useRef(offlineMode);
-  offlineModeRef.current = offlineMode;
-  const replayRef = useRef<() => Promise<void>>(async () => {});
   useEffect(() => {
     // Owner report 2026-12-18: system showed OFFLINE right after login on
     // mobile while heartbeat/session were 200 on the server. One failed
@@ -516,30 +544,49 @@ export default function App(props: LivePosEmbedProps = {}) {
       probing = true;
       try {
         const abort = new AbortController();
-        const t = window.setTimeout(() => abort.abort(), 4000);
+        const t = window.setTimeout(() => abort.abort(), 8000);
         const res = await fetch('/api/v1/health', { signal: abort.signal, cache: 'no-store', credentials: 'include' });
         window.clearTimeout(t);
         if (res.ok) {
           consecutiveFailures = 0;
+          // P07 clock skew: terminal ghari server se >5 min alag ho to
+          // saaf warning — shift/business-day ghalat ho sakta hai.
+          try {
+            const health = await res.clone().json().catch(() => null);
+            const skew = clockSkew(health?.timestamp, Date.now());
+            setClockSkewWarning(skew.warning
+              ? `Clock warning: this terminal clock is ${Math.round(Math.abs(skew.skewMs) / 60000)} minutes ${skew.skewMs > 0 ? 'ahead of' : 'behind'} server time. Fix the device clock — shift and business day can go wrong.`
+              : null);
+          } catch { /* health body optional */ }
           if (offlineModeRef.current) {
             setOfflineMode(false);
             await replayRef.current();
           }
         } else if (res.status >= 502) {
           consecutiveFailures += 1;
-          if (consecutiveFailures >= 2) setOfflineMode(true);
+          if (consecutiveFailures >= 3) setOfflineMode(true);
+        } else {
+          // Any other HTTP answer (401/403/404 from a stale shell)
+          // still proves the server is reachable — the old code
+          // neither cleared nor counted it, so LAN Offline could
+          // stick forever while orders and prints flowed fine.
+          consecutiveFailures = 0;
+          if (offlineModeRef.current) {
+            setOfflineMode(false);
+            await replayRef.current();
+          }
         }
       } catch {
         consecutiveFailures += 1;
         const browserOffline = typeof navigator !== 'undefined' && !navigator.onLine;
-        if (browserOffline || consecutiveFailures >= 2) setOfflineMode(true);
+        if (browserOffline || consecutiveFailures >= 3) setOfflineMode(true);
       } finally {
         probing = false;
       }
     };
     const onOffline = () => { void probeServer(); };
     const onOnline = () => { void probeServer(); };
-    const onUnreachable = () => setOfflineMode(true);
+    const onUnreachable = () => { void probeServer(); };
     const onReachable = () => { consecutiveFailures = 0; if (offlineModeRef.current) setOfflineMode(false); void replayRef.current(); };
     void probeServer();
     window.addEventListener('offline', onOffline);
@@ -560,7 +607,7 @@ export default function App(props: LivePosEmbedProps = {}) {
   // showing LAN Offline while realtime is CONNECTED.
   useEffect(() => {
     if (sseStatus === 'CONNECTED') { if (offlineModeRef.current) setOfflineMode(false); void replayRef.current(); }
-  }, [sseStatus]);
+  }, [sseStatus, offlineMode]);
 
   // Toggle LAN Offline Edge Bridge & deterministically replay outbox on reconnect
   const toggleOfflineBridge = async () => {
@@ -583,6 +630,27 @@ export default function App(props: LivePosEmbedProps = {}) {
       const allConflicts: string[] = [];
       for (const payload of offlineOutbox) {
         try {
+          // P07 provisional Z: final Z server se banta hai, ginti wahi
+          // jo offline li gayi thi (idempotencyKey ek hi).
+          if ((payload as any).mode === 'CLOSE_Z') {
+            const zRes = await fetch('/api/v1/shifts/close-z', {
+              signal: AbortSignal.timeout(30000),
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify((payload as any).closeZBody || {}),
+            });
+            if (zRes.ok) {
+              const d = await zRes.json().catch(() => ({}));
+              syncedCount++;
+              if (d.context) setCtx(d.context);
+              allConflicts.push('Provisional Z final Z se mil gaya — shift sealed.');
+            } else {
+              const errData = await zRes.json().catch(() => ({}));
+              allConflicts.push(errData.message || `Provisional Z rejected (HTTP ${zRes.status})`);
+              remaining.push({ ...payload, syncAttempts: Number((payload as any).syncAttempts || 0) + 1, syncLastError: errData.message || `HTTP ${zRes.status}`, syncLastTryAt: new Date().toISOString() });
+            }
+            continue;
+          }
           const replayToken = ctx?.offlineReplayToken;
           // A queued payment for a held bill must settle THAT bill — posting
           // it as a new order leaves the held order standing and double-prints.
@@ -602,9 +670,9 @@ export default function App(props: LivePosEmbedProps = {}) {
                   sig(o.items) === sig((payload as any).items))?.id
               : undefined;
           const res = heldId
-            ? await fetch(`/api/v1/orders/${heldId}/pay-held`, { signal: AbortSignal.timeout(15000),
+            ? await fetch(`/api/v1/orders/${heldId}/pay-held`, { signal: AbortSignal.timeout(30000),
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', 'X-Offline-Replay': '1' },
                 body: JSON.stringify({
                   tenders: (payload as any).tenders || [],
                   discountPaisa: (payload as any).discountPaisa || 0,
@@ -621,7 +689,7 @@ export default function App(props: LivePosEmbedProps = {}) {
                   idempotencyKey: (payload as any).idempotencyKey || undefined,
                 }),
               })
-            : await fetch('/api/v1/orders', { signal: AbortSignal.timeout(15000),
+            : await fetch('/api/v1/orders', { signal: AbortSignal.timeout(30000),
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -963,6 +1031,67 @@ export default function App(props: LivePosEmbedProps = {}) {
             : surface;
 
   const isTerminalRole = role === 'WAITER' || role === 'KITCHEN' || role === 'CASHIER';
+  // P03 status ka ek sach (owner 2026-12-19): ONE server heartbeat
+  // truth on every surface — cashier header, waiter terminal bar,
+  // tenant bar. Printer truth = desktop app device reports on the
+  // server, never this browser's own Bluetooth state. Age ticks
+  // locally from lastHeartbeatAt so "kitni dair pehle" is always
+  // honest even between the 10s context polls; stale is amber,
+  // purana green kabhi nahi.
+  const edgeHubStatus = ctx.enterprise?.networkSettings?.edgeHubStatus;
+  const hubAgeSec = edgeHubStatus?.lastHeartbeatAt
+    ? Math.max(0, Math.round((Date.now() - Date.parse(edgeHubStatus.lastHeartbeatAt)) / 1000))
+    : edgeHubStatus?.heartbeatAgeSec ?? null;
+  const hubState = !edgeHubStatus?.enrolled
+    ? 'NOT_ENROLLED'
+    : hubAgeSec === null
+      ? 'NOT_RUNNING'
+      : hubAgeSec <= 20
+        ? 'RUNNING'
+        : hubAgeSec <= 40
+          ? 'STALE'
+          : 'NOT_RUNNING';
+  const hubAgeLabel = hubAgeSec === null ? 'never' : hubAgeSec < 60 ? `${hubAgeSec}s ago` : hubAgeSec < 3600 ? `${Math.floor(hubAgeSec / 60)}m ago` : `${Math.floor(hubAgeSec / 3600)}h ago`;
+  const printerConnected = hubState === 'RUNNING' && edgeHubStatus?.printerConnected === true;
+  // P04 ek screen Online/Local (owner 2026-12-19): same screen from
+  // cloud or Cashier PC local link — only this badge changes. Local
+  // means internet/cloud unreachable; orders run on the Edge Hub and
+  // sync when internet returns. Pending count is the browser outbox.
+  const mode = screenMode(offlineMode);
+  const pendingSyncCount = offlineOutbox.length;
+  const headerStatusBadges = (
+    <>
+      <span
+        title={mode === 'ONLINE' ? 'Online — live system connected, orders sync immediately' : `Local — internet/cloud unreachable. Same screen, orders go to the Cashier PC (Edge Hub) and sync when internet returns${pendingSyncCount ? ` (${pendingSyncCount} waiting to sync)` : ''}`}
+        className={`h-7 px-2.5 rounded-md border text-[11px] font-bold flex items-center gap-1.5 whitespace-nowrap ${mode === 'ONLINE' ? 'bg-emerald-50 border-emerald-300 text-emerald-800' : 'bg-amber-50 border-amber-300 text-amber-900'}`}
+      >
+        <span className={`w-2 h-2 rounded-full shrink-0 ${mode === 'ONLINE' ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+        {mode === 'ONLINE' ? 'Online' : `Local${pendingSyncCount ? ` · ${pendingSyncCount} pending` : ''}`}
+      </span>
+      <span
+        title={printerConnected ? `Printer connected via desktop app (${edgeHubStatus?.printersConnected}/${edgeHubStatus?.printersTotal} printers, heartbeat ${hubAgeLabel})` : 'Printer not connected — cashier PC desktop app mein Printer Settings se printer naam select karke test print karein'}
+        className={`h-7 px-2.5 rounded-md border text-[11px] font-bold flex items-center gap-1.5 whitespace-nowrap ${printerConnected ? 'bg-emerald-50 border-emerald-300 text-emerald-800' : 'bg-red-50 border-red-300 text-red-800'}`}
+      >
+        <span className={`w-2 h-2 rounded-full shrink-0 ${printerConnected ? 'bg-emerald-500' : 'bg-red-500'}`} />
+        {printerConnected ? 'Printer Connected' : 'Printer Not Connected'}
+      </span>
+      <span
+        title={
+          hubState === 'RUNNING'
+            ? `Edge Hub running${edgeHubStatus?.stationName ? ` (${edgeHubStatus.stationName})` : ''} — heartbeat ${hubAgeLabel}`
+            : hubState === 'STALE'
+              ? `Edge Hub heartbeat stale — last seen ${hubAgeLabel}. Cashier PC par ZillBill Print Agent check karein`
+              : edgeHubStatus?.enrolled
+                ? `Edge Hub not running — last seen ${hubAgeLabel}. Cashier PC par ZillBill Print Agent app kholein`
+                : 'Edge Hub not running — cashier PC par desktop app install/enroll karein'
+        }
+        className={`h-7 px-2.5 rounded-md border text-[11px] font-bold flex items-center gap-1.5 whitespace-nowrap ${hubState === 'RUNNING' ? 'bg-emerald-50 border-emerald-300 text-emerald-800' : hubState === 'STALE' ? 'bg-amber-50 border-amber-300 text-amber-900' : 'bg-red-50 border-red-300 text-red-800'}`}
+      >
+        <span className={`w-2 h-2 rounded-full shrink-0 ${hubState === 'RUNNING' ? 'bg-emerald-500' : hubState === 'STALE' ? 'bg-amber-500' : 'bg-red-500'}`} />
+        {hubState === 'RUNNING' ? `Edge Hub Running · ${hubAgeLabel}` : hubState === 'STALE' ? `Edge Hub Stale · ${hubAgeLabel}` : `Edge Hub Not Running · ${hubAgeLabel}`}
+      </span>
+    </>
+  );
   const toggleFullscreen = () => { if (document.fullscreenElement) void document.exitFullscreen().catch(()=>{}); else void document.documentElement.requestFullscreen?.().catch(()=>{}); };
   const isDarkSurface = activeSurface === 'KDS' || (activeSurface === 'GUEST' && guestRoute === 'MENU_TV');
   const effectiveDark = isDarkSurface || nightShift;
@@ -1001,6 +1130,7 @@ export default function App(props: LivePosEmbedProps = {}) {
             )}
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            {headerStatusBadges}
             {onNavigateHub && (
               <button
                 type="button"
@@ -1036,6 +1166,7 @@ export default function App(props: LivePosEmbedProps = {}) {
         <div className={`h-11 px-3 border-b flex items-center justify-between gap-2 shrink-0 ${effectiveDark ? 'bg-[#111827] border-slate-800 text-white' : 'bg-white border-slate-200 text-slate-900'}`}>
           <span className="text-sm font-bold truncate">{activeSurface === 'WAITER' ? 'Waiter' : activeSurface === 'KDS' ? 'Kitchen' : 'POS Till'} · {ctx.user.name}</span>
           <div className="flex items-center gap-2 shrink-0">
+            {headerStatusBadges}
             <button type="button" onClick={toggleFullscreen} aria-label="Full Screen" className="h-8 px-3 rounded-md bg-emerald-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer">{isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}<span>Full Screen</span></button>
             <button type="button" onClick={async () => { await fetch('/api/v1/auth/lock', { method: 'POST' }); clearOfflineContext(); setMemorySessionToken(null); try { await logOutFirebase(); } catch {} setCtx((prev) => (prev ? { ...prev, user: null } : prev)); if (onSessionLocked) onSessionLocked(); }} className="h-8 px-3 rounded-md border border-slate-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"><Lock className="w-3.5 h-3.5" /><span>Lock</span></button>
           </div>
@@ -1247,6 +1378,7 @@ export default function App(props: LivePosEmbedProps = {}) {
             </span>
           </div>
 
+          {headerStatusBadges}
           <PWAInstallButton dark={effectiveDark} />
 
           <RealtimeNotificationBell audience="POS" darkTheme={effectiveDark} />
@@ -1324,7 +1456,7 @@ export default function App(props: LivePosEmbedProps = {}) {
             <WifiOff className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span>
               Offline queue: {offlineOutbox.length} bill(s) sync pending
-              {offlineOutbox.slice(0, 4).map((e: any) => ` · ${e.mode === 'PAY' ? 'Paid offline' : e.mode || 'Order'} ${e.heldOrderNumber || e.tableName || ''} ${Array.isArray(e.tenders) && e.tenders[0] ? e.tenders[0].method : ''}${e.syncLastError ? ` (${e.syncLastError})` : ''}`).join('')}
+              {offlineOutbox.slice(0, 4).map((e: any) => ` · ${e.mode === 'CLOSE_Z' ? 'Provisional Z' : e.mode === 'PAY' ? (e.paymentState === 'PENDING_RECONCILE' ? 'Payment pending' : 'Paid offline') : e.mode || 'Order'} ${e.heldOrderNumber || e.tableName || ''} ${Array.isArray(e.tenders) && e.tenders[0] ? e.tenders[0].method : ''}${e.syncLastError ? ` (${e.syncLastError})` : ''}`).join('')}
               {offlineOutbox.length > 4 ? ` · +${offlineOutbox.length - 4} more` : ''}
             </span>
           </div>
@@ -1364,10 +1496,17 @@ export default function App(props: LivePosEmbedProps = {}) {
       )}
 
       <PrintStationRunner ctx={ctx} />
+      <PosPrinterPairPanel ctx={ctx} open={printerPanelOpen} onClose={() => setPrinterPanelOpen(false)} onRefresh={safeSetCtx} />
 
       {syncNotice && (
         <div className="px-4 py-2 bg-emerald-600 text-white text-xs font-semibold text-center shrink-0">
           {syncNotice}
+        </div>
+      )}
+
+      {clockSkewWarning && (
+        <div className="px-4 py-2 bg-amber-500 text-white text-xs font-semibold text-center shrink-0">
+          {clockSkewWarning}
         </div>
       )}
 
@@ -1410,6 +1549,19 @@ export default function App(props: LivePosEmbedProps = {}) {
                   </button>
                 );
               })}
+            {/* Printer pair/connect lives in the POS side menu so the
+                cashier never needs Admin to re-pair (owner 2026-12-19). */}
+            <button
+              type="button"
+              onClick={() => setPrinterPanelOpen(true)}
+              className="relative w-14 h-14 rounded-xl flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+            >
+              <Printer className="w-5 h-5" />
+              <span className="text-[10px] font-semibold leading-none">Printer</span>
+              {hardwareState.bluetoothPrinters.some((b) => !b.connected) && (
+                <span className="absolute top-1 right-1 w-2.5 h-2.5 bg-red-500 rounded-full" aria-label="A printer is not connected" />
+              )}
+            </button>
           </aside>
 
           <main className="flex-1 min-h-0 overflow-y-auto">

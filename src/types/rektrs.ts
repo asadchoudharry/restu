@@ -484,6 +484,17 @@ export interface TenderLine {
   taxLiabilityAccount?: '2210-CASH' | '2210-DIGITAL' | '2201';
 }
 
+export interface SplitShare {
+  id: string;
+  label: string;
+  amountPaisa: number;
+  status: 'UNPAID' | 'PAID';
+  tenders?: TenderLine[];
+  paidAt?: string;
+  paidByName?: string;
+  changeDuePaisa?: number;
+}
+
 export interface Order {
   id: string;
   orderNumber: string;
@@ -559,6 +570,14 @@ export interface Order {
   lastReprintedAt?: string;
   lastReprintedBy?: string;
   aggregatorMeta?: AggregatorOrderMeta;
+  appliedOpUuids?: string[];
+  /** P07: offline card/digital reference ke sath settle hua — bank/wallet se milan baqi. */
+  paymentReconcileState?: 'PENDING_RECONCILE';
+  edgeRevision?: number;
+  edgeConflicts?: Array<{ uuid: string; at: string; detail: string; resolved?: boolean }>;
+  /** C4 asal split: har hissa alag pay hota hai, sab pay hon to order PAID. */
+  splitShares?: SplitShare[];
+  splitPaidPaisa?: number;
 }
 
 export interface KdsTicket {
@@ -1182,7 +1201,7 @@ export interface EnterpriseState {
     lastHeartbeatSec: number;
     lastHeartbeatAt?: string;
   }[];
-  networkSettings?: { routerIp: string; hubLanUrl: string; wanUrl: string; dhcpReserved: boolean; edgeToken?: string; edgeTokenSource?: 'auto' | 'override' | 'none'; updatedAt?: string };
+  networkSettings?: { routerIp: string; hubLanUrl: string; hubLanUrlSource?: 'agent' | 'manual' | 'none'; hubLocalName?: string; hubMacAddress?: string; hubDhcpEnabled?: boolean | null; wanUrl: string; dhcpReserved: boolean; edgeToken?: string; edgeTokenSource?: 'auto' | 'override' | 'none'; updatedAt?: string; edgeHubStatus?: { enrolled: boolean; running: boolean; state: 'RUNNING' | 'STALE' | 'NOT_RUNNING' | 'NOT_ENROLLED'; lastHeartbeatAt: string | null; heartbeatAgeSec: number | null; stationName: string | null; printerConnected: boolean; printersConnected: number; printersTotal: number; serverTime: string } };
   supplierPOs: {
     id: string;
     poNumber: string;
