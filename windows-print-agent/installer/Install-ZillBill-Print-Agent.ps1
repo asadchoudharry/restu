@@ -1,4 +1,4 @@
-# ZillBill Print Agent - Windows 10 Installer v1.4.1 - Desktop Application
+# ZillBill Print Agent - Windows 10 Installer v1.4.2 - Desktop Application
 # Publisher: Rektrs (Private) Limited | Windows PowerShell 5.1 compatible.
 $ErrorActionPreference = 'Stop'
 
@@ -56,7 +56,7 @@ try {
   $ver = ''
   if (Test-Path $verOut) { $ver = (Get-Content $verOut -Raw).Trim() }
   if ($proc.ExitCode -ne 0) { throw "exit code $($proc.ExitCode) : $ver" }
-  if ($ver -notmatch 'ZillBill Print Agent v1.4.1') { throw "unexpected version output: $ver" }
+  if ($ver -notmatch 'ZillBill Print Agent v1.4.2') { throw "unexpected version output: $ver" }
   Write-Host "Exe OK: $ver"
 } catch {
   Write-Host ''

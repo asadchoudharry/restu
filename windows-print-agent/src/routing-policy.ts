@@ -99,10 +99,15 @@ export function describePrinter(printer: AgentPrinterDescriptor): string {
 export function isPrivateIpv4Address(host: string): boolean {
   const h = host.trim();
   if (h === '127.0.0.1' || h === 'localhost') return true;
-  const parts = h.split('.').map((p) => Number(p));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+  // Plain decimal octets only: Number() would also accept hex
+  // ("0xC0.168.1.1") and leading-zero forms that a resolver may read
+  // differently, which must never slip past the private-LAN guard.
+  const rawParts = h.split('.');
+  if (rawParts.length !== 4 || rawParts.some((p) => !/^(0|[1-9][0-9]{0,2})$/.test(p))) {
     return false;
   }
+  const parts = rawParts.map((p) => Number(p));
+  if (parts.some((n) => n > 255)) return false;
   const [a, b] = parts;
   if (a === 10) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;

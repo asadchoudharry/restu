@@ -36,8 +36,9 @@ export interface StagedUpdate {
 }
 
 export function compareVersions(a: string, b: string): number {
-  const pa = String(a || '0').split('.').map((n) => parseInt(n, 10) || 0);
-  const pb = String(b || '0').split('.').map((n) => parseInt(n, 10) || 0);
+  const clean = (v: string) => String(v || '0').trim().replace(/^v/i, '').split('-')[0];
+  const pa = clean(a).split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = clean(b).split('.').map((n) => parseInt(n, 10) || 0);
   for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
     const d = (pa[i] || 0) - (pb[i] || 0);
     if (d !== 0) return d > 0 ? 1 : -1;
@@ -88,6 +89,11 @@ export function sha256Hex(buffer: Buffer): string {
  * Download + verify + stage. A hash mismatch deletes the file and
  * throws — a corrupted or swapped installer is never applied.
  */
+/** Version strings become file names; only plain dotted numbers pass. */
+export function isSafeVersion(v: string): boolean {
+  return /^\d+(\.\d+){0,3}$/.test(String(v || '').trim());
+}
+
 export async function downloadAndStageUpdate(params: {
   cloudBaseUrl: string;
   tenantId: string;
@@ -100,16 +106,33 @@ export async function downloadAndStageUpdate(params: {
   if (!info.updateAvailable || !info.latestVersion || !info.downloadUrl || !info.sha256) {
     throw new Error('No update is available to download.');
   }
+  if (!isSafeVersion(info.latestVersion)) {
+    throw new Error('Update version from the server is not valid. Nothing was staged.');
+  }
   const doFetch = params.fetchImpl || fetch;
-  const url = info.downloadUrl.startsWith('http')
-    ? info.downloadUrl
-    : `${params.cloudBaseUrl.replace(/\/$/, '')}${info.downloadUrl}`;
+  // Same-origin only: the request carries the agent token, so an
+  // absolute downloadUrl from a compromised/buggy server response must
+  // never send that token (or fetch an installer) from another host.
+  const base = new URL(params.cloudBaseUrl);
+  const resolved = new URL(info.downloadUrl, base);
+  if (resolved.origin !== base.origin) {
+    throw new Error('Update download address is not on this tenant server. Nothing was staged.');
+  }
+  const url = resolved.toString();
   const res = await doFetch(url, {
     headers: { Authorization: `Bearer ${params.agentToken}`, 'x-rektrs-tenant': params.tenantId },
     signal: AbortSignal.timeout(180000),
   });
   if (!res.ok) throw new Error(`Update download failed (server ${res.status}).`);
+  const declared = Number(res.headers?.get?.('content-length') || 0);
+  const MAX_UPDATE_BYTES = 200 * 1024 * 1024;
+  if (declared > MAX_UPDATE_BYTES || (info.sizeBytes && info.sizeBytes > MAX_UPDATE_BYTES)) {
+    throw new Error('Update download is unexpectedly large. Nothing was staged.');
+  }
   const buffer = Buffer.from(await res.arrayBuffer());
+  if (buffer.length > MAX_UPDATE_BYTES) {
+    throw new Error('Update download is unexpectedly large. Nothing was staged.');
+  }
   if (info.sizeBytes && buffer.length !== info.sizeBytes) {
     throw new Error('Update download is incomplete (size mismatch). Nothing was staged; try again.');
   }
@@ -128,20 +151,36 @@ export async function downloadAndStageUpdate(params: {
     sha256: digest,
     stagedAt: new Date().toISOString(),
   };
-  fs.writeFileSync(path.join(params.updatesDir, 'staged.json'), JSON.stringify(staged, null, 2));
+  const stagedTmp = path.join(params.updatesDir, 'staged.json.tmp');
+  fs.writeFileSync(stagedTmp, JSON.stringify(staged, null, 2));
+  fs.renameSync(stagedTmp, path.join(params.updatesDir, 'staged.json'));
   return staged;
 }
 
-export function readStagedUpdate(updatesDir: string): StagedUpdate | null {
+export function readStagedUpdate(updatesDir: string, currentVersion?: string): StagedUpdate | null {
   try {
     const parsed = JSON.parse(
       fs.readFileSync(path.join(updatesDir, 'staged.json'), 'utf8')
     ) as StagedUpdate;
-    if (!parsed.version || !parsed.zipPath || !fs.existsSync(parsed.zipPath)) return null;
+    if (!parsed.version || !isSafeVersion(parsed.version) || !parsed.zipPath || !fs.existsSync(parsed.zipPath)) return null;
+    // Zip must live inside the updates dir (staged.json is not a path oracle).
+    if (!path.resolve(parsed.zipPath).startsWith(path.resolve(updatesDir) + path.sep)) return null;
+    // Never offer a downgrade/same-version "update" from a stale record.
+    if (currentVersion && compareVersions(parsed.version, currentVersion) <= 0) return null;
+    // Re-verify at read/install time: the staged zip could have been
+    // swapped or corrupted on disk after staging.
+    if (!parsed.sha256 || sha256Hex(fs.readFileSync(parsed.zipPath)).toLowerCase() !== parsed.sha256.toLowerCase()) return null;
     return parsed;
   } catch {
     return null;
   }
+}
+
+/** Retained installer zip for a version already in the updates dir. */
+export function findInstallerZip(updatesDir: string, version: string): string | null {
+  if (!isSafeVersion(version)) return null;
+  const candidate = path.join(updatesDir, `ZillBill-Print-Agent-v${version}.zip`);
+  return fs.existsSync(candidate) ? candidate : null;
 }
 
 /** Keep the installer that produced the running version, for rollback. */
@@ -162,7 +201,8 @@ export function readPreviousInstaller(updatesDir: string): { version: string; zi
     const parsed = JSON.parse(
       fs.readFileSync(path.join(updatesDir, 'previous.json'), 'utf8')
     ) as { version: string; zipPath: string };
-    if (!parsed.version || !parsed.zipPath || !fs.existsSync(parsed.zipPath)) return null;
+    if (!parsed.version || !isSafeVersion(parsed.version) || !parsed.zipPath || !fs.existsSync(parsed.zipPath)) return null;
+    if (!path.resolve(parsed.zipPath).startsWith(path.resolve(updatesDir) + path.sep)) return null;
     return parsed;
   } catch {
     return null;
@@ -195,8 +235,10 @@ export function updaterScript(params: {
     `Expand-Archive -Path '${zip}' -DestinationPath $extract -Force`,
     "Log 'Extracted. Running installer silently.'",
     "$installer = Join-Path $extract 'Install-ZillBill-Print-Agent.ps1'",
-    "Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList \"-NoProfile -ExecutionPolicy Bypass -File `\"$installer`\" -Silent\"",
-    "Log 'Installer finished.'",
+    "if (-not (Test-Path $installer)) { Log 'ERROR: installer script missing in update zip. Relaunching existing agent.'; Start-Process 'zillbill-print-agent.exe' -ErrorAction SilentlyContinue; exit 1 }",
+    "$proc = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList \"-NoProfile -ExecutionPolicy Bypass -File `\"$installer`\" -Silent\"",
+    "Log ('Installer finished with exit code ' + $proc.ExitCode + '.')",
+    "if ($proc.ExitCode -ne 0) { Log 'Installer failed; relaunching existing agent so Edge Hub is not left down.'; Start-Process 'zillbill-print-agent.exe' -ErrorAction SilentlyContinue }",
     '',
   ].join('\r\n');
 }

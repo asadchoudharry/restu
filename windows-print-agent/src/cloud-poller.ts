@@ -45,6 +45,12 @@ export class CloudRelayAndQueueWorker {
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
   private draining = false;
+  private polling = false;
+  /** Generation guard: stop()/start() invalidates in-flight loops so a
+   *  stopped worker (settings save, re-enroll) never resurrects its
+   *  heartbeat timer and keeps reporting Connected with old config. */
+  private generation = 0;
+  private heartbeatInFlight: Promise<{ ok: boolean; error?: string }> | null = null;
 
   constructor(config: CloudPollerConfig, queue: DurableDiskQueue, transports: PrinterTransportManager) {
     this.config = config;
@@ -80,6 +86,14 @@ export class CloudRelayAndQueueWorker {
    * so connecting a printer in the Windows Agent immediately shows "Connected" in the web app.
    */
   async sendHeartbeat(): Promise<{ ok: boolean; error?: string }> {
+    // Concurrent callers (worker loop, GUI status, IP watch, reconnect)
+    // share ONE request; out-of-order results must not flip the status.
+    if (this.heartbeatInFlight) return this.heartbeatInFlight;
+    this.heartbeatInFlight = this.sendHeartbeatOnce().finally(() => { this.heartbeatInFlight = null; });
+    return this.heartbeatInFlight;
+  }
+
+  private async sendHeartbeatOnce(): Promise<{ ok: boolean; error?: string }> {
     try {
       const devices = this.transports.getStatuses().map((s) => ({
         stableHardwareId: s.stableHardwareId,
@@ -147,10 +161,20 @@ export class CloudRelayAndQueueWorker {
         }),
       });
       if (!res.ok) return { synced: 0 };
+      // Partial acceptance: if the server names which jobs it took,
+      // only those are marked synced; the rest retry next cycle.
+      // A bare 200 with no results list keeps the old all-synced rule.
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      const results = Array.isArray(data.results) ? (data.results as Record<string, unknown>[]) : null;
+      let synced = 0;
       for (const j of unsynced) {
+        if (results && !results.some((r) =>
+          !r.error && (String(r.idempotencyKey || '') === j.idempotencyKey ||
+                       String(r.sourceId || '') === j.sourceId))) continue;
         this.queue.markSyncedToCloud(j.id);
+        synced += 1;
       }
-      return { synced: unsynced.length };
+      return { synced };
     } catch {
       return { synced: 0 };
     }
@@ -203,7 +227,24 @@ export class CloudRelayAndQueueWorker {
         copyNumber: data.job.copyNumber,
       });
 
-      if (enq.ok && enq.deduplicated && enq.job.state === 'ACKED') {
+      if (!enq.ok) {
+        // Disk full / payload mismatch: do not claim success. The cloud
+        // lease expires and the job is reclaimed; nothing is lost.
+        (this.config.log ?? (() => undefined))(`Cloud job ${data.job.id} could not be queued locally (${enq.error}: ${enq.message}); cloud will offer it again.`);
+        return { claimed: false };
+      }
+      if (enq.deduplicated && enq.job.state === 'UNKNOWN') {
+        // Possibly-partial print already happened locally. Tell the
+        // cloud, otherwise it reclaims and re-offers this job forever
+        // and the operator never sees a terminal state.
+        await this.fetchFn(`${this.config.cloudBaseUrl}/api/v1/agents/jobs/${encodeURIComponent(data.job.id)}/fail`, {
+          method: 'POST',
+          headers: this.headers(),
+          body: JSON.stringify({ leaseToken: data.job.leaseToken, errorMessage: enq.job.lastError || 'Print outcome UNKNOWN; verify paper.', transportUncertain: true }),
+        }).catch(() => null);
+        return { claimed: true, deduplicated: true };
+      }
+      if (enq.deduplicated && enq.job.state === 'ACKED') {
         // Already printed over local Wi-Fi while internet was down — ack cloud immediately WITHOUT printing again!
         await this.fetchFn(`${this.config.cloudBaseUrl}/api/v1/agents/jobs/${encodeURIComponent(data.job.id)}/ack`, {
           method: 'POST',
@@ -213,7 +254,7 @@ export class CloudRelayAndQueueWorker {
         return { claimed: true, deduplicated: true };
       }
 
-      return { claimed: true, deduplicated: enq.ok ? enq.deduplicated : false };
+      return { claimed: true, deduplicated: enq.deduplicated };
     } catch {
       return { claimed: false };
     }
@@ -234,7 +275,7 @@ export class CloudRelayAndQueueWorker {
     let skippedOffline = 0;
     let failed = 0;
     const log = this.config.log ?? (() => undefined);
-    let probedThisDrain = false;
+    let probePromise: Promise<unknown> | null = null;
 
     try {
       const queued = this.queue.getQueuedJobs();
@@ -252,13 +293,15 @@ export class CloudRelayAndQueueWorker {
         lane.push(job);
         lanes.set(laneKey, lane);
       }
+      const jobLabelSafe = (job: (typeof queued)[number]) =>
+        `Print job ${job.id} (${job.documentType}, ${job.origin}, source ${job.sourceId})`;
       const processJob = async (job: (typeof queued)[number]): Promise<void> => {
         let route = this.transports.resolvePrintRoute(job.documentType, job.kitchenId, job.kitchenName);
-        if (route.candidates.length === 0 && !probedThisDrain) {
-          // One fresh probe per drain so a just-reconnected printer is
-          // used immediately instead of waiting for the probe loop.
-          probedThisDrain = true;
-          await this.transports.probeAll();
+        if (route.candidates.length === 0) {
+          // One fresh probe per drain (shared across parallel lanes) so
+          // a just-reconnected printer is used immediately.
+          probePromise ??= this.transports.probeAll().catch(() => undefined);
+          await probePromise;
           route = this.transports.resolvePrintRoute(job.documentType, job.kitchenId, job.kitchenName);
         }
         if (route.candidates.length === 0) {
@@ -267,11 +310,19 @@ export class CloudRelayAndQueueWorker {
           return;
         }
 
-        const sending = this.queue.markSending(job.id);
-        if (!sending) return;
-
-        // Record send intent on disk & cloud BEFORE physical transport write
-        this.queue.markSendIntent(job.id);
+        let sending;
+        try {
+          sending = this.queue.markSending(job.id);
+          if (!sending) return;
+          // Record send intent on disk & cloud BEFORE physical transport write
+          this.queue.markSendIntent(job.id);
+        } catch (err) {
+          // Disk write failed before anything printed: job stays QUEUED
+          // (queue transact rolls memory back); other lanes continue.
+          failed += 1;
+          log(`${jobLabelSafe(job)} could not be marked sending (${(err as Error)?.message || err}); nothing printed, will retry.`);
+          return;
+        }
         if (job.cloudJobId && job.cloudLeaseToken) {
           await this.fetchFn(
             `${this.config.cloudBaseUrl}/api/v1/agents/jobs/${encodeURIComponent(job.cloudJobId)}/send-intent`,
@@ -388,32 +439,48 @@ export class CloudRelayAndQueueWorker {
 
   start(options?: { heartbeatIntervalMs?: number; pollIntervalMs?: number }): void {
     this.stop();
+    const gen = ++this.generation;
     const hbMs = options?.heartbeatIntervalMs ?? 5_000;
     const pollMs = options?.pollIntervalMs ?? 2_000;
-    // v1.3.2 heartbeat: kamyab ho to har 5s; fail ho to 1s, 2s, 4s
-    // (cap 5s) par foran retry — asal disconnect 1-2s mein reconnect,
-    // aur normal halat mein server par heartbeat kabhi purana nahi
-    // hota ke status jhoota "Not Running" flash kare (pehle 10s
-    // interval + 8s timeout = 18s tak ka gap ban jata tha).
+    // Heartbeat period is measured from START of each beat, not from
+    // its completion: 5s interval + up-to-4s timeout used to make a
+    // 9s gap between successful heartbeats, and one slow beat pushed
+    // the server past its freshness window -> "Not Running" flash for
+    // 10-12s while the agent was fine. Failures retry at 1s/2s/4s
+    // (cap 5s) so a real disconnect reconnects in 1-2s.
     let failures = 0;
     const beat = async (): Promise<void> => {
+      if (gen !== this.generation) return;
+      const startedAt = Date.now();
       const hb = await this.sendHeartbeat();
+      if (gen !== this.generation) return;
       failures = hb.ok ? 0 : failures + 1;
-      const delay = hb.ok ? hbMs : Math.min(1000 * 2 ** (failures - 1), 5000);
+      const wanted = hb.ok ? hbMs : Math.min(1000 * 2 ** (failures - 1), 5000);
+      const delay = Math.max(250, wanted - (Date.now() - startedAt));
       this.heartbeatTimer = setTimeout(() => { void beat(); }, delay);
       this.heartbeatTimer.unref?.();
     };
     void beat();
 
     this.pollTimer = setInterval(() => {
+      if (gen !== this.generation || this.polling) return;
+      this.polling = true;
       void (async () => {
-        await this.pollCloudOnce();
-        await this.drainDiskQueue();
+        try {
+          await this.pollCloudOnce();
+          await this.drainDiskQueue();
+          // Offline-printed LOCAL_LAN jobs must reach the cloud or it
+          // re-offers them; this was defined but never called.
+          await this.syncOfflineLocalCompletions();
+        } catch { /* next poll retries; heartbeat keeps status honest */ }
+        finally { this.polling = false; }
       })();
     }, pollMs);
+    this.pollTimer.unref?.();
   }
 
   stop(): void {
+    this.generation += 1;
     if (this.heartbeatTimer) {
       clearTimeout(this.heartbeatTimer);
       this.heartbeatTimer = null;

@@ -1,5 +1,5 @@
 /**
- * Zill Bill Windows Desktop Print Agent — Main Entrypoint
+ * ZillBill Windows Desktop Print Agent — Main Entrypoint
  * Publisher: Rektrs (Private) Limited
  *
  * Features:
@@ -64,6 +64,8 @@ import {
 } from './printer-discovery.js';
 import {
   connectorHealth,
+  humanDisconnectReason,
+  planBluetoothSetup,
   printerIdentity,
   remapBluetoothPorts,
   setupGate,
@@ -83,6 +85,7 @@ import {
 import {
   checkForUpdate,
   downloadAndStageUpdate,
+  findInstallerZip,
   readPreviousInstaller,
   readStagedUpdate,
   rememberCurrentInstaller,
@@ -92,7 +95,7 @@ import {
 } from './auto-update.js';
 
 export const AGENT_PUBLISHER = 'Rektrs (Private) Limited';
-export const AGENT_VERSION = '1.4.1';
+export const AGENT_VERSION = '1.4.2';
 
 export interface StoredAgentConfig {
   cloudBaseUrl: string;
@@ -188,17 +191,22 @@ export function acquireSingleInstanceLock(dataDir: string): () => void {
         }
       }
       if (alive) {
-        throw new Error(`Another Zill Bill Print Agent instance is already running (PID ${existingPid}).`);
+        throw new Error('ZillBill Print Agent is already running on this computer.');
       }
-      // Stale lockfile from prior crash — reclaim cleanly
-      fs.writeFileSync(lockPath, String(process.pid), 'utf8');
+      // Stale lockfile from prior crash — reclaim cleanly. Remove then
+      // create exclusively so two starters cannot both claim it.
+      try { fs.unlinkSync(lockPath); } catch { /* raced */ }
+      const fd2 = fs.openSync(lockPath, 'wx');
+      fs.writeFileSync(fd2, String(process.pid), 'utf8');
+      fs.closeSync(fd2);
     } else {
       throw err;
     }
   }
   return () => {
     try {
-      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+      // Only remove our own lock; a newer instance may have reclaimed it.
+      if (fs.readFileSync(lockPath, 'utf8').trim() === String(process.pid)) fs.unlinkSync(lockPath);
     } catch {
       // ignore
     }
@@ -224,7 +232,11 @@ export function detectLanIpv4(): string {
   const candidates: string[] = [];
   for (const list of Object.values(nets)) {
     for (const n of list || []) {
-      if (n.family === 'IPv4' && !n.internal) candidates.push(n.address);
+      // Private LAN only, no APIPA (169.254 = no router/DHCP yet):
+      // picking a public/virtual address made the LAN bind throw and
+      // took the whole agent start down with it.
+      if (n.family === 'IPv4' && !n.internal &&
+          /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(n.address)) candidates.push(n.address);
     }
   }
   const score = (ip: string) => ip.startsWith('192.168.') ? 0 : ip.startsWith('10.') ? 1 : /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ? 2 : 3;
@@ -234,11 +246,17 @@ export function detectLanIpv4(): string {
 
 function normalizeTenantUrl(raw: string): string {
   let url = (raw || '').trim().replace(/\s+/g, '');
-  if (!url) url = 'https://sarayenawab.zillbill.com';
+  if (!url) {
+    throw new Error('Enter your restaurant web address first, for example https://your-restaurant.zillbill.com, then press Enroll again.');
+  }
   if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
   let parsed: URL;
   try { parsed = new URL(url); } catch {
-    throw new Error('Invalid tenant URL. Example: https://sarayenawab.zillbill.com');
+    throw new Error('That restaurant web address is not valid. Example: https://your-restaurant.zillbill.com');
+  }
+  const localDev = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  if (parsed.protocol !== 'https:' && !localDev) {
+    throw new Error('Use the secure restaurant web address starting with https:// so the enrollment code stays protected.');
   }
   return parsed.origin;
 }
@@ -285,6 +303,9 @@ export async function resolveEnrollPrinters(values: {
     const row = rows.find((r) => String(r.slot || '').toUpperCase() === slot) || {};
     let transport = String(row.transport || (slot === 'BILL' ? 'USB' : 'BLUETOOTH')).toUpperCase();
     if (transport === 'COM') transport = 'USB';
+    if (!['USB', 'BLUETOOTH', 'LAN_9100'].includes(transport)) {
+      throw new Error(SLOT_TITLES[slot] + ': choose USB, Bluetooth, or Select Automatically. The enrollment code has not been used yet.');
+    }
     let deviceName = String(row.deviceName || '').trim();
     let comPort = String(row.comPort || '').trim().toUpperCase().replace(/\s+/g, '');
     let enabled = row.enabled !== false;
@@ -377,18 +398,24 @@ async function enrollWithValues(values: {url:string;code:string;usbCom?:string;k
     if (attempt < 4) await new Promise((r) => setTimeout(r, attempt * 3000));
   }
   if (!res) {
-    throw new Error('Could not reach the server (' + cloudBaseUrl + ') after 4 tries. Check the internet connection and the Tenant URL, for example https://sarayenawab.zillbill.com, then press Enroll again. If the code is older than 15 minutes, generate a new one.');
+    throw new Error('Could not reach the server (' + cloudBaseUrl + ') after 4 tries. Check the internet connection and the Tenant URL, for example https://your-restaurant.zillbill.com, then press Enroll again. If the code is older than 15 minutes, generate a new one.');
   }
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
-    const serverMsg = String(data.message || data.error || 'unknown error');
-    if (res.status === 401) {
-      throw new Error(serverMsg + ' Generate a NEW code in the web app (Hardware & Peripherals > Desktop Print Agent > Generate Enrollment Code) and enter it immediately.');
+    if (res.status === 401 || res.status === 400 || res.status === 404 || res.status === 409 || res.status === 410) {
+      throw new Error('That enrollment code was not accepted. It may have expired or already been used. Generate a NEW code in the web app (Hardware & Peripherals > Desktop Print Agent > Generate Enrollment Code) and enter it immediately.');
     }
     if (res.status === 502 || res.status === 503 || res.status === 504) {
-      throw new Error('The server is not responding right now (' + res.status + ') after 4 tries. Wait one minute and press Enroll again. If the code is older than 15 minutes, generate a new one.');
+      throw new Error('The server is not responding right now after 4 tries. Wait one minute and press Enroll again. If the code is older than 15 minutes, generate a new one.');
     }
-    throw new Error(`Enrollment failed (${res.status}): ${serverMsg}`);
+    throw new Error('Enrollment did not complete. Check the restaurant web address and code, generate a new code, and try again.');
+  }
+  if (!data.tenantId || !data.branchId || !data.stationId || !data.agentToken || !data.lanSharedSecret) {
+    throw new Error('Enrollment response from the server was incomplete, so nothing was saved. Generate a new code and try again.');
+  }
+  const required = ['tenantId', 'branchId', 'stationId', 'agentToken', 'lanSharedSecret'];
+  if (required.some((k) => !String(data[k] ?? '').trim())) {
+    throw new Error('The server reply was incomplete, so this computer was not enrolled. Generate a new enrollment code and try again. Your previous enrollment, if any, is unchanged.');
   }
   const config: StoredAgentConfig = {
     cloudBaseUrl,
@@ -408,8 +435,10 @@ async function enrollWithValues(values: {url:string;code:string;usbCom?:string;k
   // Tray Quit flag: agent dobara chale to flag saaf, watchdog phir hifazat karega.
   try { fs.unlinkSync(path.join(dataDir, 'agent-quit.txt')); } catch { /* no flag */ }
   const configPath = path.join(dataDir, 'agent-config.json');
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
-  console.log(`Enrolled station "${config.stationName}" (${config.stationId}). Config saved to ${configPath}.`);
+  const configTmp = `${configPath}.tmp-${process.pid}`;
+  fs.writeFileSync(configTmp, JSON.stringify(config, null, 2), 'utf8');
+  fs.renameSync(configTmp, configPath);
+  console.log(`Enrolled station "${config.stationName}".`);
   return config;
 }
 
@@ -461,25 +490,30 @@ function openAppWindow(url: string): void {
   }
   // Prefer an Edge/Chrome app window so it feels like a desktop application,
   // not a browser tab or CLI. Fall back to the default browser.
+  const localAppData = process.env.LOCALAPPDATA || '';
   const candidates = [
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
     'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
     'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
     'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    ...(localAppData ? [
+      path.join(localAppData, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    ] : []),
   ];
   const browser = candidates.find((c) => fs.existsSync(c));
   try {
     if (browser) {
-      const child = spawn(browser, [`--app=${url}`, '--window-size=1280,860'], { detached: true, stdio: 'ignore' });
-      child.on('error', (e) => log(`Could not open application window: ${e.message}. Double-click the desktop shortcut.`));
+      const child = spawn(browser, [`--app=${url}`, '--window-size=1280,860', '--start-maximized'], { detached: true, stdio: 'ignore' });
+      child.on('error', (e) => log(`Could not open the application window. Double-click the ZillBill Print Agent desktop shortcut.`));
       child.unref();
     } else {
       const child = spawn('explorer.exe', [url], { detached: true, stdio: 'ignore' });
-      child.on('error', (e) => log(`Could not open application window: ${e.message}. Double-click the desktop shortcut.`));
+      child.on('error', (e) => log(`Could not open the application window. Double-click the ZillBill Print Agent desktop shortcut.`));
       child.unref();
     }
   } catch (err) {
-    log(`Could not open application window: ${(err as Error).message}. Double-click the desktop shortcut.`);
+    log(`Could not open the application window. Double-click the ZillBill Print Agent desktop shortcut.`);
   }
 }
 
@@ -528,9 +562,9 @@ export function normalizePrinterSlots(printers: AgentPrinterDescriptor[]): Agent
 
 function deviceLabel(printer: AgentPrinterDescriptor): string {
   if (printer.enabled === false) return 'Not set / turned off';
-  if (printer.transport === 'LAN_9100') return `LAN ${printer.lanHost || ''}:${printer.lanPort || 9100}`;
-  const name = printer.transport === 'BLUETOOTH' ? (printer.bluetoothName || 'Bluetooth') : 'USB';
-  return `${name} ${printer.comPort || ''}`.trim();
+  if (printer.transport === 'LAN_9100') return `Network printer (${printer.lanHost || 'address not set'})`;
+  if (printer.transport === 'BLUETOOTH') return printer.bluetoothName || printer.deviceName || 'Bluetooth printer';
+  return 'USB printer';
 }
 
 class AgentRuntime implements GuiController {
@@ -559,6 +593,7 @@ class AgentRuntime implements GuiController {
   private discoveryRefreshAt = 0;
   private updateInfo: UpdateInfo | null = null;
   private updateTimer: NodeJS.Timeout | null = null;
+  private enrolling = false;
   /** Background discovery refresh; status/GUI never wait on PowerShell. */
   private refreshDiscovery(): void {
     if (Date.now() - this.discoveryRefreshAt < 15000) return;
@@ -607,7 +642,7 @@ class AgentRuntime implements GuiController {
   }
 
   private updateStatus() {
-    const staged = readStagedUpdate(this.updatesDir());
+    const staged = readStagedUpdate(this.updatesDir(), AGENT_VERSION);
     const previous = readPreviousInstaller(this.updatesDir());
     return {
       currentVersion: AGENT_VERSION,
@@ -642,7 +677,7 @@ class AgentRuntime implements GuiController {
       made.push(path.basename(target));
     }
     if (!made.length) return { ok: false, message: 'Nothing to back up yet. Enroll this computer first.' };
-    return { ok: true, message: `Backup saved: ${made.join(', ')} (folder: ${dir}). Daily automatic backups also run; the last 7 are kept.` };
+    return { ok: true, message: 'Backup saved on this computer. Daily automatic backups also run; the last 7 are kept.' };
   }
 
   private listBackups(): string[] {
@@ -654,7 +689,10 @@ class AgentRuntime implements GuiController {
   }
 
   private persistConfig(): void {
-    if (this.config) fs.writeFileSync(this.configPath(), JSON.stringify(this.config, null, 2), 'utf8');
+    if (!this.config) return;
+    const tmp = `${this.configPath()}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(this.config, null, 2), 'utf8');
+    fs.renameSync(tmp, this.configPath());
   }
   /** P05: COM badle to Bluetooth naam se khud pehchan, background mein. */
   private async remapBluetoothByName(): Promise<void> {
@@ -662,7 +700,29 @@ class AgentRuntime implements GuiController {
     try {
       const discovery = await discoverPrinters(true);
       this.lastDiscovery = discovery;
-      const { printers, changes } = remapBluetoothPorts(normalizePrinterSlots(this.config.printers), discovery);
+      const current = normalizePrinterSlots(this.config.printers);
+      // Stale-slot auto-repair (2026-12-21): slots stuck on an old USB
+      // COM port, paired Bluetooth printers connected in Windows, no
+      // slot using them by name, nothing connected -> assign by name
+      // automatically and clear the old connection. Owner can still
+      // change every slot afterwards in Printer Settings.
+      const plan = planBluetoothSetup(current, discovery, Object.fromEntries(
+        this.transports.getStatuses().map((x) => [x.slot, x.connected])));
+      if (plan.needed) {
+        const repaired = current.map((printer) => {
+          const row = plan.slots.find((x) => x.slot === slotOfPrinter(printer))!;
+          return { ...printer, transport: 'BLUETOOTH' as AgentTransportType, enabled: row.enabled,
+            deviceName: row.deviceName, bluetoothName: row.deviceName, comPort: row.comPort,
+            kitchenName: row.kitchenName };
+        });
+        this.config.printers = repaired;
+        this.persistConfig();
+        for (const printer of repaired) this.transports.registerPrinter(printer);
+        log(`Stale printer slots repaired automatically from paired Bluetooth: ${plan.slots.filter((x) => x.enabled).map((x) => `${x.slot}=${x.deviceName}`).join(', ')}.`);
+        await this.transports.probeAll();
+        return;
+      }
+      const { printers, changes } = remapBluetoothPorts(current, discovery);
       if (!changes.length) return;
       this.config.printers = printers;
       this.persistConfig();
@@ -720,9 +780,12 @@ class AgentRuntime implements GuiController {
    * P06 IP-change survival: router gave a new address -> rebind the LAN
    * server, re-announce the stable name, heartbeat the new address.
    */
+  private ipWatchBusy = false;
   private watchLanIp(): void {
     if (this.ipWatchTimer) return;
     this.ipWatchTimer = setInterval(() => {
+      if (this.ipWatchBusy) return;
+      this.ipWatchBusy = true;
       void (async () => {
         if (!this.running || !this.config) return;
         const detected = detectLanIpv4();
@@ -739,7 +802,8 @@ class AgentRuntime implements GuiController {
         this.mdns?.updateIp(detected);
         this.worker?.setLanIdentity({ lanEndpointUrl: this.lanEndpointUrl, macAddress: macForIp(detected) });
         if (this.worker) { const hb = await this.worker.sendHeartbeat(); this.noteHeartbeat(hb.ok); }
-      })().catch((err) => log(`LAN address watch failed: ${(err as Error).message}`));
+      })().catch((err) => log(`LAN address watch failed: ${(err as Error).message}`))
+        .finally(() => { this.ipWatchBusy = false; });
     }, 60_000);
     this.ipWatchTimer.unref?.();
   }
@@ -761,7 +825,28 @@ class AgentRuntime implements GuiController {
       },
       this.queue!, this.transports
     );
-    const bound = await this.lanServer.start();
+    let bound: { host: string; port: number };
+    try {
+      bound = await this.lanServer.start();
+    } catch (err) {
+      if (config.lanBindHost === '127.0.0.1') throw err;
+      // Saved/detected IP cannot be bound (adapter changed): keep the
+      // hub alive on loopback and let the IP watch rebind when a real
+      // LAN address appears, instead of failing the whole agent.
+      log(`LAN address ${config.lanBindHost} could not be bound (${(err as Error).message}); Edge Hub is on this PC only (127.0.0.1) until a LAN address is available.`);
+      this.lanServer = new LocalLanIntakeServer(
+        {
+          bindHost: '127.0.0.1', port: config.lanPort || 18181,
+          tenantId: config.tenantId, branchId: config.branchId, stationId: config.stationId,
+          agentVersion: AGENT_VERSION, lanSharedSecret, agentToken,
+          edgeHub: this.edgeHub, localName: this.localName(), tls: null,
+          cloudStatus: () => ({ connected: this.cloudConnectedNow(), heartbeatAgeSec: this.heartbeatAgeSec() }),
+          onEdgeOrder: () => { void this.worker?.drainDiskQueue().catch(() => undefined); void this.edgeSync?.syncOnce().catch(() => undefined); },
+        },
+        this.queue!, this.transports
+      );
+      bound = await this.lanServer.start();
+    }
     this.lanEndpointUrl = `http://${bound.host}:${bound.port}`;
   }
 
@@ -771,7 +856,20 @@ class AgentRuntime implements GuiController {
 
   loadConfig(): boolean {
     if (!fs.existsSync(this.configPath())) { this.config = null; return false; }
-    this.config = JSON.parse(fs.readFileSync(this.configPath(), 'utf8')) as StoredAgentConfig;
+    try {
+      this.config = JSON.parse(fs.readFileSync(this.configPath(), 'utf8')) as StoredAgentConfig;
+      if (!this.config.cloudBaseUrl || !this.config.tenantId || !this.config.agentTokenProtected) {
+        throw new Error('config incomplete');
+      }
+    } catch {
+      // Corrupt/partial config used to crash main() before the GUI
+      // opened, so the cashier had no way to re-enroll. Quarantine it
+      // and open the enrollment window instead.
+      try { fs.renameSync(this.configPath(), `${this.configPath()}.corrupt-${Date.now()}`); } catch { /* ignore */ }
+      log('Saved agent config was damaged and has been set aside. Please enroll this computer again.');
+      this.config = null;
+      return false;
+    }
     this.config.printers = normalizePrinterSlots(this.config.printers);
     // Printer Fallback defaults ON for configs saved before v1.2.1.
     if (this.config.printerFallbackEnabled === undefined) this.config.printerFallbackEnabled = true;
@@ -782,8 +880,15 @@ class AgentRuntime implements GuiController {
   startSupervisor(): void {
     if (this.supervisorTimer) return;
     this.supervisorTimer = setInterval(() => {
-      if (this.intentionalStop || this.running || this.starting || !this.config) return;
-      log('Supervisor: services are stopped; restarting them (Edge Hub always connected).');
+      if (this.intentionalStop || this.starting || !this.config) return;
+      if (this.running && this.worker && this.lanServer) {
+        // mDNS self-heal piggyback (socket may have died silently).
+        this.mdns?.updateIp(this.config.lanBindHost);
+        return;
+      }
+      if (this.running) log('Supervisor: a service died while marked running; restarting services (Edge Hub always connected).');
+      else log('Supervisor: services are stopped; restarting them (Edge Hub always connected).');
+      this.running = false;
       void this.startServices().catch((err) =>
         log(`Supervisor restart failed: ${(err as Error).message}. Retrying in 5 seconds.`));
     }, 5000);
@@ -796,6 +901,18 @@ class AgentRuntime implements GuiController {
     this.starting = true;
     try {
       await this.startServicesInner();
+    } catch (err) {
+      // Partial start must not leak reconnect loops / LAN sockets that
+      // fight the supervisor's retry (duplicate COM probing class).
+      this.running = false;
+      try { this.edgeSync?.stop(); } catch { /* ignore */ }
+      this.edgeSync = null;
+      try { this.worker?.stop(); } catch { /* ignore */ }
+      this.worker = null;
+      try { await this.lanServer?.stop(); } catch { /* ignore */ }
+      this.lanServer = null;
+      try { await this.transports.releaseAll(); } catch { /* ignore */ }
+      throw err;
     } finally {
       this.starting = false;
     }
@@ -918,6 +1035,7 @@ class AgentRuntime implements GuiController {
     await this.mdns?.stop();
     this.mdns = null;
     if (this.ipWatchTimer) { clearInterval(this.ipWatchTimer); this.ipWatchTimer = null; }
+    if (this.updateTimer) { clearInterval(this.updateTimer); this.updateTimer = null; }
     this.running = false;
     this.cloudOk = null;
     this.lastHeartbeatOkAt = 0;
@@ -965,10 +1083,13 @@ class AgentRuntime implements GuiController {
   }
 
   async status(): Promise<GuiStatus> {
-    if (this.running && this.worker && Date.now() - this.lastHeartbeatCheck > 15000) {
-      this.lastHeartbeatCheck = Date.now();
-      const hb = await this.worker.sendHeartbeat();
-      this.noteHeartbeat(hb.ok);
+    // No heartbeat from status(): the worker loop owns it (5s period).
+    // Status-triggered beats blocked the GUI up to 4s and masked a
+    // dead worker loop behind a fresh-looking Connected badge.
+    // Edge QR/link/passcode derive from the LAN secret; unprotect it
+    // once so the window never shows an empty or wrong passcode.
+    if (this.config && !cachedSecret(this.config.lanSharedSecretProtected)) {
+      await unprotectSecretAsync(this.config.lanSharedSecretProtected).catch(() => '');
     }
     const slots = normalizePrinterSlots(this.config?.printers || []);
     return {
@@ -984,6 +1105,11 @@ class AgentRuntime implements GuiController {
       autoStart: this.autoStartState(),
       printers: this.printerCards(),
       setup: this.config ? setupGate(this.connectorSlots()) : { complete: false, message: 'Enroll this computer first, then set printers and run a test print on each slot.', slots: [] },
+      bluetoothSetup: (() => {
+        const plan = planBluetoothSetup(slots, this.lastDiscovery, Object.fromEntries(
+          this.transports.getStatuses().map((x) => [x.slot, x.connected])));
+        return { needed: !!this.config && plan.needed, devices: plan.devices, message: plan.message };
+      })(),
       settings: {
         printerFallbackEnabled: this.config?.printerFallbackEnabled !== false,
         lanHost: this.config?.lanBindHost || detectLanIpv4(),
@@ -1010,15 +1136,15 @@ class AgentRuntime implements GuiController {
             }; })(),
             lanAddress: this.lanEndpointUrl ? `${this.lanEndpointUrl}/edge` : '',
             localName: this.localName(),
-            localNameUrl: this.config ? `http://${this.localName()}:${this.config.lanPort || 18181}/app?t=${deriveEdgeDeviceToken(cachedSecret(this.config.lanSharedSecretProtected))}` : '',
-            httpsUrl: this.lanServer?.httpsActive() && this.config ? `https://${this.localName()}:18443/app?t=${deriveEdgeDeviceToken(cachedSecret(this.config.lanSharedSecretProtected))}` : '',
+            localNameUrl: this.config ? `http://${this.localName()}:${this.config.lanPort || 18181}/app?t=${(cachedSecret(this.config.lanSharedSecretProtected) ? deriveEdgeDeviceToken(cachedSecret(this.config.lanSharedSecretProtected)) : '')}` : '',
+            httpsUrl: this.lanServer?.httpsActive() && this.config ? `https://${this.localName()}:18443/app?t=${(cachedSecret(this.config.lanSharedSecretProtected) ? deriveEdgeDeviceToken(cachedSecret(this.config.lanSharedSecretProtected)) : '')}` : '',
             dhcp: this.dhcpCheck(),
             deviceToken: this.config
-              ? deriveEdgeDeviceToken(cachedSecret(this.config.lanSharedSecretProtected))
+              ? (cachedSecret(this.config.lanSharedSecretProtected) ? deriveEdgeDeviceToken(cachedSecret(this.config.lanSharedSecretProtected)) : '')
               : '',
             ...(await (async () => {
               const localAppUrl = this.config && this.lanEndpointUrl
-                ? `${this.lanEndpointUrl}/app?t=${deriveEdgeDeviceToken(cachedSecret(this.config.lanSharedSecretProtected))}`
+                ? `${this.lanEndpointUrl}/app?t=${(cachedSecret(this.config.lanSharedSecretProtected) ? deriveEdgeDeviceToken(cachedSecret(this.config.lanSharedSecretProtected)) : '')}`
                 : '';
               return { localAppUrl, localAppQrSvg: localAppUrl ? await qrSvgFor(localAppUrl) : '' };
             })()),
@@ -1047,7 +1173,7 @@ class AgentRuntime implements GuiController {
     const slot = (target === 'KOT' ? 'KOT1' : target) as AgentPrinterSlot;
     const printer = normalizePrinterSlots(this.config.printers).find((p) => slotOfPrinter(p) === slot);
     if (!printer || printer.enabled === false) {
-      return { ok: false, message: `${SLOT_TITLES[slot] || target} is not set. Set it in Printer Settings and save.` };
+      return { ok: false, message: SLOT_TITLES[slot] ? `${SLOT_TITLES[slot]} is not set. Set it in Printer Settings and save.` : 'That printer is not available. Refresh the window and try again.' };
     }
     if (!this.running) await this.startServices();
     const statuses = await this.transports.probeAll();
@@ -1058,14 +1184,14 @@ class AgentRuntime implements GuiController {
       ok: !!st?.connected,
       message: st?.connected
         ? `${SLOT_TITLES[slot]} (${deviceLabel(printer)}) is connected.`
-        : `${SLOT_TITLES[slot]} (${deviceLabel(printer)}) is not connected (${st?.disconnectReason || 'no response'}). Check power, range and the saved connection. It will keep retrying automatically.`,
+        : `${SLOT_TITLES[slot]} (${deviceLabel(printer)}) is not connected — ${humanDisconnectReason(st?.disconnectReason)}. Check power, range and the saved connection. It will keep retrying automatically.`,
     };
   }
 
   async testPrint(target: string): Promise<{ ok: boolean; message: string }> {
     if (!this.config) return { ok: false, message: 'Enroll this computer first.' };
     const slot = (target === 'KOT' ? 'KOT1' : target) as AgentPrinterSlot;
-    if (!SLOT_TITLES[slot]) return { ok: false, message: `Unknown printer slot "${target}".` };
+    if (!SLOT_TITLES[slot]) return { ok: false, message: 'That printer is not available. Refresh the window and try again.' };
     const assigned = normalizePrinterSlots(this.config.printers).find((p) => slotOfPrinter(p) === slot)!;
     if (!this.running) await this.startServices();
     await this.transports.probeAll();
@@ -1128,19 +1254,38 @@ class AgentRuntime implements GuiController {
   }
 
   async enroll(input: Record<string, string>): Promise<{ ok: boolean; message: string }> {
+    if (this.enrolling) {
+      return { ok: false, message: 'Enrollment is already in progress. Please wait for it to finish before pressing Enroll again.' };
+    }
+    this.enrolling = true;
+    const hadPrevious = !!this.config;
+    const wasRunning = this.running;
     try {
-      await this.stopServices();
-      this.config = await enrollWithValues({
+      // Enroll FIRST, while the previous enrollment keeps printing.
+      // Stopping services first meant a failed code (expired/used)
+      // left the old, working app stopped until someone pressed Start.
+      const nextConfig = await enrollWithValues({
         url: input.url, code: input.code, usbCom: input.usbCom,
         kotCom: input.kotCom, kot2Com: input.kot2Com, slots: input.slots,
         lanHost: input.lanHost,
       });
-      try { await this.startServices(); } catch (e) {
-        return { ok: true, message: `Enrolled: station "${this.config.stationName}". But services did not start: ${(e as Error).message}. Check the LAN IP and printer slots in Printer Settings and save.` };
+      await this.stopServices();
+      this.config = nextConfig;
+      try {
+        await this.startServices();
+      } catch {
+        return { ok: false, message: `Enrolled: station "${this.config.stationName}", but printing services could not start yet. The app will keep retrying by itself. Check the printer slots in Printer Settings, then press Start Agent.` };
       }
       return { ok: true, message: `Enrolled: station "${this.config.stationName}". Agent is running. ${setupGate(this.connectorSlots()).message}` };
     } catch (err) {
-      return { ok: false, message: (err as Error).message };
+      // Previous enrollment is untouched: make sure it is still running.
+      if (hadPrevious && wasRunning && !this.running) {
+        await this.startServices().catch(() => undefined);
+      }
+      const base = (err as Error).message || 'Enrollment did not complete.';
+      return { ok: false, message: hadPrevious ? base + ' Your previous enrollment is unchanged and printing has not stopped.' : base };
+    } finally {
+      this.enrolling = false;
     }
   }
 
@@ -1209,7 +1354,7 @@ class AgentRuntime implements GuiController {
     this.config.printers = printers;
     this.config.lanBindHost = lanHost;
     this.config.printerFallbackEnabled = printerFallbackEnabled;
-    fs.writeFileSync(this.configPath(), JSON.stringify(this.config, null, 2), 'utf8');
+    this.persistConfig();
     await this.startServices();
     log(`Printer assignment saved by owner: ${printers.map((p) => `${slotOfPrinter(p)}=${deviceLabel(p)}`).join(', ')}. Printer Fallback ${printerFallbackEnabled ? 'ON' : 'OFF'}. LAN ${lanHost}.`);
     return {
@@ -1238,12 +1383,30 @@ class AgentRuntime implements GuiController {
         );
         return { ok: true, message: `Desktop shortcut "ZillBill Local POS" created (${url}). Double-click it to open the local app; waiter mobiles scan the QR code above.` };
       }
+      if (action === 'setup-bluetooth-printers') {
+        if (!this.config) return { ok: false, message: 'Enroll this computer first, then set up printers.' };
+        const discovery = await discoverPrinters(true);
+        this.lastDiscovery = discovery;
+        const plan = planBluetoothSetup(normalizePrinterSlots(this.config.printers), discovery, {});
+        if (!plan.devices.length) {
+          return { ok: false, message: 'No paired Bluetooth printer was found on this computer. Pair the printer in Windows Bluetooth settings, make sure it shows Connected, then press Refresh Devices and try again.' };
+        }
+        const saved = await this.saveSettings({
+          slots: JSON.stringify(plan.slots),
+          lanHost: this.config.lanBindHost || '',
+          printerFallbackEnabled: String(this.config.printerFallbackEnabled !== false),
+        });
+        if (!saved.ok) return saved;
+        const names = plan.slots.filter((x) => x.enabled).map((x) => `${SLOT_TITLES[x.slot]}: ${x.deviceName}`).join(', ');
+        log(`One-click Bluetooth setup applied: ${names}. Old slot connection cleared.`);
+        return { ok: true, message: `Bluetooth printers set up by name — ${names}. The old saved connection has been cleared. Now run a test print on Bill and Kitchen 1.` };
+      }
       if (action === 'check-update') {
         const info = await this.refreshUpdateInfo();
         return {
           ok: true,
           message: info.updateAvailable
-            ? `Update available: v${info.latestVersion} (you are on v${AGENT_VERSION}). Press "Download & Install Update".`
+            ? `Update available: v${info.latestVersion} (you are on v${AGENT_VERSION}). Press "Download Update".`
             : `You are on the latest version (v${AGENT_VERSION}).`,
         };
       }
@@ -1260,7 +1423,7 @@ class AgentRuntime implements GuiController {
       }
       if (action === 'install-update' || action === 'rollback-update') {
         const target = action === 'install-update'
-          ? readStagedUpdate(this.updatesDir())
+          ? readStagedUpdate(this.updatesDir(), AGENT_VERSION)
           : readPreviousInstaller(this.updatesDir());
         if (!target) {
           return { ok: false, message: action === 'install-update'
@@ -1268,12 +1431,14 @@ class AgentRuntime implements GuiController {
             : 'No previous version is saved for rollback yet.' };
         }
         if (action === 'install-update') {
-          const prev = readPreviousInstaller(this.updatesDir());
-          if (!prev) {
-            // First update from this build: the staged zip becomes the
-            // rollback point only after it installs; record current
-            // version name so the GUI can say what it rolled back from.
-            rememberCurrentInstaller(this.updatesDir(), AGENT_VERSION, target.zipPath);
+          // Rollback target = retained installer of the RUNNING version.
+          // Previously the staged (new) zip was recorded as "previous",
+          // so rollback reinstalled the same new version. If the running
+          // version's zip was never retained, offer no rollback at all.
+          const currentZip = findInstallerZip(this.updatesDir(), AGENT_VERSION);
+          if (currentZip) rememberCurrentInstaller(this.updatesDir(), AGENT_VERSION, currentZip);
+          else {
+            try { fs.unlinkSync(path.join(this.updatesDir(), 'previous.json')); } catch { /* none */ }
           }
         }
         const workDir = path.join(this.updatesDir(), 'apply');
@@ -1304,34 +1469,46 @@ class AgentRuntime implements GuiController {
           try { fs.unlinkSync(path.join(this.dataDir, `edge-hub.db${suffix}`)); } catch { /* none */ }
         }
         await this.startServices();
-        log(`Edge Hub database restored from ${name}.`);
-        return { ok: true, message: `Restored backup ${name}. ${safety.ok ? 'A safety backup of the previous database was saved first.' : ''} Check Held/Open orders now.` };
+        log('Edge Hub database restored from a backup.');
+        return { ok: true, message: `Backup restored. ${safety.ok ? 'A safety backup of the previous database was saved first.' : ''} Check Held/Open orders now.` };
       }
-      if (action === 'stop') { await this.stopServices(); return { ok: true, message: 'Agent stopped. Watchdog may restart it; use Uninstall to remove it fully.' }; }
+      if (action === 'stop') { await this.stopServices(); return { ok: true, message: 'Printing services stopped. The app window and tray stay open. Press Start Agent to resume printing.' }; }
       if (action === 'restart') { await this.stopServices(); await this.startServices(); return { ok: this.running, message: this.running ? 'Agent restarted.' : 'Agent restarted but is not enrolled yet.' }; }
-      await this.startServices();
-      return { ok: this.running, message: this.running ? 'Agent is running.' : 'Enroll this computer first.' };
+      if (action === 'start') {
+        await this.startServices();
+        return { ok: this.running, message: this.running ? 'Agent is running.' : 'Enroll this computer first.' };
+      }
+      return { ok: false, message: 'That action is not available in this version. Refresh the window and try again.' };
     } catch (err) {
-      return { ok: false, message: (err as Error).message };
+      const m = (err as Error).message || '';
+      const plain = /^[A-Z][^_]*[.!]$/.test(m) && !/ECONN|EACCES|EPERM|ENOENT|\\/.test(m);
+      return { ok: false, message: plain ? m : 'That did not work. Check the status above and try again. If it keeps happening, restart the agent from Agent Control.' };
     }
   }
 
   async setAutoStart(enabled: boolean): Promise<{ ok: boolean; message: string }> {
     if (process.platform !== 'win32') return { ok: false, message: 'Auto-start is managed by the Windows installer.' };
+    const run = (args: string[]) => new Promise<void>((resolve, reject) => {
+      execFile('schtasks.exe', args, { encoding: 'utf8', windowsHide: true, timeout: 10000 },
+        (err) => err ? reject(err) : resolve());
+    });
     try {
-      await new Promise<void>((resolve, reject) => {
-        execFile('schtasks.exe', ['/Change', '/TN', 'ZillBill Print Agent', enabled ? '/ENABLE' : '/DISABLE'],
-          { encoding: 'utf8', windowsHide: true, timeout: 5000 },
-          (err) => err ? reject(err) : resolve());
-      });
+      try {
+        await run(['/Change', '/TN', 'ZillBill Print Agent', enabled ? '/ENABLE' : '/DISABLE']);
+      } catch {
+        if (!enabled) throw new Error('missing');
+        // Task was removed (for example by old-version cleanup): create
+        // it again so the toggle in the window always tells the truth.
+        await run(['/Create', '/TN', 'ZillBill Print Agent', '/SC', 'ONLOGON', '/RL', 'LIMITED',
+          '/TR', `"${process.execPath}" --service`, '/F']);
+      }
       this.autoStartCache = null;
       log(`Auto-start ${enabled ? 'enabled' : 'disabled'} from application window.`);
-      return { ok: true, message: enabled ? 'Auto-start is on.' : 'Auto-start is off.' };
-    } catch (err) {
-      return { ok: false, message: `Could not change auto-start: ${(err as Error).message}` };
+      return { ok: true, message: enabled ? 'Auto-start is on. The agent will start when this computer signs in.' : 'Auto-start is off. The agent will not start by itself at sign-in.' };
+    } catch {
+      return { ok: false, message: 'Auto-start could not be changed. Run the installer again, or ask support to check Windows Task Scheduler.' };
     }
   }
-
 
   async deviceCheck(): Promise<DeviceCheckReport> {
     const slots = normalizePrinterSlots(this.config?.printers || []);

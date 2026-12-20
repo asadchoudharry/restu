@@ -469,7 +469,12 @@ export class EdgeHubStore {
       const today = new Date().toISOString().slice(0, 10);
       const target = path.join(dir, `edge-hub-${today}.db`);
       if (!fs.existsSync(target)) {
-        this.db.prepare('VACUUM INTO ?').run(target);
+        // Vacuum to a temp name then rename: a power cut mid-vacuum
+        // must not leave a corrupt file that looks like today's backup.
+        const tmp = `${target}.tmp-${process.pid}`;
+        try { fs.unlinkSync(tmp); } catch { /* none */ }
+        this.db.prepare('VACUUM INTO ?').run(tmp);
+        fs.renameSync(tmp, target);
       }
       const files = fs.readdirSync(dir).filter((f) => f.startsWith('edge-hub-') && f.endsWith('.db')).sort();
       for (const old of files.slice(0, Math.max(0, files.length - 7))) {
@@ -482,7 +487,10 @@ export class EdgeHubStore {
 
   /** P08 manual backup (GUI button): consistent VACUUM INTO copy. */
   backupTo(targetPath: string): void {
-    this.db.prepare('VACUUM INTO ?').run(targetPath);
+    const tmp = `${targetPath}.tmp-${process.pid}`;
+    try { fs.unlinkSync(tmp); } catch { /* none */ }
+    this.db.prepare('VACUUM INTO ?').run(tmp);
+    fs.renameSync(tmp, targetPath);
   }
 
   close(): void {
@@ -536,6 +544,17 @@ export class EdgeHubStore {
     }
     const rawItems = (Array.isArray(input.items) ? input.items : Array.isArray(input.menu) ? input.menu : null) as unknown[] | null;
     if (!rawItems) throw new EdgeError(400, 'INVALID_MENU_SNAPSHOT', 'menu snapshot requires an items array.');
+    // A cloud glitch returning an empty menu must not wipe the last
+    // good snapshot that offline ordering depends on.
+    if (rawItems.length === 0 && this.getMenuSnapshot()) {
+      throw new EdgeError(400, 'EMPTY_MENU_SNAPSHOT', 'Empty menu snapshot refused; keeping the previous snapshot for offline ordering.');
+    }
+    const incomingAt = Date.parse(str(input.updatedAt ?? input.generatedAt ?? input.sentAt));
+    const existingSnap = this.getMenuSnapshot();
+    const existingAt = existingSnap ? Date.parse(existingSnap.updatedAt || existingSnap.storedAt) : NaN;
+    if (Number.isFinite(incomingAt) && Number.isFinite(existingAt) && incomingAt < existingAt - 60_000) {
+      throw new EdgeError(409, 'STALE_MENU_SNAPSHOT', 'Menu snapshot is older than the stored one; keeping the newer snapshot.');
+    }
     const items: EdgeMenuItem[] = rawItems.map((raw, i) => {
       const r = (raw || {}) as Record<string, unknown>;
       const id = str(r.id ?? r.itemId ?? r.menuItemId);
@@ -728,7 +747,9 @@ export class EdgeHubStore {
       const menuItemId = str(r.itemId ?? r.menuItemId ?? r.id);
       if (!menuItemId) throw new EdgeError(400, 'INVALID_ITEM', `items[${i}] needs itemId.`);
       const qty = num(r.qty ?? r.quantity ?? 1);
-      if (!Number.isFinite(qty) || qty <= 0) throw new EdgeError(400, 'INVALID_QTY', `items[${i}] qty must be greater than 0.`);
+      if (!Number.isFinite(qty) || qty <= 0 || qty > 999) throw new EdgeError(400, 'INVALID_QTY', `items[${i}] qty must be between 1 and 999.`);
+      const menuEarly = menuById.get(menuItemId);
+      if (menuEarly?.soldOut86) throw new EdgeError(422, 'ITEM_SOLD_OUT', `${menuEarly.name} is sold out (86) and cannot be ordered offline.`);
       const menu = menuById.get(menuItemId);
       // Menu snapshot price is authoritative when we have it; a client-sent
       // pricePaisa is only a fallback before the first snapshot arrives.
@@ -795,7 +816,9 @@ export class EdgeHubStore {
     const statusRaw = str(input.status).toUpperCase();
     const status: EdgeOrderStatus = statusRaw === 'HELD' ? 'HELD' : 'FIRED';
     const now = new Date().toISOString();
-    const wantKot = input.printKot !== false && input.kot !== false;
+    // HELD = not fired yet: kitchen must not get a KOT until the order
+    // is fired. (Previously HELD orders printed a KOT immediately.)
+    const wantKot = status !== 'HELD' && input.printKot !== false && input.kot !== false;
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -840,28 +863,41 @@ export class EdgeHubStore {
         );
       }
       if (wantKot) {
-        const kitchenId = lines.find((l) => l.kitchenId)?.kitchenId;
-        const kitchenName = lines.find((l) => l.kitchenName)?.kitchenName;
-        const slot = this.config.resolveKitchenSlot?.(kitchenId, kitchenName) ?? null;
-        const payload = buildKotPayload({
-          localNumber,
-          tableName: str(input.tableName) || null,
-          sectionName: str(input.sectionName ?? input.floorName) || null,
-          orderType,
-          waiterName: str(input.waiterName) || null,
-          lines: lines.map((l) => ({ qty: l.qty, name: l.name, nameUrdu: l.nameUrdu, note: l.note })),
-          createdAt: now,
-        });
-        this.db
-          .prepare(
-            `INSERT INTO local_print_jobs (id, order_uuid, document_type, slot, kitchen_id, kitchen_name,
-               idempotency_key, payload_base64, payload_hash, state, created_at, updated_at)
-             VALUES (?, ?, 'KOT', ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)`
-          )
-          .run(
-            `epj-${crypto.randomUUID()}`, uuid, slot, kitchenId || null, kitchenName || null,
-            `edge-kot:${uuid}`, payload.toString('base64'), sha256Hex(payload), now, now
-          );
+        // One KOT per kitchen: Kitchen 2 items must not print on the
+        // Kitchen 1 ticket (previously only the first kitchen was used
+        // and every line went on that single ticket).
+        const groups = new Map<string, { kitchenId?: string; kitchenName?: string; lines: Line[] }>();
+        for (const l of lines) {
+          const key = `${l.kitchenId || ''}|${l.kitchenName || ''}`;
+          const g = groups.get(key) ?? { kitchenId: l.kitchenId, kitchenName: l.kitchenName, lines: [] };
+          g.lines.push(l);
+          groups.set(key, g);
+        }
+        let groupIndex = 0;
+        for (const g of groups.values()) {
+          groupIndex += 1;
+          const slot = this.config.resolveKitchenSlot?.(g.kitchenId, g.kitchenName) ?? null;
+          const payload = buildKotPayload({
+            localNumber,
+            tableName: str(input.tableName) || null,
+            sectionName: str(input.sectionName ?? input.floorName) || null,
+            orderType,
+            waiterName: str(input.waiterName) || null,
+            lines: g.lines.map((l) => ({ qty: l.qty, name: l.name, nameUrdu: l.nameUrdu, note: l.note })),
+            createdAt: now,
+          });
+          this.db
+            .prepare(
+              `INSERT INTO local_print_jobs (id, order_uuid, document_type, slot, kitchen_id, kitchen_name,
+                 idempotency_key, payload_base64, payload_hash, state, created_at, updated_at)
+               VALUES (?, ?, 'KOT', ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)`
+            )
+            .run(
+              `epj-${crypto.randomUUID()}`, uuid, slot, g.kitchenId || null, g.kitchenName || null,
+              groups.size === 1 ? `edge-kot:${uuid}` : `edge-kot:${uuid}:${groupIndex}`,
+              payload.toString('base64'), sha256Hex(payload), now, now
+            );
+        }
       }
       this.db
         .prepare(
@@ -870,6 +906,63 @@ export class EdgeHubStore {
         )
         .run(`eso-${crypto.randomUUID()}`, uuid, now, now);
       this.audit(uuid, 'ORDER_CREATED', { localNumber, status, totalPaisa: totalMinor, kot: wantKot });
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+    return this.getOrder(uuid)!;
+  }
+
+  /**
+   * Fire a HELD order: HELD -> FIRED and queue its KOT(s) now (one per
+   * kitchen, same grouping as intake). Without this transition a held
+   * order could never reach the kitchen. Idempotent: firing an already
+   * FIRED/PAID order returns it unchanged, never a second KOT.
+   */
+  fireOrder(uuid: string): EdgeOrderView {
+    const row = this.orderRow(uuid);
+    if (!row) throw new EdgeError(404, 'ORDER_NOT_FOUND', 'Local order not found on this Edge Hub.');
+    if (String(row.status) === 'CANCELLED') throw new EdgeError(409, 'ORDER_CANCELLED', 'A cancelled order cannot be fired.');
+    if (String(row.status) !== 'HELD') {
+      const v = this.view(row); v.deduplicated = true; return v;
+    }
+    const view = this.view(row);
+    const now = new Date().toISOString();
+    const groups = new Map<string, { kitchenId?: string; kitchenName?: string; lines: EdgeOrderItemView[] }>();
+    for (const l of view.items) {
+      const key = `${l.kitchenId || ''}|${l.kitchenName || ''}`;
+      const g = groups.get(key) ?? { kitchenId: l.kitchenId || undefined, kitchenName: l.kitchenName || undefined, lines: [] };
+      g.lines.push(l); groups.set(key, g);
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare(`UPDATE local_orders SET status = 'FIRED', sync_state = 'PENDING', updated_at = ? WHERE uuid = ?`).run(now, uuid);
+      let idx = 0;
+      for (const g of groups.values()) {
+        idx += 1;
+        const slot = this.config.resolveKitchenSlot?.(g.kitchenId, g.kitchenName) ?? null;
+        const payload = buildKotPayload({
+          localNumber: view.localNumber, tableName: view.tableName, sectionName: view.sectionName,
+          orderType: view.orderType, waiterName: view.waiterName,
+          lines: g.lines.map((l) => ({ qty: l.qty, name: l.name, nameUrdu: l.urduName || undefined, note: l.note || undefined })),
+          createdAt: now,
+        });
+        this.db.prepare(
+          `INSERT INTO local_print_jobs (id, order_uuid, document_type, slot, kitchen_id, kitchen_name,
+             idempotency_key, payload_base64, payload_hash, state, created_at, updated_at)
+           VALUES (?, ?, 'KOT', ?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?)
+           ON CONFLICT(idempotency_key) DO NOTHING`
+        ).run(`epj-${crypto.randomUUID()}`, uuid, slot, g.kitchenId || null, g.kitchenName || null,
+          groups.size === 1 ? `edge-kot:${uuid}` : `edge-kot:${uuid}:${idx}`,
+          payload.toString('base64'), sha256Hex(payload), now, now);
+      }
+      this.db.prepare(
+        `INSERT INTO sync_outbox (id, order_uuid, event_type, state, created_at, updated_at)
+         VALUES (?, ?, 'ORDER_UPSERT', 'PENDING', ?, ?)
+         ON CONFLICT(order_uuid) DO UPDATE SET state = 'PENDING', attempts = 0, next_attempt_at = NULL, updated_at = excluded.updated_at`
+      ).run(`eso-${crypto.randomUUID()}`, uuid, now, now);
+      this.audit(uuid, 'ORDER_FIRED', { localNumber: view.localNumber });
       this.db.exec('COMMIT');
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
@@ -888,7 +981,10 @@ export class EdgeHubStore {
     if (!row) throw new EdgeError(404, 'ORDER_NOT_FOUND', 'Local order not found on this Edge Hub.');
     const idem = str(input.idempotencyKey ?? input.paymentId ?? input.id) || null;
     if (idem) {
-      const prior = this.db.prepare('SELECT id FROM local_payments WHERE idempotency_key = ?').get(idem) as { id: string } | undefined;
+      const prior = this.db.prepare('SELECT id, order_uuid FROM local_payments WHERE idempotency_key = ?').get(idem) as { id: string; order_uuid: string } | undefined;
+      if (prior && prior.order_uuid !== uuid) {
+        throw new EdgeError(409, 'PAYMENT_KEY_REUSED', 'This payment idempotency key was already used for another order.');
+      }
       if (prior) {
         const v = this.view(row);
         v.deduplicated = true;
@@ -915,6 +1011,12 @@ export class EdgeHubStore {
     }
     // Canonical amountPaisa/tenderedPaisa; legacy rupees amount/tendered
     // still accepted from older clients, never emitted back.
+    // An explicitly-sent zero/negative amount is a client bug, NOT
+    // "pay the full balance" (that silently took the whole bill).
+    const hasAmount = input.amountPaisa !== undefined || input.amount !== undefined;
+    if (hasAmount && !(num(input.amountPaisa ?? input.amount) > 0)) {
+      throw new EdgeError(400, 'INVALID_PAYMENT_AMOUNT', 'Payment amount must be greater than zero.');
+    }
     const amountMinor = Number.isFinite(num(input.amountPaisa)) && num(input.amountPaisa) > 0
       ? Math.min(balanceMinor, Math.round(num(input.amountPaisa)))
       : Number.isFinite(num(input.amount)) && num(input.amount) > 0
@@ -946,7 +1048,7 @@ export class EdgeHubStore {
         .prepare(
           `INSERT INTO sync_outbox (id, order_uuid, event_type, state, created_at, updated_at)
            VALUES (?, ?, 'ORDER_UPSERT', 'PENDING', ?, ?)
-           ON CONFLICT(order_uuid) DO UPDATE SET state = 'PENDING', next_attempt_at = NULL, updated_at = excluded.updated_at`
+           ON CONFLICT(order_uuid) DO UPDATE SET state = 'PENDING', attempts = 0, next_attempt_at = NULL, updated_at = excluded.updated_at`
         )
         .run(`eso-${crypto.randomUUID()}`, uuid, now, now);
       this.audit(uuid, 'PAYMENT_RECORDED', { method, amountPaisa: amountMinor, reference: str(input.reference) || null, status: newStatus });
@@ -1040,7 +1142,15 @@ export class EdgeHubStore {
     return rows.map((r) => this.view(r));
   }
 
-  markSynced(uuid: string, cloudOrderId: string | null, cloudNumber: string | null): void {
+  markSynced(uuid: string, cloudOrderId: string | null, cloudNumber: string | null, expectedUpdatedAt?: string): boolean {
+    // Sync race: a payment recorded while the sync request was in
+    // flight re-opened the outbox with newer state. Marking SENT here
+    // would bury that payment forever. Only close the outbox when the
+    // order has not changed since the snapshot that was sent.
+    if (expectedUpdatedAt) {
+      const row = this.orderRow(uuid);
+      if (row && String(row.updated_at) !== expectedUpdatedAt) return false;
+    }
     const now = new Date().toISOString();
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -1050,11 +1160,12 @@ export class EdgeHubStore {
              cloud_number = COALESCE(?, cloud_number), sync_state = 'SYNCED', updated_at = ? WHERE uuid = ?`
         )
         .run(cloudOrderId, cloudNumber, now, uuid);
-      this.db.prepare(`UPDATE sync_outbox SET state = 'SENT', sent_at = ?, last_error = NULL, updated_at = ? WHERE order_uuid = ?`)
+      this.db.prepare(`UPDATE sync_outbox SET state = 'SENT', attempts = 0, sent_at = ?, last_error = NULL, updated_at = ? WHERE order_uuid = ?`)
         .run(now, now, uuid);
       this.metaSet('last_sync_at', now);
       this.audit(uuid, 'ORDER_SYNCED', { cloudOrderId, cloudNumber });
       this.db.exec('COMMIT');
+      return true;
     } catch (err) {
       try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
       throw err;
@@ -1262,18 +1373,19 @@ export class EdgeSyncWorker {
           // P01 ack = poora saboot: error ya incomplete ack par local
           // copy mehfooz rehti hai, synced nahi mani jati.
           const ack = (r.ack && typeof r.ack === 'object' ? r.ack : null) as Record<string, unknown> | null;
-          if (r.error || (ack && ack.complete === false)) {
+          const cloudOrderId = str(r.cloudOrderId ?? r.orderId) || null;
+          const cloudNumber = str(r.cloudNumber ?? r.orderNumber) || null;
+          if (r.error || (ack && ack.complete === false) || (!cloudOrderId && !cloudNumber)) {
             this.store.markSyncFailed([uuid], str(r.error) || 'ACK_INCOMPLETE');
             continue;
           }
-          this.store.markSynced(uuid, str(r.cloudOrderId ?? r.orderId) || null, str(r.cloudNumber ?? r.orderNumber) || null);
-          sent += 1;
+          const sentOrder = orders.find((o) => o.uuid === uuid);
+          if (this.store.markSynced(uuid, cloudOrderId, cloudNumber, sentOrder?.updatedAt)) sent += 1;
         }
         const missing = orders.filter((o) => !results.some((r) => str(r.uuid ?? r.clientOrderId) === o.uuid));
         if (missing.length) this.store.markSyncFailed(missing.map((o) => o.uuid), 'MISSING_IN_SYNC_RESULTS');
       } else if (orders.length === 1 && (data.cloudOrderId || data.cloudNumber)) {
-        this.store.markSynced(orders[0].uuid, str(data.cloudOrderId) || null, str(data.cloudNumber) || null);
-        sent = 1;
+        if (this.store.markSynced(orders[0].uuid, str(data.cloudOrderId) || null, str(data.cloudNumber) || null, orders[0].updatedAt)) sent = 1;
       } else {
         this.store.markSyncFailed(orders.map((o) => o.uuid), 'UNEXPECTED_SYNC_RESPONSE');
         return { sent: 0, error: 'UNEXPECTED_SYNC_RESPONSE' };
@@ -1329,8 +1441,10 @@ export class EdgeSyncWorker {
   start(intervalMs = 15_000): void {
     this.stop();
     this.timer = setInterval(() => void this.syncOnce(), intervalMs);
+    this.timer.unref?.();
     // Snapshot pull on start, then every 5 minutes while online.
     this.snapshotTimer = setInterval(() => void this.pullMenuSnapshot(), 5 * 60_000);
+    this.snapshotTimer.unref?.();
     void this.pullMenuSnapshot();
     void this.syncOnce();
   }

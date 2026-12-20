@@ -1,17 +1,18 @@
-# ZillBill Print Agent - System Tray v1.4.1 (Windows 10, PowerShell 5.1)
+# ZillBill Print Agent - System Tray v1.4.2 (Windows 10, PowerShell 5.1)
 # Publisher: Rektrs (Private) Limited
-# Asal ZillBill icon clock ke paas rehta hai. Rang sach batata hai:
-#   sabz  = Connected (agent + cloud + kam az kam ek printer)
-#   peela = Local chal raha hai / printer ya cloud ka masla
-#   laal  = Agent band / jawab nahi
-# Tray SIRF icon + options hai: asal app proper full desktop window hai
-# (1280x860, saare sections). Click: full app window. Right-click: Open,
-# Printer Settings, Test Print, Restart, Quit. Window band karne se app
-# tray mein zinda rehti hai; Windows start par auto-start scheduled task se.
+# The tray is only an icon with options; the real app is the full desktop
+# window. Icon colour tells the truth:
+#   green = enrolled, cloud connected, every enabled printer connected
+#   amber = setup incomplete, running locally, or a printer is missing
+#   red   = agent stopped or not responding
+# Left-click opens the full app window. Right-click: Open, Printer
+# Settings, Test Print, Restart, Quit. Closing the window keeps the app
+# running in the tray; auto-start is the scheduled task at sign-in.
 $ErrorActionPreference = 'SilentlyContinue'
 
 $mutex = New-Object System.Threading.Mutex($false, 'ZillBillPrintAgentTray')
-if (-not $mutex.WaitOne(0)) { exit 0 }
+try { if (-not $mutex.WaitOne(0)) { exit 0 } }
+catch [System.Threading.AbandonedMutexException] { }
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -34,11 +35,13 @@ function Open-AppWindow($hash) {
     'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
     'C:\Program Files\Microsoft\Edge\Application\msedge.exe',
     'C:\Program Files\Google\Chrome\Application\chrome.exe',
-    'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe'
+    'C:\Program Files (x86)\Google\Chrome\Application\chrome.exe',
+    (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\Application\msedge.exe'),
+    (Join-Path $env:LOCALAPPDATA 'Google\Chrome\Application\chrome.exe')
   )
   foreach ($b in $browsers) {
     if (Test-Path $b) {
-      Start-Process $b -ArgumentList "--app=$url", '--window-size=1280,860'
+      Start-Process $b -ArgumentList "--app=$url", '--window-size=1280,860', '--start-maximized'
       return
     }
   }
@@ -48,6 +51,10 @@ function Load-Icon($name) {
   $path = Join-Path $InstallDir $name
   if (Test-Path $path) {
     try { return New-Object System.Drawing.Icon($path) } catch { }
+  }
+  $exe = Join-Path $InstallDir 'zillbill-print-agent.exe'
+  if (Test-Path $exe) {
+    try { return [System.Drawing.Icon]::ExtractAssociatedIcon($exe) } catch { }
   }
   return [System.Drawing.SystemIcons]::Application
 }
@@ -87,6 +94,7 @@ function Invoke-AgentApi($path, $body) {
   }
 }
 function Send-TestPrint($target, $label) {
+  $notify.ShowBalloonTip(3000, 'ZillBill Print Agent', "Sending test print: $label", [System.Windows.Forms.ToolTipIcon]::Info)
   $r = Invoke-AgentApi '/api/test-print' @{ target = $target }
   if ($r -and $r.ok) {
     $notify.ShowBalloonTip(4000, 'ZillBill Print Agent', "Test print sent: $label", [System.Windows.Forms.ToolTipIcon]::Info)
@@ -116,8 +124,13 @@ $restartItem.add_Click({
   $notify.ShowBalloonTip(3000, 'ZillBill Print Agent', 'Restarting the agent...', [System.Windows.Forms.ToolTipIcon]::Info)
 })
 $quitItem.add_Click({
-  # Quit matlab asal band: flag likho taake watchdog dobara na uthaye.
-  # Desktop shortcut ya Restart se dobara chalega, flag khud saaf ho jayega.
+  $answer = [System.Windows.Forms.MessageBox]::Show(
+    'Quit ZillBill Print Agent? Printing and offline orders will stop until the app is opened again.',
+    'ZillBill Print Agent', [System.Windows.Forms.MessageBoxButtons]::YesNo,
+    [System.Windows.Forms.MessageBoxIcon]::Warning)
+  if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+  # Quit means fully stopped: write the flag so the watchdog does not
+  # restart it. The desktop shortcut or Restart starts it again.
   try {
     New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
     Set-Content -Path $QuitFlag -Value (Get-Date -Format 'o')
@@ -128,8 +141,8 @@ $quitItem.add_Click({
   [System.Windows.Forms.Application]::Exit()
 })
 
-# Status har 5 second: icon rang + tooltip sach, jhoota flash nahi.
-# Ek fail par foran laal nahi - do lagataar fail par laal hota hai.
+# Status every 5 seconds: icon colour and tooltip tell the truth.
+# One missed reply shows amber (checking); two in a row show red.
 $script:failCount = 0
 function Update-TrayStatus {
   $status = $null
@@ -140,6 +153,11 @@ function Update-TrayStatus {
   } catch { $status = $null }
   if (-not $status) {
     $script:failCount++
+    if ($script:failCount -eq 1) {
+      $notify.Icon = $iconAmber
+      $notify.Text = 'ZillBill Print Agent - Checking...'
+      $statusItem.Text = 'Checking...'
+    }
     if ($script:failCount -ge 2) {
       $notify.Icon = $iconRed
       $notify.Text = 'ZillBill Print Agent - Not Running'
@@ -148,19 +166,19 @@ function Update-TrayStatus {
     return
   }
   $script:failCount = 0
-  $connected = @($status.printers | Where-Object { $_.connected }).Count
+  $connected = @($status.printers | Where-Object { $_.enabled -and $_.connected }).Count
   $enabled = @($status.printers | Where-Object { $_.enabled }).Count
   if (-not $status.enrolled) {
     $notify.Icon = $iconAmber
     $notify.Text = 'ZillBill Print Agent - Setup incomplete'
     $statusItem.Text = 'Setup incomplete - Enroll this PC'
-  } elseif ($status.running -and $status.cloudConnected -eq $true -and $connected -gt 0) {
+  } elseif ($status.running -and $status.cloudConnected -eq $true -and $enabled -gt 0 -and $connected -eq $enabled) {
     $notify.Icon = $iconGreen
     $notify.Text = "ZillBill Print Agent - Connected ($connected/$enabled printers)"
     $statusItem.Text = "Connected - $connected/$enabled printers"
   } elseif ($status.running) {
     $notify.Icon = $iconAmber
-    $why = if ($connected -eq 0) { 'Printer not connected' } else { 'Cloud offline, running locally' }
+    $why = if ($connected -lt $enabled) { "Check printer ($connected/$enabled connected)" } else { 'Cloud offline, running locally' }
     $notify.Text = "ZillBill Print Agent - $why"
     $statusItem.Text = $why
   } else {

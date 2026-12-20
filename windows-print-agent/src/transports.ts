@@ -88,7 +88,7 @@ const NOT_SENT_CODES = new Set([
   'ENOENT', 'ENOTDIR', 'ENODEV', 'EACCES', 'EPERM', 'EBUSY',
   'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EADDRNOTAVAIL',
   'COM_PORT_NOT_CONFIGURED', 'WAN_9100_FORBIDDEN', 'PRINTER_NOT_CONNECTED',
-  'LAN_9100_CONNECT_TIMEOUT', 'NO_PRINTER_AVAILABLE',
+  'LAN_9100_CONNECT_TIMEOUT', 'NO_PRINTER_AVAILABLE', 'COM_OPEN_TIMEOUT',
 ]);
 
 export function classifyWriteError(err: unknown): PrintWriteError {
@@ -125,6 +125,10 @@ export function classifyWriteError(err: unknown): PrintWriteError {
 interface PortConnection {
   promise: Promise<fs.promises.FileHandle>;
   handle: fs.promises.FileHandle | null;
+  /** OS error code of the last failed open (EBUSY/EACCES/...), so the
+   *  GUI can say "another driver is holding this printer" instead of a
+   *  generic not-connected. */
+  lastErrorCode: string;
 }
 const portConnections = new Map<string, PortConnection>();
 const portWriteChains = new Map<string, Promise<void>>();
@@ -137,10 +141,14 @@ function openPort(portName: string): PortConnection {
   const key = portName.trim().toUpperCase();
   let conn = portConnections.get(key);
   if (conn) return conn;
-  conn = { handle: null, promise: null as unknown as Promise<fs.promises.FileHandle> };
+  conn = { handle: null, lastErrorCode: '', promise: null as unknown as Promise<fs.promises.FileHandle> };
   conn.promise = fs.promises.open(devicePathFor(key), 'r+').then(
     (handle) => { conn!.handle = handle; return handle; },
-    (err) => { if (portConnections.get(key) === conn) portConnections.delete(key); throw err; },
+    (err) => {
+      conn!.lastErrorCode = String((err as NodeJS.ErrnoException)?.code || '');
+      if (portConnections.get(key) === conn) portConnections.delete(key);
+      throw err;
+    },
   );
   portConnections.set(key, conn);
   return conn;
@@ -151,11 +159,37 @@ async function releasePort(portName: string): Promise<void> {
   const conn = portConnections.get(key);
   portConnections.delete(key);
   if (!conn) return;
-  const handle = conn.handle ?? await conn.promise.catch(() => null);
-  await handle?.close().catch(() => undefined);
+  if (conn.handle) {
+    await conn.handle.close().catch(() => undefined);
+    return;
+  }
+  // Still connecting (Bluetooth open can take tens of seconds): do not
+  // block agent stop / slot reassignment on it. Close the handle the
+  // moment it lands so it cannot hold the printer afterwards.
+  void conn.promise.then(
+    (handle) => handle.close().catch(() => undefined),
+    () => undefined,
+  );
 }
 
-export const defaultWindowsTransportDriver: LowLevelTransportDriver = {
+/** Race a promise against a timeout; the loser can never reject unhandled. */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | 'TIMEOUT'> {
+  promise.catch(() => undefined);
+  return Promise.race([
+    promise,
+    new Promise<'TIMEOUT'>((resolve) => setTimeout(() => resolve('TIMEOUT'), ms)),
+  ]);
+}
+
+export function createWindowsTransportDriver(options?: {
+  /** Max wait for a COM/Bluetooth port to open before NOT_SENT. */
+  openTimeoutMs?: number;
+  /** Max wait for one write chunk before UNKNOWN (may have printed). */
+  writeTimeoutMs?: number;
+}): LowLevelTransportDriver {
+  const openTimeoutMs = options?.openTimeoutMs ?? 15000;
+  const writeTimeoutMs = options?.writeTimeoutMs ?? 30000;
+  return {
   async probe(printer: AgentPrinterDescriptor): Promise<{ connected: boolean; reason?: string }> {
     if (printer.transport === 'LAN_9100') {
       if (!printer.lanHost || !isPrivateIpv4Address(printer.lanHost)) {
@@ -195,7 +229,9 @@ export const defaultWindowsTransportDriver: LowLevelTransportDriver = {
     ]);
     if (outcome === 'connected') return { connected: true };
     if (outcome === 'connecting') return { connected: false, reason: 'CONNECTING' };
-    return { connected: false, reason: `PORT_UNAVAILABLE:${portName}` };
+    // Keep the real OS code (EBUSY/EACCES = driver claimed, ENOENT =
+    // port gone) so connector health can give the right guidance.
+    return { connected: false, reason: conn.lastErrorCode ? `${conn.lastErrorCode}:${portName}` : `PORT_UNAVAILABLE:${portName}` };
   },
 
   async write(printer: AgentPrinterDescriptor, payload: Buffer): Promise<void> {
@@ -248,7 +284,16 @@ export const defaultWindowsTransportDriver: LowLevelTransportDriver = {
     try {
       let handle: fs.promises.FileHandle;
       try {
-        handle = await openPort(key).promise;
+        // A Bluetooth open can hang for a very long time when the
+        // printer is off; without a bound the whole queue lane (and
+        // Printer Fallback) waits behind it forever. Nothing has been
+        // sent at open time, so a timeout is safely NOT_SENT. If the
+        // open lands later the handle simply stays connected.
+        const opened = await withTimeout(openPort(key).promise, openTimeoutMs);
+        if (opened === 'TIMEOUT') {
+          throw new PrintWriteError('COM_OPEN_TIMEOUT', `COM_OPEN_TIMEOUT:${key}`, 'NOT_SENT');
+        }
+        handle = opened;
       } catch (err) {
         // Open phase: printer off / port gone / busy — nothing was sent.
         throw classifyWriteError(err);
@@ -256,7 +301,17 @@ export const defaultWindowsTransportDriver: LowLevelTransportDriver = {
       try {
         let written = 0;
         while (written < payload.length) {
-          const { bytesWritten } = await handle.write(payload, written, payload.length - written);
+          // Printer off / out of paper / buffer full mid-job can stall
+          // a COM write forever; bound it. Bytes may already have
+          // printed, so a stall is UNKNOWN and never auto-reprinted.
+          const result = await withTimeout(
+            handle.write(payload, written, payload.length - written),
+            writeTimeoutMs,
+          );
+          if (result === 'TIMEOUT') {
+            throw new PrintWriteError('COM_WRITE_TIMEOUT', `COM_WRITE_TIMEOUT:${key}`, 'UNKNOWN');
+          }
+          const { bytesWritten } = result;
           if (bytesWritten <= 0) {
             throw new PrintWriteError('COM_WRITE_STALLED', `COM_WRITE_STALLED:${key}`, 'UNKNOWN');
           }
@@ -266,8 +321,9 @@ export const defaultWindowsTransportDriver: LowLevelTransportDriver = {
         // next job and does not disturb the other printer.
       } catch (err) {
         // Write phase failed: drop the handle so the next probe/write
-        // reconnects cleanly instead of reusing a dead link.
-        await releasePort(key);
+        // reconnects cleanly instead of reusing a dead link. Not awaited:
+        // closing a handle with a stalled write pending can itself hang.
+        void releasePort(key);
         throw err instanceof PrintWriteError
           ? err
           : new PrintWriteError(
@@ -286,7 +342,10 @@ export const defaultWindowsTransportDriver: LowLevelTransportDriver = {
       await releasePort(printer.comPort);
     }
   },
-};
+  };
+}
+
+export const defaultWindowsTransportDriver: LowLevelTransportDriver = createWindowsTransportDriver();
 
 export interface PrintCandidate {
   printer: AgentPrinterDescriptor;
@@ -338,6 +397,7 @@ export class PrinterTransportManager {
   private onStatusChange?: (statuses: TransportRuntimeStatus[]) => void;
   private fallbackEnabled: boolean;
   private lastProbeAt = 0;
+  private probeInFlight: Promise<TransportRuntimeStatus[]> | null = null;
   /** Per-device write serialization; different devices print in parallel. */
   private readonly deviceWriteChains = new Map<string, Promise<void>>();
 
@@ -364,10 +424,18 @@ export class PrinterTransportManager {
     const check = validateAgentPrinterBinding(printer);
     if (!check.ok) return check;
     const previousPrinter = this.printers.get(printer.stableHardwareId);
-    if (previousPrinter && printerDeviceKey(previousPrinter) !== printerDeviceKey(printer)) {
+    const deviceChanged = !!previousPrinter
+      && printerDeviceKey(previousPrinter) !== printerDeviceKey(printer);
+    if (previousPrinter && deviceChanged) {
       // Slot moved to another device: close the old persistent link so
-      // it cannot hold that printer (or block its new slot).
-      void this.driver.release?.(previousPrinter).catch(() => undefined);
+      // it cannot hold that printer (or block its new slot) — unless
+      // another slot still uses that same device (single printer mapped
+      // to several slots), where closing it would flap the live link.
+      const oldKey = printerDeviceKey(previousPrinter);
+      const stillUsed = [...this.printers.values()].some(
+        (p) => p.stableHardwareId !== printer.stableHardwareId && printerDeviceKey(p) === oldKey,
+      );
+      if (!stillUsed) void this.driver.release?.(previousPrinter).catch(() => undefined);
     }
     this.printers.set(printer.stableHardwareId, printer);
     if (!this.statuses.has(printer.stableHardwareId)) {
@@ -398,6 +466,12 @@ export class PrinterTransportManager {
       current.lanHost = printer.lanHost;
       current.slot = slotOfPrinter(printer);
       current.enabled = printer.enabled !== false;
+      if (deviceChanged) {
+        // Honest badge: the old device's CONNECTED must not carry over
+        // to the newly assigned printer before it is probed.
+        current.connected = false;
+        current.disconnectReason = 'INITIALIZING';
+      }
     }
     return { ok: true };
   }
@@ -411,6 +485,21 @@ export class PrinterTransportManager {
    * and updates live connection state. Triggers auto-reconnect tracking on drop.
    */
   async probeAll(): Promise<TransportRuntimeStatus[]> {
+    // Coalesce overlapping probes: the 5s reconnect loop, a print-job
+    // re-probe and a GUI reconnect can otherwise run probeAll at the
+    // same time (a Bluetooth probe alone can take 6s), flapping the
+    // statuses and double-counting reconnect attempts.
+    if (this.probeInFlight) return this.probeInFlight;
+    const run = this.probeAllOnce();
+    this.probeInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.probeInFlight === run) this.probeInFlight = null;
+    }
+  }
+
+  private async probeAllOnce(): Promise<TransportRuntimeStatus[]> {
     this.lastProbeAt = Date.now();
     let changed = false;
     await Promise.all(
@@ -560,13 +649,16 @@ export class PrinterTransportManager {
         });
         continue;
       }
+      if (isFallback && !this.fallbackEnabled) {
+        unavailable.push({ slot, displayName: printer.displayName, reason: 'FALLBACK_OFF' });
+        continue;
+      }
       const deviceKey = printerDeviceKey(printer);
       if (seenDevices.has(deviceKey)) {
         unavailable.push({ slot, displayName: printer.displayName, reason: 'SAME_DEVICE_AS_EARLIER_SLOT' });
         continue;
       }
       seenDevices.add(deviceKey);
-      if (isFallback && !this.fallbackEnabled) continue;
       const preferred = this.printerForSlot(preferredSlot);
       candidates.push({
         printer,

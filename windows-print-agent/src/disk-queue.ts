@@ -115,8 +115,20 @@ export class DurableDiskQueue {
       this.jobs = [];
       return;
     }
-    const raw = fs.readFileSync(this.filePath, 'utf8');
-    const parsed = JSON.parse(raw) as DiskQueueSnapshot;
+    let parsed: DiskQueueSnapshot;
+    try {
+      parsed = JSON.parse(fs.readFileSync(this.filePath, 'utf8')) as DiskQueueSnapshot;
+      if (!parsed || !Array.isArray(parsed.jobs)) throw new Error('queue snapshot shape invalid');
+    } catch {
+      // Corrupt queue file (power cut mid-rename, disk error) must not
+      // take the whole agent down: quarantine it for operator recovery
+      // and start with an empty queue. Edge Hub SQLite still holds its
+      // orders/KOT jobs and reconcilePrintJobs re-mirrors queued ones;
+      // cloud jobs are reclaimed after lease expiry (dedupe by key).
+      try { fs.renameSync(this.filePath, `${this.filePath}.corrupt-${Date.now()}`); } catch { /* ignore */ }
+      this.jobs = [];
+      return;
+    }
     const nowIso = new Date().toISOString();
     let mutated = false;
     this.jobs = (Array.isArray(parsed.jobs) ? parsed.jobs : []).map((job) => {
@@ -156,7 +168,11 @@ export class DurableDiskQueue {
     }
     const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
     try {
-      fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
+      // fsync before rename: rename alone does not survive a power cut
+      // (the renamed file can come back zero-length on Windows/NTFS).
+      const fd = fs.openSync(tmpPath, 'w', 0o600);
+      try { fs.writeSync(fd, serialized, null, 'utf8'); fs.fsyncSync(fd); }
+      finally { fs.closeSync(fd); }
       fs.renameSync(tmpPath, this.filePath);
     } catch (err) {
       try {
@@ -166,6 +182,48 @@ export class DurableDiskQueue {
       }
       throw err;
     }
+  }
+
+  /**
+   * Retention: ACKED jobs that are already synced to cloud are pruned
+   * after 7 days (dedupe window), and oldest-first whenever the file
+   * would exceed the size cap. Without this the queue file only grows,
+   * hits the 25 MB cap, and EVERY new print job then fails DISK_FULL
+   * forever. QUEUED/SENDING/UNKNOWN and unsynced ACKED jobs are never
+   * pruned (UNKNOWN needs operator paper check; unsynced must sync).
+   */
+  pruneAcked(nowMs = Date.now()): number {
+    const cutoff = nowMs - 7 * 24 * 60 * 60 * 1000;
+    const before = this.jobs.length;
+    this.jobs = this.jobs.filter((j) => !(
+      j.state === 'ACKED' && j.syncedToCloud &&
+      Date.parse(j.ackedAt || j.updatedAt || '') < cutoff
+    ));
+    if (this.jobs.length !== before) this.persist();
+    return before - this.jobs.length;
+  }
+
+  /** Mutation + persist as one step: disk failure rolls memory back too,
+   *  so in-memory state never diverges from what a restart would see
+   *  (a job stuck SENDING only in memory would never drain again). */
+  private transact<T>(fn: () => T): T {
+    const snapshot = JSON.stringify(this.jobs);
+    try {
+      const out = fn();
+      this.persist();
+      return out;
+    } catch (err) {
+      this.jobs = JSON.parse(snapshot) as LocalDurablePrintJob[];
+      throw err;
+    }
+  }
+
+  /** Cloud claim found a job we already hold (printed offline over LAN):
+   *  attach the cloud ids so the eventual ack/fail reaches the cloud. */
+  attachCloudJob(jobId: string, cloudJobId: string, cloudLeaseToken: string): void {
+    const job = this.jobs.find((j) => j.id === jobId);
+    if (!job || (job.cloudJobId === cloudJobId && job.cloudLeaseToken === cloudLeaseToken)) return;
+    this.transact(() => { job.cloudJobId = cloudJobId; job.cloudLeaseToken = cloudLeaseToken; });
   }
 
   enqueue(input: {
@@ -197,8 +255,17 @@ export class DurableDiskQueue {
 
     const existing = this.jobs.find((j) => j.idempotencyKey === idempotencyKey);
     if (existing) {
+      // Same key, different bytes = caller bug or tampering; silently
+      // printing the old payload (or claiming dedupe) hides it.
+      if (existing.payloadHash !== sha256Hex(Buffer.from(input.payloadBase64, 'base64'))) {
+        return { ok: false, error: 'IDEMPOTENCY_PAYLOAD_MISMATCH', message: 'A job with this idempotency key but different payload already exists; refusing to guess which one to print.' };
+      }
+      if (input.cloudJobId && input.cloudLeaseToken) {
+        try { this.attachCloudJob(existing.id, input.cloudJobId, input.cloudLeaseToken); } catch { /* dedupe still valid */ }
+      }
       return { ok: true, job: existing, deduplicated: true };
     }
+    try { this.pruneAcked(); } catch { /* pruning must not block intake */ }
 
     const nowIso = new Date().toISOString();
     const job: LocalDurablePrintJob = {
@@ -228,7 +295,19 @@ export class DurableDiskQueue {
     this.jobs.push(job);
     try {
       this.persist();
-    } catch (err) {
+    } catch (firstErr) {
+      // Cap reached with old ACKED history: drop oldest synced ACKED
+      // jobs and retry once before declaring DISK_FULL.
+      const droppable = this.jobs
+        .filter((j) => j.state === 'ACKED' && j.syncedToCloud && j.id !== job.id)
+        .sort((a, b) => String(a.ackedAt || a.createdAt).localeCompare(String(b.ackedAt || b.createdAt)));
+      let recovered = false;
+      for (const old of droppable) {
+        this.jobs = this.jobs.filter((j) => j.id !== old.id);
+        try { this.persist(); recovered = true; break; } catch { /* keep dropping */ }
+      }
+      if (recovered) return { ok: true, job, deduplicated: false };
+      const err = firstErr;
       // Roll back in-memory push if disk write fails (e.g. ENOSPC)
       this.jobs.length = previousLength;
       const code = (err as NodeJS.ErrnoException)?.code || 'DISK_WRITE_FAILED';
@@ -249,7 +328,7 @@ export class DurableDiskQueue {
   getQueuedJobs(): LocalDurablePrintJob[] {
     const now = Date.now();
     return this.jobs.filter(
-      (j) => j.state === 'QUEUED' && (!j.nextAttemptAt || Date.parse(j.nextAttemptAt) <= now)
+      (j) => j.state === 'QUEUED' && (!j.nextAttemptAt || !(Date.parse(j.nextAttemptAt) > now))
     );
   }
 
@@ -260,20 +339,22 @@ export class DurableDiskQueue {
   markSending(jobId: string): LocalDurablePrintJob | null {
     const job = this.jobs.find((j) => j.id === jobId);
     if (!job || job.state !== 'QUEUED') return null;
-    job.state = 'SENDING';
-    job.attempts += 1;
-    job.updatedAt = new Date().toISOString();
-    this.persist();
-    return job;
+    return this.transact(() => {
+      job.state = 'SENDING';
+      job.attempts += 1;
+      job.updatedAt = new Date().toISOString();
+      return job;
+    });
   }
 
   markSendIntent(jobId: string): LocalDurablePrintJob | null {
     const job = this.jobs.find((j) => j.id === jobId);
     if (!job || job.state !== 'SENDING') return null;
-    job.sendIntentAt = new Date().toISOString();
-    job.updatedAt = job.sendIntentAt;
-    this.persist();
-    return job;
+    return this.transact(() => {
+      job.sendIntentAt = new Date().toISOString();
+      job.updatedAt = job.sendIntentAt;
+      return job;
+    });
   }
 
   markAcked(
@@ -287,7 +368,8 @@ export class DurableDiskQueue {
     }
   ): LocalDurablePrintJob | null {
     const job = this.jobs.find((j) => j.id === jobId);
-    if (!job) return null;
+    if (!job || job.state === 'ACKED') return job ?? null;
+    return this.transact(() => {
     job.state = 'ACKED';
     job.ackedAt = new Date().toISOString();
     job.updatedAt = job.ackedAt;
@@ -300,8 +382,8 @@ export class DurableDiskQueue {
     }
     job.nextAttemptAt = undefined;
     job.lastError = undefined;
-    this.persist();
     return job;
+    });
   }
 
   /**
@@ -327,6 +409,7 @@ export class DurableDiskQueue {
   ): LocalDurablePrintJob | null {
     const job = this.jobs.find((j) => j.id === jobId);
     if (!job) return null;
+    return this.transact(() => {
     job.lastError = errorMessage;
     if (outcome?.preferredSlot) job.preferredSlot = outcome.preferredSlot;
     if (outcome?.printAttempts) job.printAttempts = outcome.printAttempts;
@@ -335,22 +418,27 @@ export class DurableDiskQueue {
     if (result === 'NOT_SENT') {
       job.state = 'QUEUED';
       job.sendIntentAt = undefined;
-      const backoffMs = outcome?.retryBackoffMs ?? 5_000;
+      // Growing backoff (5s,10s,20s... cap 60s): a connected-but-failing
+      // printer (COM busy, paper jam class) must not be hammered every
+      // 5s forever; job still retries automatically, never dropped.
+      const backoffMs = outcome?.retryBackoffMs ??
+        Math.min(60_000, 5_000 * 2 ** Math.max(0, Math.min(job.attempts - 1, 4)));
       job.nextAttemptAt = new Date(Date.now() + backoffMs).toISOString();
     } else {
       job.state = 'UNKNOWN';
       job.nextAttemptAt = undefined;
     }
     job.updatedAt = new Date().toISOString();
-    this.persist();
     return job;
+    });
   }
 
   markSyncedToCloud(jobId: string): void {
     const job = this.jobs.find((j) => j.id === jobId);
-    if (!job) return;
-    job.syncedToCloud = true;
-    job.updatedAt = new Date().toISOString();
-    this.persist();
+    if (!job || job.syncedToCloud) return;
+    this.transact(() => {
+      job.syncedToCloud = true;
+      job.updatedAt = new Date().toISOString();
+    });
   }
 }

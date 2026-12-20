@@ -112,7 +112,7 @@ ok(!server.httpsActive(), 'stop par HTTPS bhi band');
 const gui = fs.readFileSync(new URL('../src/gui.ts', import.meta.url), 'utf8');
 ok(/Stable local name/.test(gui) && /guest Wi-Fi/.test(gui) && /Never port-forward 18181 or 9100/.test(gui), 'GUI mein naam + guest/isolation/port-forward warning');
 const index = fs.readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
-ok(/AGENT_VERSION = '1\.4\.1'/.test(index) && /watchLanIp/.test(index) && /MdnsResponder/.test(index), 'version 1.4.1 + IP watch + mDNS wiring');
+ok(/AGENT_VERSION = '1\.4\.2'/.test(index) && /watchLanIp/.test(index) && /MdnsResponder/.test(index), 'version 1.4.2 + IP watch + mDNS wiring');
 ok(!/self-signed|generate.*cert/i.test(index.replace(/No self-signed[^\n]*/g, '')), 'self-signed cert nahi banaya jata');
 
 console.log(`\nP06 lan-identity: ${checks} checks PASS`);

@@ -104,4 +104,79 @@ const dev = await (await fetch('http://127.0.0.1:18298/api/devices', {
 ok(dev.bluetoothDevices.length === 2 && dev.comPorts.length === 3, 'devices endpoint paired naam + asal ports deta hai');
 await guiServer.stop();
 
+/* 2026-12-21 screenshot case: PnP sirf "Generic Access Profile" nodes
+   deta hai (teen devices), asal naam JP80M registry BTHPORT mein hain,
+   SPP ports service-GUID InstanceId ke sath. Dropdown mein JP80M naam
+   aane chahiyein, GAP kabhi nahi, port map naam se. */
+const gap = parsePrinterDiscovery({
+  bluetooth: [
+    { FriendlyName: 'Generic Access Profile', Status: 'OK', InstanceId: 'BTHENUM\\{00001800-0000-1000-8000-00805F9B34FB}_VID&0001000F_PID&1200\\7&1&0&AABBCCDDEE01_C00000000' },
+    { FriendlyName: 'Generic Access Profile', Status: 'OK', InstanceId: 'BTHENUM\\{00001800-0000-1000-8000-00805F9B34FB}_VID&0001000F_PID&1200\\7&1&0&AABBCCDDEE02_C00000000' },
+    { FriendlyName: 'Generic Access Profile', Status: 'OK', InstanceId: 'BTHENUM\\{00001800-0000-1000-8000-00805F9B34FB}_VID&0001000F_PID&1200\\7&1&0&AABBCCDDEE03_C00000000' },
+    { FriendlyName: 'Serial Port Profile', Status: 'OK', InstanceId: 'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0002\\7&1&0&AABBCCDDEE01_C00000000' },
+  ],
+  btRegistry: [
+    { Mac: 'aabbccddee01', Name: 'JP80M_02DC\0' },
+    { Mac: 'aabbccddee02', Name: 'JP80M_A6CF\0' },
+    { Mac: 'aabbccddee03', Name: 'micro-printer\0' },
+  ],
+  ports: [
+    { FriendlyName: 'Standard Serial over Bluetooth link (COM5)', Status: 'OK', InstanceId: 'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0002\\7&1&0&AABBCCDDEE01_C00000000', PortName: 'COM5' },
+    { FriendlyName: 'Standard Serial over Bluetooth link (COM6)', Status: 'OK', InstanceId: 'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0002\\7&1&0&AABBCCDDEE02_C00000000', PortName: 'COM6' },
+  ],
+  comPorts: ['COM5', 'COM6'],
+});
+ok(!gap.bluetoothDevices.some((x) => /generic access/i.test(x.name)), 'Generic Access Profile dropdown mein kabhi nahi', JSON.stringify(gap.bluetoothDevices));
+ok(gap.bluetoothDevices.map((x) => x.name).join(',') === 'JP80M_02DC,JP80M_A6CF,micro-printer',
+  'asal JP80M naam registry se dropdown mein', JSON.stringify(gap.bluetoothDevices));
+ok(comPortForBluetoothName(gap, 'JP80M_02DC') === 'COM5' && comPortForBluetoothName(gap, 'JP80M_A6CF') === 'COM6',
+  'JP80M naam se sahi COM port map, dono alag');
+
+
+/* v1.4.2 audit: do printer ek hi naam "JP80M" — MAC se alag port,
+   dono ko pehla port nahi milna chahiye. */
+const sameName = parsePrinterDiscovery({
+  bluetooth: [
+    { FriendlyName: 'JP80M', Status: 'OK', InstanceId: 'BTHENUM\\DEV_AABBCCDDEE01\\8&1' },
+    { FriendlyName: 'JP80M', Status: 'OK', InstanceId: 'BTHENUM\\DEV_AABBCCDDEE02\\8&2' },
+  ],
+  ports: [
+    { FriendlyName: 'Standard Serial over Bluetooth link (COM5)', Status: 'OK', InstanceId: 'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0002\\7&1&0&AABBCCDDEE01_C00000000', PortName: 'COM5' },
+    { FriendlyName: 'Standard Serial over Bluetooth link (COM6)', Status: 'OK', InstanceId: 'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0002\\7&1&0&AABBCCDDEE02_C00000000', PortName: 'COM6' },
+  ],
+  comPorts: ['COM5', 'COM6'],
+});
+ok(sameName.bluetoothDevices.length === 2
+  && sameName.bluetoothDevices.map((x) => x.comPort).sort().join(',') === 'COM5,COM6',
+  'ek naam ke do JP80M: MAC se alag alag port, ek port dono ko nahi', JSON.stringify(sameName.bluetoothDevices));
+
+/* Purani pairing ka bacha hua port (doosra MAC) naye device ko map
+   nahi hona chahiye — warna PAIRED_NO_PORT guidance chhup jati hai. */
+const stalePort = parsePrinterDiscovery({
+  bluetooth: [{ FriendlyName: 'JP80M_02DC', Status: 'OK', InstanceId: 'BTHENUM\\DEV_AABBCCDDEE01\\8&1' }],
+  ports: [{ FriendlyName: 'Standard Serial over Bluetooth link (COM8)', Status: 'OK', InstanceId: 'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0002\\7&1&0&999999999999_C00000000', PortName: 'COM8' }],
+  comPorts: ['COM8'],
+});
+ok(stalePort.bluetoothDevices[0].comPort === '', 'doosre MAC wala purana port map nahi hua, paired-no-port sach raha');
+
+/* PnP naam-only node + registry MAC entry = ek hi dropdown entry. */
+const dup = parsePrinterDiscovery({
+  bluetooth: [{ FriendlyName: 'JP80M_02DC', Status: 'OK', InstanceId: 'BTHENUM\\SOMETHING\\8&1' }],
+  btRegistry: [{ Mac: 'aabbccddee01', Name: 'JP80M_02DC\0' }],
+  ports: [{ FriendlyName: 'Standard Serial over Bluetooth link (COM5)', Status: 'OK', InstanceId: 'BTHENUM\\DEV_AABBCCDDEE01\\8&3', PortName: 'COM5' }],
+  comPorts: ['COM5'],
+});
+ok(dup.bluetoothDevices.length === 1 && dup.bluetoothDevices[0].comPort === 'COM5',
+  'ek printer dropdown mein ek hi dafa, port ke sath', JSON.stringify(dup.bluetoothDevices));
+
+const usbDup = parsePrinterDiscovery({
+  printers: [
+    { FriendlyName: 'XP-80C', Status: 'OK', InstanceId: 'USBPRINT\\XP-80C\\1' },
+    { FriendlyName: 'XP-80C', Status: 'OK', InstanceId: 'USBPRINT\\XP-80C\\2' },
+  ],
+  bluetooth: [{ FriendlyName: 'Shahid Printer', Status: 'OK', InstanceId: 'BTHENUM\\DEV_AABBCCDDEE09\\8&1' }],
+});
+ok(usbDup.usbPrinters.join(',') === 'XP-80C', 'USB printer duplicate dropdown entry nahi');
+ok(usbDup.bluetoothDevices.some((x) => x.name === 'Shahid Printer'), 'naam mein hid substring wala printer noise nahi');
+
 console.log(`\nDiscovery test PASS (${checks} checks)`);

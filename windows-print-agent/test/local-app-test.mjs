@@ -21,7 +21,7 @@ const html = localAppHtml('');
 const manifest = localAppManifest('');
 
 // Headline: identical to the main Waiter workspace command bar.
-ok(html.includes('<h1>Zill Bill Waiter Pro'), 'headline is Zill Bill Waiter Pro');
+ok(html.includes('<h1>ZillBill Waiter Pro'), 'headline is ZillBill Waiter Pro (asal brand)');
 ok(html.includes('Order View'), 'Order View button like main header');
 ok(html.includes('Edge Hub Running'), 'Edge Hub status badge in header');
 ok(html.includes('Order Pad') && html.includes('Checks'), 'tabs named Order Pad / Checks like main');
@@ -39,7 +39,13 @@ for (const token of ['#101820', '#C8F546', '#F7F8F3', '#020617', '#059669', 'Man
   ok(html.includes(token), `brand token ${token} present`);
 }
 ok(manifest.theme_color === '#101820' && manifest.background_color === '#F7F8F3', 'manifest brand colours');
-ok(LOCAL_APP_ICON_SVG.includes('#C8F546'), 'icon uses electric lime');
+ok(LOCAL_APP_ICON_SVG.includes('data:image/png;base64,'), 'icon mein asal ZillBill logo');
+ok(html.includes('data:image/png;base64,'), 'header/login mein asal ZillBill logo');
+ok(html.includes("style.display = 'inline-block'"), 'install button asal mein visible hota hai');
+ok(html.includes('friendlyError'), 'raw network error screen par nahi');
+ok(html.includes('Sent to kitchen'), 'order status professional English, FIRED code nahi');
+ok(!html.includes('Zill Bill'), 'brand spelling ZillBill har jagah');
+ok(html.includes('Select a table first'), 'table ke baghair order nahi jata');
 
 // Professional English only — no Roman-Urdu helper copy in product UI.
 for (const phrase of ['karein', 'bhejein', 'ho gaya', 'nahi hai', 'Cashier PC se', 'Order Bhejein']) {

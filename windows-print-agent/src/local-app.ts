@@ -1,5 +1,5 @@
 /**
- * Zill Bill Local App — the light LAN web app served by the Cashier PC
+ * ZillBill Local App — the light LAN web app served by the Cashier PC
  * agent itself (http://<cashier-pc-ip>:18181/app).
  *
  * Owner order 2026-12-18: the system installs locally, opens from the
@@ -9,7 +9,7 @@
  *
  * Owner order 2026-12-19: the local design must match the main system
  * design — the same login screen, the same order-booker headline
- * ("Zill Bill Waiter Pro" command bar), the same colours, cards and
+ * ("ZillBill Waiter Pro" command bar), the same colours, cards and
  * buttons as the live Waiter / Auth screens. Design tokens below are
  * copied from the main app: midnight ink #101820, electric lime
  * #C8F546, soft ivory #F7F8F3, slate-950 command bar, emerald-600
@@ -38,8 +38,8 @@ export function localAppManifest(token: string): Record<string, unknown> {
   const start = token ? `/app?t=${encodeURIComponent(token)}` : '/app';
   return {
     id: '/app',
-    name: 'Zill Bill Waiter Pro — Local (Cashier PC)',
-    short_name: 'Zill Bill Local',
+    name: 'ZillBill Waiter Pro — Local (Cashier PC)',
+    short_name: 'ZillBill Local',
     description: 'Offline waiter orders and Held/Open payment on the restaurant LAN. Syncs to the live system when internet returns.',
     start_url: start,
     scope: '/app',
@@ -53,9 +53,10 @@ export function localAppManifest(token: string): Record<string, unknown> {
   };
 }
 
-export const LOCAL_APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="96" fill="#101820"/><text x="256" y="330" font-family="Arial,sans-serif" font-size="260" font-weight="bold" fill="#C8F546" text-anchor="middle">Z</text></svg>`;
+export const ZILLBILL_LOGO_PNG = 'data:image/png;base64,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';
+export const LOCAL_APP_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="96" fill="#101820"/><image href="${ZILLBILL_LOGO_PNG}" x="36" y="176" width="440" height="160" preserveAspectRatio="xMidYMid meet"/></svg>`;
 
-export const LOCAL_APP_SW_JS = `// Zill Bill Local shell cache (localhost secure context only; LAN http
+export const LOCAL_APP_SW_JS = `// ZillBill Local shell cache (localhost secure context only; LAN http
 // mobiles load the page from the Cashier PC each time — no internet
 // needed either way). API calls are never cached.
 const CACHE = 'zillbill-local-shell-v2';
@@ -80,7 +81,7 @@ export function localAppHtml(injectedToken: string): string {
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Zill Bill Waiter Pro — Local</title>
+<title>ZillBill Waiter Pro — Local</title>
 <link rel="manifest" href="/app/manifest.webmanifest" id="manifestLink">
 <link rel="icon" href="/app/icon.svg">
 <meta name="theme-color" content="#101820">
@@ -99,7 +100,7 @@ button:disabled{opacity:.55;cursor:wait}
 input,select{width:100%;font-family:inherit;background:#fff;color:#0f172a}
 :focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 
-/* ---- Command bar: same as main Zill Bill Waiter Pro header ---- */
+/* ---- Command bar: same as main ZillBill Waiter Pro header ---- */
 header{background:#020617;border-bottom:1px solid #1e293b;color:#fff;padding:10px 16px;
   display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;
   box-shadow:0 4px 14px rgba(2,6,23,.25);position:sticky;top:0;z-index:20}
@@ -211,10 +212,11 @@ main{max-width:1152px;margin:0 auto;padding:12px 12px 110px;display:grid;gap:14p
 <section id="loginScreen">
   <div class="login-card">
     <div class="login-left">
+      <div style="background:#101820;border-radius:12px;padding:14px 18px;margin-bottom:18px"><img src="${ZILLBILL_LOGO_PNG}" alt="ZillBill" style="height:38px;width:auto;display:block"></div>
       <div class="row" style="justify-content:space-between">
         <div>
           <p class="terminal-label">Production Branch Terminal · Local</p>
-          <h2 class="branch-title" id="loginBranch">Zill Bill Waiter Pro</h2>
+          <h2 class="branch-title" id="loginBranch">ZillBill Waiter Pro</h2>
         </div>
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="2" stroke-linecap="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
       </div>
@@ -226,7 +228,7 @@ main{max-width:1152px;margin:0 auto;padding:12px 12px 110px;display:grid;gap:14p
         <input class="field" id="tokenInput" type="password" placeholder="Scan the Cashier PC QR, or paste the passcode" autocomplete="off">
       </div>
       <div class="connected-note" id="connectedNote" style="display:none">
-        <span>Cashier PC connected — enter your name to unlock.</span>
+        <span>Saved passcode found — enter your name to unlock.</span>
       </div>
       <div class="login-error" id="loginError"></div>
       <button class="unlock-btn" id="unlockBtn" onclick="unlock()">Unlock Staff Terminal</button>
@@ -252,11 +254,9 @@ main{max-width:1152px;margin:0 auto;padding:12px 12px 110px;display:grid;gap:14p
 <div id="appScreen" style="display:none">
 <header>
   <div class="brand">
-    <div class="brand-icon">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/></svg>
-    </div>
+    <img src="${ZILLBILL_LOGO_PNG}" alt="ZillBill" style="height:34px;width:auto;display:block">
     <div style="min-width:0">
-      <h1>Zill Bill Waiter Pro<span class="branch-badge" id="branchBadge" style="display:none"></span></h1>
+      <h1>ZillBill Waiter Pro<span class="branch-badge" id="branchBadge" style="display:none"></span></h1>
       <div class="sub" id="headSub">Tap a table to start service</div>
     </div>
   </div>
@@ -324,7 +324,7 @@ if ('serviceWorker' in navigator && (location.hostname === '127.0.0.1' || locati
   navigator.serviceWorker.register('/app/sw.js', { scope: '/app' }).catch(function(){});
 }
 var deferredInstall = null;
-window.addEventListener('beforeinstallprompt', function(e){ e.preventDefault(); deferredInstall = e; document.getElementById('installBtn').style.display = ''; });
+window.addEventListener('beforeinstallprompt', function(e){ e.preventDefault(); deferredInstall = e; document.getElementById('installBtn').style.display = 'inline-block'; });
 function installApp(){ if (deferredInstall) deferredInstall.prompt(); }
 function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
 function rs(paisa){ return 'Rs ' + (Math.round(paisa)/100).toLocaleString('en-PK', {maximumFractionDigits: 2}); }
@@ -363,13 +363,19 @@ async function pollMode(){
     badge.title = 'Cashier PC did not answer — check restaurant Wi-Fi and that ZillBill Print Agent is running';
   }
 }
-function toast(msg){ var el=document.getElementById('toast'); el.textContent=msg; el.style.display='block'; setTimeout(function(){el.style.display='none';},8000); }
+function toast(msg,isError){ var el=document.getElementById('toast'); el.textContent=msg; el.style.background=isError?'#b91c1c':'#059669'; el.style.display='block'; setTimeout(function(){el.style.display='none';},8000); }
+function friendlyError(e,fallback){
+  var m=(e&&e.message)?String(e.message):'';
+  if(!m||/failed to fetch|networkerror|load failed/i.test(m)) return fallback||'The Cashier PC did not answer. Check restaurant Wi-Fi and that ZillBill Print Agent is running, then try again.';
+  if(/^[A-Z][A-Z0-9_]+(:.*)?$/.test(m)) return fallback||'That did not work. Please try again.';
+  return m;
+}
 function headers(){ return {'Content-Type':'application/json','x-edge-token':token}; }
 async function api(path, opts){
   var r = await fetch(path, Object.assign({headers: headers()}, opts || {}));
   var d = await r.json().catch(function(){ return {}; });
   if (r.status === 401) { showLogin('Passcode is not valid — scan the Cashier PC QR code again.'); throw new Error('Invalid passcode.'); }
-  if (!r.ok) throw new Error(d.message || ('Cashier PC answered ' + r.status));
+  if (!r.ok) throw new Error(friendlyError({message:d.message},'The Cashier PC could not complete that request. Please try again.'));
   return d;
 }
 function showLogin(error){
@@ -397,6 +403,7 @@ async function unlock(){
     // 404 only means no menu snapshot yet — the passcode is still valid.
     var r = await fetch('/edge/menu-snapshot', { headers: headers() });
     if (r.status === 401) throw new Error('Passcode is not valid — scan the Cashier PC QR code again.');
+    if (!r.ok && r.status !== 404) throw new Error('The Cashier PC could not verify the passcode right now. Please try again in a moment.');
     waiterName = name;
     try {
       localStorage.setItem('zb_waiter_name', waiterName);
@@ -404,7 +411,7 @@ async function unlock(){
     } catch(e){}
     enterApp();
   } catch (e) {
-    err.textContent = e.message || 'Cashier PC did not answer — check restaurant Wi-Fi.';
+    err.textContent = friendlyError(e,'Cashier PC did not answer — check restaurant Wi-Fi.');
     err.style.display = 'block';
   } finally {
     btn.disabled = false; btn.textContent = 'Unlock Staff Terminal';
@@ -462,16 +469,16 @@ async function loadMenu(){
           var label = t.name + (t.zone ? ' (' + t.zone + ')' : '');
           return '<option value="'+esc(t.id)+'" data-name="'+esc(t.name)+'" data-label="'+esc(label)+'">'+esc(label)+(t.seats?' · '+t.seats+' seats':'')+'</option>';
         }).join('')
-      : '<option value="">No tables in snapshot</option>';
+      : '<option value="">No tables yet — check the live system</option>';
     document.getElementById('kpiTables').textContent = tables.length;
     document.getElementById('kpiMenu').textContent = menuItems.length;
     var snapAge = snapshotAgeSec(snap.storedAt || snap.updatedAt);
     document.getElementById('menuNote').textContent = menuItems.length
-      ? menuItems.length + ' items · menu snapshot ' + ageLabel(snapAge) + (snap.version ? ' · ' + snap.version : '')
-      : 'Menu snapshot is empty — with internet, the Cashier PC pulls the menu from the live system on its own.';
+      ? menuItems.length + ' items · menu updated ' + ageLabel(snapAge)
+      : 'The menu has not arrived on this Cashier PC yet. With internet, it downloads from the live system on its own.';
     var warn = document.getElementById('snapshotWarn');
     if (menuItems.length && snapAge !== null && snapAge > 24 * 60 * 60) {
-      warn.textContent = 'Menu snapshot is ' + ageLabel(snapAge) + ' old — orders still work, but prices may have changed. Please confirm prices before billing.';
+      warn.textContent = 'This menu was updated ' + ageLabel(snapAge) + ' ago — orders still work, but prices may have changed. Please confirm prices before billing.';
       warn.style.display = 'block';
     } else {
       warn.style.display = 'none';
@@ -480,7 +487,7 @@ async function loadMenu(){
     renderMenu();
     updateHeadSub();
   } catch (e) {
-    document.getElementById('menuNote').textContent = 'Menu could not load: ' + e.message;
+    document.getElementById('menuNote').textContent = friendlyError(e,'The menu could not load. Check restaurant Wi-Fi and try Refresh.');
   }
 }
 function renderCats(){
@@ -545,8 +552,9 @@ async function sendOrder(){
   var items = menuItems.filter(function(i){ return cart[i.id]>0; }).map(function(i){
     return { itemId: i.id, name: i.name, urduName: i.urduName, station: i.station, qty: cart[i.id], unitPricePaisa: i.pricePaisa, discountPaisa: 0, modifiers: [] };
   });
-  if (!items.length) { toast('Select an item from the menu first.'); return; }
+  if (!items.length) { toast('Select an item from the menu first.', true); return; }
   var sel = document.getElementById('tableSel');
+  if (!sel.value) { toast('Select a table first, then send the order to the kitchen.', true); return; }
   var opt = sel.options[sel.selectedIndex];
   if (!pendingUuid) pendingUuid = (crypto.randomUUID ? crypto.randomUUID() : 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2,9));
   sending = true;
@@ -564,7 +572,7 @@ async function sendOrder(){
     toast('Order sent to kitchen · ' + (o.localNumber || '') + ' · ' + rs(o.totalPaisa || 0) + (o.deduplicated ? ' (already received — no duplicate)' : ''));
     cart = {}; pendingUuid = null; renderMenu(); loadHeld();
   } catch (e) {
-    toast('Order did not go through — ' + e.message + ' Try again; no duplicate will be created.');
+    toast('Order did not go through. ' + friendlyError(e) + ' Try again; no duplicate will be created.', true);
   } finally {
     sending = false;
     document.getElementById('sendBtn').disabled = false;
@@ -583,8 +591,8 @@ async function loadHeld(){
     document.getElementById('heldList').innerHTML = orders.length ? orders.map(function(o){
       var lines = (o.items||[]).map(function(i){ return i.qty+' × '+i.name; }).join(' · ');
       return '<div class="order"><div class="row"><span class="badge">'+esc(o.localNumber)+'</span>'
-        + '<strong>'+esc(o.tableName ? 'Table '+o.tableName : o.orderType)+'</strong>'
-        + '<span class="meta">'+esc(o.status)+(o.waiterName?' · '+esc(o.waiterName):'')+'</span>'
+        + '<strong>'+esc(o.tableName ? 'Table '+o.tableName : 'Takeaway / counter order')+'</strong>'
+        + '<span class="meta">'+esc(o.status==='FIRED'?'Sent to kitchen':(o.status==='HELD'?'Held / Open':'Open'))+(o.waiterName?' · '+esc(o.waiterName):'')+'</span>'
         + '<span class="grow"></span><span class="total">'+rs(o.totalPaisa)+'</span></div>'
         + '<div class="meta" style="margin-top:6px">'+esc(lines)+'</div>'
         + '<div class="meta">Subtotal '+rs(o.subtotalPaisa)+' · Service '+rs(o.serviceChargePaisa)+' · Tax '+rs(o.taxPaisa)+' · Balance '+rs(o.balancePaisa)+'</div>'
@@ -592,7 +600,7 @@ async function loadHeld(){
         + '<button class="ghost-btn" data-pay="MANUAL" data-uuid="'+esc(o.uuid)+'" data-amount="'+o.balancePaisa+'">Manual Pay</button></div></div>';
     }).join('') : '<div class="meta" style="margin-top:10px">No Held/Open checks.</div>';
   } catch (e) {
-    document.getElementById('heldList').innerHTML = '<div class="meta" style="margin-top:10px">Checks could not load: ' + esc(e.message) + '</div>';
+    document.getElementById('heldList').innerHTML = '<div class="meta" style="margin-top:10px">' + esc(friendlyError(e,'Checks could not load. Check restaurant Wi-Fi and press Refresh.')) + '</div>';
   }
 }
 document.getElementById('heldList').addEventListener('click', function(e){
@@ -600,12 +608,15 @@ document.getElementById('heldList').addEventListener('click', function(e){
   if (!btn) return;
   payOrder(btn.getAttribute('data-uuid'), btn.getAttribute('data-pay'), Number(btn.getAttribute('data-amount')) || 0);
 });
+var paying = {};
 async function payOrder(uuid, method, amountPaisa){
+  if (paying[uuid]) return;
   var reference;
   if (method === 'MANUAL') {
     reference = prompt('Manual payment reference (Raast/JazzCash transaction ID):', '');
-    if (!reference) { toast('A reference is required for manual payment.'); return; }
+    if (!reference) { toast('A reference is required for manual payment.', true); return; }
   }
+  paying[uuid] = true;
   try {
     var d = await api('/edge/orders/' + encodeURIComponent(uuid) + '/pay', { method: 'POST', body: JSON.stringify({
       method: method, amountPaisa: amountPaisa, reference: reference || undefined,
@@ -613,7 +624,8 @@ async function payOrder(uuid, method, amountPaisa){
     })});
     toast('Paid · ' + ((d.order||{}).localNumber || '') + ' · syncs to the live system when internet returns.');
     loadHeld();
-  } catch (e) { toast('Payment did not go through — ' + e.message); }
+  } catch (e) { toast('Payment did not go through. ' + friendlyError(e), true); }
+  finally { delete paying[uuid]; }
 }
 document.getElementById('staffName').addEventListener('keydown', function(e){ if (e.key === 'Enter') unlock(); });
 document.getElementById('tokenInput').addEventListener('keydown', function(e){ if (e.key === 'Enter') unlock(); });

@@ -140,6 +140,7 @@ export class LocalLanIntakeServer {
       req.on('data', (chunk: Buffer) => {
         total += chunk.length;
         if (total > 1024 * 1024) {
+          chunks.length = 0;
           reject(new Error('PAYLOAD_TOO_LARGE'));
           req.destroy();
           return;
@@ -270,6 +271,16 @@ export class LocalLanIntakeServer {
         const body = await this.readJsonBody(req);
         const order = hub.payOrder(decodeURIComponent(payMatch[1]), body);
         if (!order.deduplicated) this.config.onEdgeOrder?.();
+        this.sendJson(res, 200, { ok: true, order }, origin);
+        return;
+      }
+      const fireMatch = pathName.match(/^\/edge\/orders\/([^/]+)\/fire$/);
+      if (req.method === 'POST' && fireMatch) {
+        const order = hub.fireOrder(decodeURIComponent(fireMatch[1]));
+        if (!order.deduplicated) {
+          hub.reconcilePrintJobs(this.queue);
+          this.config.onEdgeOrder?.();
+        }
         this.sendJson(res, 200, { ok: true, order }, origin);
         return;
       }
@@ -437,7 +448,14 @@ export class LocalLanIntakeServer {
         return;
       }
 
-      this.seenNonces.set(nonce, nowMs + 180_000);
+      // Re-check after the awaited body read: two concurrent copies of
+      // the same signed request both passed the first check.
+      this.pruneNonces(Date.now());
+      if (this.seenNonces.has(nonce)) {
+        this.sendJson(res, 409, { error: 'REPLAY_DETECTED', message: 'Nonce has already been used.' }, origin);
+        return;
+      }
+      this.seenNonces.set(nonce, Date.now() + 180_000);
 
       let body: Record<string, unknown>;
       try {
@@ -466,7 +484,12 @@ export class LocalLanIntakeServer {
         return;
       }
 
-      const actualHash = sha256Hex(Buffer.from(payloadBase64, 'base64'));
+      const decoded = Buffer.from(payloadBase64, 'base64');
+      if (decoded.length === 0) {
+        this.sendJson(res, 400, { error: 'EMPTY_PAYLOAD', message: 'payloadBase64 does not decode to any print bytes.' }, origin);
+        return;
+      }
+      const actualHash = sha256Hex(decoded);
       if (expectedPayloadHash && actualHash !== expectedPayloadHash) {
         this.sendJson(res, 400, { error: 'PAYLOAD_HASH_MISMATCH', message: 'Payload SHA-256 hash mismatch.' }, origin);
         return;
@@ -532,10 +555,17 @@ export class LocalLanIntakeServer {
       if (addr && typeof addr === 'object') return { host: addr.address, port: addr.port };
     }
     this.server = http.createServer((req, res) => {
-      void this.handleRequest(req, res);
+      void this.handleRequest(req, res).catch(() => {
+        // A handler throw must answer, not hang the waiter phone socket.
+        try { this.sendJson(res, 500, { error: 'LAN_INTERNAL_ERROR', message: 'Local hub error. Try again.' }); }
+        catch { try { res.destroy(); } catch { /* already gone */ } }
+      });
     });
+    // Slow/stalled LAN clients must not pin sockets forever.
+    this.server.requestTimeout = 30_000;
+    this.server.headersTimeout = 15_000;
     const bound = await new Promise<{ host: string; port: number }>((resolve, reject) => {
-      this.server!.once('error', reject);
+      this.server!.once('error', (err) => { this.server = null; reject(err); });
       this.server!.listen(this.config.port, this.config.bindHost, () => {
         const addr = this.server!.address();
         if (addr && typeof addr === 'object') {
@@ -551,7 +581,7 @@ export class LocalLanIntakeServer {
       try {
         this.tlsServer = https.createServer(
           { cert: this.config.tls.cert, key: this.config.tls.key },
-          (req, res) => { void this.handleRequest(req, res); }
+          (req, res) => { void this.handleRequest(req, res).catch(() => { try { res.destroy(); } catch { /* gone */ } }); }
         );
         await new Promise<void>((resolve) => {
           this.tlsServer!.once('error', () => { this.tlsServer = null; resolve(); });
@@ -569,15 +599,23 @@ export class LocalLanIntakeServer {
   }
 
   async stop(): Promise<void> {
+    // server.close() alone waits for keep-alive sockets (waiter phones,
+    // Till browser) to time out on their own — stopServices/IP-rebind
+    // hung for minutes and the hub looked "Not Running". Force-close.
     if (this.tlsServer) {
       const tls = this.tlsServer;
       this.tlsServer = null;
-      await new Promise<void>((resolve) => { tls.close(() => resolve()); });
+      await new Promise<void>((resolve) => {
+        tls.close(() => resolve());
+        (tls as unknown as { closeAllConnections?: () => void }).closeAllConnections?.();
+      });
     }
     if (!this.server) return;
-    await new Promise<void>((resolve) => {
-      this.server!.close(() => resolve());
-    });
+    const server = this.server;
     this.server = null;
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      (server as unknown as { closeAllConnections?: () => void }).closeAllConnections?.();
+    });
   }
 }

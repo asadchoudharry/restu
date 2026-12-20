@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PrinterTransportManager, PrintWriteError } from '../dist/transports.js';
+import { isPrivateIpv4Address } from '../dist/routing-policy.js';
 import { DurableDiskQueue } from '../dist/disk-queue.js';
 import { CloudRelayAndQueueWorker } from '../dist/cloud-poller.js';
 
@@ -337,6 +338,21 @@ const payload = Buffer.from('TEST PAYLOAD\n');
   try { await mOff.printWithFallback('KOT', payload, { kitchenName: 'Tandoor' }); } catch (e) { err = e; }
   ok(err?.outcome === 'NOT_SENT' && offDriver.delivered.length === 0,
     'Fallback OFF + kitchen unmatched: KOT queue mein, galat kitchen mein print nahi');
+}
+
+
+/* 16. v1.4.2 audit: Fallback OFF par wajah record hoti hai, aur LAN
+   private-IP guard hex/leading-zero forms ko nahi manta. */
+{
+  const driver = fakeDriver({ connected: ['KOT1'] });
+  const m = await manager(driver, { fallbackEnabled: false });
+  const route = m.resolvePrintRoute('BILL');
+  ok(route.unavailable.some((u) => u.slot === 'KOT1' && u.reason === 'FALLBACK_OFF'),
+    'Fallback OFF: candidate khamoshi se gayab nahi, wajah record');
+  ok(isPrivateIpv4Address('192.168.1.60') && isPrivateIpv4Address('10.0.0.5')
+    && !isPrivateIpv4Address('8.8.8.8') && !isPrivateIpv4Address('0xC0.168.1.1')
+    && !isPrivateIpv4Address('192.168.001.1') && !isPrivateIpv4Address('192.168.1.999'),
+    'LAN 9100 sirf asal private decimal IP par');
 }
 
 console.log(`\nFALLBACK TEST PASS: ${checks} checks.`);

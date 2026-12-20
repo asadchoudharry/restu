@@ -1,14 +1,14 @@
 /**
- * ZillBill Print Agent — Device Check (v1.1.4)
+ * ZillBill Print Agent — Device Check
  * Publisher: Rektrs (Private) Limited
  *
- * Owner order 2026-12-18: Bluetooth connection aur missing drivers bhi isi
- * app se check aur install ho jayen. Ek "Check Devices" button poori report
- * deta hai: Bluetooth adapter/paired devices, USB printer, COM ports,
- * missing drivers, LAN IP, internet, server connection — har ek asal halat
- * sabz/laal. Jhoota dawa nahi: jo driver manufacturer/internet se chahiye
- * wo saaf likha jata hai; driver install sirf Windows ke apne tareeqay se
- * (pnputil scan + Windows Update) admin haq ke sath koshish hoti hai.
+ * One "Check Devices" button gives the full report: Bluetooth adapter
+ * and paired printer, USB printer, printer ports, missing drivers,
+ * local network address, internet and server connection — each in its
+ * true colour (green OK, amber could not check, red problem with the
+ * reason in professional English). Drivers are only ever installed
+ * the standard Windows way (device scan + Windows Update); a driver
+ * Windows does not have must come from the manufacturer website.
  */
 
 import { execFile, spawn } from 'node:child_process';
@@ -73,6 +73,7 @@ function asArray<T>(v: T | T[] | null): T[] {
 const PNP_FIELDS = 'FriendlyName,Status,Class,InstanceId,Problem,ConfigManagerErrorCode';
 
 async function windowsDevices(): Promise<{
+  ok: boolean;
   bluetooth: PnpDevice[]; ports: PnpDevice[]; printers: PnpDevice[];
   problem: PnpDevice[]; comPorts: string[]; bluetoothService: string;
 }> {
@@ -95,6 +96,7 @@ async function windowsDevices(): Promise<{
     comPorts?: string | string[]; bluetoothService?: string;
   }>(script, 45000);
   return {
+    ok: d !== null,
     bluetooth: asArray(d?.bluetooth ?? null), ports: asArray(d?.ports ?? null),
     printers: asArray(d?.printers ?? null), problem: asArray(d?.problem ?? null),
     comPorts: asArray(d?.comPorts ?? null).map((p) => String(p).toUpperCase()).filter((p) => /^COM[0-9]+$/.test(p)),
@@ -107,12 +109,18 @@ async function checkInternetAndServer(ctx: DeviceCheckContext): Promise<{ intern
   let internetDetail = '';
   try {
     let res = await fetch('https://www.msftconnecttest.com/connecttest.txt', { signal: AbortSignal.timeout(5000) }).catch(() => null);
-    if (!res || !res.ok) {
-      res = await fetch('https://www.google.com/generate_204', { signal: AbortSignal.timeout(5000) }).catch(() => null);
+    // A captive portal can answer with a login page and HTTP 200; only the
+    // exact expected body (or Google's empty 204) proves real internet.
+    if (res && res.ok) {
+      const body = await res.text().catch(() => '');
+      internetOk = body.trim() === 'Microsoft Connect Test';
     }
-    if (!res) throw new Error('no internet');
-    internetOk = res.ok || res.status === 204;
-    internetDetail = internetOk ? 'Internet is working.' : `Internet test reply: ${res.status}.`;
+    if (!internetOk) {
+      res = await fetch('https://www.google.com/generate_204', { signal: AbortSignal.timeout(5000) }).catch(() => null);
+      internetOk = !!res && res.status === 204;
+    }
+    if (!internetOk) throw new Error('no internet');
+    internetDetail = 'Internet is working.';
   } catch {
     internetOk = false;
     internetDetail = 'No internet. Check the router/Wi-Fi. Local printing keeps working without internet; cloud jobs wait.';
@@ -125,7 +133,9 @@ async function checkInternetAndServer(ctx: DeviceCheckContext): Promise<{ intern
   } else {
     try {
       const res = await fetch(ctx.cloudBaseUrl.replace(/\/+$/, '') + '/', { signal: AbortSignal.timeout(6000) });
-      server = { key: 'server', title: 'Server Connection (ZillBill Cloud)', ok: res.status < 500, detail: res.status < 500 ? `Server is responding (${ctx.cloudBaseUrl}).` : `Server is replying ${res.status} right now; press Check Devices again in a little while.` };
+      server = res.status < 500
+        ? { key: 'server', title: 'Server Connection (ZillBill Cloud)', ok: null, detail: `The server answered, but the agent connection is not confirmed yet. If this stays amber, check the Tenant URL and press Check Devices again.` }
+        : { key: 'server', title: 'Server Connection (ZillBill Cloud)', ok: false, detail: 'The server is having trouble right now. Local printing keeps working; press Check Devices again in a little while.' };
     } catch {
       server = { key: 'server', title: 'Server Connection (ZillBill Cloud)', ok: false, detail: `Cannot reach the server (${ctx.cloudBaseUrl}). Check the internet connection and Tenant URL.` };
     }
@@ -140,8 +150,8 @@ export const PAIR_STEPS = [
   'Turn the printer on and keep it near the cashier PC.',
   'Press "Open Bluetooth Settings" below and turn Bluetooth ON.',
   '"Add device" > Bluetooth > choose your printer (for example JP80M_A6CF) and pair it.',
-  'After pairing, Windows gives the printer an outgoing COM port. Run Device Check again; the paired Bluetooth name will appear in the dropdown.',
-  'In Printer Settings choose Bluetooth on the Kitchen slot and select the printer name from the dropdown — it saves and connects automatically. No COM port typing is needed.',
+  'After pairing, run Device Check again; the paired Bluetooth printer name will appear in the dropdown.',
+  'In Printer Settings choose Bluetooth on the Kitchen slot and select the printer name from the dropdown — it saves and connects automatically. You never type a port number.',
 ];
 
 export async function runDeviceCheck(ctx: DeviceCheckContext): Promise<DeviceCheckReport> {
@@ -156,16 +166,26 @@ export async function runDeviceCheck(ctx: DeviceCheckContext): Promise<DeviceChe
     items.push(
       { key: 'bluetooth', title: 'Bluetooth Adapter', ok: null, detail: 'This check only runs on the Windows cashier PC.' },
       { key: 'usb-printer', title: 'USB Printer', ok: null, detail: 'This check only runs on the Windows cashier PC.' },
-      { key: 'com-ports', title: 'COM Ports', ok: null, detail: 'This check only runs on the Windows cashier PC.' },
+      { key: 'com-ports', title: 'Printer Ports', ok: null, detail: 'This check only runs on the Windows cashier PC.' },
       { key: 'drivers', title: 'Missing Drivers', ok: null, detail: 'This check only runs on the Windows cashier PC.' },
     );
   } else {
     const dev = await windowsDevices();
+    if (!dev.ok) {
+      const unknown = 'Windows device information could not be read this time. Press Check Devices again; if it keeps happening, restart the agent from Agent Control.';
+      items.push(
+        { key: 'bluetooth', title: 'Bluetooth Adapter', ok: null, detail: unknown },
+        { key: 'bluetooth-paired', title: 'Paired Bluetooth Devices / Printer', ok: null, detail: unknown },
+        { key: 'usb-printer', title: 'USB Printer', ok: null, detail: unknown },
+        { key: 'com-ports', title: 'Printer Ports', ok: null, detail: unknown },
+        { key: 'drivers', title: 'Missing Drivers / Device Errors', ok: null, detail: unknown },
+      );
+    } else {
 
     // Bluetooth adapter + paired devices
     const adapters = dev.bluetooth.filter((d) => /adapter|radio|bluetooth/i.test(d.FriendlyName || '') && !/enumerator|protocol|service|rfcomm|pan|audio|hands/i.test(d.FriendlyName || ''));
     const paired = dev.bluetooth.filter((d) => !adapters.includes(d) && !/enumerator|protocol|service|rfcomm|pan/i.test(d.FriendlyName || ''));
-    bluetoothDevices = paired.map((d) => `${d.FriendlyName || 'Bluetooth device'} (${d.Status || '?'})`);
+    bluetoothDevices = paired.map((d) => `${d.FriendlyName || 'Bluetooth device'}${d.Status === 'OK' ? '' : ' (not ready)'}`);
     const adapterOk = adapters.some((d) => d.Status === 'OK');
     const svcOk = /running/i.test(dev.bluetoothService);
     items.push({
@@ -174,26 +194,27 @@ export async function runDeviceCheck(ctx: DeviceCheckContext): Promise<DeviceChe
       ok: dev.bluetooth.length === 0 ? false : adapterOk && svcOk,
       detail: dev.bluetooth.length === 0
         ? 'No Bluetooth adapter found on this PC. Plug in a USB Bluetooth dongle or install the PC Bluetooth driver (see the drivers section below).'
-        : `Adapter: ${adapters.map((d) => `${d.FriendlyName} (${d.Status})`).join(', ') || 'found'}. Bluetooth service: ${dev.bluetoothService || 'unknown'}.${svcOk ? '' : ' The service is off; turn Bluetooth ON in Bluetooth settings.'}`,
+        : `Bluetooth adapter found: ${adapters.map((d) => d.FriendlyName).join(', ') || 'yes'}. Bluetooth is ${svcOk ? 'on' : 'off'}.${svcOk ? '' : ' Turn Bluetooth ON in Bluetooth settings.'}`,
     });
     const wanted = ctx.configuredBluetoothNames.filter(Boolean);
     const pairedNames = paired.map((d) => (d.FriendlyName || '').toUpperCase());
     items.push({
       key: 'bluetooth-paired',
       title: 'Paired Bluetooth Devices / Printer',
-      ok: paired.length > 0 && (wanted.length === 0 || wanted.some((w) => pairedNames.some((p) => p.includes(w.toUpperCase()) || w.toUpperCase().includes(p)))),
+      ok: paired.length > 0 && wanted.every((w) => pairedNames.some((p) => p.includes(w.toUpperCase()) || w.toUpperCase().includes(p))),
       detail: paired.length === 0
         ? 'No Bluetooth device is paired. Pair the printer using the steps below.'
-        : `Paired: ${bluetoothDevices.join(', ')}.${wanted.length ? ` Name set in Printer Settings: ${wanted.join(', ')}.` : ''}`,
+        : `Paired: ${bluetoothDevices.join(', ')}.${wanted.length ? ` Set in Printer Settings: ${wanted.join(', ')}.${wanted.every((w) => pairedNames.some((p) => p.includes(w.toUpperCase()) || w.toUpperCase().includes(p))) ? '' : ' One set printer is not paired on this PC — pair it below or choose another name in Printer Settings.'}` : ''}`,
     });
 
     // USB printer
-    usbPrinters = dev.printers.map((d) => `${d.FriendlyName || 'Printer'} (${d.Status || '?'})`);
+    const usbOnly = dev.printers.filter((d) => /USBPRINT|USB\\/i.test(d.InstanceId || ''));
+    usbPrinters = usbOnly.map((d) => `${d.FriendlyName || 'USB printer'}${d.Status === 'OK' ? '' : ' (not ready)'}`);
     items.push({
       key: 'usb-printer',
       title: 'USB Printer',
-      ok: dev.printers.length > 0 && dev.printers.some((d) => d.Status === 'OK'),
-      detail: dev.printers.length === 0
+      ok: usbOnly.length > 0 && usbOnly.some((d) => d.Status === 'OK'),
+      detail: usbOnly.length === 0
         ? 'Windows cannot see a USB printer. Connect the cable, turn the printer on, try another USB port. If it still does not appear, the driver may be missing (see below).'
         : `Visible to Windows: ${usbPrinters.join(', ')}.`,
     });
@@ -203,19 +224,20 @@ export async function runDeviceCheck(ctx: DeviceCheckContext): Promise<DeviceChe
     const portNames = dev.ports.map((d) => d.FriendlyName).filter(Boolean);
     items.push({
       key: 'com-ports',
-      title: 'COM Ports',
+      title: 'Printer Ports',
       ok: comPorts.length > 0,
       detail: comPorts.length === 0
-        ? 'No COM port found. Pair the Bluetooth printer or connect the USB printer, then check again.'
-        : `Found: ${comPorts.join(', ')}.${portNames.length ? ` Devices: ${portNames.join(', ')}.` : ''} Set the right device on each slot in Printer Settings.`,
+        ? 'No printer port found. Pair the Bluetooth printer or connect the USB printer, then check again.'
+        : `${comPorts.length} printer port(s) found on this PC. You do not need to type a port — choose each printer by name in Printer Settings.`,
     });
 
     // Problem / missing-driver devices. ConfigManagerErrorCode 28 = drivers not installed.
-    problemDevices = dev.problem.map((d) => ({
-      name: d.FriendlyName || d.InstanceId || 'Unknown device',
+    const actionable = dev.problem.filter((d) => (d.ConfigManagerErrorCode ?? d.Problem) !== 22);
+    problemDevices = actionable.map((d) => ({
+      name: d.FriendlyName || 'Unknown device',
       problem: d.ConfigManagerErrorCode === 28 || d.Problem === 28
         ? 'Driver not installed'
-        : `Status ${d.Status || '?'}, problem code ${d.Problem ?? d.ConfigManagerErrorCode ?? '?'}`,
+        : 'Device is not working properly',
       driverMissing: d.ConfigManagerErrorCode === 28 || d.Problem === 28,
     }));
     const missing = problemDevices.filter((d) => d.driverMissing);
@@ -224,9 +246,10 @@ export async function runDeviceCheck(ctx: DeviceCheckContext): Promise<DeviceChe
       title: 'Missing Drivers / Device Errors',
       ok: problemDevices.length === 0,
       detail: problemDevices.length === 0
-        ? 'No missing driver or device error found. All devices are OK.'
-        : `${missing.length ? `Driver missing: ${missing.map((d) => d.name).join(', ')}. ` : ''}${problemDevices.map((d) => `${d.name} — ${d.problem}`).join('; ')}. Press "Install Missing Drivers" below and Windows will search for and install the driver. If a driver is still missing, download it from the printer manufacturer website.`,
+        ? 'No missing driver or device error found.'
+        : `${missing.length ? `Driver missing: ${missing.map((d) => d.name).join(', ')}. ` : ''}${problemDevices.map((d) => `${d.name} — ${d.problem}`).join('; ')}. Press "Install Missing Drivers" below and Windows will search for and install the driver. If a driver is still missing after that, download it only from the printer manufacturer website.`,
     });
+    }
   }
 
   items.push({
@@ -297,10 +320,10 @@ export async function runDeviceAction(action: DeviceAction): Promise<{ ok: boole
     'install-drivers': {
       file: 'powershell.exe',
       args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
-        "Write-Host 'ZillBill Print Agent - driver install (Windows tareeqa)'; " +
+        "Write-Host 'ZillBill Print Agent - driver install'; " +
         "Write-Host 'If an administrator prompt (UAC) appears, choose Yes.'; " +
         "try { Start-Process pnputil.exe -ArgumentList '/scan-devices' -Verb RunAs -Wait; Write-Host 'Device scan complete.' } " +
-        "catch { Write-Host ('Scan failed: ' + $_.Exception.Message) }; " +
+        "catch { Write-Host 'The device scan could not finish. Windows Update will still open.' }; " +
         "Start-Process explorer.exe -ArgumentList 'ms-settings:windowsupdate'; " +
         "Write-Host 'Now press Check for updates in Windows Update. Any driver still missing must be downloaded from the printer manufacturer website.'; " +
         "Read-Host 'Press Enter to close'"],
@@ -311,7 +334,7 @@ export async function runDeviceAction(action: DeviceAction): Promise<{ ok: boole
   if (!target) return { ok: false, message: 'Unknown device action.' };
   const err = await launchVisible(target.file, target.args);
   if (err) {
-    return { ok: false, message: `Could not open the window: ${err}. Open it from the Start menu, or press the button again.` };
+    return { ok: false, message: 'That window could not be opened. Open it from the Start menu, or press the button again.' };
   }
   return { ok: true, message: target.ok };
 }

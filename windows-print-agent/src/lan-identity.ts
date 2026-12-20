@@ -79,7 +79,11 @@ export function parseIpconfigDhcp(text: string, ip: string): DhcpInfo {
   // Adapter blocks start at column 0 with a non-space header line.
   const blocks = text.split(/\r?\n(?=\S)/);
   for (const block of blocks) {
-    if (!block.includes(ip)) continue;
+    // Exact address match: 192.168.1.5 must not match the adapter that
+    // owns 192.168.1.59 (substring) and report its DHCP state.
+    const escaped = ip.replace(/\./g, '\\.');
+    if (!new RegExp(`IPv4 Address[^:]*:\\s*${escaped}(?![0-9])`).test(block) &&
+        !new RegExp(`(^|[^0-9.])${escaped}(?![0-9])`).test(block)) continue;
     const dhcp = /DHCP Enabled[.\s]*:\s*(Yes|No)/i.exec(block);
     const lease = /Lease Expires[.\s]*:\s*(.+)/i.exec(block);
     const gw = /Default Gateway[.\s]*:\s*(\d{1,3}(?:\.\d{1,3}){3})/i.exec(block);
@@ -211,7 +215,8 @@ export function buildMdnsResponse(id: number, answers: Array<{ name: string; ip:
   header.writeUInt16BE(0, 4);
   header.writeUInt16BE(answers.length, 6);
   const records = answers.map(({ name, ip }) => {
-    const octets = ip.split('.').map((o) => Number(o) & 0xff);
+    const octets = ip.split('.').map((o) => (Number.isInteger(Number(o)) ? Number(o) : 0) & 0xff);
+    while (octets.length < 4) octets.push(0);
     const fixed = Buffer.alloc(10 + 4);
     fixed.writeUInt16BE(1, 0); // A
     fixed.writeUInt16BE(0x8001, 2); // IN + cache-flush
@@ -246,7 +251,12 @@ export class MdnsResponder {
       this.ip = ip;
       this.announce();
     }
+    // Self-heal: if the socket died earlier (error handler closed it),
+    // an IP update / periodic caller revives the stable name instead
+    // of it staying dead until agent restart.
+    if (!this.socket && !this.stopped) void this.start();
   }
+  private stopped = false;
 
   private announce(): void {
     if (!this.socket || !this.ip) return;
@@ -255,6 +265,7 @@ export class MdnsResponder {
   }
 
   async start(): Promise<boolean> {
+    this.stopped = false;
     if (this.socket) return true;
     const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
     this.socket = socket;
@@ -291,6 +302,7 @@ export class MdnsResponder {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
     const socket = this.socket;
     this.socket = null;
     if (!socket) return;

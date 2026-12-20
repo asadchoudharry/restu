@@ -1,4 +1,4 @@
-# ZillBill Print Agent - Remove ALL old versions (Windows 10, PowerShell 5.1)
+# ZillBill Print Agent v1.4.2 - Remove ALL old versions (Windows 10, PowerShell 5.1)
 # Publisher: Rektrs (Private) Limited
 # Stops the blinking/restart loop: removes every old agent task, watchdog,
 # tray, shortcut, auto-start entry, firewall rule and install folder.
@@ -12,17 +12,22 @@ function Remove-AllOldZillBillAgent {
 
   Write-Host 'Removing all old ZillBill Print Agent versions...'
 
-  # 1) Backup enrollment config + GUI token + queued jobs before deleting.
+  # 1) Back up enrollment AND local orders before deleting anything.
+  #    The data folder itself is never deleted below, so enrollment
+  #    stays in place; this backup is the second safety copy and the
+  #    installer restores from it if anything is missing afterwards.
   $dataDir = Join-Path $env:LOCALAPPDATA 'ZillBillPrintAgent'
   if ($BackupDir -and (Test-Path $dataDir)) {
-    New-Item -ItemType Directory -Force -Path $BackupDir | Out-Null
-    foreach ($name in @('agent-config.json', 'gui-token.txt')) {
+    New-Item -ItemType Directory -Force -Path $BackupDir -ErrorAction Stop | Out-Null
+    foreach ($name in @('agent-config.json', 'gui-token.txt', 'edge-hub.db', 'edge-hub.db-wal', 'edge-hub.db-shm')) {
       $src = Join-Path $dataDir $name
-      if (Test-Path $src) { Copy-Item $src (Join-Path $BackupDir $name) -Force }
+      if (Test-Path $src) { Copy-Item $src (Join-Path $BackupDir $name) -Force -ErrorAction Stop }
     }
-    $queue = Join-Path $dataDir 'queue'
-    if (Test-Path $queue) { Copy-Item $queue (Join-Path $BackupDir 'queue') -Recurse -Force }
-    Write-Host "Enrollment backup saved to $BackupDir"
+    foreach ($folder in @('queue', 'edge-backups')) {
+      $src = Join-Path $dataDir $folder
+      if (Test-Path $src) { Copy-Item $src (Join-Path $BackupDir $folder) -Recurse -Force -ErrorAction Stop }
+    }
+    Write-Host "Enrollment and local-order backup saved to $BackupDir"
   }
 
   # 2) Stop, disable and unregister every scheduled task that belongs to any
@@ -118,7 +123,9 @@ function Remove-AllOldZillBillAgent {
     (Join-Path $env:ProgramFiles 'ZillBillPrintAgent'),
     (Join-Path ${env:ProgramFiles(x86)} 'ZillBillPrintAgent'),
     (Join-Path $env:LOCALAPPDATA 'Programs\ZillBillPrintAgent'),
-    (Join-Path $env:LOCALAPPDATA 'ZillBillPrintAgent'),
+    # NOTE: $env:LOCALAPPDATA\ZillBillPrintAgent is the DATA folder
+    # (enrollment, local orders, queue). It is deliberately NOT in
+    # this list: cleanup-first must never delete enrollment.
     (Join-Path $env:APPDATA 'ZillBillPrintAgent'),
     (Join-Path $env:ProgramData 'ZillBillPrintAgent'),
     (Join-Path $env:ProgramFiles 'ZillBill Print Agent'),
@@ -189,7 +196,7 @@ if ($MyInvocation.InvocationName -ne '.') {
   $backup = Join-Path ([Environment]::GetFolderPath('Desktop')) 'ZillBill-Agent-Config-Backup'
   Remove-AllOldZillBillAgent -BackupDir $backup
   Write-Host ''
-  Write-Host 'Done. The screen blinking should stop now.'
+  Write-Host 'Done. Old versions are removed; enrollment and local orders were kept.'
   Write-Host 'Next: run Install.bat from the new package to install the new version.'
   Read-Host 'Press Enter to close'
 }
