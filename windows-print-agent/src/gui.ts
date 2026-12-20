@@ -126,40 +126,53 @@ const PAGE = `<!doctype html>
 <style>
 :root{--bg:#0B1220;--card:#ffffff;--ink:#0f172a;--mut:#64748b;--line:#e5e9f0;--grn:#059669;--red:#dc2626;--amb:#d97706;--lime:#C8F546;--soft:#f6f8fb}
 *{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',sans-serif;background:var(--soft);color:var(--ink);-webkit-font-smoothing:antialiased}
-header{background:var(--bg);color:#fff;padding:14px 18px 16px}
-.hrow{max-width:560px;margin:0 auto;display:flex;justify-content:space-between;align-items:center;gap:12px}
-header img.logo{height:30px;width:auto;display:block}
-header .sub{color:#8b98ad;font-size:11.5px;margin-top:5px;letter-spacing:.01em}
-.pill{padding:6px 11px;border-radius:999px;font-weight:700;font-size:11.5px;background:#1c2942;color:#cbd5e1;border:1px solid #2b3a57;white-space:nowrap}
+header{background:var(--bg);color:#fff;padding:18px 28px 0}
+.hrow{max-width:1240px;margin:0 auto;display:flex;justify-content:space-between;align-items:center;gap:16px}
+header img.logo{height:38px;width:auto;display:block}
+header .sub{color:#8b98ad;font-size:12.5px;margin-top:6px;letter-spacing:.01em}
+nav.topnav{max-width:1240px;margin:16px auto 0;display:flex;gap:4px;flex-wrap:wrap}
+nav.topnav a{color:#aebacd;text-decoration:none;font-size:13px;font-weight:650;padding:9px 13px;border-radius:10px 10px 0 0}
+nav.topnav a:hover{color:#fff;background:#16233c}
+.pill{padding:8px 14px;border-radius:999px;font-weight:700;font-size:12.5px;background:#1c2942;color:#cbd5e1;border:1px solid #2b3a57;white-space:nowrap}
 .pill.on{background:rgba(16,185,129,.16);color:#6ee7b7;border-color:rgba(16,185,129,.45)}
 .pill.off{background:rgba(220,38,38,.16);color:#fca5a5;border-color:rgba(220,38,38,.45)}
-main{max-width:560px;margin:0 auto;padding:14px 14px 28px;display:grid;gap:12px}
-.hero{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px;box-shadow:0 1px 3px rgba(15,23,42,.05)}
+main{max-width:1240px;margin:0 auto;padding:22px 28px 36px;display:grid;grid-template-columns:repeat(12,1fr);gap:16px;align-items:start}
+.span12{grid-column:span 12}.span7{grid-column:span 7}.span6{grid-column:span 6}.span5{grid-column:span 5}
+@media(max-width:1020px){.span7,.span6,.span5{grid-column:span 12}}
+.hero{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:24px 26px;box-shadow:0 1px 3px rgba(15,23,42,.05)}
 .hero .big{display:flex;align-items:center;gap:12px}
-.hero .bigdot{width:16px;height:16px;border-radius:50%;background:var(--red);flex-shrink:0;box-shadow:0 0 0 5px rgba(220,38,38,.12)}
+.hero .bigdot{width:18px;height:18px;border-radius:50%;background:var(--red);flex-shrink:0;box-shadow:0 0 0 5px rgba(220,38,38,.12)}
 .hero .bigdot.on{background:#10b981;box-shadow:0 0 0 5px rgba(16,185,129,.14)}
 .hero .bigdot.warn{background:#f59e0b;box-shadow:0 0 0 5px rgba(245,158,11,.16)}
-.hero h2{font-size:21px;margin:0;letter-spacing:-.02em}
-.hero .hsub{color:var(--mut);font-size:13px;margin-top:3px;line-height:1.5}
-.hero .facts{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:14px}
-.fact{background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:9px 11px}
-.fact b{display:block;font-size:15px}.fact span{color:var(--mut);font-size:11px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px 18px;box-shadow:0 1px 3px rgba(15,23,42,.04)}
-.card h2{font-size:14.5px;margin:0 0 3px;letter-spacing:-.01em}
-.card .detail{color:var(--mut);font-size:12.5px;margin-bottom:10px;line-height:1.55}
-.sect{font-size:11px;font-weight:800;letter-spacing:.09em;text-transform:uppercase;color:var(--mut);margin:4px 2px -4px}
-.prow{display:flex;align-items:center;gap:12px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:13px 15px;box-shadow:0 1px 3px rgba(15,23,42,.04)}
+.hero h2{font-size:27px;margin:0;letter-spacing:-.02em}
+.hero .hsub{color:var(--mut);font-size:14px;margin-top:3px;line-height:1.5}
+.hero .facts{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:18px}
+@media(max-width:760px){.hero .facts{grid-template-columns:1fr 1fr}}
+.fact{background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:13px 15px}
+.fact b{display:block;font-size:19px}.fact span{color:var(--mut);font-size:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:20px 22px;scroll-margin-top:18px;box-shadow:0 1px 3px rgba(15,23,42,.04)}
+.card h2{font-size:16.5px;margin:0 0 4px;letter-spacing:-.01em}
+.card .detail{color:var(--mut);font-size:13px;margin-bottom:12px;line-height:1.6}
+.sect{font-size:11.5px;font-weight:800;letter-spacing:.09em;text-transform:uppercase;color:var(--mut);margin:6px 2px -6px}
+#printers{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+@media(max-width:1020px){#printers{grid-template-columns:1fr}}
+#slotEditors{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+@media(max-width:1020px){#slotEditors{grid-template-columns:1fr}}
+.enrollSlots{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+@media(max-width:760px){.enrollSlots{grid-template-columns:1fr}}
+.prow{display:flex;flex-direction:column;align-items:flex-start;gap:10px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px;box-shadow:0 1px 3px rgba(15,23,42,.04)}
 .prow .dot{width:11px;height:11px;border-radius:50%;background:var(--red);flex-shrink:0}
 .prow .dot.on{background:#10b981}
 .prow .pinfo{flex:1;min-width:0}
-.prow .ptitle{font-weight:750;font-size:14.5px}
-.prow .pmeta{color:var(--mut);font-size:12px;margin-top:2px;line-height:1.45;overflow:hidden;text-overflow:ellipsis}
-.prow .pstate{font-size:12px;font-weight:800;white-space:nowrap}
+.prow .ptitle{font-weight:750;font-size:16px}
+.prow .pmeta{color:var(--mut);font-size:12.5px;margin-top:2px;line-height:1.45;overflow:hidden;text-overflow:ellipsis}
+.prow .pstate{font-size:13px;font-weight:800;white-space:nowrap}
+.prow .pactions{display:flex;gap:8px;flex-wrap:wrap;margin-top:auto}
 .prow .pstate.on{color:var(--grn)}.prow .pstate.off{color:var(--red)}
 .dot{display:inline-block;width:11px;height:11px;border-radius:50%;background:var(--red);margin-right:7px;vertical-align:-1px}
 .dot.on{background:#10b981}
 .state{font-weight:700}.meta{color:var(--mut);font-size:12px;margin-top:6px;line-height:1.55}
-button{background:#0f172a;color:#fff;border:0;border-radius:11px;padding:8px 13px;font-size:12.5px;font-weight:700;cursor:pointer;margin:4px 6px 0 0;font-family:inherit}
+button{background:#0f172a;color:#fff;border:0;border-radius:11px;padding:9px 15px;font-size:13px;font-weight:700;cursor:pointer;margin:4px 6px 0 0;font-family:inherit}
 button:hover{background:#1e293b}
 button.lime{background:var(--lime);color:#101820}button.lime:hover{background:#b7e83a}
 button.ghost{background:#fff;color:#1e293b;border:1px solid #d7dee9}button.ghost:hover{background:#f8fafc}
@@ -168,18 +181,11 @@ label{display:block;font-size:11px;font-weight:700;text-transform:uppercase;lett
 input,select{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:10px;font-size:14px;background:#fff;font-family:inherit}
 input:focus,select:focus{outline:none;border-color:#0f172a}
 table{width:100%;border-collapse:collapse;font-size:12.5px}th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--line)}th{color:var(--mut)}
-pre{background:#0b1220;color:#cbd5e1;border-radius:12px;padding:12px;font-size:12px;max-height:220px;overflow:auto;white-space:pre-wrap;margin:0}
+pre{background:#0b1220;color:#cbd5e1;border-radius:12px;padding:14px;font-size:12.5px;max-height:300px;overflow:auto;white-space:pre-wrap;margin:0}
 #toast{position:fixed;right:18px;bottom:18px;background:var(--bg);color:#fff;padding:12px 16px;border-radius:12px;font-size:13px;display:none;max-width:420px;box-shadow:0 8px 24px rgba(0,0,0,.25);z-index:9}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.grow{flex:1}
 .switch{display:flex;align-items:center;gap:9px;font-size:13px;font-weight:600}
 .grid{display:grid;grid-template-columns:1fr;gap:10px}
-details.card{padding:0;overflow:hidden}
-details.card>summary{list-style:none;cursor:pointer;padding:15px 18px;font-weight:750;font-size:14.5px;display:flex;justify-content:space-between;align-items:center}
-details.card>summary::-webkit-details-marker{display:none}
-details.card>summary:after{content:'›';color:var(--mut);font-size:19px;transition:transform .15s}
-details.card[open]>summary:after{transform:rotate(90deg)}
-details.card>.dbody{padding:0 18px 16px}
-details.card>.dbody .detail{margin-top:0}
 .foot{color:var(--mut);font-size:11.5px;text-align:center;line-height:1.6;padding:2px 10px}
 </style></head><body>
 <header>
@@ -190,11 +196,14 @@ details.card>.dbody .detail{margin-top:0}
     </div>
     <div class="pill" id="agentPill">Checking...</div>
   </div>
+  <nav class="topnav">
+    <a href="#statusCard">Status</a><a href="#printersHead">Printers</a><a href="#edgeCard">Edge Hub</a><a href="#printerSettings">Printer Settings</a><a href="#enrollCard">Enrollment</a><a href="#deviceCard">Device Check</a><a href="#jobsCard">Print Jobs</a><a href="#logsCard">Logs</a><a href="#agentCard">Settings</a>
+  </nav>
 </header>
 <main>
-  <div id="actionMsg" style="display:none;border-radius:12px;padding:13px 16px;font-size:14px;font-weight:600;line-height:1.55"></div>
-  <div id="setupBanner" style="display:none;border-radius:12px;padding:13px 16px;font-size:14px;font-weight:600;line-height:1.55"></div>
-  <section class="hero">
+  <div class="span12" id="actionMsg" style="display:none;border-radius:12px;padding:13px 16px;font-size:14px;font-weight:600;line-height:1.55"></div>
+  <div class="span12" id="setupBanner" style="display:none;border-radius:12px;padding:13px 16px;font-size:14px;font-weight:600;line-height:1.55"></div>
+  <section class="hero span12" id="statusCard">
     <div class="big"><span class="bigdot" id="heroDot"></span><div>
       <h2 id="heroTitle">Checking...</h2>
       <div class="hsub" id="heroSub">Checking printers and Edge Hub status.</div>
@@ -203,17 +212,18 @@ details.card>.dbody .detail{margin-top:0}
       <div class="fact"><b id="factPrinters">–</b><span>Printers connected</span></div>
       <div class="fact"><b id="factEdge">–</b><span>Edge Hub</span></div>
       <div class="fact"><b id="factQueue">–</b><span>Print queue</span></div>
+      <div class="fact"><b id="factCloud">–</b><span>Cloud connection</span></div>
     </div>
   </section>
-  <div class="sect">Printers — which printer is on each slot</div>
-  <section class="grid" id="printers"></section>
+  <div class="sect span12" id="printersHead">Printers — which printer is on each slot</div>
+  <section class="span12" id="printers"></section>
 
-  <details class="card" id="edgeCard"><summary>Edge Hub — Offline Orders</summary><div class="dbody">
+  <section class="card span7" id="edgeCard"><h2>Edge Hub — Offline Orders</h2>
     <div class="detail">When the internet is down, waiter and Till orders on this Wi-Fi are stored on this computer, shown in Held/Open, printed to the kitchen, and synced to the cloud when the internet returns.</div>
     <div id="edgeBody"><div class="meta">Checking...</div></div>
-  </div></details>
+  </section>
 
-  <details class="card"><summary>Agent Control</summary><div class="dbody">
+  <section class="card span5" id="agentCard"><h2>Agent Control</h2>
     <div class="detail">Start, stop or restart printing services. Auto-start runs the agent when this computer signs in.</div>
     <div class="row">
       <button onclick="act('/api/agent/start',this)">Start Agent</button>
@@ -223,25 +233,9 @@ details.card>.dbody .detail{margin-top:0}
       <label class="switch" style="margin:0"><input type="checkbox" id="autoStart" style="width:auto" onchange="setAuto(this)"> Auto-start on sign-in</label>
     </div>
     <div class="meta" id="lanInfo"></div>
-  </div></details>
+  </section>
 
-  <details class="card" id="enrollCard"><summary>Enrollment</summary><div class="dbody">
-    <div class="detail">Generate a one-time code in the web app: Hardware &amp; Peripherals, Desktop Print Agent, Generate Enrollment Code. <strong>The code is valid for 15 minutes.</strong> Generate a new code and enter it here right away. There are three slots: Bill, Kitchen 1 KOT and Kitchen 2 KOT. Keep <strong>Select Automatically</strong> on each slot, or choose your printer by name from the dropdown. Paired Bluetooth devices appear by name, so you never type a COM port. You can change printers later in Printer Settings.</div>
-    <label>Tenant URL</label><input id="enUrl" value="https://sarayenawab.zillbill.com">
-    <label>Enrollment Code</label><input id="enCode" placeholder="ZB-XXXXXXXX">
-    <div class="grid">
-      <div><label>Bill Printer</label><select id="enSlot-BILL"><option value="AUTO">Select Automatically</option></select></div>
-      <div><label>Kitchen 1 KOT Printer</label><select id="enSlot-KOT1"><option value="AUTO">Select Automatically</option></select></div>
-      <div><label>Kitchen 2 KOT Printer</label><select id="enSlot-KOT2"><option value="AUTO">Select Automatically</option></select></div>
-    </div>
-    <div class="meta" id="enrollDevicesNote">Finding printers on this system...</div>
-    <label>This PC LAN IP on the Router (filled automatically, editable)</label><input id="enLan" placeholder="192.168.1.33">
-    <button onclick="enroll(this)">Enroll This Computer</button>
-    <button class="ghost" onclick="loadDevices(this)">Refresh Devices</button>
-    <div id="enrollMsg" style="display:none;border-radius:10px;padding:11px 13px;font-size:13.5px;margin-top:12px;line-height:1.55"></div>
-  </div></details>
-
-  <details class="card" id="printerSettings"><summary>Printer Settings</summary><div class="dbody">
+  <section class="card span12" id="printerSettings"><h2>Printer Settings</h2>
     <div class="detail">Three slots, always: Bill, Kitchen 1 KOT and Kitchen 2 KOT. For each slot choose USB, Bluetooth or LAN, then pick the device from the dropdown — paired Bluetooth devices appear <strong>by name</strong>, no COM port typing, and only devices actually present on this system are listed. Selecting a device saves the slot and runs a connect test. <strong>Select Automatically</strong> lets the system choose the right printer.</div>
     <div style="border:1px solid var(--line);border-radius:12px;padding:14px;margin:10px 0">
       <label class="switch" style="margin:0"><input type="checkbox" id="printerFallback" style="width:auto" checked onchange="window._settingsDirty=true"> Printer Fallback</label>
@@ -253,9 +247,25 @@ details.card>.dbody .detail{margin-top:0}
     <button onclick="saveSettings(this)">Save Printer Settings</button>
     <button class="ghost" onclick="loadDevices(this)">Refresh Devices</button>
     <div class="meta" id="devicesNote"></div>
-  </div></details>
+  </section>
 
-  <details class="card"><summary>Device Check — Bluetooth, USB, Drivers</summary><div class="dbody">
+  <section class="card span6" id="enrollCard"><h2>Enrollment</h2>
+    <div class="detail">Generate a one-time code in the web app: Hardware &amp; Peripherals, Desktop Print Agent, Generate Enrollment Code. <strong>The code is valid for 15 minutes.</strong> Generate a new code and enter it here right away. There are three slots: Bill, Kitchen 1 KOT and Kitchen 2 KOT. Keep <strong>Select Automatically</strong> on each slot, or choose your printer by name from the dropdown. Paired Bluetooth devices appear by name, so you never type a COM port. You can change printers later in Printer Settings.</div>
+    <label>Tenant URL</label><input id="enUrl" value="https://sarayenawab.zillbill.com">
+    <label>Enrollment Code</label><input id="enCode" placeholder="ZB-XXXXXXXX">
+    <div class="enrollSlots">
+      <div><label>Bill Printer</label><select id="enSlot-BILL"><option value="AUTO">Select Automatically</option></select></div>
+      <div><label>Kitchen 1 KOT Printer</label><select id="enSlot-KOT1"><option value="AUTO">Select Automatically</option></select></div>
+      <div><label>Kitchen 2 KOT Printer</label><select id="enSlot-KOT2"><option value="AUTO">Select Automatically</option></select></div>
+    </div>
+    <div class="meta" id="enrollDevicesNote">Finding printers on this system...</div>
+    <label>This PC LAN IP on the Router (filled automatically, editable)</label><input id="enLan" placeholder="192.168.1.33">
+    <button onclick="enroll(this)">Enroll This Computer</button>
+    <button class="ghost" onclick="loadDevices(this)">Refresh Devices</button>
+    <div id="enrollMsg" style="display:none;border-radius:10px;padding:11px 13px;font-size:13.5px;margin-top:12px;line-height:1.55"></div>
+  </section>
+
+  <section class="card span6" id="deviceCard"><h2>Device Check — Bluetooth, USB, Drivers</h2>
     <div class="detail">One button, full report: Bluetooth adapter and paired printer, USB printer, COM ports, missing drivers, LAN IP, internet and server connection. Green means OK; red shows the problem with its reason.</div>
     <button onclick="checkDevices(this)" id="checkBtn">Check Devices</button>
     <button class="ghost" onclick="deviceAct('bluetooth-settings',this)">Open Bluetooth Settings</button>
@@ -263,9 +273,9 @@ details.card>.dbody .detail{margin-top:0}
     <button class="ghost" onclick="deviceAct('windows-update',this)">Open Windows Update</button>
     <button onclick="deviceAct('install-drivers',this)">Install Missing Drivers (Windows Update)</button>
     <div id="deviceReport" style="margin-top:12px"></div>
-  </div></details>
+  </section>
 
-  <details class="card"><summary>App Update &amp; Backup</summary><div class="dbody">
+  <section class="card span12" id="updateCard"><h2>App Update &amp; Backup</h2>
     <div class="detail" id="updateDetail">The app checks for updates automatically. Downloads are verified before anything installs, and enrollment and printer settings are preserved.</div>
     <button onclick="agentAct('check-update',this)">Check for Update</button>
     <button onclick="agentAct('download-update',this)">Download &amp; Verify Update</button>
@@ -277,26 +287,26 @@ details.card>.dbody .detail{margin-top:0}
       <button onclick="agentAct('backup-now',this)">Back Up Now</button>
       <span id="backupList"></span>
     </div>
-  </div></details>
+  </section>
 
-  <details class="card"><summary>Recent Print Jobs</summary><div class="dbody">
+  <section class="card span12" id="jobsCard"><h2>Recent Print Jobs</h2>
     <div class="detail">Latest jobs handled by this computer. Printer column shows which printer actually printed; FALLBACK means the owner-slot printer was unavailable and another printer printed it.</div>
     <table><thead><tr><th>Document</th><th>Source</th><th>Status</th><th>Printer</th><th>Attempts</th><th>Updated</th></tr></thead>
     <tbody id="jobs"><tr><td colspan="6">No jobs yet.</td></tr></tbody></table>
-  </div></details>
+  </section>
 
-  <details class="card"><summary>Logs</summary><div class="dbody">
+  <section class="card span12" id="logsCard"><h2>Logs</h2>
     <div class="detail">Latest agent activity on this computer.</div>
     <pre id="logs">Loading...</pre>
-  </div></details>
-  <div class="foot">Closing this window does not stop the app. It keeps running in the system tray (the ZillBill icon near the clock).<br>It starts automatically with Windows.</div>
+  </section>
+  <div class="foot span12">Closing this window does not stop the app. It keeps running in the system tray (the ZillBill icon near the clock).<br>It starts automatically with Windows.</div>
 </main>
 <div id="toast"></div>
 <script>
 var token = new URLSearchParams(location.search).get('t') || '';
 function headers(){ return {'Content-Type':'application/json','x-zb-gui-token':token}; }
 function toast(msg){ var el=document.getElementById('toast'); el.textContent=msg; el.style.display='block'; setTimeout(function(){el.style.display='none';},7000); }
-function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
 function friendlyReason(r){ if(!r) return ''; var s=String(r);
  if(s.indexOf('PORT_UNAVAILABLE')===0) return 'Printer port unavailable';
  if(s==='COM_PORT_NOT_CONFIGURED') return 'Printer port not set';
@@ -306,7 +316,6 @@ function friendlyReason(r){ if(!r) return ''; var s=String(r);
  if(s.indexOf('LAN_9100_ERROR')===0) return 'LAN printer connection failed';
  if(/^[A-Z][A-Z0-9_]+$/.test(s)) return 'Not connected';
  return s; }
-[c];}); }
 function showMsg(msg, ok){
   var el=document.getElementById('actionMsg');
   el.style.display='block';
@@ -577,13 +586,14 @@ async function refresh(){
     var connCount=s.printers.filter(function(p){return p.connected;}).length;
     var enabledCount=s.printers.filter(function(p){return p.enabled;}).length;
     var heroDot=document.getElementById('heroDot'), heroTitle=document.getElementById('heroTitle'), heroSub=document.getElementById('heroSub');
-    if(!s.enrolled){ heroDot.className='bigdot warn'; heroTitle.textContent='Setup incomplete'; heroSub.textContent='Open Enrollment below to enroll this PC.'; var ec=document.getElementById('enrollCard'); if(ec) ec.open=true; }
+    if(!s.enrolled){ heroDot.className='bigdot warn'; heroTitle.textContent='Setup incomplete'; heroSub.textContent='Complete Enrollment below to enroll this PC.'; var ec=document.getElementById('enrollCard'); if(ec && !window._enrollScrolled){ window._enrollScrolled=true; ec.scrollIntoView({behavior:'smooth'}); } }
     else if(s.running&&s.cloudConnected===true&&connCount>0){ heroDot.className='bigdot on'; heroTitle.textContent='Connected'; heroSub.textContent='Printing and Edge Hub are running. You can close this window; the app stays in the tray.'; }
     else if(s.running){ heroDot.className='bigdot warn'; heroTitle.textContent=connCount>0?'Running locally':'Check printer'; heroSub.textContent=s.cloudConnected===true?'Cloud is connected, but no printer is. Check the slots below.':'Internet/cloud is offline. Edge Hub keeps taking local orders and will sync later.'; }
     else { heroDot.className='bigdot'; heroTitle.textContent='Agent stopped'; heroSub.textContent='Press Start under Agent Control, or Restart from the tray icon.'; }
     document.getElementById('factPrinters').textContent=connCount+' / '+enabledCount;
     document.getElementById('factEdge').textContent=(s.edge&&s.edge.available)?'Running':'Off';
     document.getElementById('factQueue').textContent=String((s.edge&&s.edge.queuedPrintJobs)||0);
+    document.getElementById('factCloud').textContent=!s.enrolled?'Not enrolled':(s.cloudConnected===true?'Connected':(s.running?'Offline — local mode':'Agent stopped'));
     document.getElementById('station').textContent=(s.stationName||'Not enrolled yet')+'  |  v'+s.version+'  |  '+s.publisher;
     var sb=document.getElementById('setupBanner');
     if(s.setup){ sb.style.display='block'; sb.textContent=(s.setup.complete?'\u2713 ':'\u26a0 ')+s.setup.message;
@@ -595,12 +605,12 @@ async function refresh(){
     if(s.autoStart!==null) document.getElementById('autoStart').checked=!!s.autoStart;
     document.getElementById('printers').innerHTML=s.printers.map(function(p){
       var st=p.enabled?(p.connected?'Connected':'Not Connected'):'Off';
-      return '<div class="prow"><span class="dot'+(p.connected?' on':'')+'"></span>'
-        +'<div class="pinfo"><div class="ptitle">'+esc(p.title)+'</div>'
+      return '<div class="prow">'
+        +'<div class="pinfo"><div class="ptitle"><span class="dot'+(p.connected?' on':'')+'"></span>'+esc(p.title)+'</div>'
         +'<div class="pmeta">'+esc(p.device||'No printer selected')+(p.disconnectReason&&!p.connected&&p.enabled?' · '+esc(friendlyReason(p.disconnectReason)):'')+'</div>'
         +(p.guidance&&p.connectorState!=='READY'?'<div class="pmeta" style="font-weight:600;color:var(--amb)">'+esc(p.guidance)+'</div>':'')
         +'</div>'
-        +'<div style="text-align:right"><div class="pstate '+(p.connected?'on':'off')+'">'+st+'</div>'
+        +'<div class="pactions"><span class="pstate '+(p.connected?'on':'off')+'" style="align-self:center;margin-right:4px">'+st+'</span>'
         +'<button class="lime" onclick="testPrint(\\''+p.role+'\\',this)">Test Print'+(p.testPassed?' \u2713':'')+'</button>'
         +'<button class="ghost" onclick="reconnect(\\''+p.role+'\\',this)">Reconnect</button></div></div>';
     }).join('');
@@ -698,7 +708,7 @@ async function checkDevices(btn){
 }
 function deviceAct(action,btn){ return post('/api/device-action',{action:action},btn); }
 
-if(location.hash==='#settings'){ var ps=document.getElementById('printerSettings'); if(ps){ ps.open=true; setTimeout(function(){ps.scrollIntoView({behavior:'smooth'});},300);} }
+if(location.hash==='#settings'){ var ps=document.getElementById('printerSettings'); if(ps){ setTimeout(function(){ps.scrollIntoView({behavior:'smooth'});},300);} }
 refresh(); loadDevices().then(refresh);
 setInterval(refresh,3000);
 </script></body></html>`;

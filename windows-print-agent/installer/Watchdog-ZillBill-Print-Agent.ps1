@@ -1,8 +1,8 @@
-# ZillBill Print Agent Watchdog v1.4.0 - Windows 10, PowerShell 5.1
+# ZillBill Print Agent Watchdog v1.4.1 - Windows 10, PowerShell 5.1
 # Background only: restarts the agent service if it died. It NEVER opens the
 # application window. The window opens only when the owner double-clicks the
 # desktop shortcut or the tray icon.
-# Hamesha connected (v1.4.0): watchdog kabhi haar nahi manta. Pehle
+# Hamesha connected (v1.4.1): watchdog kabhi haar nahi manta. Pehle
 # 5 restarts/hour ke baad ruk jata tha aur Edge Hub band rehta tha;
 # ab zyada restarts par sirf raftaar kam hoti hai (10 minute gap),
 # band kabhi nahi hota.

@@ -92,7 +92,7 @@ import {
 } from './auto-update.js';
 
 export const AGENT_PUBLISHER = 'Rektrs (Private) Limited';
-export const AGENT_VERSION = '1.4.0';
+export const AGENT_VERSION = '1.4.1';
 
 export interface StoredAgentConfig {
   cloudBaseUrl: string;
@@ -470,7 +470,7 @@ function openAppWindow(url: string): void {
   const browser = candidates.find((c) => fs.existsSync(c));
   try {
     if (browser) {
-      const child = spawn(browser, [`--app=${url}`, '--window-size=560,840'], { detached: true, stdio: 'ignore' });
+      const child = spawn(browser, [`--app=${url}`, '--window-size=1280,860'], { detached: true, stdio: 'ignore' });
       child.on('error', (e) => log(`Could not open application window: ${e.message}. Double-click the desktop shortcut.`));
       child.unref();
     } else {

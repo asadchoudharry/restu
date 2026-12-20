@@ -1,11 +1,13 @@
-# ZillBill Print Agent - System Tray v1.4.0 (Windows 10, PowerShell 5.1)
+# ZillBill Print Agent - System Tray v1.4.1 (Windows 10, PowerShell 5.1)
 # Publisher: Rektrs (Private) Limited
 # Asal ZillBill icon clock ke paas rehta hai. Rang sach batata hai:
 #   sabz  = Connected (agent + cloud + kam az kam ek printer)
 #   peela = Local chal raha hai / printer ya cloud ka masla
 #   laal  = Agent band / jawab nahi
-# Click: app window. Right-click: Open, Printer Settings, Test Print,
-# Restart, Quit. Window band karne se app tray mein zinda rehti hai.
+# Tray SIRF icon + options hai: asal app proper full desktop window hai
+# (1280x860, saare sections). Click: full app window. Right-click: Open,
+# Printer Settings, Test Print, Restart, Quit. Window band karne se app
+# tray mein zinda rehti hai; Windows start par auto-start scheduled task se.
 $ErrorActionPreference = 'SilentlyContinue'
 
 $mutex = New-Object System.Threading.Mutex($false, 'ZillBillPrintAgentTray')
@@ -36,7 +38,7 @@ function Open-AppWindow($hash) {
   )
   foreach ($b in $browsers) {
     if (Test-Path $b) {
-      Start-Process $b -ArgumentList "--app=$url", '--window-size=560,840'
+      Start-Process $b -ArgumentList "--app=$url", '--window-size=1280,860'
       return
     }
   }

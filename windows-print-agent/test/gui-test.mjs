@@ -1,10 +1,11 @@
-// GUI design v1.4.0: page script syntax, compact hero, asal logo,
-// details sections, printer rows one-click test print.
+// GUI design v1.4.1: FULL desktop app window (1280px, saare sections
+// visible, nav) - tray sirf icon/options. Page script syntax, asal logo,
+// printer cards one-click test print. 560px compact dobara nahi aana chahiye.
 import assert from 'node:assert';
 import { GuiServer } from '../dist/gui.js';
 
 const status = {
-  version: '1.4.0', publisher: 'Rektrs (Private) Limited', running: true,
+  version: '1.4.1', publisher: 'Rektrs (Private) Limited', running: true,
   cloudConnected: true, heartbeatAgeSec: 2, enrolled: true,
   stationName: 'Cashier Counter PC', cloudBaseUrl: 'https://example.test',
   lanEndpointUrl: 'http://192.168.1.59:18181', autoStart: true,
@@ -38,10 +39,17 @@ try {
   assert(html.includes('data:image/png;base64,'), 'asal logo embedded');
   assert(html.includes('id="printerSettings"'), 'printer settings section');
   assert(html.includes('keeps running in the system tray'), 'tray note');
+  assert(!html.includes('560px'), '560px compact layout gaya');
+  assert(html.includes('max-width:1240px'), 'full desktop width');
+  assert(html.includes('class="topnav"'), 'desktop nav');
+  assert(!html.includes('<details'), 'sections collapsed nahi, sab visible');
+  for (const id of ['statusCard','edgeCard','agentCard','printerSettings','enrollCard','deviceCard','jobsCard','logsCard','factCloud'])
+    assert(html.includes('id="'+id+'"'), 'section maujood: '+id);
   const m = html.match(/<script>([\s\S]*)<\/script>/);
   assert(m, 'script mila');
   new Function(m[1]); // syntax check - quoting bug yahin pakra jata hai
   assert(m[1].includes("testPrint(\\'"), 'test print button quoting sahi');
+  assert(m[1].includes('}[c];}); }\nfunction friendlyReason'), 'esc band, friendlyReason top-level (v1.4.0 refresh-girne wala bug)');
   console.log('gui-test PASS');
 } finally {
   await gui2.stop();
