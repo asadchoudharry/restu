@@ -92,7 +92,7 @@ import {
 } from './auto-update.js';
 
 export const AGENT_PUBLISHER = 'Rektrs (Private) Limited';
-export const AGENT_VERSION = '1.3.2';
+export const AGENT_VERSION = '1.4.0';
 
 export interface StoredAgentConfig {
   cloudBaseUrl: string;
@@ -405,6 +405,8 @@ async function enrollWithValues(values: {url:string;code:string;usbCom?:string;k
   };
   const dataDir = getAgentDataDir();
   fs.mkdirSync(dataDir, { recursive: true });
+  // Tray Quit flag: agent dobara chale to flag saaf, watchdog phir hifazat karega.
+  try { fs.unlinkSync(path.join(dataDir, 'agent-quit.txt')); } catch { /* no flag */ }
   const configPath = path.join(dataDir, 'agent-config.json');
   fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
   console.log(`Enrolled station "${config.stationName}" (${config.stationId}). Config saved to ${configPath}.`);
@@ -468,7 +470,7 @@ function openAppWindow(url: string): void {
   const browser = candidates.find((c) => fs.existsSync(c));
   try {
     if (browser) {
-      const child = spawn(browser, [`--app=${url}`, '--window-size=1180,860'], { detached: true, stdio: 'ignore' });
+      const child = spawn(browser, [`--app=${url}`, '--window-size=560,840'], { detached: true, stdio: 'ignore' });
       child.on('error', (e) => log(`Could not open application window: ${e.message}. Double-click the desktop shortcut.`));
       child.unref();
     } else {
@@ -1379,6 +1381,8 @@ async function main(): Promise<void> {
   }
   const dataDir = getAgentDataDir();
   fs.mkdirSync(dataDir, { recursive: true });
+  // Tray Quit flag: agent dobara chale to flag saaf, watchdog phir hifazat karega.
+  try { fs.unlinkSync(path.join(dataDir, 'agent-quit.txt')); } catch { /* no flag */ }
   const token = guiToken(dataDir);
   const guiPort = Number(process.env.ZILLBILL_GUI_PORT || 18182);
   const guiUrl = `http://127.0.0.1:${guiPort}/?t=${token}`;

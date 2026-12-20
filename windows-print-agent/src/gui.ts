@@ -121,58 +121,99 @@ export interface GuiController {
 const PAGE = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Zill Bill Print Agent</title>
+<title>ZillBill Print Agent</title>
+<link rel="icon" href="data:image/png;base64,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">
 <style>
-/* Main-system design tokens (owner order 2026-12-19): midnight ink,
-   electric lime, soft ivory, slate-950 command bar, emerald actions,
-   Manrope / Plus Jakarta Sans — same as the live Zill Bill app. */
-:root{--bg:#020617;--card:#ffffff;--ink:#101820;--mut:#64748b;--line:#e2e8f0;--grn:#059669;--red:#dc2626;--amb:#d97706;--brand:#059669;--lime:#C8F546}
-*{box-sizing:border-box}body{margin:0;font-family:'Plus Jakarta Sans','Manrope',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#F1F5F9;color:var(--ink);-webkit-font-smoothing:antialiased}
-h1,h2,h3{font-family:'Manrope','Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;letter-spacing:-.025em}
-header{background:var(--bg);border-bottom:1px solid #1e293b;color:#fff;padding:12px 20px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;box-shadow:0 4px 14px rgba(2,6,23,.25)}
-.brand{display:flex;align-items:center;gap:12px;min-width:0}
-.brand-icon{height:40px;width:40px;border-radius:12px;flex-shrink:0;display:flex;align-items:center;justify-content:center;background:linear-gradient(135deg,#10b981,#047857);box-shadow:0 4px 10px rgba(0,0,0,.3),inset 0 0 0 1px rgba(52,211,153,.35)}
-header h1{font-size:16px;font-weight:800;margin:0}header .sub{color:#94a3b8;font-size:11px;margin-top:2px}
-.pill{padding:8px 14px;border-radius:12px;font-weight:800;font-size:12px;background:#1e293b;color:#e2e8f0;border:1px solid #334155}
-.pill.on{background:rgba(16,185,129,.15);color:#6ee7b7;border-color:rgba(16,185,129,.4)}.pill.off{background:rgba(220,38,38,.15);color:#fca5a5;border-color:rgba(220,38,38,.4)}
-main{max-width:1060px;margin:0 auto;padding:18px;display:grid;gap:16px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px;box-shadow:0 1px 2px rgba(15,23,42,.04)}
-.card h2{font-size:15px;margin:0 0 4px}.card .detail{color:var(--mut);font-size:13px;margin-bottom:12px}
+:root{--bg:#0B1220;--card:#ffffff;--ink:#0f172a;--mut:#64748b;--line:#e5e9f0;--grn:#059669;--red:#dc2626;--amb:#d97706;--lime:#C8F546;--soft:#f6f8fb}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',sans-serif;background:var(--soft);color:var(--ink);-webkit-font-smoothing:antialiased}
+header{background:var(--bg);color:#fff;padding:14px 18px 16px}
+.hrow{max-width:560px;margin:0 auto;display:flex;justify-content:space-between;align-items:center;gap:12px}
+header img.logo{height:30px;width:auto;display:block}
+header .sub{color:#8b98ad;font-size:11.5px;margin-top:5px;letter-spacing:.01em}
+.pill{padding:6px 11px;border-radius:999px;font-weight:700;font-size:11.5px;background:#1c2942;color:#cbd5e1;border:1px solid #2b3a57;white-space:nowrap}
+.pill.on{background:rgba(16,185,129,.16);color:#6ee7b7;border-color:rgba(16,185,129,.45)}
+.pill.off{background:rgba(220,38,38,.16);color:#fca5a5;border-color:rgba(220,38,38,.45)}
+main{max-width:560px;margin:0 auto;padding:14px 14px 28px;display:grid;gap:12px}
+.hero{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px;box-shadow:0 1px 3px rgba(15,23,42,.05)}
+.hero .big{display:flex;align-items:center;gap:12px}
+.hero .bigdot{width:16px;height:16px;border-radius:50%;background:var(--red);flex-shrink:0;box-shadow:0 0 0 5px rgba(220,38,38,.12)}
+.hero .bigdot.on{background:#10b981;box-shadow:0 0 0 5px rgba(16,185,129,.14)}
+.hero .bigdot.warn{background:#f59e0b;box-shadow:0 0 0 5px rgba(245,158,11,.16)}
+.hero h2{font-size:21px;margin:0;letter-spacing:-.02em}
+.hero .hsub{color:var(--mut);font-size:13px;margin-top:3px;line-height:1.5}
+.hero .facts{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:14px}
+.fact{background:var(--soft);border:1px solid var(--line);border-radius:12px;padding:9px 11px}
+.fact b{display:block;font-size:15px}.fact span{color:var(--mut);font-size:11px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:16px 18px;box-shadow:0 1px 3px rgba(15,23,42,.04)}
+.card h2{font-size:14.5px;margin:0 0 3px;letter-spacing:-.01em}
+.card .detail{color:var(--mut);font-size:12.5px;margin-bottom:10px;line-height:1.55}
+.sect{font-size:11px;font-weight:800;letter-spacing:.09em;text-transform:uppercase;color:var(--mut);margin:4px 2px -4px}
+.prow{display:flex;align-items:center;gap:12px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:13px 15px;box-shadow:0 1px 3px rgba(15,23,42,.04)}
+.prow .dot{width:11px;height:11px;border-radius:50%;background:var(--red);flex-shrink:0}
+.prow .dot.on{background:#10b981}
+.prow .pinfo{flex:1;min-width:0}
+.prow .ptitle{font-weight:750;font-size:14.5px}
+.prow .pmeta{color:var(--mut);font-size:12px;margin-top:2px;line-height:1.45;overflow:hidden;text-overflow:ellipsis}
+.prow .pstate{font-size:12px;font-weight:800;white-space:nowrap}
+.prow .pstate.on{color:var(--grn)}.prow .pstate.off{color:var(--red)}
 .dot{display:inline-block;width:11px;height:11px;border-radius:50%;background:var(--red);margin-right:7px;vertical-align:-1px}
 .dot.on{background:#10b981}
 .state{font-weight:700}.meta{color:var(--mut);font-size:12px;margin-top:6px;line-height:1.55}
-button{background:var(--brand);color:#fff;border:0;border-radius:12px;padding:9px 14px;font-size:13px;font-weight:700;cursor:pointer;margin:4px 6px 0 0;font-family:inherit}
-button:hover{background:#047857}button.ghost{background:#fff;color:#1e293b;border:1px solid #cbd5e1}button.ghost:hover{background:#f8fafc}button.danger{background:var(--red)}button:disabled{opacity:.55;cursor:wait}
-label{display:block;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:10px 0 4px}
-input,select{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font-size:14px;background:#fff;font-family:inherit}
+button{background:#0f172a;color:#fff;border:0;border-radius:11px;padding:8px 13px;font-size:12.5px;font-weight:700;cursor:pointer;margin:4px 6px 0 0;font-family:inherit}
+button:hover{background:#1e293b}
+button.lime{background:var(--lime);color:#101820}button.lime:hover{background:#b7e83a}
+button.ghost{background:#fff;color:#1e293b;border:1px solid #d7dee9}button.ghost:hover{background:#f8fafc}
+button.danger{background:var(--red)}button:disabled{opacity:.55;cursor:wait}
+label{display:block;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--mut);margin:10px 0 4px}
+input,select{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:10px;font-size:14px;background:#fff;font-family:inherit}
 input:focus,select:focus{outline:none;border-color:#0f172a}
 table{width:100%;border-collapse:collapse;font-size:12.5px}th,td{text-align:left;padding:7px 6px;border-bottom:1px solid var(--line)}th{color:var(--mut)}
-pre{background:#0b1220;color:#cbd5e1;border-radius:10px;padding:12px;font-size:12px;max-height:220px;overflow:auto;white-space:pre-wrap;margin:0}
-#toast{position:fixed;right:18px;bottom:18px;background:var(--bg);color:#fff;padding:12px 16px;border-radius:10px;font-size:13px;display:none;max-width:420px;box-shadow:0 8px 24px rgba(0,0,0,.25)}
+pre{background:#0b1220;color:#cbd5e1;border-radius:12px;padding:12px;font-size:12px;max-height:220px;overflow:auto;white-space:pre-wrap;margin:0}
+#toast{position:fixed;right:18px;bottom:18px;background:var(--bg);color:#fff;padding:12px 16px;border-radius:12px;font-size:13px;display:none;max-width:420px;box-shadow:0 8px 24px rgba(0,0,0,.25);z-index:9}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.grow{flex:1}
 .switch{display:flex;align-items:center;gap:9px;font-size:13px;font-weight:600}
+.grid{display:grid;grid-template-columns:1fr;gap:10px}
+details.card{padding:0;overflow:hidden}
+details.card>summary{list-style:none;cursor:pointer;padding:15px 18px;font-weight:750;font-size:14.5px;display:flex;justify-content:space-between;align-items:center}
+details.card>summary::-webkit-details-marker{display:none}
+details.card>summary:after{content:'›';color:var(--mut);font-size:19px;transition:transform .15s}
+details.card[open]>summary:after{transform:rotate(90deg)}
+details.card>.dbody{padding:0 18px 16px}
+details.card>.dbody .detail{margin-top:0}
+.foot{color:var(--mut);font-size:11.5px;text-align:center;line-height:1.6;padding:2px 10px}
 </style></head><body>
 <header>
-  <div class="brand">
-    <div class="brand-icon"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 2v7c0 1.1.9 2 2 2h4a2 2 0 0 0 2-2V2"/><path d="M7 2v20"/><path d="M21 15V2a5 5 0 0 0-5 5v6c0 1.1.9 2 2 2h3Zm0 0v7"/></svg></div>
-    <div><h1>Zill Bill Print Agent</h1><div class="sub" id="station">Rektrs (Private) Limited</div></div>
+  <div class="hrow">
+    <div>
+      <img class="logo" alt="ZillBill" src="data:image/png;base64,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PFhA7vpnKMclzOwFfp4wTxrQ7GLpxHWIaSXN7mIj+fQQPv21grvMbHHZg5CgCg+li8iG1gJXlT0IeY2KpUg1XWtmD5Q9CHmNiqVI9fyZsHaPVIiKpUi1PA58XGuGV4+KpUh1PAgcaWZLyh6IbEjFUqQabgMONbPHyx6IDE3FUqRcTwAnAx9Vx6xqq8LMF5FO9AgwG7jJzJaXPBbJoNnF0ggPBbejrK238vz8WbO7K5TdFZGdVytdGa0FlgBzgV8Bc82sN/ExjPjfSQ/Z/k5G/DkQs32e7KY2RW52sVwLPEx7FswszTz6CT//+AKyndD3MPbF0pdhmwHgeWBMRO4gYe5+kZYTlratkn5Cs96XgWcIzV4WAw8BS8ysyNUlewnnV8w50Eu2c6CfcA7EvHbXkm0O/vrzK2bJjX7yre6ZW1Mrc63rUDsWSoB+M6s75TFn04+Bes0Uar/bCcQXy5VmttEXS62t3hbEny8vFbnER21ceT5NF2mwrGVNaudAnt9HlvOrm3xNQZbX6/JU1fNLRERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERNL7P08PDfRCRitKAAAAAElFTkSuQmCC">
+      <div class="sub" id="station">Print Agent · Rektrs (Private) Limited</div>
+    </div>
+    <div class="pill" id="agentPill">Checking...</div>
   </div>
-  <div class="pill" id="agentPill">Checking...</div>
 </header>
 <main>
   <div id="actionMsg" style="display:none;border-radius:12px;padding:13px 16px;font-size:14px;font-weight:600;line-height:1.55"></div>
   <div id="setupBanner" style="display:none;border-radius:12px;padding:13px 16px;font-size:14px;font-weight:600;line-height:1.55"></div>
+  <section class="hero">
+    <div class="big"><span class="bigdot" id="heroDot"></span><div>
+      <h2 id="heroTitle">Checking...</h2>
+      <div class="hsub" id="heroSub">Printers aur Edge Hub ki halat dekh rahe hain.</div>
+    </div></div>
+    <div class="facts">
+      <div class="fact"><b id="factPrinters">–</b><span>Printers connected</span></div>
+      <div class="fact"><b id="factEdge">–</b><span>Edge Hub</span></div>
+      <div class="fact"><b id="factQueue">–</b><span>Print queue</span></div>
+    </div>
+  </section>
+  <div class="sect">Printers — konsa printer kis slot par</div>
   <section class="grid" id="printers"></section>
 
-  <section class="card" id="edgeCard">
-    <h2>Edge Hub — Offline Orders on This PC</h2>
+  <details class="card" id="edgeCard"><summary>Edge Hub — Offline Orders</summary><div class="dbody">
     <div class="detail">When the internet is down, waiter and Till orders on this Wi-Fi are stored on this computer, shown in Held/Open, printed to the kitchen, and synced to the cloud when the internet returns.</div>
     <div id="edgeBody"><div class="meta">Checking...</div></div>
-  </section>
+  </div></details>
 
-  <section class="card">
-    <h2>Agent Control</h2>
+  <details class="card"><summary>Agent Control</summary><div class="dbody">
     <div class="detail">Start, stop or restart printing services. Auto-start runs the agent when this computer signs in.</div>
     <div class="row">
       <button onclick="act('/api/agent/start',this)">Start Agent</button>
@@ -182,10 +223,9 @@ pre{background:#0b1220;color:#cbd5e1;border-radius:10px;padding:12px;font-size:1
       <label class="switch" style="margin:0"><input type="checkbox" id="autoStart" style="width:auto" onchange="setAuto(this)"> Auto-start on sign-in</label>
     </div>
     <div class="meta" id="lanInfo"></div>
-  </section>
+  </div></details>
 
-  <section class="card" id="enrollCard">
-    <h2>Enrollment</h2>
+  <details class="card" id="enrollCard"><summary>Enrollment</summary><div class="dbody">
     <div class="detail">Generate a one-time code in the web app: Hardware &amp; Peripherals, Desktop Print Agent, Generate Enrollment Code. <strong>Code sirf 15 minute chalta hai</strong> — naya code bana kar foran yahan dalen. Teen slots hain: Bill, Kitchen 1 KOT, Kitchen 2 KOT. Har slot par <strong>Select Automatically</strong> rehne dein ya dropdown se apna printer naam se chunen — paired Bluetooth devices naam se aate hain, COM likhna nahi parta. Printer baad mein Printer Settings se bhi badal sakte hain.</div>
     <label>Tenant URL</label><input id="enUrl" value="https://sarayenawab.zillbill.com">
     <label>Enrollment Code</label><input id="enCode" placeholder="ZB-XXXXXXXX">
@@ -199,10 +239,9 @@ pre{background:#0b1220;color:#cbd5e1;border-radius:10px;padding:12px;font-size:1
     <button onclick="enroll(this)">Enroll This Computer</button>
     <button class="ghost" onclick="loadDevices(this)">Refresh Devices</button>
     <div id="enrollMsg" style="display:none;border-radius:10px;padding:11px 13px;font-size:13.5px;margin-top:12px;line-height:1.55"></div>
-  </section>
+  </div></details>
 
-  <section class="card">
-    <h2>Printer Settings</h2>
+  <details class="card" id="printerSettings"><summary>Printer Settings</summary><div class="dbody">
     <div class="detail">Three slots, always: Bill, Kitchen 1 KOT and Kitchen 2 KOT. For each slot choose USB, Bluetooth or LAN, then pick the device from the dropdown — paired Bluetooth devices appear <strong>by name</strong>, no COM port typing, and only devices actually present on this system are listed. Selecting a device saves the slot and runs a connect test. <strong>Select Automatically</strong> lets the system choose the right printer.</div>
     <div style="border:1px solid var(--line);border-radius:12px;padding:14px;margin:10px 0">
       <label class="switch" style="margin:0"><input type="checkbox" id="printerFallback" style="width:auto" checked onchange="window._settingsDirty=true"> Printer Fallback</label>
@@ -214,10 +253,9 @@ pre{background:#0b1220;color:#cbd5e1;border-radius:10px;padding:12px;font-size:1
     <button onclick="saveSettings(this)">Save Printer Settings</button>
     <button class="ghost" onclick="loadDevices(this)">Refresh Devices</button>
     <div class="meta" id="devicesNote"></div>
-  </section>
+  </div></details>
 
-  <section class="card">
-    <h2>Device Check — Bluetooth, USB Printer, Drivers</h2>
+  <details class="card"><summary>Device Check — Bluetooth, USB, Drivers</summary><div class="dbody">
     <div class="detail">One button, full report: Bluetooth adapter and paired printer, USB printer, COM ports, missing drivers, LAN IP, internet and server connection. Green means OK; red shows the problem with its reason.</div>
     <button onclick="checkDevices(this)" id="checkBtn">Check Devices</button>
     <button class="ghost" onclick="deviceAct('bluetooth-settings',this)">Open Bluetooth Settings</button>
@@ -225,10 +263,9 @@ pre{background:#0b1220;color:#cbd5e1;border-radius:10px;padding:12px;font-size:1
     <button class="ghost" onclick="deviceAct('windows-update',this)">Open Windows Update</button>
     <button onclick="deviceAct('install-drivers',this)">Install Missing Drivers (Windows Update)</button>
     <div id="deviceReport" style="margin-top:12px"></div>
-  </section>
+  </div></details>
 
-  <section class="card">
-    <h2>App Update &amp; Backup</h2>
+  <details class="card"><summary>App Update &amp; Backup</summary><div class="dbody">
     <div class="detail" id="updateDetail">The app checks for updates automatically. Downloads are verified before anything installs, and enrollment and printer settings are preserved.</div>
     <button onclick="agentAct('check-update',this)">Check for Update</button>
     <button onclick="agentAct('download-update',this)">Download &amp; Verify Update</button>
@@ -240,20 +277,19 @@ pre{background:#0b1220;color:#cbd5e1;border-radius:10px;padding:12px;font-size:1
       <button onclick="agentAct('backup-now',this)">Back Up Now</button>
       <span id="backupList"></span>
     </div>
-  </section>
+  </div></details>
 
-  <section class="card">
-    <h2>Recent Print Jobs</h2>
+  <details class="card"><summary>Recent Print Jobs</summary><div class="dbody">
     <div class="detail">Latest jobs handled by this computer. Printer column shows which printer actually printed; FALLBACK means the owner-slot printer was unavailable and another printer printed it.</div>
     <table><thead><tr><th>Document</th><th>Source</th><th>Status</th><th>Printer</th><th>Attempts</th><th>Updated</th></tr></thead>
     <tbody id="jobs"><tr><td colspan="6">No jobs yet.</td></tr></tbody></table>
-  </section>
+  </div></details>
 
-  <section class="card">
-    <h2>Logs</h2>
+  <details class="card"><summary>Logs</summary><div class="dbody">
     <div class="detail">Latest agent activity on this computer.</div>
     <pre id="logs">Loading...</pre>
-  </section>
+  </div></details>
+  <div class="foot">Window band karne se app band nahi hoti — system tray (clock ke paas ZillBill icon) mein chalti rehti hai.<br>Windows start par khud chalti hai.</div>
 </main>
 <div id="toast"></div>
 <script>
@@ -528,6 +564,16 @@ async function refresh(){
     var pill=document.getElementById('agentPill');
     var age=(s.heartbeatAgeSec===null||s.heartbeatAgeSec===undefined)?null:s.heartbeatAgeSec; var ageTxt=age===null?'never':(age<60?age+'s ago':Math.floor(age/60)+'m ago'); pill.textContent=!s.running?'Agent Offline':(s.cloudConnected===true?'Agent Connected - heartbeat '+ageTxt:(age!==null&&age<=40?'Agent Stale - last heartbeat '+ageTxt:'Agent Running - Cloud Offline - last heartbeat '+ageTxt));
     pill.className='pill '+(!s.running?'off':(s.cloudConnected===true?'on':''));
+    var connCount=s.printers.filter(function(p){return p.connected;}).length;
+    var enabledCount=s.printers.filter(function(p){return p.enabled;}).length;
+    var heroDot=document.getElementById('heroDot'), heroTitle=document.getElementById('heroTitle'), heroSub=document.getElementById('heroSub');
+    if(!s.enrolled){ heroDot.className='bigdot warn'; heroTitle.textContent='Setup baqi hai'; heroSub.textContent='Neeche Enrollment khol kar is PC ko enroll karen.'; var ec=document.getElementById('enrollCard'); if(ec) ec.open=true; }
+    else if(s.running&&s.cloudConnected===true&&connCount>0){ heroDot.className='bigdot on'; heroTitle.textContent='Connected'; heroSub.textContent='Printing aur Edge Hub chal rahe hain. Window band kar dein, app tray mein zinda rahegi.'; }
+    else if(s.running){ heroDot.className='bigdot warn'; heroTitle.textContent=connCount>0?'Local chal raha hai':'Printer check karen'; heroSub.textContent=s.cloudConnected===true?'Cloud connected hai, printer connected nahi — neeche slot check karen.':'Internet/cloud offline hai — Edge Hub local orders leta rahega, sync baad mein hoga.'; }
+    else { heroDot.className='bigdot'; heroTitle.textContent='Agent band hai'; heroSub.textContent='Agent Control se Start dabayen, ya tray icon se Restart karen.'; }
+    document.getElementById('factPrinters').textContent=connCount+' / '+enabledCount;
+    document.getElementById('factEdge').textContent=(s.edge&&s.edge.available)?'Running':'Off';
+    document.getElementById('factQueue').textContent=String((s.edge&&s.edge.queuedPrintJobs)||0);
     document.getElementById('station').textContent=(s.stationName||'Not enrolled yet')+'  |  v'+s.version+'  |  '+s.publisher;
     var sb=document.getElementById('setupBanner');
     if(s.setup){ sb.style.display='block'; sb.textContent=(s.setup.complete?'\u2713 ':'\u26a0 ')+s.setup.message;
@@ -538,17 +584,15 @@ async function refresh(){
     document.getElementById('lanInfo').textContent=s.enrolled?('Cloud: '+s.cloudBaseUrl+'   |   Local Wi-Fi intake: '+s.lanEndpointUrl):'This computer is not enrolled yet. Complete Enrollment below.';
     if(s.autoStart!==null) document.getElementById('autoStart').checked=!!s.autoStart;
     document.getElementById('printers').innerHTML=s.printers.map(function(p){
-      return '<div class="card"><h2>'+esc(p.title)+'</h2><div class="detail">'+esc(p.detail)+'</div>'
-        +'<div><span class="dot'+(p.connected?' on':'')+'"></span><span class="state">'+(p.connected?'Connected':'Not Connected')+'</span></div>'
-        +'<div class="meta">Device: '+esc(p.device||'Not set')+'<br>Last connected: '+esc(p.lastConnectedAt||'Never')
-        +(p.disconnectReason?'<br>Reason: '+esc(p.disconnectReason):'')
-        +'<br>Reconnect attempts: '+p.reconnectAttempts+'</div>'
-        +(p.guidance?'<div class="meta" style="margin-top:8px;font-weight:600;color:'+(p.connectorState==='READY'?'var(--grn)':'var(--amb)')+'">'+esc(p.guidance)+'</div>':'')
-        +'<button onclick="reconnect(\\''+p.role+'\\',this)">Connect / Reconnect</button>'
-        +'<button class="ghost" onclick="testPrint(\\''+p.role+'\\',this)">Test Print'+(p.testPassed?' \u2713':'')+'</button>'
-        +(p.guidanceAction==='bluetooth-settings'?'<button class="ghost" onclick="deviceAct(\\'bluetooth-settings\\',this)">Open Bluetooth Settings</button>':'')
-        +(p.guidanceAction==='refresh-devices'?'<button class="ghost" onclick="loadDevices(this)">Refresh Devices</button>':'')
-        +'</div>';
+      var st=p.enabled?(p.connected?'Connected':'Not Connected'):'Off';
+      return '<div class="prow"><span class="dot'+(p.connected?' on':'')+'"></span>'
+        +'<div class="pinfo"><div class="ptitle">'+esc(p.title)+'</div>'
+        +'<div class="pmeta">'+esc(p.device||'Printer set nahi')+(p.disconnectReason&&!p.connected&&p.enabled?' · '+esc(p.disconnectReason):'')+'</div>'
+        +(p.guidance&&p.connectorState!=='READY'?'<div class="pmeta" style="font-weight:600;color:var(--amb)">'+esc(p.guidance)+'</div>':'')
+        +'</div>'
+        +'<div style="text-align:right"><div class="pstate '+(p.connected?'on':'off')+'">'+st+'</div>'
+        +'<button class="lime" onclick="testPrint(\\''+p.role+'\\',this)">Test Print'+(p.testPassed?' \u2713':'')+'</button>'
+        +'<button class="ghost" onclick="reconnect(\\''+p.role+'\\',this)">Reconnect</button></div></div>';
     }).join('');
     window._lastSlots=s.settings.slots;
     if(!window._settingsDirty) document.getElementById('printerFallback').checked=s.settings.printerFallbackEnabled!==false;
@@ -644,7 +688,8 @@ async function checkDevices(btn){
 }
 function deviceAct(action,btn){ return post('/api/device-action',{action:action},btn); }
 
-loadDevices().then(refresh);
+if(location.hash==='#settings'){ var ps=document.getElementById('printerSettings'); if(ps){ ps.open=true; setTimeout(function(){ps.scrollIntoView({behavior:'smooth'});},300);} }
+refresh(); loadDevices().then(refresh);
 setInterval(refresh,3000);
 </script></body></html>`;
 
