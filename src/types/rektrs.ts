@@ -6,7 +6,74 @@ export type ModuleId =
   | 'P-01' | 'P-02' | 'P-03' | 'P-04' | 'P-05' | 'P-06' | 'P-07' | 'P-08' | 'P-09'
   | 'E-01' | 'E-02' | 'E-03' | 'E-04' | 'E-05' | 'E-06' | 'E-07' | 'E-08';
 
-export type UserRole = 'PLATFORM_ADMIN' | 'OWNER' | 'MANAGER' | 'CASHIER' | 'WAITER' | 'KITCHEN' | 'ACCOUNTANT' | 'STAFF';
+export type UserRole = 'PLATFORM_ADMIN' | 'OWNER' | 'GM' | 'MANAGER' | 'SUPERVISOR' | 'CASHIER' | 'WAITER' | 'KITCHEN' | 'ACCOUNTANT' | 'STAFF';
+
+/**
+ * Mobile discount approval (RBAC 2026-12-20): a Supervisor/Manager/GM/Owner
+ * approves one bill discount with their PIN in the mobile app. The record is
+ * single-use and bound to the approved discount (and the app fingerprint when
+ * the app sends one). Web discounts never create or need these records.
+ */
+export interface DiscountApprovalRecord {
+  id: string;
+  orderId?: string;
+  discountPercentBps: number;
+  discountPaisa: number;
+  billSubtotalPaisa: number;
+  reason: string;
+  fingerprint?: string;
+  requestedById?: string;
+  requestedByName: string;
+  requestedByRole: string;
+  approvedById: string;
+  approvedByName: string;
+  approvedByRole: UserRole;
+  createdAt: string;
+  usedAt?: string;
+  usedOnOrderId?: string;
+}
+
+/**
+ * Owner-set mobile discount approval limits (2026-12-20). The owner changes
+ * these from the mobile app Admin settings; they apply immediately to the
+ * discount approval workflow. Owner approval itself stays unlimited.
+ */
+export interface DiscountApprovalLimitSetting {
+  maxPercentBps: number;
+  maxPaisa: number;
+}
+export interface DiscountApprovalLimitsSettings {
+  SUPERVISOR: DiscountApprovalLimitSetting;
+  MANAGER: DiscountApprovalLimitSetting;
+  GM: DiscountApprovalLimitSetting;
+  /** Approval workflow caps (owner-set, same settings screen). 0 = unlimited
+   *  for manager caps; supervisor void and shift variance keep their
+   *  long-standing Rs 500 defaults. */
+  voidSupervisorPaisa?: number;
+  voidManagerPaisa?: number;
+  refundManagerPaisa?: number;
+  paidOutManagerPaisa?: number;
+  shiftVarianceThresholdPaisa?: number;
+  /** GM + remaining workflow caps (2026-12-20). 0 = unlimited. Enforced
+   *  mobile-only so web behaviour never changes. No-sale caps are a count
+   *  per shift (no-sale has no amount); X-report caps are the shift cash
+   *  sales amount above which that approver level is not enough. */
+  voidGmPaisa?: number;
+  refundGmPaisa?: number;
+  khataOverrideManagerPaisa?: number;
+  khataOverrideGmPaisa?: number;
+  wastageManagerPaisa?: number;
+  wastageGmPaisa?: number;
+  stockCountManagerPaisa?: number;
+  stockCountGmPaisa?: number;
+  noSaleManagerPerShift?: number;
+  noSaleGmPerShift?: number;
+  xReportManagerPaisa?: number;
+  xReportGmPaisa?: number;
+  updatedAt?: string;
+  updatedByName?: string;
+  updatedByRole?: string;
+}
 export type CurrencyCode = 'PKR' | 'AED' | 'SAR' | 'KWD' | 'BHD' | 'GBP';
 
 export interface TenantSummary {

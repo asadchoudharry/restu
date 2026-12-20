@@ -7,12 +7,16 @@ import {
   notifyWaitlistGuest,
   recordReservationDeposit,
   seatWaitlistGuest,
+  updateReservationPolicy,
   updateReservationStatus,
   type ReservationStatus,
 } from '../services/reservations-waitlist-engine.ts';
 
 export function createReservationsWaitlistRouter(deps: {
   tillRoles: RequestHandler;
+  /** Owner-only guard for policy writes; falls back to tillRoles if unset. */
+  ownerOnly?: RequestHandler;
+  recordAudit?: (action: string, details: string) => void;
   onSendTableReadyAlert?: (phone: string, guestName: string, messageBody: string) => void;
 }) {
   const router = express.Router();
@@ -42,6 +46,25 @@ export function createReservationsWaitlistRouter(deps: {
       waitlist: state.waitlist.slice(0, 80),
       tables: (scope.db.tables || []).map((t) => ({ id: t.id, name: t.name, seats: t.seats, status: t.status })),
     });
+  });
+
+  // Owner-set deposit policy (party size / deposit per guest / hold window).
+  // Read stays in /overview for till roles; writing is owner-only + audited.
+  router.put('/policy', deps.ownerOnly || deps.tillRoles, (req: Request, res: Response) => {
+    const scope = getRequestScope();
+    const state = getTenantReservationsState(scope.tenantId);
+    const result = updateReservationPolicy(state, req.body || {});
+    if (!result.ok) {
+      res.status(400).json(result);
+      return;
+    }
+    const fmt = (p: typeof result.policy) =>
+      `party ${p.minPartyForDeposit}+, deposit Rs ${Math.round(p.depositPerGuestPaisa / 100)}/guest, hold ${p.holdWindowMinutes} min`;
+    deps.recordAudit?.(
+      'RESERVATION_POLICY_UPDATED',
+      `Reservation policy changed by ${scope.user?.name || 'Owner'} (${scope.user?.role || 'OWNER'}): ${fmt(result.previous)} -> ${fmt(result.policy)}.`
+    );
+    res.json({ ok: true, policy: result.policy, previous: result.previous });
   });
 
   router.post('/reservations', deps.tillRoles, (req: Request, res: Response) => {

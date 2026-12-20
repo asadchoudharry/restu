@@ -360,7 +360,10 @@ export function checkPinLockout(params: {
   ipAddress: string;
   terminalId?: string;
   staffId?: string;
+  /** Owner-set lockout policy (admin settings); defaults 5 attempts. */
+  maxAttempts?: number;
 }): { locked: boolean; lockedUntil: string | null; remainingAttempts: number } {
+  const maxAllowed = Math.max(3, Math.min(10, Math.round(Number(params.maxAttempts) || LOCKOUT_MAX_ATTEMPTS)));
   const now = Date.now();
   const keys = [makeIpLockKey(params.tenantId, params.ipAddress, params.terminalId)];
   if (params.staffId) {
@@ -389,7 +392,7 @@ export function checkPinLockout(params: {
   return {
     locked: false,
     lockedUntil: null,
-    remainingAttempts: Math.max(0, LOCKOUT_MAX_ATTEMPTS - maxAttempts),
+    remainingAttempts: Math.max(0, maxAllowed - maxAttempts),
   };
 }
 
@@ -398,7 +401,12 @@ export function recordFailedPinAttempt(params: {
   ipAddress: string;
   terminalId?: string;
   staffId?: string;
+  /** Owner-set lockout policy (admin settings); defaults 5 / 15 minutes. */
+  maxAttempts?: number;
+  lockoutMinutes?: number;
 }): { locked: boolean; attempts: number; remainingAttempts: number; lockedUntil: string | null } {
+  const maxAllowed = Math.max(3, Math.min(10, Math.round(Number(params.maxAttempts) || LOCKOUT_MAX_ATTEMPTS)));
+  const lockoutMs = Math.max(1, Math.min(120, Math.round(Number(params.lockoutMinutes) || 15))) * 60 * 1000;
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
   const keys = [makeIpLockKey(params.tenantId, params.ipAddress, params.terminalId)];
@@ -415,7 +423,7 @@ export function recordFailedPinAttempt(params: {
       existing && (!existing.lockedUntilMs || existing.lockedUntilMs > now)
         ? existing.failedAttempts + 1
         : 1;
-    const lockUntil = nextAttempts >= LOCKOUT_MAX_ATTEMPTS ? now + LOCKOUT_DURATION_MS : null;
+    const lockUntil = nextAttempts >= maxAllowed ? now + lockoutMs : null;
     lockoutMap.set(key, {
       lockKey: key,
       tenantId: params.tenantId,
@@ -449,7 +457,7 @@ export function recordFailedPinAttempt(params: {
   return {
     locked: Boolean(lockedUntilMs),
     attempts: highestAttempts,
-    remainingAttempts: Math.max(0, LOCKOUT_MAX_ATTEMPTS - highestAttempts),
+    remainingAttempts: Math.max(0, maxAllowed - highestAttempts),
     lockedUntil: lockedUntilMs ? new Date(lockedUntilMs).toISOString() : null,
   };
 }

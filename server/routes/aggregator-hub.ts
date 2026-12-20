@@ -28,6 +28,7 @@ import {
 import { enqueueIntegrationOutboxJob } from '../services/fiscal-outbox.ts';
 import { decryptByocSecret } from '../../src/lib/crypto-vault.ts';
 import { requireRoles, type AuthedRequest } from '../../src/middleware/auth.ts';
+import { resolveAdminSettings } from '../services/admin-settings.ts';
 import type { RektrsDatabase } from '../seed.ts';
 import type {
   AggregatorItemMapping,
@@ -76,6 +77,18 @@ function getPlatformBrandName(platform: AggregatorPlatform): string {
   if (platform === 'FOODPANDA') return 'Foodpanda';
   if (platform === 'YANGO_FOOD') return 'Yango Food';
   return 'Krave Mart';
+}
+
+/**
+ * Commission fallback when an aggregator channel record is missing: the
+ * owner-set admin-settings rate (Foodpanda rate for Foodpanda, default rate
+ * otherwise) when set (> 0), else the previous static platform defaults.
+ */
+function fallbackCommissionPct(db: RektrsDatabase, platform: AggregatorPlatform): number {
+  const v = resolveAdminSettings(db.adminSettings || null);
+  const ownerPct = Number(platform === 'FOODPANDA' ? v.foodpandaCommissionPct : v.aggregatorDefaultCommissionPct) || 0;
+  if (ownerPct > 0) return ownerPct;
+  return platform === 'FOODPANDA' ? 22 : platform === 'YANGO_FOOD' ? 20 : 18;
 }
 
 function getPlatformChannelKey(platform: AggregatorPlatform): 'FOODPANDA' | 'YANGO' | 'KRAVE_MART' {
@@ -292,7 +305,7 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
     const aggChannel = db.aggregators.find((a) => a.id === platform) || {
       id: platform,
       name: getPlatformBrandName(platform),
-      commissionPct: platform === 'FOODPANDA' ? 22 : platform === 'YANGO_FOOD' ? 20 : 18,
+      commissionPct: fallbackCommissionPct(db, platform),
       paused: false,
       ordersToday: 0,
       salesPaisa: 0,
@@ -1083,7 +1096,7 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
       statementReference: body.statementReference || `${platform}-STMT-${new Date().toISOString().slice(0, 10)}`,
       periodStart: body.periodStart,
       periodEnd: body.periodEnd,
-      commissionPct: aggChannel?.commissionPct ?? 22,
+      commissionPct: aggChannel?.commissionPct ?? fallbackCommissionPct(db, platform),
       csvRows,
       posOrders: db.orders,
       uploadedBy: deps.getCurrentUser()?.name || 'Accountant',
@@ -1133,7 +1146,7 @@ export function createAggregatorHubRouter(deps: AggregatorHubRouterDeps) {
       statementReference: stmtRef,
       periodStart: body.periodStart,
       periodEnd: body.periodEnd,
-      commissionPct: aggChannel?.commissionPct ?? 22,
+      commissionPct: aggChannel?.commissionPct ?? fallbackCommissionPct(db, platform),
       csvRows,
       posOrders: db.orders,
       uploadedBy: deps.getCurrentUser()?.name || 'Owner',

@@ -1,4 +1,12 @@
 import { validateSeatSelection } from './server/services/seat-selection.ts';
+import {
+  bumpContextGeneration,
+  etagForContext,
+  getContextGeneration,
+  hashContextPart,
+  ifNoneMatchMatches,
+  sessionContextCache,
+} from './server/services/context-cache.ts';
 import { dedupeLanNodes, stableNodeId, validateNetworkSettings, EMPTY_NETWORK_SETTINGS, effectiveHubLanUrl } from './server/services/network-settings.ts';
 import { distributedBus } from './server/services/distributed-bus.ts';
 import { isDemoResetAllowed, productionResetRefusal } from './server/services/production-tenant-guard.ts';
@@ -16,7 +24,7 @@ import {
 import { getTenantFiscalConfig } from './server/services/fiscal-zatca-engine.ts';
 import { listPaymentGatewayTxns, parseGatewaySecret, type PaymentGatewayProvider } from './server/services/payment-gateways.ts';
 import { appendTenantDeltaEvent, queryTenantDeltaEvents } from './server/services/distributed-coordination.ts';
-import { createIdempotencyMiddleware } from './server/services/idempotency-service.ts';
+import { createIdempotencyMiddleware, startIdempotencyCleanupScheduler } from './server/services/idempotency-service.ts';
 import { findRecentDuplicateOrder } from './server/services/order-dedupe.ts';
 import { recordNormalizedPosTransaction, UnbalancedJournalError } from './server/services/pos-transaction-ledger.ts';
 import { SnapshotConflictError } from './src/db/repository.ts';
@@ -102,6 +110,7 @@ import { createPhaseDGrowthRouter } from './server/routes/phase-d-growth.ts';
 import { createPhaseEIntelligenceRouter } from './server/routes/phase-e-intelligence.ts';
 import {
   getAccountingState as getGlAccountingState,
+  updateAccountingPolicy as updateGlAccountingPolicy,
   postJournal as postNormalizedGlJournal,
   reverseJournal as reverseGlJournal,
   recordGlPostingFailure,
@@ -142,6 +151,7 @@ import type {
   AuditLogEntry,
   ConsolidatedBranchPnlRow,
   CurrencyCode,
+  DiscountApprovalRecord,
   FiscalSyncEntry,
   IntercomPing,
   JournalEntry,
@@ -256,8 +266,24 @@ import {
   maskSecret,
 } from './src/lib/crypto-vault.ts';
 import {
+  adminSettingsPayload,
+  resolveAdminSettings,
+  validateAdminSettingsInput,
+  type AdminSettingsValues,
+} from './server/services/admin-settings.ts';
+import { getTenantLoyaltyState } from './server/services/loyalty-and-ordering.ts';
+import { getTenantKitchenSlaState } from './server/services/kitchen-sla-throttle-engine.ts';
+import { getPhaseDState } from './server/services/phase-d-growth.ts';
+import {
+  APPROVER_ROLES,
   buildDualActorAuditMeta,
+  evaluateDiscountApproval,
+  isMobileClientHeader,
+  resolveDiscountApprovalLimits,
+  validateDiscountApprovalLimitsInput,
   isValidStaffPin,
+  MOBILE_CLIENT_HEADER,
+  SUPERVISOR_VOID_LIMIT_PAISA,
   validateSurfaceRoleAccess,
   type DualActorOverrideAudit,
 } from './server/services/rbac-policy.ts';
@@ -633,8 +659,11 @@ function matchesStaffPin(staffMember: StaffMember, pin: string): boolean {
 }
 
 /**
- * Verifies a Manager or Owner override PIN strictly against live salted scrypt hashes
- * in the current branch's staff directory (zero hardcoded fallback PIN literals).
+ * Verifies a Manager, GM, or Owner override PIN strictly against live salted
+ * scrypt hashes in the current branch's staff directory (zero hardcoded
+ * fallback PIN literals). RBAC 2026-12-20: the GM is a manager-level
+ * approver for the existing void/refund/shift PIN flows; Manager/Owner
+ * behaviour is unchanged.
  */
 function verifyManagerOrOwnerPin(pin?: string): StaffMember | null {
   const clean = (pin || '').trim();
@@ -644,9 +673,234 @@ function verifyManagerOrOwnerPin(pin?: string): StaffMember | null {
       (s) =>
         s.status !== 'DISABLED' &&
         matchesStaffPin(s, clean) &&
-        (s.role === 'MANAGER' || s.role === 'OWNER')
+        (s.role === 'MANAGER' || s.role === 'GM' || s.role === 'OWNER')
     ) || null
   );
+}
+
+/**
+ * RBAC 2026-12-20 approval-level PIN check: Supervisor / Manager / GM /
+ * Owner / Platform Admin staff PIN. Used by the mobile discount approval
+ * endpoint and the supervisor void ceiling; existing Manager/Owner PIN
+ * flows keep using verifyManagerOrOwnerPin above.
+ */
+function verifyApprovalPin(pin?: string): StaffMember | null {
+  const clean = (pin || '').trim();
+  if (!clean) return null;
+  return (
+    db.staff.find(
+      (s) => s.status !== 'DISABLED' && matchesStaffPin(s, clean) && APPROVER_ROLES.includes(s.role)
+    ) || null
+  );
+}
+
+/** Mobile app requests carry `X-ZillBill-Client: mobile`; web sends nothing. */
+function isMobileRequest(req: { headers: Record<string, unknown> }): boolean {
+  return isMobileClientHeader(req.headers[MOBILE_CLIENT_HEADER]);
+}
+
+function discountApprovals(): DiscountApprovalRecord[] {
+  if (!Array.isArray(db.discountApprovals)) db.discountApprovals = [];
+  return db.discountApprovals;
+}
+
+/** Owner-set discount approval limits (defaults until the owner changes them). */
+function currentDiscountApprovalLimits() {
+  return resolveDiscountApprovalLimits(db.discountApprovalLimits || null);
+}
+
+/** Owner-set admin settings (2026-12-20 standing rule). Defaults are the
+ *  previous static values, so untouched tenants behave identically. */
+function currentAdminSettings(): AdminSettingsValues {
+  return resolveAdminSettings(db.adminSettings || null);
+}
+
+function adminSettingNumber(key: string): number {
+  return Number(currentAdminSettings()[key]) || 0;
+}
+
+/** Owner-set PIN lockout policy (admin settings); defaults 5 attempts / 15 min. */
+/** Gift card expiry from owner policy; undefined under NO_EXPIRY (default). */
+function giftCardPolicyExpiryIso(): string | undefined {
+  const v = currentAdminSettings();
+  if (v.giftCardExpiryPolicy !== 'EXPIRES_MONTHS') return undefined;
+  const months = Math.max(1, Math.min(60, Math.round(Number(v.giftCardExpiryMonths) || 12)));
+  const d = new Date();
+  d.setMonth(d.getMonth() + months);
+  return d.toISOString();
+}
+
+function pinLockoutPolicy(): { maxAttempts: number; lockoutMinutes: number } {
+  const v = currentAdminSettings();
+  return {
+    maxAttempts: Math.max(3, Math.min(10, Math.round(Number(v.pinLockoutAttempts) || 5))),
+    lockoutMinutes: Math.max(1, Math.min(120, Math.round(Number(v.pinLockoutMinutes) || 15))),
+  };
+}
+
+/**
+ * Pushes owner-set values into the module states that actually consume
+ * them (accounting policy, loyalty config, kitchen SLA stations, business
+ * day config, offline credit cap). Called on every settings save and on
+ * settings read, so a server restart re-applies the saved values.
+ */
+function applyAdminSettingsSideEffects(): void {
+  try {
+    const v = currentAdminSettings();
+    const tid = getActiveTenantId();
+    db.offlineCreditBufferCapPaisa = Number(v.offlineCreditBufferCapPaisa) || 0;
+    const ext = getTenantShiftExtState(tid);
+    ext.businessDayConfig.timezone = String(v.businessTimezone || 'Asia/Karachi');
+    ext.businessDayConfig.cutoffTime = `${String(Number(v.businessDayCutoffHour) || 0).padStart(2, '0')}:00`;
+    ext.businessDayConfig.autoClosePolicy =
+      v.autoClosePolicy === 'MANUAL_ONLY' ? 'MANUAL_ONLY' : 'REVIEW_ON_BLOCKER';
+    updateGlAccountingPolicy(tid, {
+      serviceChargePolicy: v.serviceChargePolicy === 'RESTAURANT_INCOME' ? 'RESTAURANT_INCOME' : 'STAFF_POOL_LIABILITY',
+      tipsPolicy: 'STAFF_PAYABLE',
+      fiscalYearStartMonth: Number(v.fiscalYearStartMonth) || 7,
+      giftCardExpiryPolicy: v.giftCardExpiryPolicy === 'EXPIRES_MONTHS' ? 'EXPIRES_MONTHS' : 'NO_EXPIRY',
+      defaultPettyFloatPaisa: Number(v.pettyFloatPaisa) || 0,
+      defaultPettyVoucherLimitPaisa: Number(v.pettyVoucherLimitPaisa) || 0,
+      makerCheckerThresholdPaisa: Number(v.makerCheckerThresholdPaisa) || 0,
+      accountMapping: {
+        cash: String(v.coaCashCode), bank: String(v.coaBankCode), khata: String(v.coaKhataCode),
+        foodSales: String(v.coaFoodSalesCode), serviceChargeIncome: String(v.coaServiceChargeIncomeCode),
+        serviceChargePayable: String(v.coaServiceChargePayableCode), tipsPayable: String(v.coaTipsPayableCode),
+        discount: String(v.coaDiscountCode), foodCogs: String(v.coaFoodCogsCode),
+        wastage: String(v.coaWastageCode), pettyCash: String(v.coaPettyCashCode),
+        giftCard: String(v.coaGiftCardCode), loyalty: String(v.coaLoyaltyCode),
+      },
+    } as Parameters<typeof updateGlAccountingPolicy>[1]);
+    const loyalty = getTenantLoyaltyState(tid, db);
+    loyalty.loyaltyConfig = {
+      ...loyalty.loyaltyConfig,
+      enabled: v.loyaltyEnabled === true,
+      earnUnitPaisa: Number(v.loyaltyEarnUnitPaisa) || loyalty.loyaltyConfig.earnUnitPaisa,
+      pointValuePaisa: Number(v.loyaltyPointValuePaisa) || loyalty.loyaltyConfig.pointValuePaisa,
+      minRedeemPoints: Number(v.loyaltyMinRedeemPoints) || loyalty.loyaltyConfig.minRedeemPoints,
+      maxRedeemPctOfBill: Number(v.loyaltyMaxRedeemPctOfBill) || loyalty.loyaltyConfig.maxRedeemPctOfBill,
+      expiryDays: Number(v.loyaltyExpiryDays) || loyalty.loyaltyConfig.expiryDays,
+      tiers: loyalty.loyaltyConfig.tiers.map((t) => {
+        if (t.id === 'BRONZE') return { ...t, earnMultiplier: Number(v.tierBronzeMultiplier), birthdayBonusPoints: Number(v.tierBronzeBirthdayPoints) };
+        if (t.id === 'SILVER') return { ...t, minLifetimePoints: Number(v.tierSilverMinPoints), earnMultiplier: Number(v.tierSilverMultiplier), birthdayBonusPoints: Number(v.tierSilverBirthdayPoints) };
+        if (t.id === 'GOLD') return { ...t, minLifetimePoints: Number(v.tierGoldMinPoints), earnMultiplier: Number(v.tierGoldMultiplier), birthdayBonusPoints: Number(v.tierGoldBirthdayPoints) };
+        return { ...t, minLifetimePoints: Number(v.tierVipMinPoints), earnMultiplier: Number(v.tierVipMultiplier), birthdayBonusPoints: Number(v.tierVipBirthdayPoints) };
+      }),
+      updatedAt: new Date().toISOString(),
+    };
+    const sla = getTenantKitchenSlaState(tid);
+    const stationTargets: Record<string, number> = {
+      GRILL_BBQ: Number(v.slaGrillMinutes), TANDOOR: Number(v.slaTandoorMinutes),
+      FRYER_FAST: Number(v.slaFryerMinutes), KARAHI_WOK: Number(v.slaKarahiMinutes),
+      BEVERAGE_DESSERT: Number(v.slaDrinksMinutes),
+    };
+    for (const station of sla.stations) {
+      const target = stationTargets[String(station.stationCode || '').toUpperCase()];
+      if (target && target >= 2) station.targetPrepMinutes = target;
+    }
+    for (const channel of (sla as { channels?: Array<{ baseEtaMinutes: number }> }).channels || []) {
+      channel.baseEtaMinutes = Number(v.kitchenBaseEtaMinutes) || channel.baseEtaMinutes;
+    }
+    const courseCfg = getPhaseDState(tid).courseFiringConfig;
+    courseCfg.starterToMainGapMin = Math.max(0, Math.min(120, Math.round(Number(v.courseGapMinutes) || 0)));
+    if (v.courseFiringEnabled === false) {
+      courseCfg.mode = 'MANUAL';
+    } else if (courseCfg.mode === 'MANUAL') {
+      courseCfg.mode = 'AUTO_PACING';
+    }
+  } catch {
+    // Settings must never break a request path; defaults remain in force.
+  }
+}
+
+/**
+ * Mobile-only approval cap check (0 = unlimited). Web requests never carry
+ * the mobile header, so web behaviour is unchanged. Owner/Platform Admin
+ * are always unlimited; the cap that applies is the approver's own level.
+ */
+/**
+ * Khata (udhaar) limit-override cap, mobile only: when the khata tender
+ * would push the customer over their credit limit, the approver's owner-set
+ * cap applies to the khata amount. Within-limit khata never needs an
+ * override and is never blocked by this.
+ */
+function khataOverrideCapExceeded(
+  req: { headers: Record<string, unknown> },
+  approver: { role: string } | null,
+  tenders: Array<{ method?: string; type?: string; amountPaisa?: number }>,
+  customerId?: string
+): boolean {
+  if (!approver || !customerId) return false;
+  const udhaarPaisa = (tenders || [])
+    .filter((t) => String(t.method || t.type || '').toUpperCase() === 'UDHAAR')
+    .reduce((sum, t) => sum + Math.max(0, Math.round(Number(t.amountPaisa) || 0)), 0);
+  if (udhaarPaisa <= 0) return false;
+  const customer = db.customers.find((c) => c.id === customerId);
+  if (!customer) return false;
+  const overLimit = (customer.currentDuePaisa || 0) + udhaarPaisa > (customer.creditLimitPaisa || 0);
+  if (!overLimit) return false;
+  const limits = currentDiscountApprovalLimits();
+  return mobileApprovalCapExceeded(req, approver.role, limits.khataOverrideManagerPaisa, limits.khataOverrideGmPaisa, udhaarPaisa);
+}
+
+function mobileApprovalCapExceeded(
+  req: { headers: Record<string, unknown> },
+  approverRole: string | undefined,
+  managerCapPaisa: number | undefined,
+  gmCapPaisa: number | undefined,
+  amountPaisa: number
+): boolean {
+  if (!isMobileRequest(req)) return false;
+  if (approverRole === 'MANAGER') return (managerCapPaisa || 0) > 0 && amountPaisa > (managerCapPaisa || 0);
+  if (approverRole === 'GM') return (gmCapPaisa || 0) > 0 && amountPaisa > (gmCapPaisa || 0);
+  return false;
+}
+
+type MobileDiscountCheck =
+  | { ok: true; approval: DiscountApprovalRecord | null }
+  | { ok: false; status: number; error: string; message: string };
+
+/**
+ * Mobile-only discount enforcement (RBAC 2026-12-20). Without the mobile
+ * header (every web flow) this always passes and nothing changes. With it,
+ * a positive bill discount needs a valid, unused discountApprovalId whose
+ * approved discount matches the requested one (and whose fingerprint matches
+ * when the request body carries a fingerprint). The record is only peeked
+ * here; markDiscountApprovalUsed consumes it once the order write succeeds,
+ * so a failed tender never burns an approval.
+ */
+function checkMobileDiscountApproval(
+  req: { headers: Record<string, unknown>; body?: unknown },
+  discount: { discountPercentBps?: number; discountPaisa?: number }
+): MobileDiscountCheck {
+  if (!isMobileRequest(req)) return { ok: true, approval: null };
+  const reqBps = Math.round(Number(discount.discountPercentBps) || 0);
+  const reqPaisa = Math.round(Number(discount.discountPaisa) || 0);
+  if (reqBps <= 0 && reqPaisa <= 0) return { ok: true, approval: null };
+  const body = (req.body || {}) as { discountApprovalId?: unknown; fingerprint?: unknown };
+  const approvalId = typeof body.discountApprovalId === 'string' ? body.discountApprovalId.trim() : '';
+  const approval = approvalId ? discountApprovals().find((a) => a.id === approvalId) : undefined;
+  const required: MobileDiscountCheck = {
+    ok: false,
+    status: 403,
+    error: 'DISCOUNT_APPROVAL_REQUIRED',
+    message: 'Mobile discount needs a Supervisor/Manager/GM/Owner PIN approval for this exact discount.',
+  };
+  if (!approval || approval.usedAt) return required;
+  const paisaMatches = reqPaisa > 0 && approval.discountPaisa === reqPaisa;
+  const bpsMatches = reqBps > 0 && approval.discountPercentBps === reqBps;
+  if ((reqPaisa > 0 && !paisaMatches) || (reqBps > 0 && !bpsMatches) || (!paisaMatches && !bpsMatches)) {
+    return required;
+  }
+  const fingerprint = typeof body.fingerprint === 'string' ? body.fingerprint.trim() : '';
+  if (fingerprint && approval.fingerprint && approval.fingerprint !== fingerprint) return required;
+  return { ok: true, approval };
+}
+
+function markDiscountApprovalUsed(approval: DiscountApprovalRecord | null, orderId?: string): void {
+  if (!approval || approval.usedAt) return;
+  approval.usedAt = new Date().toISOString();
+  if (orderId) approval.usedOnOrderId = orderId;
 }
 
 /**
@@ -665,7 +919,7 @@ function verifyChefOrManagerPin(pin?: string): StaffMember | null {
   );
 }
 
-const KNOWN_DEMO_PINS = ['1111', '2222', '3333', '9999'];
+const KNOWN_DEMO_PINS = ['1111', '2222', '3333', '4444', '8888', '9999'];
 
 function ensureSecurityMigrations(snapshot: RektrsDatabase, tenantId?: string): boolean {
   let mutated = false;
@@ -871,6 +1125,7 @@ async function refreshTenantIntegrationsCache(tenantId: string): Promise<StoredB
   ]);
   tenantIntegrationsCache.set(tenantId, rows);
   tenantWebhookEventsCache.set(tenantId, events);
+  bumpContextGeneration(tenantId);
   return rows;
 }
 
@@ -1007,6 +1262,10 @@ function broadcastSnapshotSync(tid: string, snapshot: RektrsDatabase, eventReaso
 async function saveDbAsync(eventReason?: string): Promise<number> {
   const scope = getRequestScopeOrNull();
   const tid = scope?.tenantId || DEFAULT_TENANT_ID;
+  // Context-cache freshness: bump synchronously so the next
+  // /session/context poll rebuilds even while the snapshot persist
+  // below (which bumps snapshotVersion) is still in flight.
+  bumpContextGeneration(tid);
   const snapshot = scope?.db || fallbackDb;
   // DB-003: Persist durably FIRST; update cache & broadcast only AFTER commit succeeds
   const version = await saveTenantSnapshotToSql(tid, snapshot);
@@ -1021,6 +1280,7 @@ const pendingSnapshotSaves = new Set<Promise<unknown>>();
 function saveDb(eventReason?: string) {
   const scope = getRequestScopeOrNull();
   const tid = scope?.tenantId || DEFAULT_TENANT_ID;
+  bumpContextGeneration(tid);
   const snapshot = scope?.db || fallbackDb;
   putTenantCache(tid, snapshot);
   broadcastSnapshotSync(tid, snapshot, eventReason);
@@ -1096,9 +1356,11 @@ function pushSendqonMessage(
   list.unshift(optimistic);
   if (list.length > 200) list.length = 200;
   tenantSendqonCache.set(tid, list);
+  bumpContextGeneration(tid);
   void logSendqonMessageToSql(tid, sanitizedMsg).then((saved) => {
     const idx = list.findIndex((x) => x.id === optimistic.id);
     if (idx >= 0) list[idx] = { ...saved, visualChart: msg.visualChart };
+    bumpContextGeneration(tid);
   });
   return optimistic;
 }
@@ -1787,6 +2049,117 @@ function serviceBpsFor(svcPaisa: number, netSubtotal: number): number | undefine
   return Math.round((svcPaisa / netSubtotal) * 10000);
 }
 
+/**
+ * Cheap cache key for /api/v1/session/context (lane A 2026-12-21).
+ * Covers every getPublicContext input that can change WITHOUT a
+ * saveDb: canonical feature modules, Edge Hub heartbeat/LAN truth,
+ * device-session count, integrations/sendqon/webhook caches, GL
+ * postings and the visible tenant directory. Snapshot-backed data is
+ * covered by generation (bumped synchronously in saveDb/saveDbAsync)
+ * + snapshotVersion. Anything still missed is bounded by the cache
+ * TTL revalidation, and the body-hash ETag prevents a stale 304.
+ * Support-impersonation sessions bypass: their notice expiry is
+ * minted per build (now + 15m) and must never be served cached.
+ */
+function sessionContextCacheKey(): { key: string; tenantId: string; generation: number; bypass: boolean } {
+  const tid = getActiveTenantId();
+  const generation = getContextGeneration(tid);
+  const user = getCurrentUser();
+  const bypass = Boolean((user as unknown as { isSupportReadOnly?: boolean } | null)?.isSupportReadOnly);
+  const parts: string[] = [
+    tid,
+    `gen:${generation}`,
+    `snap:${getCachedSnapshotVersion(tid)}`,
+    `user:${user ? hashContextPart(JSON.stringify(user)) : 'anon'}`,
+  ];
+  if (!user) {
+    // Lock-screen shell: only tenant meta + snapshot-backed shell fields.
+    const meta = tenantsDirectory.find((t) => t.id === tid);
+    parts.push(`meta:${hashContextPart(JSON.stringify(meta || null))}`);
+    return { key: parts.join('\x1f'), tenantId: tid, generation, bypass };
+  }
+  const financeRoles = ['OWNER', 'GM', 'MANAGER', 'ACCOUNTANT', 'PLATFORM_ADMIN'];
+  const canSeeFinance = financeRoles.includes(user.role);
+  const visibleTenants =
+    user.role === 'PLATFORM_ADMIN' && tid !== 'rektrs-sandbox'
+      ? tenantsDirectory
+      : tenantsDirectory.filter((t) => t.id === tid);
+  parts.push(`dir:${hashContextPart(JSON.stringify(visibleTenants))}`);
+  try {
+    const fm = getTenantFeatureModulesState(tid);
+    parts.push(
+      `fm:${hashContextPart(
+        fm.activePlan +
+          '|' +
+          fm.modules
+            .map((m) => `${m.moduleCode}:${m.enabled ? 1 : 0}:${m.features.map((f) => (f.enabled ? 1 : 0)).join('')}`)
+            .join(',')
+      )}`
+    );
+  } catch {
+    parts.push('fm:err');
+  }
+  try {
+    const net = resolveNetworkSettingsForCtx(tid) as unknown as Record<string, unknown>;
+    const hub = (net.edgeHubStatus || {}) as Record<string, unknown>;
+    parts.push(
+      `hub:${hashContextPart(
+        JSON.stringify({
+          state: hub.state,
+          // P03: heartbeat truth must never hide behind a 304 — the
+          // 10s age bucket flips the key as the heartbeat ages.
+          ageBucket: Math.floor((Number(hub.heartbeatAgeSec ?? 9999)) / 10),
+          printerConnected: Boolean(hub.printerConnected),
+          printersConnected: hub.printersConnected,
+          printersTotal: hub.printersTotal,
+          stationName: hub.stationName,
+          hubLanUrl: net.hubLanUrl,
+          hubLanUrlSource: net.hubLanUrlSource,
+          hubLocalName: net.hubLocalName,
+          hubMacAddress: net.hubMacAddress,
+          hubDhcpEnabled: net.hubDhcpEnabled,
+          edgeTokenSource: net.edgeTokenSource,
+          // Token itself never enters the key/ETag in clear text.
+          edgeTokenHash: net.edgeToken ? hashContextPart(String(net.edgeToken)) : '',
+        })
+      )}`
+    );
+  } catch {
+    parts.push('hub:err');
+  }
+  try {
+    parts.push(`devsess:${listTenantDeviceSessions(tid).filter((s) => !s.revokedAt).length}`);
+  } catch {
+    parts.push('devsess:err');
+  }
+  const integrations = tenantIntegrationsCache.get(tid) || [];
+  parts.push(
+    `int:${hashContextPart(
+      integrations
+        .map((r) => `${r.providerId}:${r.enabled ? 1 : 0}:${r.status}:${r.endpointUrl}:${r.merchantId}:${r.lastHttpStatus ?? ''}:${r.lastError ?? ''}:${r.lastTestedAt ?? ''}`)
+        .join(',')
+    )}`
+  );
+  if (canSeeFinance) {
+    try {
+      const entries = getGlAccountingState(tid).entries || [];
+      let posted = 0;
+      for (const e of entries) if (e.status === 'POSTED') posted += 1;
+      const last = entries[entries.length - 1];
+      parts.push(`gl:${entries.length}:${posted}:${last ? `${last.id}:${last.status}:${last.postedAt}` : '-'}`);
+    } catch {
+      parts.push('gl:err');
+    }
+    const outbox = tenantSendqonCache.get(tid) || [];
+    parts.push(
+      `sq:${outbox.length}:${outbox[0] ? `${outbox[0].id}:${outbox[0].status}` : '-'}:${outbox[outbox.length - 1]?.id || '-'}`
+    );
+    const webhooks = tenantWebhookEventsCache.get(tid) || [];
+    parts.push(`wh:${webhooks.length}:${webhooks[0]?.id || '-'}:${webhooks[webhooks.length - 1]?.id || '-'}`);
+  }
+  return { key: parts.join('\x1f'), tenantId: tid, generation, bypass };
+}
+
 function getPublicContext() {
   const tid = getActiveTenantId();
   const activeMeta = tenantsDirectory.find((t) => t.id === tid);
@@ -1882,7 +2255,7 @@ function getPublicContext() {
 
   // Role-scoped context: operational terminals (waiter/kitchen/cashier)
   // must not receive finance/audit/customer-PII datasets they never use.
-  const financeRoles = ['OWNER', 'MANAGER', 'ACCOUNTANT', 'PLATFORM_ADMIN'];
+  const financeRoles = ['OWNER', 'GM', 'MANAGER', 'ACCOUNTANT', 'PLATFORM_ADMIN'];
   // Purane open/held bills bhi round figure (owner 2026-12-18 20:34):
   // bill bante hi round, purana open bill bhi round total dikhaye.
   // Paid/confirmed purane bills ka record nahi chhedte.
@@ -2414,7 +2787,7 @@ async function startServer() {
       const operationalMatch = staffList.find(
         (s) =>
           matchesStaffPin(s, pin) &&
-          (s.role === 'CASHIER' || s.role === 'WAITER' || s.role === 'KITCHEN')
+          (s.role === 'CASHIER' || s.role === 'WAITER' || s.role === 'KITCHEN' || s.role === 'SUPERVISOR' || s.role === 'GM')
       );
       const anyMatch = operationalMatch || staffList.find((s) => matchesStaffPin(s, pin));
       if (!anyMatch) {
@@ -2919,11 +3292,14 @@ async function startServer() {
   });
 
   // Strict Server-Side RBAC Guard on ALL Privileged / Operational Endpoints
-  const adminOnly = requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN');
-  const financeReadRoles = requireRoles('OWNER', 'MANAGER', 'ACCOUNTANT', 'PLATFORM_ADMIN');
+  const adminOnly = requireRoles('OWNER', 'GM', 'MANAGER', 'PLATFORM_ADMIN');
+  const financeReadRoles = requireRoles('OWNER', 'GM', 'MANAGER', 'ACCOUNTANT', 'PLATFORM_ADMIN');
   const tillRoles = requireRoles('CASHIER', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
-  const floorRoles = requireRoles('WAITER', 'CASHIER', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
-  const kitchenOrAdmin = requireRoles('KITCHEN', 'CASHIER', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
+  const floorRoles = requireRoles('WAITER', 'CASHIER', 'SUPERVISOR', 'GM', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
+  const kitchenOrAdmin = requireRoles('KITCHEN', 'CASHIER', 'SUPERVISOR', 'GM', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
+  // Delivery coordination (assign a rider) is floor supervision; settling a
+  // rider's cash stays till-only below.
+  const deliveryCoordinateRoles = requireRoles('CASHIER', 'SUPERVISOR', 'GM', 'MANAGER', 'OWNER', 'PLATFORM_ADMIN');
 
   app.use('/api/v1/operqon', adminOnly);
   app.use('/api/v1/staff', adminOnly);
@@ -2979,6 +3355,16 @@ async function startServer() {
   app.use('/api/v1/orders/:id/reprint', tillRoles);
   app.use('/api/v1/orders/:id/transfer-table', floorRoles);
   app.use('/api/v1/orders/merge', floorRoles);
+  app.use('/api/v1/delivery/assign', deliveryCoordinateRoles);
+  app.use('/api/v1/delivery/settle-rider', tillRoles);
+  app.use('/api/v1/kds/tickets/:id/bump', kitchenOrAdmin);
+  app.use('/api/v1/kds/tickets/:id/recall', kitchenOrAdmin);
+  app.use('/api/v1/kds/tickets/:id/fire', kitchenOrAdmin);
+  app.use('/api/v1/kds/tickets/:id/hold', kitchenOrAdmin);
+  app.use('/api/v1/floor/waitlist', floorRoles);
+  app.use('/api/v1/floor/reservations', floorRoles);
+  app.use('/api/v1/floor/tables/:id/guests', floorRoles);
+  app.use('/api/v1/floor/tables/:id/action', floorRoles);
   app.use('/api/v1/shifts/open', tillRoles);
   app.use('/api/v1/shifts/cash-event', tillRoles);
   app.use('/api/v1/shifts/no-sale', tillRoles);
@@ -3173,19 +3559,49 @@ async function startServer() {
 
   // 1. Session Context
   app.get('/api/v1/session/context', (req, res) => {
-    const ctx = getPublicContext();
-    // Poll ETag: unchanged snapshot version + same user = 304, so the
-    // 10s visibility poll stops re-downloading ~1.6MB every cycle.
-    // P03: heartbeat status must never hide behind a 304 — the badge
-    // truth (state + age bucket + printer) is part of the ETag, so a
-    // stale/running change always re-downloads on the 10s poll.
-    const hub = (ctx as any).enterprise?.networkSettings?.edgeHubStatus;
-    const hubKey = hub ? `${hub.state}-${Math.floor((hub.heartbeatAgeSec ?? 9999) / 10)}-${hub.printerConnected ? 1 : 0}` : 'none';
-    const etag = `W/"ctx-${ctx.snapshotVersion}-${(ctx as any).user?.id || 'anon'}-${(ctx as any).user?.role || ''}-${hubKey}"`;
-    res.setHeader('ETag', etag);
+    // Lane A 2026-12-21: check the cheap version key BEFORE building
+    // the snapshot. Previously getPublicContext() ran in full on every
+    // 10s poll and only then was the ETag compared, so even a 304 cost
+    // a whole ~1.6MB snapshot build (3.6-15s observed). Now an
+    // unchanged poll answers 304 / cached serialized body directly;
+    // any mutation bumps the tenant generation synchronously in
+    // saveDb/saveDbAsync, so changed data is fresh on the next poll.
+    // P03 heartbeat truth stays in the key (state + 10s age bucket +
+    // printer), so the badge can never hide behind a 304.
+    const { key, tenantId, generation, bypass } = sessionContextCacheKey();
     res.setHeader('Cache-Control', 'no-store');
-    if (req.headers['if-none-match'] === etag) { res.status(304).end(); return; }
-    res.json(ctx);
+    if (!bypass) {
+      const hit = sessionContextCache.getFresh(key);
+      if (hit) {
+        res.setHeader('ETag', hit.etag);
+        res.setHeader('X-Context-Cache', 'HIT');
+        if (ifNoneMatchMatches(req.headers['if-none-match'], hit.etag)) {
+          res.status(304).end();
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.send(hit.body);
+        return;
+      }
+    }
+    const ctx = getPublicContext();
+    const body = JSON.stringify(ctx);
+    // getPublicContext can itself saveDb (old held-bill rounding);
+    // if the generation moved during the build, serve this body but
+    // do not cache it under the pre-build key.
+    const generationMoved = getContextGeneration(tenantId) !== generation;
+    const entry =
+      bypass || generationMoved
+        ? { etag: etagForContext(key, body) }
+        : sessionContextCache.set(key, body);
+    res.setHeader('ETag', entry.etag);
+    res.setHeader('X-Context-Cache', bypass ? 'BYPASS' : 'MISS');
+    if (ifNoneMatchMatches(req.headers['if-none-match'], entry.etag)) {
+      res.status(304).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.send(body);
   });
 
   // 2. Dual-Mode Auth (R-16 + Unified 4–6 Digit Individual Staff PIN + Per-Staff/IP R-35 Lockout + Device Sessions)
@@ -3250,22 +3666,23 @@ async function startServer() {
     const terminalId =
       typeof req.headers['x-rektrs-client-id'] === 'string' ? req.headers['x-rektrs-client-id'] : undefined;
 
-    const ipLock = checkPinLockout({ tenantId: tid, ipAddress: clientIp, terminalId });
+    const lockPolicy = pinLockoutPolicy();
+    const ipLock = checkPinLockout({ tenantId: tid, ipAddress: clientIp, terminalId, maxAttempts: lockPolicy.maxAttempts });
     if (ipLock.locked) {
       res.status(429).json({
         error: 'AUTH_LOCKED',
-        message: 'Too many failed attempts. Terminal locked for 15 minutes.',
+        message: `Too many failed attempts. Terminal locked for ${lockPolicy.lockoutMinutes} minutes.`,
       });
       return;
     }
 
     const member = findStaffByPasswordLogin(tid, db, String(username || ''), String(password || ''));
     if (!member) {
-      const failState = recordFailedPinAttempt({ tenantId: tid, ipAddress: clientIp, terminalId });
+      const failState = recordFailedPinAttempt({ tenantId: tid, ipAddress: clientIp, terminalId, ...lockPolicy });
       res.status(failState.locked ? 429 : 401).json({
         error: failState.locked ? 'AUTH_LOCKED' : 'INVALID_CREDENTIALS',
         message: failState.locked
-          ? 'Too many failed attempts. Terminal locked for 15 minutes.'
+          ? `Too many failed attempts. Terminal locked for ${lockPolicy.lockoutMinutes} minutes.`
           : `Invalid username or password. ${failState.remainingAttempts} attempt(s) remaining.`,
       });
       return;
@@ -3324,22 +3741,24 @@ async function startServer() {
       typeof req.headers['x-rektrs-client-id'] === 'string' ? req.headers['x-rektrs-client-id'] : undefined;
 
     // R-35: Check per-IP/terminal lockout first
-    const ipLock = checkPinLockout({ tenantId: tid, ipAddress: clientIp, terminalId });
+    const lockPolicy = pinLockoutPolicy();
+    const ipLock = checkPinLockout({ tenantId: tid, ipAddress: clientIp, terminalId, maxAttempts: lockPolicy.maxAttempts });
     if (ipLock.locked) {
       res.status(429).json({
         error: 'PIN_LOCKED',
         remainingAttempts: 0,
         lockedUntil: ipLock.lockedUntil,
-        message: 'Too many failed attempts. Terminal PIN locked for 15 minutes.',
+        message: `Too many failed attempts. Terminal PIN locked for ${lockPolicy.lockoutMinutes} minutes.`,
       });
       return;
     }
 
-    // Match operational staff first (CASHIER / WAITER / KITCHEN), then check privileged roles (R-16)
+    // Match operational staff first (CASHIER / WAITER / KITCHEN / SUPERVISOR /
+    // GM — RBAC 2026-12-20 mobile roles), then check privileged roles (R-16)
     const operationalMatch = db.staff.find(
       (s) =>
         matchesStaffPin(s, cleanPin) &&
-        (s.role === 'CASHIER' || s.role === 'WAITER' || s.role === 'KITCHEN')
+        (s.role === 'CASHIER' || s.role === 'WAITER' || s.role === 'KITCHEN' || s.role === 'SUPERVISOR' || s.role === 'GM')
     );
 
     if (!operationalMatch) {
@@ -3364,9 +3783,9 @@ async function startServer() {
         return;
       }
 
-      const failState = recordFailedPinAttempt({ tenantId: tid, ipAddress: clientIp, terminalId });
+      const failState = recordFailedPinAttempt({ tenantId: tid, ipAddress: clientIp, terminalId, ...lockPolicy });
       if (failState.locked) {
-        addAudit('PIN Pad', 'SYSTEM', 'PIN_LOCKOUT_15M', `5 consecutive failed PIN attempts from ${clientIp} triggered 15m lock.`, 'CRITICAL');
+        addAudit('PIN Pad', 'SYSTEM', 'PIN_LOCKOUT_15M', `${lockPolicy.maxAttempts} consecutive failed PIN attempts from ${clientIp} triggered ${lockPolicy.lockoutMinutes}m lock.`, 'CRITICAL');
         saveDb();
       }
       res.status(failState.locked ? 429 : 401).json({
@@ -3374,8 +3793,8 @@ async function startServer() {
         remainingAttempts: failState.remainingAttempts,
         lockedUntil: failState.lockedUntil,
         message: failState.locked
-          ? 'Too many failed attempts. Terminal PIN locked for 15 minutes.'
-          : `Invalid PIN. ${failState.remainingAttempts} of 5 attempts left before 15m lock.`,
+          ? `Too many failed attempts. Terminal PIN locked for ${lockPolicy.lockoutMinutes} minutes.`
+          : `Invalid PIN. ${failState.remainingAttempts} of ${lockPolicy.maxAttempts} attempts left before ${lockPolicy.lockoutMinutes}m lock.`,
       });
       return;
     }
@@ -3394,6 +3813,7 @@ async function startServer() {
       ipAddress: clientIp,
       terminalId,
       staffId: operationalMatch.id,
+      maxAttempts: lockPolicy.maxAttempts,
     });
     if (
       staffLock.locked ||
@@ -3403,7 +3823,7 @@ async function startServer() {
         error: 'PIN_LOCKED',
         remainingAttempts: 0,
         lockedUntil: staffLock.lockedUntil || operationalMatch.lockedUntil,
-        message: 'This employee PIN is locked for 15 minutes. Ask your Manager or Owner to unlock it.',
+        message: `This employee PIN is locked for ${lockPolicy.lockoutMinutes} minutes. Ask your Manager or Owner to unlock it.`,
       });
       return;
     }
@@ -3429,7 +3849,7 @@ async function startServer() {
       staffId: operationalMatch.id,
       staffName: operationalMatch.name,
       role: operationalMatch.role,
-      surface: (surface || (operationalMatch.role === 'KITCHEN' ? 'KITCHEN' : operationalMatch.role === 'WAITER' ? 'WAITER' : 'POS')).toUpperCase(),
+      surface: (surface || (operationalMatch.role === 'KITCHEN' ? 'KITCHEN' : operationalMatch.role === 'WAITER' || operationalMatch.role === 'SUPERVISOR' ? 'WAITER' : 'POS')).toUpperCase(),
       ipAddress: clientIp,
       userAgent: String(req.headers['user-agent'] || ''),
     });
@@ -3508,7 +3928,7 @@ async function startServer() {
       const matched = db.staff.find(
         (s) =>
           matchesStaffPin(s, cleanPin) &&
-          (s.role === 'OWNER' || s.role === 'MANAGER' || s.role === 'PLATFORM_ADMIN')
+          (s.role === 'OWNER' || s.role === 'GM' || s.role === 'MANAGER' || s.role === 'PLATFORM_ADMIN')
       );
       if (!matched) {
         addAudit('Admin Console', 'SYSTEM', 'FAILED_ADMIN_LOGIN', `Invalid Owner/Manager passcode attempt on ${db.branchName}.`, 'WARNING');
@@ -3846,6 +4266,23 @@ async function startServer() {
       res.status(check.status).json({ error: check.error, message: check.message });
       return;
     }
+    // Owner-set manager paid-out cap (mobile requests only; web unchanged,
+    // owner unlimited, 0 = unlimited, rider float issue is not an expense).
+    const paidOutCapPaisa = currentDiscountApprovalLimits().paidOutManagerPaisa || 0;
+    if (
+      isMobileRequest(req) &&
+      type === 'PAY_OUT' &&
+      check.reasonCode !== 'RIDER_FLOAT_ISSUE' &&
+      mgr?.role === 'MANAGER' &&
+      paidOutCapPaisa > 0 &&
+      Math.round(Number(amountPaisa) || 0) > paidOutCapPaisa
+    ) {
+      res.status(403).json({
+        error: 'PAID_OUT_APPROVAL_LIMIT',
+        message: `Manager can approve a paid-out up to Rs ${Math.round(paidOutCapPaisa / 100).toLocaleString('en-PK')} in the mobile app. This paid-out needs an Owner PIN.`,
+      });
+      return;
+    }
     // Phase A trust fix: a rider float return must reduce that rider's
     // outstanding float; otherwise Close-Z stays blocked forever.
     let floatReturnRider: (typeof db.riders)[number] | undefined;
@@ -4055,15 +4492,26 @@ async function startServer() {
     const mgr = verifyManagerOrOwnerPin(managerPin);
     const activeActor = getCurrentUser();
     const hasPrivilegedSession =
-      activeActor && ['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(activeActor.role);
+      activeActor && (['OWNER', 'MANAGER', 'PLATFORM_ADMIN'].includes(activeActor.role) ||
+        (isMobileRequest(req) && activeActor.role === 'GM'));
     if (!mgr && !hasPrivilegedSession) {
       res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Valid Manager or Owner session or staff PIN required to view mid-shift X-Report.' });
       return;
     }
     const approverName = mgr?.name ?? activeActor?.name ?? 'Owner';
     const approverRole = mgr?.role ?? activeActor?.role ?? 'OWNER';
-    db.currentShift.xReportCount = (db.currentShift.xReportCount || 0) + 1;
     const summary = computeShiftCashSummary();
+    // Owner-set X-report cap (mobile only): above this shift cash-sales
+    // amount, that approver level is not enough. 0 = unlimited.
+    const xLimits = currentDiscountApprovalLimits();
+    if (mobileApprovalCapExceeded(req, approverRole, xLimits.xReportManagerPaisa, xLimits.xReportGmPaisa, summary.cashSalesPaisa)) {
+      res.status(403).json({
+        error: 'X_REPORT_LIMIT',
+        message: `${approverRole === 'GM' ? 'GM' : 'Manager'} X-Report limit exceeded in the mobile app. This X-Report needs a higher approver PIN.`,
+      });
+      return;
+    }
+    db.currentShift.xReportCount = (db.currentShift.xReportCount || 0) + 1;
     const orderCount = db.orders.filter((o) => o.shiftId === db.currentShift!.id && o.status === 'PAID').length;
     addAudit(approverName, approverRole, 'X_REPORT_VIEWED', `Viewed mid-shift X-Report for Shift #${db.currentShift.shiftNumber}.`);
     saveDb();
@@ -4193,6 +4641,8 @@ async function startServer() {
       actorRole: getCurrentUser()?.role,
       variancePaisa,
       managerPinVerified: Boolean(closeMgr),
+      // Owner-set threshold (default Rs 500, the long-standing static value).
+      varianceThresholdPaisa: currentDiscountApprovalLimits().shiftVarianceThresholdPaisa,
     });
     if (!closeAuth.ok) {
       res.status(closeAuth.status).json({ error: closeAuth.error, message: closeAuth.message });
@@ -5319,13 +5769,272 @@ async function startServer() {
   });
 
   // Phase 3: Durable tenant-scoped Idempotency-Key enforcement on orders, payments & Close-Z
-  const idempotencyGuard = createIdempotencyMiddleware((req) => (req as unknown as { sessionUser?: { tenantId?: string } }).sessionUser?.tenantId || String(req.headers['x-tenant-id'] || 'rektrs'));
+  // Stored snapshots no longer carry the volatile full-state `context`
+  // (slow-fix lane B); on replay a fresh context is attached instead.
+  const idempotencyGuard = createIdempotencyMiddleware(
+    (req) => (req as unknown as { sessionUser?: { tenantId?: string } }).sessionUser?.tenantId || String(req.headers['x-tenant-id'] || 'rektrs'),
+    { refreshContext: () => getPublicContext() }
+  );
   app.use('/api/v1/orders', idempotencyGuard);
   app.use('/api/v1/payments', idempotencyGuard);
   app.use('/api/v1/cash/close-z', idempotencyGuard);
   // Offline khata collection replay: wahi idempotencyKey dobara collect
   // nahi karega (wahi jawab replay), mukhtalif payload par 409.
   app.use('/api/v1/customers/collect-due', idempotencyGuard);
+
+  // RBAC 2026-12-20 — mobile discount approval. The app sends the bill
+  // discount it wants plus an approver PIN; a Supervisor/Manager/GM/Owner
+  // approves inside their limit (percent AND amount). The approval record
+  // is persisted single-use and audit-logged with both actors; the order
+  // write that follows must present its id (mobile header only — web
+  // discounts never come through here and are unchanged).
+  // Owner-set discount approval limits (2026-12-20): the owner changes the
+  // Supervisor/Manager/GM percent + amount caps from the mobile app Admin
+  // settings and they apply immediately to the approval workflow below.
+  // Reading is allowed for any signed-in staff (the app shows the limits in
+  // the Approval Center); changing is OWNER / PLATFORM_ADMIN only.
+  app.get('/api/v1/approvals/limits', (req: AuthedRequest, res) => {
+    if (!req.sessionUser) { res.status(401).json({ error: 'AUTH_REQUIRED', message: 'Sign in required.' }); return; }
+    res.json({ ok: true, limits: currentDiscountApprovalLimits(), ownerUnlimited: true });
+  });
+
+  app.put('/api/v1/approvals/limits', async (req: AuthedRequest, res) => {
+    const session = req.sessionUser;
+    if (!session) { res.status(401).json({ error: 'AUTH_REQUIRED', message: 'Sign in required.' }); return; }
+    if (session.role !== 'OWNER' && session.role !== 'PLATFORM_ADMIN') {
+      res.status(403).json({ error: 'OWNER_ONLY', message: 'Only the owner can change discount approval limits.' });
+      return;
+    }
+    const validated = validateDiscountApprovalLimitsInput(req.body || {});
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, message: validated.message });
+      return;
+    }
+    const previous = currentDiscountApprovalLimits();
+    // Older app builds do not send the workflow caps; keep the saved ones.
+    const body = (req.body || {}) as Record<string, unknown>;
+    const merged = { ...validated.limits };
+    for (const key of [
+      'voidSupervisorPaisa',
+      'voidManagerPaisa',
+      'refundManagerPaisa',
+      'paidOutManagerPaisa',
+      'shiftVarianceThresholdPaisa',
+      'voidGmPaisa',
+      'refundGmPaisa',
+      'khataOverrideManagerPaisa',
+      'khataOverrideGmPaisa',
+      'wastageManagerPaisa',
+      'wastageGmPaisa',
+      'stockCountManagerPaisa',
+      'stockCountGmPaisa',
+      'noSaleManagerPerShift',
+      'noSaleGmPerShift',
+      'xReportManagerPaisa',
+      'xReportGmPaisa',
+    ] as const) {
+      if (body[key] === undefined) merged[key] = previous[key];
+    }
+    const next = {
+      ...merged,
+      updatedAt: new Date().toISOString(),
+      updatedByName: session.name,
+      updatedByRole: session.role,
+    };
+    db.discountApprovalLimits = next;
+    const fmt = (l: { maxPercentBps: number; maxPaisa: number }) =>
+      `${l.maxPercentBps / 100}% / Rs ${(l.maxPaisa / 100).toLocaleString('en-PK')}`;
+    const cap = (paisa?: number) => (paisa && paisa > 0 ? `Rs ${(paisa / 100).toLocaleString('en-PK')}` : 'unlimited');
+    addAudit(
+      session.name,
+      session.role,
+      'DISCOUNT_LIMITS_UPDATED',
+      `Approval limits changed by ${session.name} (${session.role}): ` +
+        `discount Supervisor ${fmt(previous.SUPERVISOR)} -> ${fmt(next.SUPERVISOR)}, ` +
+        `Manager ${fmt(previous.MANAGER)} -> ${fmt(next.MANAGER)}, ` +
+        `GM ${fmt(previous.GM)} -> ${fmt(next.GM)}; ` +
+        `void supervisor ${cap(previous.voidSupervisorPaisa)} -> ${cap(next.voidSupervisorPaisa)}, ` +
+        `void manager ${cap(previous.voidManagerPaisa)} -> ${cap(next.voidManagerPaisa)}, ` +
+        `refund manager ${cap(previous.refundManagerPaisa)} -> ${cap(next.refundManagerPaisa)}, ` +
+        `paid-out manager ${cap(previous.paidOutManagerPaisa)} -> ${cap(next.paidOutManagerPaisa)}, ` +
+        `shift variance PIN threshold ${cap(previous.shiftVarianceThresholdPaisa)} -> ${cap(next.shiftVarianceThresholdPaisa)}; ` +
+        `void GM ${cap(previous.voidGmPaisa)} -> ${cap(next.voidGmPaisa)}, ` +
+        `refund GM ${cap(previous.refundGmPaisa)} -> ${cap(next.refundGmPaisa)}, ` +
+        `khata override manager ${cap(previous.khataOverrideManagerPaisa)} -> ${cap(next.khataOverrideManagerPaisa)}, ` +
+        `khata override GM ${cap(previous.khataOverrideGmPaisa)} -> ${cap(next.khataOverrideGmPaisa)}, ` +
+        `wastage manager ${cap(previous.wastageManagerPaisa)} -> ${cap(next.wastageManagerPaisa)}, ` +
+        `wastage GM ${cap(previous.wastageGmPaisa)} -> ${cap(next.wastageGmPaisa)}, ` +
+        `stock-count manager ${cap(previous.stockCountManagerPaisa)} -> ${cap(next.stockCountManagerPaisa)}, ` +
+        `stock-count GM ${cap(previous.stockCountGmPaisa)} -> ${cap(next.stockCountGmPaisa)}, ` +
+        `no-sale per shift manager ${previous.noSaleManagerPerShift || 'unlimited'} -> ${next.noSaleManagerPerShift || 'unlimited'}, ` +
+        `no-sale per shift GM ${previous.noSaleGmPerShift || 'unlimited'} -> ${next.noSaleGmPerShift || 'unlimited'}, ` +
+        `X-report manager ${cap(previous.xReportManagerPaisa)} -> ${cap(next.xReportManagerPaisa)}, ` +
+        `X-report GM ${cap(previous.xReportGmPaisa)} -> ${cap(next.xReportGmPaisa)}. ` +
+        `Owner remains unlimited.`,
+      'WARNING'
+    );
+    await saveDbAsync('DISCOUNT_LIMITS_UPDATED');
+    res.json({ ok: true, limits: currentDiscountApprovalLimits(), ownerUnlimited: true });
+  });
+
+
+  // Admin settings (2026-12-20 standing rule): every formerly-static
+  // business value is owner-settable from the mobile app in its relevant
+  // workflow. Reading needs a signed-in staff session; changing is
+  // OWNER / PLATFORM_ADMIN only, audit-logged old -> new, applied at once.
+  app.get('/api/v1/admin-settings', (req: AuthedRequest, res) => {
+    if (!req.sessionUser) { res.status(401).json({ error: 'AUTH_REQUIRED', message: 'Sign in required.' }); return; }
+    applyAdminSettingsSideEffects();
+    res.json({ ok: true, ...adminSettingsPayload(db.adminSettings || null) });
+  });
+
+  app.put('/api/v1/admin-settings', async (req: AuthedRequest, res) => {
+    const session = req.sessionUser;
+    if (!session) { res.status(401).json({ error: 'AUTH_REQUIRED', message: 'Sign in required.' }); return; }
+    if (session.role !== 'OWNER' && session.role !== 'PLATFORM_ADMIN') {
+      res.status(403).json({ error: 'OWNER_ONLY', message: 'Only the owner can change admin settings.' });
+      return;
+    }
+    const previous = currentAdminSettings();
+    const validated = validateAdminSettingsInput(req.body || {}, previous);
+    if (!validated.ok) {
+      res.status(400).json({ error: validated.error, message: validated.message });
+      return;
+    }
+    db.adminSettings = {
+      values: validated.values,
+      updatedAt: new Date().toISOString(),
+      updatedByName: session.name,
+      updatedByRole: session.role,
+    };
+    applyAdminSettingsSideEffects();
+    // Aggregator commission settings must move real money: saving the
+    // Foodpanda rate applies it to the Foodpanda aggregator, saving the
+    // default rate applies it to every other aggregator. Only on an actual
+    // change here, so a per-aggregator rate set later is never clobbered
+    // by a settings read. 0 = not set, leaves aggregator rates untouched.
+    if (validated.changedKeys.includes('foodpandaCommissionPct')) {
+      const pct = Number(validated.values.foodpandaCommissionPct) || 0;
+      const fp = (db.aggregators || []).find((a) => a.id === 'FOODPANDA');
+      if (fp && pct > 0) fp.commissionPct = pct;
+    }
+    if (validated.changedKeys.includes('aggregatorDefaultCommissionPct')) {
+      const pct = Number(validated.values.aggregatorDefaultCommissionPct) || 0;
+      if (pct > 0) {
+        for (const agg of db.aggregators || []) {
+          if (agg.id !== 'FOODPANDA') agg.commissionPct = pct;
+        }
+      }
+    }
+    const changes = validated.changedKeys
+      .map((k) => `${k}: ${String(previous[k])} -> ${String(validated.values[k])}`)
+      .join('; ');
+    addAudit(
+      session.name,
+      session.role,
+      'ADMIN_SETTINGS_UPDATED',
+      `Admin settings changed by ${session.name} (${session.role}): ${changes || 'no value changed'}.`,
+      'WARNING'
+    );
+    await saveDbAsync('ADMIN_SETTINGS_UPDATED');
+    res.json({ ok: true, ...adminSettingsPayload(db.adminSettings), changedKeys: validated.changedKeys });
+  });
+
+  // Per-aggregator commission (owner-set from the mobile Aggregators screen).
+  app.post('/api/v1/aggregators/:id/commission', async (req: AuthedRequest, res) => {
+    const session = req.sessionUser;
+    if (!session) { res.status(401).json({ error: 'AUTH_REQUIRED', message: 'Sign in required.' }); return; }
+    if (session.role !== 'OWNER' && session.role !== 'PLATFORM_ADMIN') {
+      res.status(403).json({ error: 'OWNER_ONLY', message: 'Only the owner can change aggregator commission.' });
+      return;
+    }
+    const pct = Number((req.body || {}).commissionPct);
+    if (!Number.isFinite(pct) || pct < 0 || pct > 60) {
+      res.status(400).json({ error: 'COMMISSION_INVALID', message: 'Commission must be between 0 and 60 percent.' });
+      return;
+    }
+    const agg = (db.aggregators || []).find((a) => a.id === req.params.id);
+    if (!agg) { res.status(404).json({ error: 'AGGREGATOR_NOT_FOUND', message: 'Aggregator not found.' }); return; }
+    const previousPct = agg.commissionPct;
+    agg.commissionPct = Math.round(pct * 100) / 100;
+    addAudit(session.name, session.role, 'AGGREGATOR_COMMISSION_UPDATED',
+      `Aggregator ${agg.name || agg.id} commission ${previousPct}% -> ${agg.commissionPct}% by ${session.name} (${session.role}).`, 'WARNING');
+    await saveDbAsync('AGGREGATOR_COMMISSION_UPDATED');
+    res.json({ ok: true, aggregator: agg });
+  });
+
+  app.post('/api/v1/approvals/discount', async (req, res) => {
+    const body = (req.body || {}) as {
+      orderId?: string;
+      discountPercentBps?: number;
+      discountPaisa?: number;
+      billSubtotalPaisa?: number;
+      reason?: string;
+      approverPin?: string;
+      fingerprint?: string;
+    };
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+    if (!reason) {
+      res.status(400).json({ error: 'DISCOUNT_REASON_REQUIRED', message: 'Discount reason is required for approval.' });
+      return;
+    }
+    const approver = verifyApprovalPin(typeof body.approverPin === 'string' ? body.approverPin : undefined);
+    if (!approver) {
+      res.status(403).json({ error: 'APPROVER_PIN_INVALID', message: 'Approver PIN is not a Supervisor, Manager, GM, or Owner PIN.' });
+      return;
+    }
+    const requester = getCurrentUser();
+    if (requester && requester.id === approver.id) {
+      res.status(403).json({ error: 'SELF_APPROVAL_NOT_ALLOWED', message: 'You cannot approve your own discount. Ask another Supervisor, Manager, GM, or Owner.' });
+      return;
+    }
+    const evaluated = evaluateDiscountApproval({
+      approverRole: approver.role,
+      discountPercentBps: body.discountPercentBps,
+      discountPaisa: body.discountPaisa,
+      billSubtotalPaisa: body.billSubtotalPaisa,
+      limits: currentDiscountApprovalLimits(),
+    });
+    if (!evaluated.ok) {
+      res.status(evaluated.status).json({ error: evaluated.error, message: evaluated.message });
+      return;
+    }
+    const approval: DiscountApprovalRecord = {
+      id: `dap-${Date.now()}-${Math.floor(Math.random() * 1000000)}`,
+      orderId: typeof body.orderId === 'string' && body.orderId.trim() ? body.orderId.trim() : undefined,
+      discountPercentBps: evaluated.discountPercentBps,
+      discountPaisa: evaluated.discountPaisa,
+      billSubtotalPaisa: Math.round(Number(body.billSubtotalPaisa) || 0),
+      reason,
+      fingerprint: typeof body.fingerprint === 'string' && body.fingerprint.trim() ? body.fingerprint.trim() : undefined,
+      requestedById: requester?.id,
+      requestedByName: requester?.name || 'Terminal',
+      requestedByRole: requester?.role || 'CASHIER',
+      approvedById: approver.id,
+      approvedByName: approver.name,
+      approvedByRole: approver.role,
+      createdAt: new Date().toISOString(),
+    };
+    discountApprovals().push(approval);
+    addAudit(
+      approval.requestedByName,
+      approval.requestedByRole,
+      'DISCOUNT_APPROVED',
+      `Discount ${approval.discountPercentBps / 100}% (Rs ${(approval.discountPaisa / 100).toFixed(2)}) approved by ${approver.name} (${approver.role}) for ${approval.requestedByName} (${approval.requestedByRole})${approval.orderId ? ` on order ${approval.orderId}` : ''}. Reason: ${reason}${approval.fingerprint ? ` Fingerprint: ${approval.fingerprint}.` : ''} Approval ${approval.id}.`,
+      'WARNING',
+      undefined,
+      buildDualActorAuditMeta({ requester, approver, overrideType: 'DISCOUNT_APPROVAL' })
+    );
+    await saveDbAsync('DISCOUNT_APPROVED');
+    res.json({
+      ok: true,
+      approvalId: approval.id,
+      approverName: approver.name,
+      approverRole: approver.role,
+      discountPercentBps: approval.discountPercentBps,
+      discountPaisa: approval.discountPaisa,
+    });
+  });
 
   app.post('/api/v1/orders', async (req, res) => {
     const {
@@ -5470,7 +6179,7 @@ async function startServer() {
     });
     const authCheck = validateOrderAuthorizations({
       actorRole: getCurrentUser()?.role,
-      hasValidManagerPin: Boolean(verifyManagerOrOwnerPin(managerPinFromReq)),
+      hasValidManagerPin: Boolean(verifyManagerOrOwnerPin(managerPinFromReq)) || getCurrentUser()?.role === 'GM',
       taxExempt: Boolean(taxExempt),
       subtotalPaisa,
       discountPaisa: cleanDiscountPaisa,
@@ -5479,6 +6188,28 @@ async function startServer() {
     });
     if (!authCheck.ok) {
       res.status(authCheck.status).json({ error: authCheck.error, message: authCheck.message });
+      return;
+    }
+
+    // RBAC 2026-12-20: mobile bill discount needs a PIN approval record;
+    // without the mobile header (web) this passes untouched. Resuming a held
+    // bill with its already-approved discount unchanged is not a new
+    // discount and needs no fresh approval.
+    const heldForDiscount = heldOrderId ? db.orders.find((o) => o.id === heldOrderId) : undefined;
+    const discountUnchangedFromHeld = Boolean(
+      heldForDiscount &&
+        cleanDiscountPaisa > 0 &&
+        cleanDiscountPaisa === (heldForDiscount.discountPaisa || 0) &&
+        (discountPercentBps == null || Math.round(Number(discountPercentBps) || 0) === (heldForDiscount.discountPercentBps || 0))
+    );
+    const mobileDiscount = discountUnchangedFromHeld
+      ? { ok: true as const, approval: null }
+      : checkMobileDiscountApproval(req, {
+          discountPercentBps,
+          discountPaisa: cleanDiscountPaisa,
+        });
+    if (!mobileDiscount.ok) {
+      res.status(mobileDiscount.status).json({ error: mobileDiscount.error, message: mobileDiscount.message });
       return;
     }
 
@@ -5777,6 +6508,7 @@ async function startServer() {
         'ORDER_EDIT_SAVED',
         `Bill ${held.orderNumber} edited & saved (${held.status}): +${increaseItems.reduce((s, i) => s + i.qty, 0)} qty new, -${cancelItems.reduce((s, i) => s + i.qty, 0)} qty cancelled, total ${held.totalPaisa} paisa. KOT only for changed items.`
       );
+      markDiscountApprovalUsed(mobileDiscount.approval, held.id);
       await withTenantLock(activeTid, () => saveDbAsync('ORDER_EDIT_SAVED'));
       res.json({ order: held, context: getPublicContext(), kotItems, syncConflicts, resumed: true, saved: true });
       return;
@@ -5788,6 +6520,13 @@ async function startServer() {
         ? (req.body as { udhaarOverridePin?: string }).udhaarOverridePin
         : managerPinFromReq;
     const udhaarOverrideMgr = verifyManagerOrOwnerPin(udhaarOverridePin);
+    if (khataOverrideCapExceeded(req, udhaarOverrideMgr, tenders, customerId)) {
+      res.status(403).json({
+        error: 'KHATA_OVERRIDE_LIMIT',
+        message: `${udhaarOverrideMgr?.role === 'GM' ? 'GM' : 'Manager'} khata override limit exceeded in the mobile app. This khata needs a higher approver PIN.`,
+      });
+      return;
+    }
 
     let paidSum = 0;
     if (mode === 'PAY') {
@@ -6144,6 +6883,7 @@ async function startServer() {
       enqueueFiscalSync(order, fiscal.fiscalModuleId);
     }
 
+    markDiscountApprovalUsed(mobileDiscount.approval, order.id);
     await withTenantLock(activeTid, async () => {
       if (mode === 'PAY') voidDuplicateOpenOrders(order, getCurrentUser()?.name || 'Till', getCurrentUser()?.role || 'CASHIER');
       await saveDbAsync('ORDER_CREATED');
@@ -6278,7 +7018,7 @@ async function startServer() {
       : order.discountPaisa;
     const discountAuth = validateOrderAuthorizations({
       actorRole: getCurrentUser()?.role,
-      hasValidManagerPin: Boolean(verifyManagerOrOwnerPin(managerPin)),
+      hasValidManagerPin: Boolean(verifyManagerOrOwnerPin(managerPin)) || getCurrentUser()?.role === 'GM',
       taxExempt: false,
       subtotalPaisa: order.subtotalPaisa,
       discountPaisa: Math.min(checkoutDiscount, order.subtotalPaisa),
@@ -6286,6 +7026,24 @@ async function startServer() {
     });
     if (!discountAuth.ok) {
       res.status(discountAuth.status).json({ error: discountAuth.error, message: discountAuth.message });
+      return;
+    }
+    // RBAC 2026-12-20: a mobile checkout discount needs a PIN approval
+    // record, unless it is exactly the discount the bill already carries
+    // (approved when it was applied). Web (no mobile header) is unchanged.
+    const payHeldDiscountUnchanged =
+      checkoutDiscount > 0 &&
+      checkoutDiscount === (order.discountPaisa || 0) &&
+      (bodyDiscountPercentBps == null ||
+        Math.round(Number(bodyDiscountPercentBps) || 0) === (order.discountPercentBps || 0));
+    const mobilePayDiscount = payHeldDiscountUnchanged
+      ? { ok: true as const, approval: null }
+      : checkMobileDiscountApproval(req, {
+          discountPercentBps: bodyDiscountPercentBps,
+          discountPaisa: typeof bodyDiscountPaisa === 'number' ? checkoutDiscount : 0,
+        });
+    if (!mobilePayDiscount.ok) {
+      res.status(mobilePayDiscount.status).json({ error: mobilePayDiscount.error, message: mobilePayDiscount.message });
       return;
     }
     const effectiveDiscount = Math.min(order.subtotalPaisa, checkoutDiscount + appliedLoyalty);
@@ -6347,6 +7105,13 @@ async function startServer() {
     const effCustomerId = customerId || order.customerId;
     const effCorporateId = corporateId || order.corporateId;
     const heldOverrideMgr = verifyManagerOrOwnerPin(managerPin);
+    if (khataOverrideCapExceeded(req, heldOverrideMgr, tenders, effCustomerId)) {
+      res.status(403).json({
+        error: 'KHATA_OVERRIDE_LIMIT',
+        message: `${heldOverrideMgr?.role === 'GM' ? 'GM' : 'Manager'} khata override limit exceeded in the mobile app. This khata needs a higher approver PIN.`,
+      });
+      return;
+    }
 
     // Two-phase atomic tender validation (ZERO balance mutation if any check fails)
     const tenderPlan = validateAndPlanTenderMutations({
@@ -6486,6 +7251,7 @@ async function startServer() {
     }
 
     voidDuplicateOpenOrders(order, getCurrentUser()?.name || 'Till', getCurrentUser()?.role || 'CASHIER');
+    markDiscountApprovalUsed(mobilePayDiscount.approval, order.id);
     await withTenantLock(getActiveTenantId(), () => saveDbAsync('ORDER_PAID_HELD'));
     res.json({ order, context: getPublicContext() });
   });
@@ -6662,11 +7428,19 @@ async function startServer() {
       ownerSessionConfirmed?: boolean;
     };
     const mgr = verifyManagerOrOwnerPin(managerPin);
+    const supervisorSigner = !mgr ? verifyApprovalPin(managerPin) : null;
+    // GM signed in on the mobile app approves as GM (owner-set GM cap
+    // below); web GM sessions keep the previous behaviour.
+    const gmMobileSession =
+      !mgr && isMobileRequest(req) && Boolean(ownerSessionConfirmed) && getCurrentUser()?.role === 'GM'
+        ? (getCurrentUser() as StaffMember)
+        : null;
+    const voidSigner = mgr || gmMobileSession || (supervisorSigner?.role === 'SUPERVISOR' ? supervisorSigner : null);
     const authResult = verifyVoidAuthorization({
       actorRole: getCurrentUser()?.role,
       actorName: getCurrentUser()?.name,
       ownerSessionConfirmed: Boolean(ownerSessionConfirmed),
-      managerPinSigner: mgr ? { name: mgr.name, role: mgr.role } : null,
+      managerPinSigner: voidSigner ? { name: voidSigner.name, role: voidSigner.role } : null,
       reasonCode,
       reason,
     });
@@ -6677,6 +7451,34 @@ async function startServer() {
     const order = db.orders.find((o) => o.id === req.params.id);
     if (!order) {
       res.status(404).json({ error: 'ORDER_NOT_FOUND' });
+      return;
+    }
+    // RBAC 2026-12-20: Supervisor approval covers open (sent-KOT) bills up
+    // to the owner-set supervisor void limit (default Rs 500); anything
+    // larger or already settled needs Manager/GM/Owner. The manager void
+    // cap is owner-set too and enforced on mobile requests only, so the
+    // web void flow is unchanged. Owner void approval is unlimited.
+    const approvalLimits = currentDiscountApprovalLimits();
+    if (
+      voidSigner?.role === 'SUPERVISOR' &&
+      (order.totalPaisa > (approvalLimits.voidSupervisorPaisa ?? SUPERVISOR_VOID_LIMIT_PAISA) ||
+        order.status === 'PAID' ||
+        order.status === 'REFUNDED')
+    ) {
+      res.status(403).json({
+        error: 'VOID_APPROVAL_LIMIT',
+        message: `Supervisor can approve voiding an open bill up to Rs ${Math.round((approvalLimits.voidSupervisorPaisa ?? SUPERVISOR_VOID_LIMIT_PAISA) / 100).toLocaleString('en-PK')}. This void needs a Manager, GM, or Owner PIN.`,
+      });
+      return;
+    }
+    if (
+      mobileApprovalCapExceeded(req, voidSigner?.role, approvalLimits.voidManagerPaisa, approvalLimits.voidGmPaisa, order.totalPaisa)
+    ) {
+      const capPaisa = voidSigner?.role === 'GM' ? approvalLimits.voidGmPaisa : approvalLimits.voidManagerPaisa;
+      res.status(403).json({
+        error: 'VOID_APPROVAL_LIMIT',
+        message: `${voidSigner?.role === 'GM' ? 'GM' : 'Manager'} can approve voiding a bill up to Rs ${Math.round((capPaisa as number) / 100).toLocaleString('en-PK')} in the mobile app. This void needs a higher approver PIN.`,
+      });
       return;
     }
     order.status = 'VOIDED';
@@ -6723,7 +7525,7 @@ async function startServer() {
     }
     const dual = buildDualActorAuditMeta({
       requester: getCurrentUser(),
-      approver: mgr || { name: authResult.authorizedByName, role: authResult.authorizedByRole },
+      approver: voidSigner || { name: authResult.authorizedByName, role: authResult.authorizedByRole },
       overrideType: 'ORDER_VOID',
     });
     addAudit(
@@ -6746,6 +7548,17 @@ async function startServer() {
       return;
     }
     const { lineId, newNote } = req.body as { lineId?: string; newNote?: string };
+    // RBAC 2026-12-20: amend never applied a discount; a mobile request that
+    // carries one must still present its PIN approval. Web is unchanged.
+    const amendBody = (req.body || {}) as { discountPercentBps?: number; discountPaisa?: number };
+    const mobileAmendDiscount = checkMobileDiscountApproval(req, {
+      discountPercentBps: amendBody.discountPercentBps,
+      discountPaisa: amendBody.discountPaisa,
+    });
+    if (!mobileAmendDiscount.ok) {
+      res.status(mobileAmendDiscount.status).json({ error: mobileAmendDiscount.error, message: mobileAmendDiscount.message });
+      return;
+    }
     const line = (lineId ? order.items.find((i) => i.lineId === lineId) : order.items[0]) ?? order.items[0];
     if (!line) {
       res.status(400).json({ error: 'NO_ITEM_LINE' });
@@ -6767,6 +7580,7 @@ async function startServer() {
       }
     }
     addAudit(getCurrentUser()?.name ?? 'System', getCurrentUser()?.role ?? 'SYSTEM', 'ORDER_AMENDED_KDS_DIFF', `Amended ${order.orderNumber} (${line.name}): ${prevLabel} -> ${nextLabel}.`);
+    markDiscountApprovalUsed(mobileAmendDiscount.approval, order.id);
     saveDb();
     res.json({ order, context: getPublicContext() });
   });
@@ -6781,7 +7595,8 @@ async function startServer() {
     const currentActor = getCurrentUser();
     const isOwnerSession =
       Boolean(ownerSessionConfirmed) &&
-      (currentActor?.role === 'OWNER' || currentActor?.role === 'MANAGER' || currentActor?.role === 'PLATFORM_ADMIN');
+      (currentActor?.role === 'OWNER' || currentActor?.role === 'MANAGER' || currentActor?.role === 'PLATFORM_ADMIN' ||
+        (isMobileRequest(req) && currentActor?.role === 'GM'));
     const mgr = verifyManagerOrOwnerPin(managerPin);
     if (!mgr && !isOwnerSession) {
       res.status(401).json({ error: 'INVALID_MANAGER_PIN', message: 'Valid Manager/Owner session or staff PIN required to issue a refund.' });
@@ -6869,6 +7684,20 @@ async function startServer() {
       !isPartialRequest ||
       order.items.every((it) => (newlyRefundedQty[it.lineId] || 0) >= it.qty) ||
       alreadyRefundedTotal + cappedRefundTotal >= order.totalPaisa;
+
+    // Owner-set manager/GM refund caps (mobile requests only; web
+    // unchanged, owner approval unlimited, 0 = unlimited). The approver is
+    // the PIN signer, or the signed-in approver on a session approval.
+    const refundLimits = currentDiscountApprovalLimits();
+    const refundApproverRole = mgr?.role ?? (isOwnerSession ? currentActor?.role : undefined);
+    if (mobileApprovalCapExceeded(req, refundApproverRole, refundLimits.refundManagerPaisa, refundLimits.refundGmPaisa, cappedRefundTotal)) {
+      const capPaisa = refundApproverRole === 'GM' ? refundLimits.refundGmPaisa : refundLimits.refundManagerPaisa;
+      res.status(403).json({
+        error: 'REFUND_APPROVAL_LIMIT',
+        message: `${refundApproverRole === 'GM' ? 'GM' : 'Manager'} can approve a refund up to Rs ${Math.round((capPaisa as number) / 100).toLocaleString('en-PK')} in the mobile app. This refund needs a higher approver PIN.`,
+      });
+      return;
+    }
 
     const refundReason = reason?.trim() || (allLinesExhausted ? 'Manager Approved Full Refund' : 'Manager Approved Partial Line Refund');
     order.refundedLineQuantities = newlyRefundedQty;
@@ -7067,6 +7896,13 @@ async function startServer() {
     const tenders = (req.body?.tenders || []) as TenderLine[];
     const managerPin = req.body?.managerPin as string | undefined;
     const overrideMgr = verifyManagerOrOwnerPin(managerPin);
+    if (khataOverrideCapExceeded(req, overrideMgr, tenders, order.customerId)) {
+      res.status(403).json({
+        error: 'KHATA_OVERRIDE_LIMIT',
+        message: `${overrideMgr?.role === 'GM' ? 'GM' : 'Manager'} khata override limit exceeded in the mobile app. This khata needs a higher approver PIN.`,
+      });
+      return;
+    }
     const tenderPlan = validateAndPlanTenderMutations({
       tenders,
       totalPaisa: share.amountPaisa,
@@ -8259,8 +9095,17 @@ async function startServer() {
       res.status(400).json({ error: 'INVALID_INPUT' });
       return;
     }
-    ing.stockQty = Math.max(0, Number((ing.stockQty - qty).toFixed(2)));
     const costPaisa = Math.round(qty * ing.avgCostPaisa);
+    // Owner-set wastage cap (mobile only; 0 = unlimited).
+    const wastageLimits = currentDiscountApprovalLimits();
+    if (mobileApprovalCapExceeded(req, mgr.role, wastageLimits.wastageManagerPaisa, wastageLimits.wastageGmPaisa, costPaisa)) {
+      res.status(403).json({
+        error: 'WASTAGE_APPROVAL_LIMIT',
+        message: `${mgr.role === 'GM' ? 'GM' : 'Manager'} wastage limit exceeded in the mobile app. This needs a higher approver PIN.`,
+      });
+      return;
+    }
+    ing.stockQty = Math.max(0, Number((ing.stockQty - qty).toFixed(2)));
 
     db.stockLogs.unshift({
       id: `sl-${Date.now()}`,
@@ -8394,6 +9239,22 @@ async function startServer() {
     }
     if (!Array.isArray(counts) || counts.length === 0) {
       res.status(400).json({ error: 'INVALID_COUNTS', message: 'Provide counted quantities.' });
+      return;
+    }
+
+    // Owner-set stock-count cap (mobile only; 0 = unlimited): absolute
+    // variance value is checked before anything is mutated.
+    const stockCountLimits = currentDiscountApprovalLimits();
+    const preVariancePaisa = counts.reduce((sum, c) => {
+      const ing = db.ingredients.find((i) => i.id === c.ingredientId);
+      if (!ing || typeof c.countedQty !== 'number' || c.countedQty < 0) return sum;
+      return sum + Math.abs(Math.round((c.countedQty - ing.stockQty) * ing.avgCostPaisa));
+    }, 0);
+    if (mobileApprovalCapExceeded(req, mgr.role, stockCountLimits.stockCountManagerPaisa, stockCountLimits.stockCountGmPaisa, preVariancePaisa)) {
+      res.status(403).json({
+        error: 'STOCK_COUNT_APPROVAL_LIMIT',
+        message: `${mgr.role === 'GM' ? 'GM' : 'Manager'} stock-count limit exceeded in the mobile app. This needs a higher approver PIN.`,
+      });
       return;
     }
 
@@ -8859,7 +9720,9 @@ async function startServer() {
   });
 
   app.get('/api/v1/inventory/batches/fefo-alerts', requireModule('M-04'), (req, res) => {
-    const warningDays = Math.max(1, Math.min(90, Number(req.query.warningDays) || 5));
+    const warningDays = req.query.warningDays !== undefined
+      ? Math.max(1, Math.min(90, Number(req.query.warningDays) || 5))
+      : Math.max(0, Math.min(90, adminSettingNumber('inventoryExpiryWarningDays')));
     const batches = getTenantBatches(getActiveTenantId());
     const alerts = computeExpiringBatches(batches, db.ingredients, warningDays);
     res.json({
@@ -9737,7 +10600,7 @@ async function startServer() {
       brandTheme,
       templateName: templateName.trim(),
       status: 'ACTIVE' as const,
-      expiresAt: expiresAt?.trim() || undefined,
+      expiresAt: expiresAt?.trim() || giftCardPolicyExpiryIso(),
       issuedAt: new Date().toISOString(),
       issuedBy: getCurrentUser()?.name ?? 'System',
     };
@@ -10227,6 +11090,12 @@ async function startServer() {
     '/api/v1/reservations-waitlist',
     createReservationsWaitlistRouter({
       tillRoles,
+      ownerOnly: requireRoles('OWNER', 'PLATFORM_ADMIN'),
+      recordAudit: (action, details) => {
+        const u = getCurrentUser();
+        addAudit(u?.name ?? 'System', u?.role ?? 'SYSTEM', action, details, 'WARNING');
+        saveDb();
+      },
       onSendTableReadyAlert: (phone, guestName, messageBody) => {
         pushSendqonMessage({
           recipientPhone: phone,
@@ -11055,6 +11924,7 @@ async function startServer() {
     const tid = getActiveTenantId();
     const outbox = await listSendqonOutboxFromSql(tid);
     tenantSendqonCache.set(tid, outbox);
+    bumpContextGeneration(tid);
     res.json({ outbox });
   });
 
@@ -11848,7 +12718,7 @@ async function startServer() {
   });
 
   // Core Staff, Roles & PINs CRUD (Standardized 4–6 digit numeric PINs + Lifecycle Endpoints)
-  app.post('/api/v1/staff/save', requireRoles('OWNER', 'MANAGER', 'PLATFORM_ADMIN'), (req: AuthedRequest, res) => {
+  app.post('/api/v1/staff/save', requireRoles('OWNER', 'GM', 'MANAGER', 'PLATFORM_ADMIN'), (req: AuthedRequest, res) => {
     const { id, name, email, role, pin, baseSalaryPaisa, shiftBlock, status, assignedBranchIds, systemAccess } = req.body as {
       id?: string;
       name: string;
@@ -11866,8 +12736,17 @@ async function startServer() {
       res.status(403).json({ error: 'FORBIDDEN_ROLE', message: 'PLATFORM_ADMIN cannot be assigned via branch staff management.' });
       return;
     }
+    const assignableRoles: UserRole[] = ['OWNER', 'GM', 'MANAGER', 'SUPERVISOR', 'CASHIER', 'WAITER', 'KITCHEN', 'ACCOUNTANT', 'STAFF'];
+    if (role !== undefined && !assignableRoles.includes(role)) {
+      res.status(400).json({ error: 'INVALID_ROLE', message: 'Unknown staff role.' });
+      return;
+    }
     if (role === 'OWNER' && actorRole !== 'OWNER' && actorRole !== 'PLATFORM_ADMIN') {
       res.status(403).json({ error: 'PRIVILEGED_ROLE_ESCALATION_BLOCKED', message: 'Only OWNER or PLATFORM_ADMIN can create or promote an OWNER account.' });
+      return;
+    }
+    if (role === 'GM' && actorRole !== 'OWNER' && actorRole !== 'PLATFORM_ADMIN') {
+      res.status(403).json({ error: 'PRIVILEGED_ROLE_ESCALATION_BLOCKED', message: 'Only OWNER or PLATFORM_ADMIN can create or promote a GM account.' });
       return;
     }
     const cleanPin = pin ? pin.trim() : '';
@@ -13287,6 +14166,7 @@ async function startServer() {
       getTenantId: () => getActiveTenantId(),
       getBranchId: () => getCurrentUser()?.branchId || 'branch-main',
       getPrinterFallbackEnabled: () => db.enterpriseProfile?.printRouting?.printerFallbackEnabled !== false,
+      getEnrollmentCodeMinutes: () => adminSettingNumber('enrollmentCodeMinutes') || 15,
       getActor: () => {
         const u = getCurrentUser();
         return u ? { id: u.id, name: u.name, role: u.role } : null;
@@ -14224,6 +15104,20 @@ async function startServer() {
     });
   }
 
+  // Expired idempotency rows: sweep shortly after startup, then hourly
+  // (IDEMPOTENCY_CLEANUP_INTERVAL_MS). Batched deletes only; see
+  // cleanupExpiredIdempotencyKeys. Stopped on graceful shutdown below.
+  const idempotencyCleanup = startIdempotencyCleanupScheduler({
+    onResult: (result) => {
+      if (result.deleted > 0) logJson('INFO', 'idempotency_expired_cleanup', { ...result });
+    },
+    onError: (error) => {
+      logJson('WARN', 'idempotency_expired_cleanup_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    },
+  });
+
   httpServer.listen(PORT, '0.0.0.0', () => {
     logJson('INFO', 'server_started', {
       port: PORT,
@@ -14239,6 +15133,7 @@ async function startServer() {
   const shutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
+    idempotencyCleanup.stop();
     logJson('INFO', 'server_shutdown_started', { signal });
     httpServer.close(() => {
       // Flush in-flight snapshot saves before closing the pool so a deploy

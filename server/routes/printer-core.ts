@@ -67,6 +67,8 @@ export interface PrinterCoreRouterDeps {
   getBranchId: () => string;
   /** Hardware owner setting from the server profile; undefined = ON. */
   getPrinterFallbackEnabled?: () => boolean;
+  /** Owner-set enrollment code validity (admin settings); default 15. */
+  getEnrollmentCodeMinutes?: () => number;
   getActor: () => { id: string; name: string; role: string } | null;
   recordAudit?: (action: string, details: string) => void;
   /** P02: desktop agent ack/fail par asal queue record mirror. */
@@ -501,7 +503,11 @@ export function createPrinterCoreRouter(deps: PrinterCoreRouterDeps): Router {
       branchId,
       stationName: String(body.stationName || 'Cashier Counter PC'),
       createdBy: actor.name,
-      ttlMinutes: typeof body.ttlMinutes === 'number' ? body.ttlMinutes : 15,
+      // Explicit ttlMinutes in the request still wins (web sends none, so
+      // the owner setting applies; untouched tenants keep 15 minutes).
+      ttlMinutes: typeof body.ttlMinutes === 'number'
+        ? body.ttlMinutes
+        : Math.max(5, Math.min(60, Math.round(Number(deps.getEnrollmentCodeMinutes?.()) || 15))),
     });
     deps.recordAudit?.('PRINT_AGENT_ENROLLMENT_CODE_CREATED', `Station "${body.stationName || 'Cashier Counter PC'}" by ${actor.name}`);
     res.status(201).json({

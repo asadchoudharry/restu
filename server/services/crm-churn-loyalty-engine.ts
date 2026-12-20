@@ -202,8 +202,14 @@ export function evaluateCustomerTier(
 export function buildCustomerChurnRadar(
   state: TenantCrmChurnState,
   db: RektrsDatabase,
-  asOfIso?: string
+  asOfIso?: string,
+  /** Owner-set expected visit cycle (admin settings); default 14 days. */
+  expectedCycleDays?: number
 ): CustomerChurnRadarRow[] {
+  const ownerCycleDays =
+    Number.isFinite(Number(expectedCycleDays)) && Number(expectedCycleDays) >= 1
+      ? Math.min(365, Math.round(Number(expectedCycleDays)))
+      : undefined;
   const nowMs = asOfIso ? new Date(asOfIso).getTime() : Date.now();
   const paidOrders = db.orders.filter((o) => o.status === 'PAID' || o.status === 'SETTLED_EXTERNAL');
 
@@ -232,7 +238,8 @@ export function buildCustomerChurnRadar(
       daysSinceLastVisit = Math.min(daysSinceLastVisit, liveDays);
     }
 
-    const overdueRatio = baseline.expectedCycleDays > 0 ? daysSinceLastVisit / baseline.expectedCycleDays : 0;
+    const cycleDays = ownerCycleDays ?? baseline.expectedCycleDays;
+    const overdueRatio = cycleDays > 0 ? daysSinceLastVisit / cycleDays : 0;
     const recencyComponent = Math.min(70, Math.round(overdueRatio * 18));
     const frequencyBuffer = Math.min(15, Math.round(totalVisits * 0.6));
     const vipUrgencyBoost = lifetimeSpendPaisa >= 4_000_000 && daysSinceLastVisit >= 25 ? 18 : 0;
@@ -265,7 +272,7 @@ export function buildCustomerChurnRadar(
       lifetimeSpendPaisa,
       avgBasketPaisa,
       daysSinceLastVisit,
-      expectedCycleDays: baseline.expectedCycleDays,
+      expectedCycleDays: cycleDays,
       churnScore,
       riskLevel,
       tierCode: tierEval.current.tierCode,

@@ -1,5 +1,6 @@
 import express, { type Request, type Response } from 'express';
 import { getRequestScope } from '../context.ts';
+import { resolveAdminSettings } from '../services/admin-settings.ts';
 import {
   checkGiftCardBalance,
   completeCustomerOtpProposalSign,
@@ -268,7 +269,16 @@ export function createPhaseBPipelineRouter() {
   // ---- A4 / D4: Secure Gift Cards ----
   router.post('/gift-cards-v2/issue', (req: Request, res: Response) => {
     try {
-      res.status(201).json(issueSecureGiftCard(getTenantId(), { ...req.body, actor: getActor(req) }));
+      const body = { ...(req.body || {}) };
+      if (!body.expiresAt) {
+        const v = resolveAdminSettings(getRequestScope()?.db?.adminSettings || null);
+        if (v.giftCardExpiryPolicy === 'EXPIRES_MONTHS') {
+          const d = new Date();
+          d.setMonth(d.getMonth() + Math.max(1, Math.min(60, Math.round(Number(v.giftCardExpiryMonths) || 12))));
+          body.expiresAt = d.toISOString();
+        }
+      }
+      res.status(201).json(issueSecureGiftCard(getTenantId(), { ...body, actor: getActor(req) }));
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Gift card issue failed' });
     }

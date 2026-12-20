@@ -80,6 +80,42 @@ function slotToMinutes(hhmm: string): number {
   return h * 60 + m;
 }
 
+export type ReservationPolicyUpdate =
+  | { ok: true; policy: DepositPolicyConfig; previous: DepositPolicyConfig }
+  | { ok: false; error: string; message: string };
+
+/** Owner-set reservation deposit policy; defaults 6 guests / Rs 0 / 15 min. */
+export function updateReservationPolicy(
+  state: TenantReservationsWaitlistState,
+  input: { minPartyForDeposit?: unknown; depositPerGuestPaisa?: unknown; holdWindowMinutes?: unknown }
+): ReservationPolicyUpdate {
+  const previous = { ...state.policy };
+  const next = { ...state.policy };
+  if (input.minPartyForDeposit !== undefined) {
+    const v = Math.round(Number(input.minPartyForDeposit));
+    if (!Number.isFinite(v) || v < 1 || v > 50) {
+      return { ok: false, error: 'INVALID_POLICY', message: 'Minimum party size for deposit must be between 1 and 50 guests.' };
+    }
+    next.minPartyForDeposit = v;
+  }
+  if (input.depositPerGuestPaisa !== undefined) {
+    const v = Math.round(Number(input.depositPerGuestPaisa));
+    if (!Number.isFinite(v) || v < 0 || v > 10_000_000) {
+      return { ok: false, error: 'INVALID_POLICY', message: 'Deposit per guest must be between Rs 0 and Rs 100,000.' };
+    }
+    next.depositPerGuestPaisa = v;
+  }
+  if (input.holdWindowMinutes !== undefined) {
+    const v = Math.round(Number(input.holdWindowMinutes));
+    if (!Number.isFinite(v) || v < 0 || v > 1440) {
+      return { ok: false, error: 'INVALID_POLICY', message: 'Hold window must be between 0 and 1440 minutes.' };
+    }
+    next.holdWindowMinutes = v;
+  }
+  state.policy = next;
+  return { ok: true, policy: next, previous };
+}
+
 export function createTableReservation(
   state: TenantReservationsWaitlistState,
   db: RektrsDatabase,

@@ -1,3 +1,4 @@
+import type { AdminSettingsRecord } from './services/admin-settings.ts';
 import type {
   AggregatorChannel,
   AggregatorItemMapping,
@@ -5,6 +6,8 @@ import type {
   AuditLogEntry,
   CorporateAccount,
   Customer,
+  DiscountApprovalRecord,
+  DiscountApprovalLimitsSettings,
   EnterpriseState,
   FeedbackEntry,
   FiscalSyncEntry,
@@ -79,6 +82,9 @@ export interface RektrsDatabase {
   fiscalOutbox?: FiscalSyncEntry[];
   taxConfig?: TenantTaxConfig;
   khataEvents?: KhataCollectionEvent[];
+  discountApprovals?: DiscountApprovalRecord[];
+  discountApprovalLimits?: DiscountApprovalLimitsSettings;
+  adminSettings?: AdminSettingsRecord;
   offlineCreditBufferCapPaisa?: number;
   inventoryBatches?: InventoryBatch[];
   warehouses?: WarehouseLocation[];
@@ -530,6 +536,40 @@ export function createInitialDatabase(): RektrsDatabase {
       tipPoolPaisa: 450000,
       lateFinesPaisa: 0,
       peshgiPaisa: 1000000,
+      shiftBlock: 'Evening 4PM–12AM',
+      clockedInAt: now,
+      geoVerified: true,
+      weeklyRoster: { Mon: 'Evening 6-2', Tue: 'Evening 6-2', Wed: 'OFF', Thu: 'Evening 6-2', Fri: 'Evening 6-2', Sat: 'Evening 6-2', Sun: 'Evening 6-2' },
+    },
+    {
+      id: 'staff-gm',
+      name: 'Usman Ghani',
+      role: 'GM',
+      pin: '8888', // Demo only: GM approves discounts/voids, never takes payment
+      pinAttempts: 0,
+      branch: 'Gulberg III Flagship',
+      baseSalaryPaisa: 15000000,
+      overtimePaisa: 0,
+      tipPoolPaisa: 0,
+      lateFinesPaisa: 0,
+      peshgiPaisa: 0,
+      shiftBlock: 'Evening 4PM–12AM',
+      clockedInAt: now,
+      geoVerified: true,
+      weeklyRoster: { Mon: 'Evening 6-2', Tue: 'Evening 6-2', Wed: 'Evening 6-2', Thu: 'Evening 6-2', Fri: 'Evening 6-2', Sat: 'Evening 6-2', Sun: 'OFF' },
+    },
+    {
+      id: 'staff-supervisor',
+      name: 'Shahid Mehmood',
+      role: 'SUPERVISOR',
+      pin: '4444', // Demo only: floor supervisor, discount approval up to 5% / Rs 500
+      pinAttempts: 0,
+      branch: 'Gulberg III Flagship',
+      baseSalaryPaisa: 6500000,
+      overtimePaisa: 0,
+      tipPoolPaisa: 300000,
+      lateFinesPaisa: 0,
+      peshgiPaisa: 500000,
       shiftBlock: 'Evening 4PM–12AM',
       clockedInAt: now,
       geoVerified: true,
@@ -1700,5 +1740,6 @@ export function createInitialDatabase(): RektrsDatabase {
     aggregators,
     feedbacks,
     enterprise,
+    discountApprovals: [],
   };
 }

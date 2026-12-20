@@ -1,5 +1,6 @@
 import express, { type Request, type RequestHandler, type Response } from 'express';
 import { getRequestScope } from '../context.ts';
+import { resolveAdminSettings } from '../services/admin-settings.ts';
 import {
   buildCustomerChurnRadar,
   getTenantCrmChurnState,
@@ -18,7 +19,12 @@ export function createCrmChurnLoyaltyRouter(deps: {
   router.get('/overview', deps.tillRoles, (_req: Request, res: Response) => {
     const scope = getRequestScope();
     const state = getTenantCrmChurnState(scope.tenantId);
-    const churnRadar = buildCustomerChurnRadar(state, scope.db);
+    const churnRadar = buildCustomerChurnRadar(
+      state,
+      scope.db,
+      undefined,
+      Number(resolveAdminSettings(scope.db.adminSettings || null).churnExpectedCycleDays) || 14
+    );
 
     const criticalChurnCount = churnRadar.filter((r) => r.riskLevel === 'CRITICAL_CHURN').length;
     const atRiskCount = churnRadar.filter((r) => r.riskLevel === 'AT_RISK').length;
