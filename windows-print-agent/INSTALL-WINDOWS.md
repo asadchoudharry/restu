@@ -28,7 +28,12 @@ publisher will show as Rektrs (Private) Limited.
 7. Firewall: allow TCP 18181 on the Private profile only. Never port-forward
    18181 or 9100 on the router.
 
-## Routing locks (cannot be changed in settings)
-- Bill / Pre-Bill / Z Report / Documents: attached USB/COM printer only.
-- KOT: Bluetooth `JP80M_A6CF` only. `JP80M_02DC` is rejected.
-- No cross-fallback, no OS/PDF print dialog, no WAN 9100.
+## Printer slots + fallback (owner-set in the application window)
+- Bill / Kitchen 1 KOT / Kitchen 2 KOT slots: owner sets USB, Bluetooth
+  or LAN per slot in Printer Settings. No hard lock.
+- Printer Fallback is ON by default (ON/OFF in Printer Settings, saved):
+  owner slot first; if that printer is off/not found the job prints on
+  another available printer (Bill on Bluetooth, KOT on USB included),
+  marked FALLBACK in job/log/GUI. A possibly-partial print is never
+  resent in full to another printer.
+- No OS/PDF print dialog, no WAN 9100.

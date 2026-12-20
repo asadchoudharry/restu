@@ -1,34 +1,99 @@
 /**
- * Windows Print Agent — Routing Policy
+ * Windows Print Agent — Owner-Set Printer Assignment + Printer Fallback
  * Publisher: Rektrs (Private) Limited
  *
- * Owner 2026-12-18: koi hard lock nahi. Owner-set primary printer
- * pehle (bill/Z/documents aam tor par USB/COM, KOT kitchen ka
- * admin-saved Bluetooth printer). Printer fallback ON (default,
- * Hardware setting, cloud config se ata hai) ho to primary band/na
- * mile par doosra available printer (Bluetooth/USB/LAN) print karta
- * hai. OFF ho to purana sakht rule. OS/PDF dialog kabhi nahi.
- * - LAN 9100 -> Private RFC1918 subnet only (never public/WAN TCP 9100).
+ * Owner ruling 2026-12-18: no hard lock. The owner sets every printer slot
+ * (Bill, Kitchen 1 KOT, Kitchen 2 KOT) in the desktop application: connection
+ * type USB / Bluetooth / LAN and the device/COM/IP. Whatever the owner saves
+ * is what runs, across refresh and restart. The only warning is when the
+ * same device is assigned to two slots.
+ *
+ * Owner order 2026-12-18 18:46 PKT — Printer Fallback (default ON, GUI
+ * ON/OFF setting, saved): a job first tries the printer the owner set on
+ * its slot. If that printer is off / not found / cannot be opened before
+ * any byte is sent, the job prints on another available printer instead —
+ * a Bill may print on the Bluetooth printer and a KOT may print on the USB
+ * printer. The job, the log and the application window always show which
+ * printer actually printed and whether fallback was used. With fallback
+ * OFF the old behaviour returns: the job waits in queue for its own slot.
+ *
+ * Duplicate protection: fallback is allowed only when the first printer
+ * provably received nothing (NOT_SENT). If a write may have partially
+ * printed (UNKNOWN outcome) the job is never resent in full to another
+ * printer; it stays UNKNOWN for the operator to verify on paper.
+ *
+ * LAN 9100 stays private-LAN only (never public/WAN) for safety.
  */
 
 export type AgentDocumentType = 'BILL' | 'PRE_BILL' | 'Z_REPORT' | 'DOCUMENT' | 'KOT';
 export type AgentTransportType = 'USB' | 'COM' | 'BLUETOOTH' | 'LAN_9100';
-export type AgentDevicePurpose = 'BILL_DOCUMENT' | 'KOT_KITCHEN' | 'AUXILIARY';
-
-/** Legacy default kitchen printer name; admin-saved naam authoritative hai. */
-export const AUTHORIZED_KOT_BLUETOOTH_NAME = 'JP80M_A6CF';
-export const FORBIDDEN_KOT_BLUETOOTH_NAMES = new Set<string>();
+export type AgentDevicePurpose =
+  | 'BILL_DOCUMENT'
+  | 'KOT_KITCHEN'
+  | 'KOT_KITCHEN_1'
+  | 'KOT_KITCHEN_2'
+  | 'AUXILIARY';
+export type AgentPrinterSlot = 'BILL' | 'KOT1' | 'KOT2';
 
 export interface AgentPrinterDescriptor {
   stableHardwareId: string;
   displayName: string;
   transport: AgentTransportType;
   purpose: AgentDevicePurpose;
+  slot?: AgentPrinterSlot;
+  enabled?: boolean;
+  deviceName?: string;
   bluetoothName?: string;
   bluetoothAddress?: string;
   comPort?: string;
   lanHost?: string;
   lanPort?: number;
+  kitchenId?: string;
+  kitchenName?: string;
+}
+
+export function slotOfPrinter(printer: AgentPrinterDescriptor): AgentPrinterSlot | null {
+  if (printer.slot) return printer.slot;
+  if (printer.purpose === 'BILL_DOCUMENT') return 'BILL';
+  if (printer.purpose === 'KOT_KITCHEN_2') return 'KOT2';
+  if (printer.purpose === 'KOT_KITCHEN' || printer.purpose === 'KOT_KITCHEN_1') return 'KOT1';
+  return null;
+}
+
+export function purposeForSlot(slot: AgentPrinterSlot): AgentDevicePurpose {
+  if (slot === 'BILL') return 'BILL_DOCUMENT';
+  if (slot === 'KOT2') return 'KOT_KITCHEN_2';
+  return 'KOT_KITCHEN_1';
+}
+
+/**
+ * Slot preference order for a document: the owner-assigned slot first,
+ * then the other slots as fallback (only used when Printer Fallback is
+ * ON). For KOT the kitchen-matched kitchen slot is moved to the front by
+ * the transport manager; Kitchen 1 is the default kitchen.
+ */
+export function slotPreferenceOrder(documentType: AgentDocumentType): AgentPrinterSlot[] {
+  return documentType === 'KOT' ? ['KOT1', 'KOT2', 'BILL'] : ['BILL', 'KOT1', 'KOT2'];
+}
+
+/** Physical-device identity, so fallback never "falls back" to the same device via another slot. */
+export function printerDeviceKey(printer: AgentPrinterDescriptor): string {
+  if (printer.transport === 'LAN_9100') {
+    return `LAN:${(printer.lanHost || '').trim()}:${printer.lanPort || 9100}`;
+  }
+  return `COM:${(printer.comPort || '').trim().toUpperCase()}`;
+}
+
+/** Human label used in jobs, logs and the application window, e.g. "Kitchen 1 KOT Printer (Bluetooth JP80M_A6CF COM5)". */
+export function describePrinter(printer: AgentPrinterDescriptor): string {
+  if (printer.transport === 'LAN_9100') {
+    return `${printer.displayName} (LAN ${printer.lanHost || ''}:${printer.lanPort || 9100})`;
+  }
+  if (printer.transport === 'BLUETOOTH') {
+    const name = printer.bluetoothName || printer.deviceName || 'Bluetooth';
+    return `${printer.displayName} (Bluetooth ${name}${printer.comPort ? ` ${printer.comPort}` : ''})`;
+  }
+  return `${printer.displayName} (USB${printer.comPort ? ` ${printer.comPort}` : ''})`;
 }
 
 export function isPrivateIpv4Address(host: string): boolean {
@@ -47,109 +112,84 @@ export function isPrivateIpv4Address(host: string): boolean {
 }
 
 export function validateAgentPrinterBinding(
-  printer: AgentPrinterDescriptor,
-  opts?: { fallbackEnabled?: boolean }
+  printer: AgentPrinterDescriptor
 ): { ok: true } | { ok: false; error: string; message: string } {
-  const fallbackOn = opts?.fallbackEnabled !== false;
-  const btUpper = String(printer.bluetoothName || '').trim().toUpperCase();
-
+  if (printer.enabled === false) return { ok: true };
+  if (!slotOfPrinter(printer)) {
+    return { ok: false, error: 'SLOT_NOT_SET', message: `Printer "${printer.displayName}" has no slot (Bill / Kitchen 1 KOT / Kitchen 2 KOT).` };
+  }
   if (printer.transport === 'LAN_9100') {
     if (!printer.lanHost || !isPrivateIpv4Address(printer.lanHost)) {
       return {
         ok: false,
-        error: 'WAN_9100_FORBIDDEN',
-        message: 'TCP 9100 is allowed only on private local LAN IPv4 addresses. Never expose or dial 9100 over WAN.',
+        error: 'LAN_IP_NOT_PRIVATE',
+        message: 'LAN printer IP must be a private local network address (for example 192.168.1.60). Never expose or dial 9100 over the internet.',
       };
     }
+    if (printer.lanPort !== undefined && (!Number.isInteger(printer.lanPort) || printer.lanPort < 1 || printer.lanPort > 65535)) {
+      return { ok: false, error: 'LAN_PORT_INVALID', message: 'LAN printer port must be between 1 and 65535 (usually 9100).' };
+    }
+    return { ok: true };
   }
-  if (printer.transport === 'BLUETOOTH' && !btUpper) {
+  // USB / COM / Bluetooth all reach the printer through a Windows COM port.
+  if (!printer.comPort || !/^COM[0-9]+$/i.test(printer.comPort.trim())) {
     return {
       ok: false,
-      error: 'PRINTER_NAME_MISSING',
-      message: 'Bluetooth printer ka naam save karein (Hardware settings).',
-    };
-  }
-  if (fallbackOn) return { ok: true };
-
-  // Fallback OFF: purana sakht rule.
-  if (printer.purpose === 'KOT_KITCHEN') {
-    if (printer.transport !== 'BLUETOOTH') {
-      return {
-        ok: false,
-        error: 'KOT_MUST_USE_BLUETOOTH',
-        message: `KOT printer must use Bluetooth, not ${printer.transport} (printer fallback is OFF).`,
-      };
-    }
-    if (!btUpper) {
-      return {
-        ok: false,
-        error: 'KOT_PRINTER_NAME_MISSING',
-        message: 'KOT kitchen printer ka Bluetooth naam save karein (Hardware settings).',
-      };
-    }
-  }
-  if (printer.purpose === 'BILL_DOCUMENT' && printer.transport !== 'USB' && printer.transport !== 'COM') {
-    return {
-      ok: false,
-      error: 'BILL_MUST_USE_USB_COM',
-      message: `Bill/Pre-Bill/Z-Report printer must use attached USB or COM, not ${printer.transport} (printer fallback is OFF).`,
+      error: 'COM_PORT_NOT_SET',
+      message: `Dropdown se printer select karen "${printer.displayName}" ke liye (${printer.transport === 'BLUETOOTH' ? 'paired Bluetooth naam se chunen' : 'system se mila USB printer chunen'}), ya Select Automatically chunen.`,
     };
   }
   return { ok: true };
 }
 
-/** Ye printer is document ka owner-set primary hai? */
-export function isAgentPrimaryPrinter(
-  documentType: AgentDocumentType,
-  printer: AgentPrinterDescriptor
-): boolean {
-  if (documentType === 'KOT') {
-    return printer.transport === 'BLUETOOTH' && printer.purpose === 'KOT_KITCHEN' && Boolean(String(printer.bluetoothName || '').trim());
+/** Same physical device on two slots: warning only, owner may still save. */
+export function duplicateDeviceWarnings(printers: AgentPrinterDescriptor[]): string[] {
+  const warnings: string[] = [];
+  const active = printers.filter((p) => p.enabled !== false && slotOfPrinter(p));
+  for (let i = 0; i < active.length; i++) {
+    for (let j = i + 1; j < active.length; j++) {
+      const a = active[i];
+      const b = active[j];
+      const sameDevice =
+        (printerDeviceKey(a) !== 'COM:' && printerDeviceKey(a) === printerDeviceKey(b)) ||
+        (!!a.bluetoothName && !!b.bluetoothName &&
+          a.bluetoothName.trim().toUpperCase() === b.bluetoothName.trim().toUpperCase());
+      if (sameDevice) {
+        warnings.push(
+          `Warning: the same device is assigned to ${a.displayName} and ${b.displayName}. Both will print on that one printer.`
+        );
+      }
+    }
   }
-  return (printer.transport === 'USB' || printer.transport === 'COM') && printer.purpose === 'BILL_DOCUMENT';
+  return warnings;
 }
 
 export function validateAgentRouteForJob(
   documentType: AgentDocumentType,
   printer: AgentPrinterDescriptor,
-  opts?: { fallbackEnabled?: boolean }
+  options?: { fallbackEnabled?: boolean; isFallback?: boolean }
 ): { ok: true } | { ok: false; error: string; message: string } {
-  const fallbackOn = opts?.fallbackEnabled !== false;
-  const binding = validateAgentPrinterBinding(printer, opts);
+  const binding = validateAgentPrinterBinding(printer);
   if (!binding.ok) return binding;
-  if (fallbackOn) return { ok: true };
-
+  if (printer.enabled === false) {
+    return { ok: false, error: 'SLOT_DISABLED', message: `Printer slot "${printer.displayName}" is turned off.` };
+  }
+  const slot = slotOfPrinter(printer);
+  const onOwnerSlot = documentType === 'KOT' ? slot === 'KOT1' || slot === 'KOT2' : slot === 'BILL';
+  if (onOwnerSlot) return { ok: true };
+  // Cross-slot printing is allowed only as an explicit Printer Fallback
+  // attempt (owner order 2026-12-18 18:46 PKT, fallback ON in settings).
+  if (options?.fallbackEnabled && options?.isFallback) return { ok: true };
   if (documentType === 'KOT') {
-    if (printer.transport !== 'BLUETOOTH' || printer.purpose !== 'KOT_KITCHEN') {
-      return {
-        ok: false,
-        error: 'KOT_ROUTE_LOCK_VIOLATION',
-        message: `KOT must print only on the admin-saved Bluetooth kitchen printer; printer fallback is OFF, cross-fallback to ${printer.transport} is not allowed.`,
-      };
-    }
-    if (!String(printer.bluetoothName || '').trim()) {
-      return {
-        ok: false,
-        error: 'KOT_BLUETOOTH_IDENTITY_MISMATCH',
-        message: 'KOT printer ka Bluetooth naam save nahi hai.',
-      };
-    }
-    return { ok: true };
-  }
-
-  if (printer.transport !== 'USB' && printer.transport !== 'COM') {
     return {
       ok: false,
-      error: 'DOCUMENT_ROUTE_LOCK_VIOLATION',
-      message: `${documentType} must print only on attached USB/COM printer; printer fallback is OFF, cross-fallback to ${printer.transport} is not allowed.`,
+      error: 'KOT_SLOT_MISMATCH',
+      message: `KOT prints on the Kitchen KOT slot the owner assigned, not on "${printer.displayName}" (Printer Fallback is off).`,
     };
   }
-  if (printer.purpose !== 'BILL_DOCUMENT') {
-    return {
-      ok: false,
-      error: 'BILL_DEVICE_PURPOSE_MISMATCH',
-      message: `Printer "${printer.displayName}" is not bound to BILL_DOCUMENT.`,
-    };
-  }
-  return { ok: true };
+  return {
+    ok: false,
+    error: 'BILL_SLOT_MISMATCH',
+    message: `${documentType} prints on the Bill slot the owner assigned, not on "${printer.displayName}" (Printer Fallback is off).`,
+  };
 }

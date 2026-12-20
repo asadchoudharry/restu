@@ -1,9 +1,9 @@
 {
   "name": "zillbill-windows-print-agent",
-  "version": "1.0.0",
+  "version": "1.3.2",
   "private": true,
   "type": "module",
-  "description": "Zill Bill Windows Desktop Print Agent — persistent Bluetooth (JP80M_A6CF) and USB/COM printer connector, offline local Wi-Fi KOT intake, and outbound cloud relay.",
+  "description": "Zill Bill Windows Desktop Print Agent + Edge Hub - three owner-set printer slots always (Bill, Kitchen 1 KOT, Kitchen 2 KOT; USB/Bluetooth/LAN), system-fetched device dropdowns with paired Bluetooth by name and Select Automatically, select-to-connect, Printer Fallback default ON (owner slot first, then another available printer, clearly marked; never reprints a possibly-partial job), offline local Wi-Fi order intake with SQLite store, Held/Open, KOT, cash payment and cloud sync, outbound cloud relay.",
   "author": "Rektrs (Private) Limited",
   "publisher": "Rektrs (Private) Limited",
   "companyName": "Rektrs (Private) Limited",
@@ -13,13 +13,23 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "test:edge": "node test/edge-test.mjs && node test/multi-bluetooth-test.mjs && node test/heartbeat-test.mjs",
+    "test:fallback": "node test/fallback-test.mjs",
+    "test:agent": "node test/local-app-test.mjs && node test/discovery-test.mjs && node test/connector-test.mjs && node test/lan-identity-test.mjs && node test/fallback-test.mjs && node test/edge-test.mjs && node test/multi-bluetooth-test.mjs && node test/heartbeat-test.mjs",
+    "test:discovery": "node test/discovery-test.mjs",
+    "test:local": "node test/local-app-test.mjs",
+    "test:connector": "node test/connector-test.mjs",
+    "test:lan": "node test/lan-identity-test.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.8.0"
   },
   "engines": {
-    "node": ">=18.18.0"
+    "node": ">=22.5.0"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4"
   }
 }

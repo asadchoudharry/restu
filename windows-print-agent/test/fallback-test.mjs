@@ -1,0 +1,342 @@
+/**
+ * Printer Fallback v1.2.1 test — fake transport driver, real routing,
+ * queue and cloud-drain code from dist/.
+ *
+ *   npm run build && npm run test:fallback
+ *
+ * Proves (owner order 2026-12-18 18:46 PKT):
+ * - owner slot first; Bill falls back to Bluetooth, KOT falls back to USB
+ * - fallback OFF: job waits, nothing prints on another printer
+ * - NOT_SENT write failure (nothing printed) -> fallback prints once
+ * - UNKNOWN/partial write -> NO full reprint on another printer
+ * - kitchen-named KOT prefers its kitchen slot, then other kitchen, then Bill
+ * - same device on two slots is not its own fallback
+ * - disk queue records printed printer + FALLBACK; NOT_SENT requeues,
+ *   UNKNOWN stays UNKNOWN
+ * - cloud drain end-to-end: fallback ACK + log, UNKNOWN not resent
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { PrinterTransportManager, PrintWriteError } from '../dist/transports.js';
+import { DurableDiskQueue } from '../dist/disk-queue.js';
+import { CloudRelayAndQueueWorker } from '../dist/cloud-poller.js';
+
+let checks = 0;
+function ok(cond, label, extra = '') {
+  checks += 1;
+  if (!cond) {
+    console.error(`FAIL ${checks}: ${label} ${extra}`);
+    process.exitCode = 1;
+    throw new Error(label);
+  }
+  console.log(`ok ${checks} - ${label}`);
+}
+
+const BILL_USB = {
+  stableHardwareId: 'slot-bill', displayName: 'Bill Printer', transport: 'COM',
+  purpose: 'BILL_DOCUMENT', slot: 'BILL', enabled: true, comPort: 'COM3',
+};
+const KOT1_BT = {
+  stableHardwareId: 'slot-kot1', displayName: 'Kitchen 1 KOT Printer', transport: 'BLUETOOTH',
+  purpose: 'KOT_KITCHEN_1', slot: 'KOT1', enabled: true, bluetoothName: 'JP80M_A6CF',
+  comPort: 'COM5', kitchenName: 'Kitchen 1',
+};
+const KOT2_BT = {
+  stableHardwareId: 'slot-kot2', displayName: 'Kitchen 2 KOT Printer', transport: 'BLUETOOTH',
+  purpose: 'KOT_KITCHEN_2', slot: 'KOT2', enabled: true, bluetoothName: 'JP80M_K2',
+  comPort: 'COM6', kitchenName: 'Kitchen 2',
+};
+
+/** Fake driver: connected set + per-slot write behaviour; records deliveries. */
+function fakeDriver({ connected = [], writeBehaviour = {} } = {}) {
+  const delivered = []; // {slot, bytes}
+  const attempts = [];
+  return {
+    delivered,
+    attempts,
+    async probe(printer) {
+      return connected.includes(printer.slot)
+        ? { connected: true }
+        : { connected: false, reason: `PORT_UNAVAILABLE:${printer.comPort}` };
+    },
+    async write(printer, payload) {
+      attempts.push(printer.slot);
+      const behaviour = writeBehaviour[printer.slot] || 'ok';
+      if (behaviour === 'not-sent') {
+        const err = new Error(`ENOENT: no such device ${printer.comPort}`);
+        err.code = 'ENOENT';
+        throw err;
+      }
+      if (behaviour === 'unknown') {
+        delivered.push({ slot: printer.slot, bytes: payload.length, partial: true });
+        throw new PrintWriteError('COM_WRITE_FAILED', 'COM_WRITE_FAILED: partial', 'UNKNOWN');
+      }
+      delivered.push({ slot: printer.slot, bytes: payload.length });
+    },
+  };
+}
+
+async function manager(driver, { fallbackEnabled = true, printers = [BILL_USB, KOT1_BT, KOT2_BT] } = {}) {
+  const m = new PrinterTransportManager({ driver, fallbackEnabled });
+  for (const p of printers) {
+    const reg = m.registerPrinter({ ...p });
+    if (!reg.ok) throw new Error(`register ${p.slot}: ${reg.message}`);
+  }
+  await m.probeAll();
+  return m;
+}
+
+const payload = Buffer.from('TEST PAYLOAD\n');
+
+/* 1. Owner slot connected -> prints there, no fallback, other untouched */
+{
+  const driver = fakeDriver({ connected: ['BILL', 'KOT1'] });
+  const m = await manager(driver);
+  const r = await m.printWithFallback('BILL', payload);
+  ok(r.slot === 'BILL' && r.fallbackUsed === false && driver.delivered.length === 1
+    && driver.delivered[0].slot === 'BILL', 'Bill owner slot (USB) connected: wahi print, fallback nahi');
+  const r2 = await m.printWithFallback('KOT', payload, { kitchenName: 'Kitchen 1' });
+  ok(r2.slot === 'KOT1' && r2.fallbackUsed === false, 'KOT owner slot (Bluetooth) connected: wahi print');
+}
+
+/* 2. Bill USB off -> Bill prints on Bluetooth KOT printer (FALLBACK) */
+{
+  const driver = fakeDriver({ connected: ['KOT1'] });
+  const m = await manager(driver);
+  const r = await m.printWithFallback('BILL', payload);
+  ok(r.slot === 'KOT1' && r.fallbackUsed === true && r.preferredSlot === 'BILL'
+    && r.printerLabel.includes('Bluetooth') && driver.delivered.length === 1,
+    'Bill USB band: Bill Bluetooth printer par FALLBACK print', JSON.stringify(r));
+  ok(r.unavailable.some((u) => u.slot === 'BILL'), 'fallback wajah record: Bill slot unavailable');
+}
+
+/* 3. KOT Bluetooth off -> KOT prints on USB Bill printer (FALLBACK) */
+{
+  const driver = fakeDriver({ connected: ['BILL'] });
+  const m = await manager(driver);
+  const r = await m.printWithFallback('KOT', payload, { kitchenName: 'Kitchen 1' });
+  ok(r.slot === 'BILL' && r.fallbackUsed === true && r.preferredSlot === 'KOT1'
+    && r.printerLabel.includes('USB'), 'KOT Bluetooth band: KOT USB printer par FALLBACK print');
+}
+
+/* 4. Kitchen 2 KOT: KOT2 first, then KOT1, then Bill */
+{
+  const driver = fakeDriver({ connected: ['BILL', 'KOT1'] });
+  const m = await manager(driver);
+  const route = m.resolvePrintRoute('KOT', undefined, 'Kitchen 2');
+  ok(route.preferredSlot === 'KOT2' && route.candidates.map((c) => c.slot).join(',') === 'KOT1,BILL',
+    'Kitchen 2 band: fallback tartib KOT1 phir Bill', JSON.stringify(route.candidates.map((c) => c.slot)));
+  const r = await m.printWithFallback('KOT', payload, { kitchenName: 'Kitchen 2' });
+  ok(r.slot === 'KOT1' && r.fallbackUsed === true, 'Kitchen 2 KOT, Kitchen 1 printer par fallback');
+}
+
+/* 5. Fallback OFF: owner slot down -> nothing prints elsewhere */
+{
+  const driver = fakeDriver({ connected: ['KOT1'] });
+  const m = await manager(driver, { fallbackEnabled: false });
+  let err = null;
+  try { await m.printWithFallback('BILL', payload); } catch (e) { err = e; }
+  ok(err instanceof PrintWriteError && err.outcome === 'NOT_SENT' && driver.delivered.length === 0
+    && driver.attempts.length === 0, 'Fallback OFF: Bill band to KOT printer par print NAHI, job queue mein');
+  ok(m.findConnectedAuthorizedPrinter('BILL') === null, 'Fallback OFF: findConnectedAuthorizedPrinter null');
+}
+
+/* 6. Owner slot looks connected but write cannot open (NOT_SENT) -> fallback once */
+{
+  const driver = fakeDriver({ connected: ['BILL', 'KOT1'], writeBehaviour: { BILL: 'not-sent' } });
+  const m = await manager(driver);
+  const r = await m.printWithFallback('BILL', payload);
+  ok(r.slot === 'KOT1' && r.fallbackUsed === true && driver.delivered.length === 1
+    && r.attempts.length === 2 && r.attempts[0].outcome === 'NOT_SENT'
+    && r.attempts[1].outcome === 'PRINTED',
+    'Bill port khula nahi (NOT_SENT): fallback par ek hi full print, duplicate nahi');
+}
+
+/* 7. Partial/UNKNOWN write -> NO full reprint on another printer */
+{
+  const driver = fakeDriver({ connected: ['BILL', 'KOT1'], writeBehaviour: { BILL: 'unknown' } });
+  const m = await manager(driver);
+  let err = null;
+  try { await m.printWithFallback('BILL', payload); } catch (e) { err = e; }
+  ok(err instanceof PrintWriteError && err.outcome === 'UNKNOWN'
+    && driver.attempts.join(',') === 'BILL' && driver.delivered.length === 1,
+    'Aadha print/UNKNOWN: doosre printer par dobara poora NAHI bheja (duplicate rok)');
+}
+
+/* 8. Every printer NOT_SENT -> error NOT_SENT, nothing delivered, safe retry */
+{
+  const driver = fakeDriver({
+    connected: ['BILL', 'KOT1'],
+    writeBehaviour: { BILL: 'not-sent', KOT1: 'not-sent' },
+  });
+  const m = await manager(driver);
+  let err = null;
+  try { await m.printWithFallback('BILL', payload); } catch (e) { err = e; }
+  ok(err?.outcome === 'NOT_SENT' && driver.delivered.length === 0 && err.attempts.length === 2,
+    'Sab NOT_SENT: kuch print nahi, job dobara try ke liye mehfooz');
+}
+
+/* 9. Same physical device on Bill+KOT1 slots is not its own fallback */
+{
+  const sameDeviceKot = { ...KOT1_BT, transport: 'COM', bluetoothName: '', comPort: 'COM3' };
+  const driver = fakeDriver({ connected: ['BILL', 'KOT1'] });
+  const m = await manager(driver, { printers: [BILL_USB, sameDeviceKot] });
+  const route = m.resolvePrintRoute('BILL');
+  ok(route.candidates.length === 1 && route.candidates[0].slot === 'BILL',
+    'Ek hi device do slots par: fallback candidate duplicate nahi banta');
+}
+
+/* 10. Slot turned OFF by owner -> fallback still applies; test-print style preferred slot */
+{
+  const driver = fakeDriver({ connected: ['KOT1'] });
+  const m = await manager(driver, {
+    printers: [{ ...BILL_USB, enabled: false }, KOT1_BT],
+  });
+  const r = await m.printWithFallback('DOCUMENT', payload, { preferredSlot: 'BILL' });
+  ok(r.slot === 'KOT1' && r.fallbackUsed === true, 'Bill slot OFF: test print/document fallback par gaya');
+}
+
+/* 11. Disk queue outcome recording */
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zb-fallback-queue-'));
+  const q = new DurableDiskQueue(dir);
+  const enq = q.enqueue({
+    tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'KOT',
+    sourceId: 'order-1', payloadBase64: payload.toString('base64'),
+  });
+  q.markSending(enq.job.id);
+  q.markSendIntent(enq.job.id);
+  q.markAcked(enq.job.id, {
+    preferredSlot: 'KOT1', printedSlot: 'BILL',
+    printedPrinter: 'Bill Printer (USB COM3)', fallbackUsed: true,
+    printAttempts: [{ slot: 'BILL', printerLabel: 'Bill Printer (USB COM3)', isFallback: true, outcome: 'PRINTED', at: new Date().toISOString() }],
+  });
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'print-queue-state.json'), 'utf8')).jobs[0];
+  ok(saved.state === 'ACKED' && saved.printedSlot === 'BILL' && saved.fallbackUsed === true
+    && saved.preferredSlot === 'KOT1', 'Job record disk par: printed printer + FALLBACK save');
+
+  const enq2 = q.enqueue({
+    tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL',
+    sourceId: 'order-2', payloadBase64: payload.toString('base64'),
+  });
+  q.markSending(enq2.job.id);
+  q.markSendIntent(enq2.job.id);
+  const requeued = q.markFailedOrUnknown(enq2.job.id, 'no printer', { outcome: 'NOT_SENT', retryBackoffMs: 0 });
+  ok(requeued.state === 'QUEUED' && !requeued.sendIntentAt && q.getQueuedJobs().some((j) => j.id === enq2.job.id),
+    'NOT_SENT job wapas QUEUED (send intent saaf, restart par UNKNOWN nahi)');
+  q.markSending(enq2.job.id);
+  q.markSendIntent(enq2.job.id);
+  const unknown = q.markFailedOrUnknown(enq2.job.id, 'partial', { outcome: 'UNKNOWN' });
+  ok(unknown.state === 'UNKNOWN' && !q.getQueuedJobs().some((j) => j.id === enq2.job.id),
+    'UNKNOWN job dobara queue mein nahi aata (auto-reprint band)');
+}
+
+/* 12. Cloud drain end-to-end: Edge/cloud KOT falls back to USB, ACK + log */
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zb-fallback-drain-'));
+  const q = new DurableDiskQueue(dir);
+  const driver = fakeDriver({ connected: ['BILL'] }); // KOT Bluetooth band, USB chal raha
+  const m = await manager(driver);
+  const logs = [];
+  const cloudCalls = [];
+  const worker = new CloudRelayAndQueueWorker(
+    {
+      cloudBaseUrl: 'http://cloud.test', tenantId: 't', branchId: 'b', stationId: 's',
+      agentToken: 'x', agentVersion: '1.2.1', log: (msg) => logs.push(msg),
+      fetchImpl: async (url, opts) => {
+        cloudCalls.push({ url: String(url), body: JSON.parse(opts.body || '{}') });
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    },
+    q, m
+  );
+  const enq = q.enqueue({
+    cloudJobId: 'cj-1', cloudLeaseToken: 'lease-1', tenantId: 't', branchId: 'b',
+    origin: 'CLOUD', documentType: 'KOT', sourceId: 'order-9', kitchenName: 'Kitchen 1',
+    payloadBase64: payload.toString('base64'),
+  });
+  const drained = await worker.drainDiskQueue();
+  const job = q.listJobs().find((j) => j.id === enq.job.id);
+  ok(drained.printed === 1 && job.state === 'ACKED' && job.printedSlot === 'BILL'
+    && job.fallbackUsed === true && job.preferredSlot === 'KOT1',
+    'Cloud KOT job USB par FALLBACK print + job record', JSON.stringify(job));
+  ok(logs.some((l) => l.includes('FALLBACK') && l.includes('Bill Printer')),
+    'Log mein saaf FALLBACK + printer naam', logs.join(' | '));
+  const ack = cloudCalls.find((c) => c.url.endsWith('/ack'));
+  ok(!!ack && ack.body.fallbackUsed === true && ack.body.printedSlot === 'BILL',
+    'Cloud ACK mein fallbackUsed + printedSlot gaya');
+}
+
+/* 13. Cloud drain UNKNOWN: no fallback reprint, job UNKNOWN, cloud fail uncertain */
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zb-fallback-unknown-'));
+  const q = new DurableDiskQueue(dir);
+  const driver = fakeDriver({ connected: ['BILL', 'KOT1'], writeBehaviour: { KOT1: 'unknown' } });
+  const m = await manager(driver);
+  const logs = [];
+  const cloudCalls = [];
+  const worker = new CloudRelayAndQueueWorker(
+    {
+      cloudBaseUrl: 'http://cloud.test', tenantId: 't', branchId: 'b', stationId: 's',
+      agentToken: 'x', agentVersion: '1.2.1', log: (msg) => logs.push(msg),
+      fetchImpl: async (url, opts) => {
+        cloudCalls.push({ url: String(url), body: JSON.parse(opts.body || '{}') });
+        return { ok: true, status: 200, json: async () => ({}) };
+      },
+    },
+    q, m
+  );
+  const enq = q.enqueue({
+    cloudJobId: 'cj-2', cloudLeaseToken: 'lease-2', tenantId: 't', branchId: 'b',
+    origin: 'LOCAL_LAN', documentType: 'KOT', sourceId: 'edge-order-1', kitchenName: 'Kitchen 1',
+    payloadBase64: payload.toString('base64'),
+  });
+  const drained = await worker.drainDiskQueue();
+  const job = q.listJobs().find((j) => j.id === enq.job.id);
+  ok(drained.printed === 0 && job.state === 'UNKNOWN' && driver.attempts.join(',') === 'KOT1',
+    'Edge/LAN KOT aadha print: USB par dobara NAHI, job UNKNOWN');
+  ok(logs.some((l) => l.includes('UNKNOWN') && l.includes('NOT resent')),
+    'Log mein UNKNOWN + dobara nahi bheja saaf likha');
+}
+
+/* 14. Fallback printer stale-disconnected at resolve, revealed by re-probe after NOT_SENT */
+{
+  let kotConnected = false;
+  const delivered = [];
+  const driver = {
+    delivered,
+    async probe(printer) {
+      const on = printer.slot === 'BILL' || (printer.slot === 'KOT1' && kotConnected);
+      return on ? { connected: true } : { connected: false, reason: 'PORT_UNAVAILABLE' };
+    },
+    async write(printer, payload) {
+      if (printer.slot === 'BILL') {
+        kotConnected = true; // Bluetooth printer wapas aa gaya
+        const err = new Error('ENOENT: COM3 gone'); err.code = 'ENOENT'; throw err;
+      }
+      delivered.push(printer.slot);
+    },
+  };
+  const m = await manager(driver);
+  const r = await m.printWithFallback('BILL', payload);
+  ok(r.slot === 'KOT1' && r.fallbackUsed === true && delivered.join(',') === 'KOT1',
+    'Fallback printer pehle stale-off tha, re-probe ke baad wahi print hua');
+}
+
+/* 15. KOT kitchen name kisi slot se match nahi: print hoga lekin FALLBACK mark */
+{
+  const driver = fakeDriver({ connected: ['KOT1'] });
+  const m = await manager(driver);
+  const r = await m.printWithFallback('KOT', payload, { kitchenName: 'Tandoor' });
+  ok(r.slot === 'KOT1' && r.fallbackUsed === true,
+    'Kitchen name unmatched KOT: print hua, FALLBACK saaf mark (normal route ka jhoota dawa nahi)');
+  const offDriver = fakeDriver({ connected: ['KOT1'] });
+  const mOff = await manager(offDriver, { fallbackEnabled: false });
+  let err = null;
+  try { await mOff.printWithFallback('KOT', payload, { kitchenName: 'Tandoor' }); } catch (e) { err = e; }
+  ok(err?.outcome === 'NOT_SENT' && offDriver.delivered.length === 0,
+    'Fallback OFF + kitchen unmatched: KOT queue mein, galat kitchen mein print nahi');
+}
+
+console.log(`\nFALLBACK TEST PASS: ${checks} checks.`);

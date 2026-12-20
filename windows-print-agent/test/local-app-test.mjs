@@ -1,0 +1,71 @@
+/**
+ * Local app design acceptance (owner order 2026-12-19): the local
+ * design must match the main system — same login screen, same
+ * order-booker headline, same brand tokens. Also proves the inline
+ * page script parses (a quoting error once killed every GUI button)
+ * and no Roman-Urdu helper copy remains in the product UI.
+ *
+ *   npm run build && npm run test:local
+ */
+import assert from 'node:assert';
+import { localAppHtml, localAppManifest, LOCAL_APP_ICON_SVG } from '../dist/local-app.js';
+
+let checks = 0;
+function ok(cond, label) {
+  checks += 1;
+  assert.ok(cond, label);
+  console.log(`ok ${checks} - ${label}`);
+}
+
+const html = localAppHtml('');
+const manifest = localAppManifest('');
+
+// Headline: identical to the main Waiter workspace command bar.
+ok(html.includes('<h1>Zill Bill Waiter Pro'), 'headline is Zill Bill Waiter Pro');
+ok(html.includes('Order View'), 'Order View button like main header');
+ok(html.includes('Edge Hub Running'), 'Edge Hub status badge in header');
+ok(html.includes('Order Pad') && html.includes('Checks'), 'tabs named Order Pad / Checks like main');
+
+// Login: same shape as main Staff Terminal login.
+ok(html.includes('Production Branch Terminal'), 'login terminal label like main');
+ok(html.includes('Unlock Staff Terminal'), 'login unlock button like main');
+ok(html.includes('Owner &amp; Manager Workspace'), 'login right panel like main');
+ok(html.includes('Rektrs ID Management Sign-In'), 'login management label like main');
+ok(html.includes('Secure Tenant Workspace · Role-Based Access · Offline Order Queue'), 'login footer like main');
+ok(html.includes("fetch('/edge/menu-snapshot'"), 'login verifies passcode against Edge Hub (no fake PIN)');
+
+// Brand tokens from main index.css.
+for (const token of ['#101820', '#C8F546', '#F7F8F3', '#020617', '#059669', 'Manrope', 'Plus Jakarta Sans']) {
+  ok(html.includes(token), `brand token ${token} present`);
+}
+ok(manifest.theme_color === '#101820' && manifest.background_color === '#F7F8F3', 'manifest brand colours');
+ok(LOCAL_APP_ICON_SVG.includes('#C8F546'), 'icon uses electric lime');
+
+// Professional English only — no Roman-Urdu helper copy in product UI.
+for (const phrase of ['karein', 'bhejein', 'ho gaya', 'nahi hai', 'Cashier PC se', 'Order Bhejein']) {
+  ok(!html.toLowerCase().includes(phrase.toLowerCase()), `no Roman-Urdu copy: ${phrase}`);
+}
+
+// Inline script must parse cleanly (GUI quoting-error lesson).
+const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
+new Function(script);
+ok(true, 'inline page script parses');
+
+// Order/payment wiring unchanged.
+ok(html.includes("api('/edge/orders'"), 'order intake endpoint kept');
+ok(html.includes("'/pay'"), 'pay endpoint kept');
+ok(html.includes('idempotencyKey'), 'pay idempotency kept');
+ok(html.includes('pendingUuid'), 'order UUID dedupe kept');
+
+// P04 ek screen Online/Local: badge dynamic, snapshot age + warning.
+ok(html.includes('id="modeBadge"'), 'P04 mode badge present');
+ok(html.includes("api('/edge/health')"), 'P04 badge polls Edge health truth');
+ok(html.includes('Online · Edge Hub Running'), 'P04 Online badge text');
+ok(html.includes('Local · Edge Hub Running'), 'P04 Local badge text');
+ok(html.includes('pending sync'), 'P04 Local badge shows pending sync count');
+ok(html.includes('menu snapshot '), 'P04 snapshot age shown on menu');
+ok(html.includes('id="snapshotWarn"'), 'P04 snapshot warning element');
+ok(html.includes('orders still work, but prices may have changed'), 'P04 stale snapshot warning, ordering not blocked');
+ok(html.includes('24 * 60 * 60'), 'P04 stale threshold 24 hours');
+
+console.log(`local-app-test: ${checks} checks PASS`);

@@ -9,6 +9,10 @@
  *   - Any job stuck in CLAIMED/SENDING WITHOUT sendIntentAt -> QUEUED (safe retry).
  * - Deduplication index by idempotencyKey ensures a KOT printed over local Wi-Fi
  *   while internet is off will NEVER print a second time when cloud reconnects.
+ * - Printer Fallback outcome is recorded on the job (preferred slot, actual
+ *   printed slot/printer, fallback used, per-printer attempts). A provably
+ *   NOT_SENT failure requeues with backoff; a possibly-partial UNKNOWN
+ *   outcome never auto-reprints on any printer.
  * - Disk-full (ENOSPC) returns clean error without corrupting existing state.
  */
 
@@ -19,6 +23,15 @@ import type { AgentDocumentType } from './routing-policy.js';
 
 export type LocalJobState = 'QUEUED' | 'SENDING' | 'ACKED' | 'FAILED' | 'UNKNOWN';
 export type LocalJobOrigin = 'CLOUD' | 'LOCAL_LAN';
+
+export interface PrintAttemptRecord {
+  slot: string;
+  printerLabel: string;
+  isFallback: boolean;
+  outcome: 'PRINTED' | 'NOT_SENT' | 'UNKNOWN';
+  error?: string;
+  at: string;
+}
 
 export interface LocalDurablePrintJob {
   id: string;
@@ -38,6 +51,15 @@ export interface LocalDurablePrintJob {
   copyNumber: number;
   state: LocalJobState;
   attempts: number;
+  /** Owner-assigned slot the job belongs to (BILL / KOT1 / KOT2). */
+  preferredSlot?: string;
+  /** Slot/printer that actually printed (differs when fallback was used). */
+  printedSlot?: string;
+  printedPrinter?: string;
+  fallbackUsed?: boolean;
+  printAttempts?: PrintAttemptRecord[];
+  /** Earliest retry time after a NOT_SENT failure (backoff). */
+  nextAttemptAt?: string;
   sendIntentAt?: string;
   ackedAt?: string;
   syncedToCloud: boolean;
@@ -225,7 +247,10 @@ export class DurableDiskQueue {
   }
 
   getQueuedJobs(): LocalDurablePrintJob[] {
-    return this.jobs.filter((j) => j.state === 'QUEUED');
+    const now = Date.now();
+    return this.jobs.filter(
+      (j) => j.state === 'QUEUED' && (!j.nextAttemptAt || Date.parse(j.nextAttemptAt) <= now)
+    );
   }
 
   getUnsyncedLocalAckedJobs(): LocalDurablePrintJob[] {
@@ -251,21 +276,71 @@ export class DurableDiskQueue {
     return job;
   }
 
-  markAcked(jobId: string): LocalDurablePrintJob | null {
+  markAcked(
+    jobId: string,
+    outcome?: {
+      preferredSlot?: string;
+      printedSlot?: string;
+      printedPrinter?: string;
+      fallbackUsed?: boolean;
+      printAttempts?: PrintAttemptRecord[];
+    }
+  ): LocalDurablePrintJob | null {
     const job = this.jobs.find((j) => j.id === jobId);
     if (!job) return null;
     job.state = 'ACKED';
     job.ackedAt = new Date().toISOString();
     job.updatedAt = job.ackedAt;
+    if (outcome) {
+      job.preferredSlot = outcome.preferredSlot;
+      job.printedSlot = outcome.printedSlot;
+      job.printedPrinter = outcome.printedPrinter;
+      job.fallbackUsed = outcome.fallbackUsed === true;
+      job.printAttempts = outcome.printAttempts;
+    }
+    job.nextAttemptAt = undefined;
+    job.lastError = undefined;
     this.persist();
     return job;
   }
 
-  markFailedOrUnknown(jobId: string, errorMessage: string): LocalDurablePrintJob | null {
+  /**
+   * Records a failed print attempt.
+   * - outcome NOT_SENT (provably nothing printed): job returns to QUEUED
+   *   with a short backoff and send intent cleared, so a restart or the
+   *   next drain may safely retry (owner slot first, fallback if ON).
+   * - outcome UNKNOWN (possibly partial print): job stays UNKNOWN and is
+   *   never auto-reprinted on any printer; operator verifies the paper.
+   * Without an explicit outcome the previous behaviour is kept
+   * (send intent recorded -> UNKNOWN, otherwise QUEUED).
+   */
+  markFailedOrUnknown(
+    jobId: string,
+    errorMessage: string,
+    outcome?: {
+      outcome?: 'NOT_SENT' | 'UNKNOWN';
+      preferredSlot?: string;
+      fallbackUsed?: boolean;
+      printAttempts?: PrintAttemptRecord[];
+      retryBackoffMs?: number;
+    }
+  ): LocalDurablePrintJob | null {
     const job = this.jobs.find((j) => j.id === jobId);
     if (!job) return null;
     job.lastError = errorMessage;
-    job.state = job.sendIntentAt ? 'UNKNOWN' : 'QUEUED';
+    if (outcome?.preferredSlot) job.preferredSlot = outcome.preferredSlot;
+    if (outcome?.printAttempts) job.printAttempts = outcome.printAttempts;
+    if (outcome?.fallbackUsed !== undefined) job.fallbackUsed = outcome.fallbackUsed;
+    const result = outcome?.outcome ?? (job.sendIntentAt ? 'UNKNOWN' : 'NOT_SENT');
+    if (result === 'NOT_SENT') {
+      job.state = 'QUEUED';
+      job.sendIntentAt = undefined;
+      const backoffMs = outcome?.retryBackoffMs ?? 5_000;
+      job.nextAttemptAt = new Date(Date.now() + backoffMs).toISOString();
+    } else {
+      job.state = 'UNKNOWN';
+      job.nextAttemptAt = undefined;
+    }
     job.updatedAt = new Date().toISOString();
     this.persist();
     return job;

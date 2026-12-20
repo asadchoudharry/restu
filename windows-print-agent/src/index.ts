@@ -5,23 +5,94 @@
  * Features:
  * - Single-instance lockfile guard (prevents two agents from racing over COM/Bluetooth ports).
  * - Windows DPAPI secret storage for agentToken & lanSharedSecret (via ProtectedData CurrentUser scope).
- * - Persistent Bluetooth (JP80M_A6CF) and USB/COM transport manager with auto-reconnect.
+ * - Owner-assigned printer slots (Bill, Kitchen 1 KOT, Kitchen 2 KOT; USB/Bluetooth/LAN) transport manager with auto-reconnect.
+ * - Printer Fallback (v1.2.1, owner order 2026-12-18 18:46 PKT, default
+ *   ON, GUI ON/OFF saved in config): owner slot first; if that printer is
+ *   off/not found the job prints on another available printer (Bill on
+ *   Bluetooth, KOT on USB included), clearly marked FALLBACK in job/log/GUI.
+ *   A possibly-partial print is never resent in full to another printer.
  * - Authenticated private-LAN-only intake server for offline waiter mobile KOT printing.
  * - Outbound TLS cloud polling and heartbeat mirroring.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { CloudRelayAndQueueWorker } from './cloud-poller.js';
 import { DurableDiskQueue } from './disk-queue.js';
 import { LocalLanIntakeServer } from './lan-server.js';
-import type { AgentPrinterDescriptor } from './routing-policy.js';
-import { PrinterTransportManager } from './transports.js';
+import {
+  describePrinter,
+  duplicateDeviceWarnings,
+  purposeForSlot,
+  slotOfPrinter,
+  validateAgentPrinterBinding,
+  type AgentPrinterDescriptor,
+  type AgentPrinterSlot,
+  type AgentTransportType,
+} from './routing-policy.js';
+import { PrinterTransportManager, PrintWriteError } from './transports.js';
+import { GuiServer, type GuiController, type GuiStatus } from './gui.js';
+import { deriveEdgeDeviceToken, EdgeHubStore, EdgeSyncWorker } from './edge-hub.js';
+import { createRequire } from 'node:module';
+
+/** QR SVG for the waiter-mobile local link (qrcode, MIT). */
+async function qrSvgFor(url: string): Promise<string> {
+  try {
+    let req: ReturnType<typeof createRequire>;
+    try { req = createRequire(import.meta.url); }
+    catch { req = createRequire(path.join(process.cwd(), 'qr-anchor.cjs')); }
+    // Core + SVG renderer directly (avoids the PNG renderer dep chain).
+    const core = req('qrcode/lib/core/qrcode') as {
+      create: (text: string, opts: Record<string, unknown>) => unknown;
+    };
+    const svg = req('qrcode/lib/renderer/svg') as {
+      render: (qr: unknown, opts: Record<string, unknown>) => string;
+    };
+    return svg.render(core.create(url, { errorCorrectionLevel: 'M' }), { margin: 1, width: 190 });
+  } catch {
+    return '';
+  }
+}
+import { runDeviceAction, runDeviceCheck, type DeviceAction, type DeviceCheckReport } from './device-check.js';
+import {
+  comPortForBluetoothName,
+  discoverPrinters,
+  type PrinterDiscovery,
+} from './printer-discovery.js';
+import {
+  connectorHealth,
+  printerIdentity,
+  remapBluetoothPorts,
+  setupGate,
+  type ConnectorHealth,
+  type TestPrintRecords,
+} from './connector-health.js';
+import {
+  MdnsResponder,
+  evaluateDhcpCheck,
+  localNamesFor,
+  macForIp,
+  parseIpconfigDhcp,
+  stableLocalName,
+  type DhcpCheck,
+  type DhcpInfo,
+} from './lan-identity.js';
+import {
+  checkForUpdate,
+  downloadAndStageUpdate,
+  readPreviousInstaller,
+  readStagedUpdate,
+  rememberCurrentInstaller,
+  updaterScript,
+  type StagedUpdate,
+  type UpdateInfo,
+} from './auto-update.js';
 
 export const AGENT_PUBLISHER = 'Rektrs (Private) Limited';
-export const AGENT_VERSION = '1.0.0';
+export const AGENT_VERSION = '1.3.2';
 
 export interface StoredAgentConfig {
   cloudBaseUrl: string;
@@ -31,9 +102,30 @@ export interface StoredAgentConfig {
   stationName: string;
   lanBindHost: string;
   lanPort: number;
+  /** P06: previous LAN IP, to prove whether the router reservation held. */
+  previousLanIp?: string;
+  /** Printer Fallback ON/OFF (GUI setting). Undefined in old configs = ON. */
+  printerFallbackEnabled?: boolean;
   printers: AgentPrinterDescriptor[];
+  /** P05 test-print gate: pass record per slot, void when device changes. */
+  testPrintPassed?: TestPrintRecords;
   agentTokenProtected: string;
   lanSharedSecretProtected: string;
+}
+
+/** P08 station identity: one persistent id per PC, survives reinstall. */
+export function machineIdentity(dataDir = getAgentDataDir()): { machineId: string; hostname: string } {
+  const file = path.join(dataDir, 'machine-id.txt');
+  let machineId = '';
+  try { machineId = fs.readFileSync(file, 'utf8').trim(); } catch { /* first run */ }
+  if (!/^[A-Za-z0-9-]{8,128}$/.test(machineId)) {
+    machineId = crypto.randomUUID();
+    try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(file, machineId, 'utf8');
+    } catch { /* identity still sent this run */ }
+  }
+  return { machineId, hostname: os.hostname() };
 }
 
 export function getAgentDataDir(): string {
@@ -47,43 +139,33 @@ export function getAgentDataDir(): string {
 }
 
 /**
- * Encrypts a secret using Windows DPAPI (CurrentUser scope) on win32.
+ * P05: DPAPI secret storage is async only. The old synchronous
+ * PowerShell calls (spawnSync ETIMEDOUT) blocked every service and
+ * are deleted — one slow call must never stop the agent.
  */
-export function protectSecret(plaintext: string): string {
-  if (process.platform === 'win32') {
-    const script = `
-      Add-Type -AssemblyName System.Security;
-      $bytes = [System.Text.Encoding]::UTF8.GetBytes($env:ZB_SECRET_IN);
-      $enc = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser);
-      [Convert]::ToBase64String($enc)
-    `;
-    const out = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      env: { ...process.env, ZB_SECRET_IN: plaintext },
-      encoding: 'utf8',
-    }).trim();
-    return `dpapi:${out}`;
-  }
-  return `plain-dev:${Buffer.from(plaintext, 'utf8').toString('base64')}`;
+const secretCache = new Map<string,string>();
+function runPowerShellAsync(script: string, input: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile('powershell.exe', ['-NoProfile','-NonInteractive','-Command',script],
+      { env:{...process.env, ZB_SECRET_IN:input}, encoding:'utf8', windowsHide:true, timeout:20000 },
+      (err, stdout) => err ? reject(err) : resolve(String(stdout||'').trim()));
+  });
 }
-
-export function unprotectSecret(protectedValue: string): string {
-  if (protectedValue.startsWith('dpapi:') && process.platform === 'win32') {
-    const b64 = protectedValue.slice('dpapi:'.length);
-    const script = `
-      Add-Type -AssemblyName System.Security;
-      $enc = [Convert]::FromBase64String($env:ZB_SECRET_IN);
-      $dec = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser);
-      [System.Text.Encoding]::UTF8.GetString($dec)
-    `;
-    return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-      env: { ...process.env, ZB_SECRET_IN: b64 },
-      encoding: 'utf8',
-    });
-  }
-  if (protectedValue.startsWith('plain-dev:')) {
-    return Buffer.from(protectedValue.slice('plain-dev:'.length), 'base64').toString('utf8');
-  }
-  return protectedValue;
+export async function protectSecretAsync(plaintext: string): Promise<string> {
+  if (process.platform !== 'win32') { const v=`plain-dev:${Buffer.from(plaintext,'utf8').toString('base64')}`; secretCache.set(v,plaintext); return v; }
+  const script = "Add-Type -AssemblyName System.Security; $bytes=[System.Text.Encoding]::UTF8.GetBytes($env:ZB_SECRET_IN); $enc=[System.Security.Cryptography.ProtectedData]::Protect($bytes,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); [Convert]::ToBase64String($enc)";
+  const out = await runPowerShellAsync(script, plaintext);
+  const value = `dpapi:${out}`; secretCache.set(value, plaintext); return value;
+}
+export async function unprotectSecretAsync(protectedValue: string): Promise<string> {
+  const cached = secretCache.get(protectedValue); if (cached !== undefined) return cached;
+  if (!(protectedValue.startsWith('dpapi:') && process.platform === 'win32')) { const v=protectedValue.startsWith('plain-dev:')?Buffer.from(protectedValue.slice(10),'base64').toString('utf8'):protectedValue; secretCache.set(protectedValue,v); return v; }
+  const script = "Add-Type -AssemblyName System.Security; $enc=[Convert]::FromBase64String($env:ZB_SECRET_IN); $dec=[System.Security.Cryptography.ProtectedData]::Unprotect($enc,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); [System.Text.Encoding]::UTF8.GetString($dec)";
+  const out = await runPowerShellAsync(script, protectedValue.slice(6));
+  secretCache.set(protectedValue, out); return out;
+}
+export function cachedSecret(protectedValue: string): string {
+  return secretCache.get(protectedValue) ?? (protectedValue.startsWith('plain-dev:') ? Buffer.from(protectedValue.slice(10),'base64').toString('utf8') : '');
 }
 
 export function acquireSingleInstanceLock(dataDir: string): () => void {
@@ -134,35 +216,179 @@ function argValue(args: string[], name: string): string {
  * Usage:
  *   node dist/index.js enroll --url https://<tenant>.zillbill.com --code ZB-XXXXXXXX \
  *     --usb-com COM3 --kot-com COM5 --lan-host 192.168.1.50
- * --usb-com: attached USB/COM receipt printer (bill/Z/documents primary).
- * --kot-com: outgoing Bluetooth COM port paired to the kitchen printer (KOT primary).
- * --kot-name: kitchen Bluetooth printer name (default JP80M_A6CF; admin-saved naam dein).
- * Printer fallback setting cloud se sync hoti hai (default ON).
+ * --usb-com: Bill slot printer COM port (owner can change slot assignment later in the application window).
+ * --kot-com: Kitchen 1 KOT slot printer COM port (owner can change it later in the application window).
  */
-async function enroll(args: string[]): Promise<void> {
-  const cloudBaseUrl = argValue(args, '--url').replace(/\/+$/, '');
-  const code = argValue(args, '--code').trim().toUpperCase();
-  const usbCom = argValue(args, '--usb-com').trim().toUpperCase();
-  const kotCom = argValue(args, '--kot-com').trim().toUpperCase();
-  const lanHost = argValue(args, '--lan-host').trim();
-  const kotName = argValue(args, '--kot-name').trim() || 'JP80M_A6CF';
-  if (!cloudBaseUrl || !code || !usbCom || !kotCom || !lanHost) {
-    console.error('Usage: node dist/index.js enroll --url https://<tenant>.zillbill.com --code ZB-XXXXXXXX --usb-com COM3 --kot-com COM5 --lan-host 192.168.1.50');
-    process.exit(2);
+export function detectLanIpv4(): string {
+  const nets = os.networkInterfaces();
+  const candidates: string[] = [];
+  for (const list of Object.values(nets)) {
+    for (const n of list || []) {
+      if (n.family === 'IPv4' && !n.internal) candidates.push(n.address);
+    }
   }
-  // Tenant is resolved server-side from the x-rektrs-tenant header (the
-  // cashier PC has no browser cookie); derive the slug from the tenant
-  // subdomain, e.g. https://sarayenawab.zillbill.com -> sarayenawab.
+  const score = (ip: string) => ip.startsWith('192.168.') ? 0 : ip.startsWith('10.') ? 1 : /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ? 2 : 3;
+  candidates.sort((a, b) => score(a) - score(b));
+  return candidates[0] || '';
+}
+
+function normalizeTenantUrl(raw: string): string {
+  let url = (raw || '').trim().replace(/\s+/g, '');
+  if (!url) url = 'https://sarayenawab.zillbill.com';
+  if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
+  let parsed: URL;
+  try { parsed = new URL(url); } catch {
+    throw new Error('Tenant URL ghalat hai. Misal: https://sarayenawab.zillbill.com');
+  }
+  return parsed.origin;
+}
+
+
+interface EnrollSlotInput {
+  slot?: string; auto?: boolean; enabled?: boolean;
+  transport?: string; comPort?: string; deviceName?: string;
+}
+
+/**
+ * Teen slots (Bill / Kitchen 1 / Kitchen 2) enrollment par bhi hamesha
+ * bante hain. "Select Automatically" system se fetch kiye hue asal
+ * devices mein se chun leta hai: Bill pehle USB, Kitchen slots pehle
+ * paired Bluetooth naam se. Ek device do slots ko auto nahi milta —
+ * lekin sirf EK printer ho (single Bluetooth printer setup, Assad
+ * 2026-12-19) to wahi ek printer teenon slots par lagta hai, fallback
+ * ON ke sath saari KOT aur receipt usi par nikalti hain.
+ */
+export async function resolveEnrollPrinters(values: {
+  usbCom?: string; kotCom?: string; kot2Com?: string; slots?: string;
+}): Promise<AgentPrinterDescriptor[]> {
+  let rows: EnrollSlotInput[] = [];
+  if (values.slots) {
+    try { rows = JSON.parse(values.slots) as EnrollSlotInput[]; } catch { rows = []; }
+  }
+  if (!rows.length) {
+    rows = [
+      { slot: 'BILL', transport: 'USB', comPort: values.usbCom || '' },
+      { slot: 'KOT1', transport: 'BLUETOOTH', comPort: values.kotCom || '' },
+      { slot: 'KOT2', transport: 'BLUETOOTH', comPort: values.kot2Com || '' },
+    ];
+  }
+  const discovery = await discoverPrinters();
+  // Single-printer setup: kul ek hi device hai to teenon slots usi par.
+  const allPorts = new Set<string>([
+    ...discovery.bluetoothDevices.filter((d) => d.comPort).map((d) => d.comPort),
+    ...discovery.comPorts.filter((d) => d.kind !== 'BLUETOOTH').map((d) => d.port),
+  ]);
+  const singlePrinter = allPorts.size === 1;
+  const used = new Set<string>();
+  const printers: AgentPrinterDescriptor[] = [];
+  for (const slot of ['BILL', 'KOT1', 'KOT2'] as AgentPrinterSlot[]) {
+    const row = rows.find((r) => String(r.slot || '').toUpperCase() === slot) || {};
+    let transport = String(row.transport || (slot === 'BILL' ? 'USB' : 'BLUETOOTH')).toUpperCase();
+    if (transport === 'COM') transport = 'USB';
+    let deviceName = String(row.deviceName || '').trim();
+    let comPort = String(row.comPort || '').trim().toUpperCase().replace(/\s+/g, '');
+    let enabled = row.enabled !== false;
+
+    if (row.auto) {
+      const bt = discovery.bluetoothDevices.filter((d) => d.comPort && (singlePrinter || !used.has(d.comPort)));
+      const usb = discovery.comPorts.filter((d) => d.kind !== 'BLUETOOTH' && (singlePrinter || !used.has(d.port)));
+      if (slot === 'BILL' && usb.length) {
+        transport = 'USB'; comPort = usb[0].port; deviceName = '';
+      } else if (bt.length) {
+        transport = 'BLUETOOTH'; comPort = bt[0].comPort; deviceName = bt[0].name;
+      } else if (usb.length) {
+        transport = 'USB'; comPort = usb[0].port; deviceName = '';
+      } else {
+        enabled = false; comPort = ''; deviceName = '';
+      }
+    }
+    if (transport === 'BLUETOOTH' && deviceName && !comPort) {
+      comPort = comPortForBluetoothName(discovery, deviceName);
+      if (!comPort && enabled) {
+        throw new Error(
+          'Bluetooth printer "' + deviceName + '" is paired but Windows has not given it a serial port. ' +
+          'Remove the printer in Windows Bluetooth settings, pair it again, then press Refresh Devices and select its name. ' +
+          'The enrollment code has not been used yet.'
+        );
+      }
+    }
+    if (transport === 'BLUETOOTH' && comPort && !deviceName) {
+      deviceName = discovery.comPorts.find((d) => d.port === comPort)?.bluetoothName || '';
+    }
+    if (comPort && !/^COM[0-9]+$/.test(comPort)) {
+      throw new Error(SLOT_TITLES[slot] + ' device is not valid. Select a name from the dropdown or leave Select Automatically.');
+    }
+    if (!comPort) enabled = false;
+    if (enabled && comPort) used.add(comPort);
+    printers.push({
+      stableHardwareId: `slot-${slot.toLowerCase()}`,
+      displayName: SLOT_TITLES[slot],
+      transport: (transport === 'USB' ? 'COM' : transport) as AgentTransportType,
+      purpose: purposeForSlot(slot),
+      slot,
+      enabled,
+      deviceName,
+      bluetoothName: transport === 'BLUETOOTH' ? deviceName : '',
+      comPort,
+      kitchenName: slot === 'BILL' ? '' : (slot === 'KOT1' ? 'Kitchen 1' : 'Kitchen 2'),
+    });
+  }
+  return printers;
+}
+
+async function enrollWithValues(values: {url:string;code:string;usbCom?:string;kotCom?:string;kot2Com?:string;slots?:string;lanHost:string}): Promise<StoredAgentConfig> {
+  const cloudBaseUrl = normalizeTenantUrl(values.url);
+  const code = (values.code || '').trim().toUpperCase().replace(/\s+/g, '');
+  let lanHost = (values.lanHost || '').trim().replace(/\s+/g, '');
+  if (!code) {
+    throw new Error('Enrollment code is empty. In the web app open Hardware & Peripherals > Desktop Print Agent > Generate Enrollment Code, then enter the code here. Codes last 15 minutes.');
+  }
+  if (!/^ZB-[A-Z0-9]{8}$/.test(code)) {
+    throw new Error('Enrollment code format is wrong. Codes look like ZB-XXXXXXXX. Generate a new code in the web app and copy the whole code.');
+  }
+  const enrollPrinters = await resolveEnrollPrinters(values);
+  if (!lanHost) lanHost = detectLanIpv4();
+  if (lanHost && !/^(\d{1,3}\.){3}\d{1,3}$/.test(lanHost)) {
+    throw new Error('LAN IP is not valid: "' + lanHost + '". Example: 192.168.1.33 — or leave it empty and the system will detect it.');
+  }
+  if (!lanHost) lanHost = '127.0.0.1';
+  const localIps = Object.values(os.networkInterfaces()).flatMap((l) => (l || []).map((n) => n.address));
+  if (lanHost !== '127.0.0.1' && !localIps.includes(lanHost)) {
+    const detected = detectLanIpv4();
+    if (detected) lanHost = detected;
+  }
   const tenantSlug = new URL(cloudBaseUrl).hostname.split('.')[0];
-  const res = await fetch(`${cloudBaseUrl}/api/v1/agents/enroll`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-rektrs-tenant': tenantSlug },
-    body: JSON.stringify({ enrollmentCode: code, agentVersion: AGENT_VERSION, osPlatform: process.platform }),
-  });
+  let res: Response | null = null;
+  let lastStatus = 0;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      res = await fetch(`${cloudBaseUrl}/api/v1/agents/enroll`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-rektrs-tenant': tenantSlug },
+        body: JSON.stringify({ enrollmentCode: code, agentVersion: AGENT_VERSION, osPlatform: process.platform, ...machineIdentity() }),
+        signal: AbortSignal.timeout(30000),
+      });
+      lastStatus = res.status;
+      if (res.status !== 502 && res.status !== 503 && res.status !== 504) break;
+    } catch {
+      res = null;
+      lastStatus = 0;
+    }
+    if (attempt < 4) await new Promise((r) => setTimeout(r, attempt * 3000));
+  }
+  if (!res) {
+    throw new Error('Could not reach the server (' + cloudBaseUrl + ') after 4 tries. Check the internet connection and the Tenant URL, for example https://sarayenawab.zillbill.com, then press Enroll again. If the code is older than 15 minutes, generate a new one.');
+  }
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
-    console.error(`Enrollment failed (${res.status}): ${String(data.message || data.error || 'unknown error')}`);
-    process.exit(1);
+    const serverMsg = String(data.message || data.error || 'unknown error');
+    if (res.status === 401) {
+      throw new Error(serverMsg + ' Generate a NEW code in the web app (Hardware & Peripherals > Desktop Print Agent > Generate Enrollment Code) and enter it immediately.');
+    }
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      throw new Error('The server is not responding right now (' + res.status + ') after 4 tries. Wait one minute and press Enroll again. If the code is older than 15 minutes, generate a new one.');
+    }
+    throw new Error(`Enrollment failed (${res.status}): ${serverMsg}`);
   }
   const config: StoredAgentConfig = {
     cloudBaseUrl,
@@ -172,108 +398,1040 @@ async function enroll(args: string[]): Promise<void> {
     stationName: String(data.stationName || 'Cashier Counter PC'),
     lanBindHost: lanHost,
     lanPort: 18181,
-    printers: [
-      {
-        stableHardwareId: `usb-receipt-${usbCom.toLowerCase()}`,
-        displayName: 'POS Receipt Printer (USB)',
-        transport: 'COM',
-        purpose: 'BILL_DOCUMENT',
-        comPort: usbCom,
-      },
-      {
-        stableHardwareId: `bluetooth-${kotName.toLowerCase()}`,
-        displayName: `Kitchen KOT Printer (${kotName})`,
-        transport: 'BLUETOOTH',
-        purpose: 'KOT_KITCHEN',
-        bluetoothName: kotName,
-        comPort: kotCom,
-      },
-    ],
-    agentTokenProtected: protectSecret(String(data.agentToken)),
-    lanSharedSecretProtected: protectSecret(String(data.lanSharedSecret)),
+    printerFallbackEnabled: true,
+    printers: enrollPrinters,
+    agentTokenProtected: await protectSecretAsync(String(data.agentToken)),
+    lanSharedSecretProtected: await protectSecretAsync(String(data.lanSharedSecret)),
   };
   const dataDir = getAgentDataDir();
   fs.mkdirSync(dataDir, { recursive: true });
   const configPath = path.join(dataDir, 'agent-config.json');
   fs.writeFileSync(configPath, JSON.stringify(config, null, 2), 'utf8');
-  console.log(`Enrolled station "${config.stationName}" (${config.stationId}). Config saved to ${configPath}. Start the agent with: node dist/index.js`);
+  console.log(`Enrolled station "${config.stationName}" (${config.stationId}). Config saved to ${configPath}.`);
+  return config;
 }
 
-async function main(): Promise<void> {
-  const dataDir = getAgentDataDir();
-  const releaseLock = acquireSingleInstanceLock(dataDir);
-  const configPath = path.join(dataDir, 'agent-config.json');
-
-  if (!fs.existsSync(configPath)) {
-    console.error(
-      `[ZillBillPrintAgent] Missing ${configPath}. Run enrollment first with your one-time code from Hardware & Peripherals.`
-    );
-    releaseLock();
+async function enroll(args: string[]): Promise<void> {
+  try {
+    await enrollWithValues({
+      url: argValue(args, '--url'), code: argValue(args, '--code'),
+      usbCom: argValue(args, '--usb-com'), kotCom: argValue(args, '--kot-com'), kot2Com: argValue(args, '--kot2-com'),
+      lanHost: argValue(args, '--lan-host'),
+    });
+  } catch (err) {
+    console.error((err as Error).message);
     process.exit(1);
   }
+}
 
-  const config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as StoredAgentConfig;
-  const agentToken = unprotectSecret(config.agentTokenProtected);
-  const lanSharedSecret = unprotectSecret(config.lanSharedSecretProtected);
 
-  const queue = new DurableDiskQueue(path.join(dataDir, 'queue'));
-  const transports = new PrinterTransportManager();
+const logLines: string[] = [];
+function redactLogMessage(message: string): string {
+  return message
+    .replace(/([?&]t=)[^&\s]+/gi, '$1[redacted]')
+    .replace(/\b(agentToken|lanSharedSecret|guiToken|token|enrollmentCode|code)\b(\s*[:=]\s*)[^\s,;]+/gi, '$1$2[redacted]')
+    .replace(/\bZB-[A-Z0-9-]+\b/gi, 'ZB-[redacted]');
+}
+function log(message: string): void {
+  const line = `[${new Date().toISOString()}] ${redactLogMessage(message)}`;
+  logLines.push(line);
+  if (logLines.length > 200) logLines.splice(0, logLines.length - 200);
+  console.log(line);
+}
 
-  for (const printer of config.printers) {
-    const reg = transports.registerPrinter(printer);
-    if (!reg.ok) {
-      console.error(`[ZillBillPrintAgent] Rejected printer "${printer.displayName}": ${reg.error} — ${reg.message}`);
+function guiToken(dataDir: string): string {
+  const tokenPath = path.join(dataDir, 'gui-token.txt');
+  try {
+    const existing = fs.readFileSync(tokenPath, 'utf8').trim();
+    if (existing.length >= 24) return existing;
+  } catch { /* create below */ }
+  const token = crypto.randomBytes(24).toString('hex');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(tokenPath, token, 'utf8');
+  return token;
+}
+
+function openAppWindow(url: string): void {
+  if (process.platform !== 'win32') {
+    // Never log the GUI URL: it carries the per-install token.
+    log('Application window ready on this computer (127.0.0.1:18182).');
+    return;
+  }
+  // Prefer an Edge/Chrome app window so it feels like a desktop application,
+  // not a browser tab or CLI. Fall back to the default browser.
+  const candidates = [
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+  ];
+  const browser = candidates.find((c) => fs.existsSync(c));
+  try {
+    if (browser) {
+      const child = spawn(browser, [`--app=${url}`, '--window-size=1180,860'], { detached: true, stdio: 'ignore' });
+      child.on('error', (e) => log(`Could not open application window: ${e.message}. Double-click the desktop shortcut.`));
+      child.unref();
+    } else {
+      const child = spawn('explorer.exe', [url], { detached: true, stdio: 'ignore' });
+      child.on('error', (e) => log(`Could not open application window: ${e.message}. Double-click the desktop shortcut.`));
+      child.unref();
+    }
+  } catch (err) {
+    log(`Could not open application window: ${(err as Error).message}. Double-click the desktop shortcut.`);
+  }
+}
+
+
+const SLOT_TITLES: Record<AgentPrinterSlot, string> = {
+  BILL: 'Bill Printer',
+  KOT1: 'Kitchen 1 KOT Printer',
+  KOT2: 'Kitchen 2 KOT Printer',
+};
+const SLOT_DETAILS: Record<AgentPrinterSlot, string> = {
+  BILL: 'Bill, pre-bill, Z report and documents print first on the printer you set here. If it is off and Printer Fallback is ON, they print on another available printer (marked FALLBACK).',
+  KOT1: 'Kitchen 1 KOT prints first on the printer you set here. If it is off and Printer Fallback is ON, KOT prints on another available printer (marked FALLBACK).',
+  KOT2: 'Kitchen 2 KOT prints first on the printer you set here. Turn it on only if you use a second kitchen printer.',
+};
+
+export function normalizePrinterSlots(printers: AgentPrinterDescriptor[]): AgentPrinterDescriptor[] {
+  const bySlot = new Map<AgentPrinterSlot, AgentPrinterDescriptor>();
+  for (const printer of printers || []) {
+    const slot = slotOfPrinter(printer);
+    if (slot && !bySlot.has(slot)) bySlot.set(slot, printer);
+  }
+  return (['BILL', 'KOT1', 'KOT2'] as AgentPrinterSlot[]).map((slot) => {
+    const existing = bySlot.get(slot);
+    if (existing) {
+      return {
+        ...existing,
+        stableHardwareId: `slot-${slot.toLowerCase()}`,
+        displayName: SLOT_TITLES[slot],
+        purpose: purposeForSlot(slot),
+        slot,
+        enabled: existing.enabled !== false,
+      };
+    }
+    return {
+      stableHardwareId: `slot-${slot.toLowerCase()}`,
+      displayName: SLOT_TITLES[slot],
+      transport: slot === 'BILL' ? 'COM' as AgentTransportType : 'BLUETOOTH' as AgentTransportType,
+      purpose: purposeForSlot(slot),
+      slot,
+      enabled: false,
+      bluetoothName: '',
+      comPort: '',
+    };
+  });
+}
+
+function deviceLabel(printer: AgentPrinterDescriptor): string {
+  if (printer.enabled === false) return 'Not set / turned off';
+  if (printer.transport === 'LAN_9100') return `LAN ${printer.lanHost || ''}:${printer.lanPort || 9100}`;
+  const name = printer.transport === 'BLUETOOTH' ? (printer.bluetoothName || 'Bluetooth') : 'USB';
+  return `${name} ${printer.comPort || ''}`.trim();
+}
+
+class AgentRuntime implements GuiController {
+  private config: StoredAgentConfig | null = null;
+  private queue: DurableDiskQueue | null = null;
+  private transports = new PrinterTransportManager();
+  private lanServer: LocalLanIntakeServer | null = null;
+  private worker: CloudRelayAndQueueWorker | null = null;
+  private edgeHub: EdgeHubStore | null = null;
+  private edgeSync: EdgeSyncWorker | null = null;
+  private edgeError: string | null = null;
+  private running = false;
+  private starting = false;
+  private intentionalStop = false;
+  private supervisorTimer: NodeJS.Timeout | null = null;
+  private lanEndpointUrl = '';
+  private cloudOk: boolean | null = null;
+  private lastHeartbeatOkAt = 0;
+  private lastHeartbeatCheck = 0;
+  private lastDiscovery: PrinterDiscovery | null = null;
+  private mdns: MdnsResponder | null = null;
+  private ipWatchTimer: NodeJS.Timeout | null = null;
+  private dhcpInfo: DhcpInfo | null = null;
+  private dhcpCheckAt = 0;
+  private previousLanIp = '';
+  private discoveryRefreshAt = 0;
+  private updateInfo: UpdateInfo | null = null;
+  private updateTimer: NodeJS.Timeout | null = null;
+  /** Background discovery refresh; status/GUI never wait on PowerShell. */
+  private refreshDiscovery(): void {
+    if (Date.now() - this.discoveryRefreshAt < 15000) return;
+    this.discoveryRefreshAt = Date.now();
+    void discoverPrinters().then((d) => { this.lastDiscovery = d; }).catch(() => undefined);
+  }
+  private connectorSlots(): ConnectorHealth[] {
+    this.refreshDiscovery();
+    const statuses = this.transports.getStatuses();
+    return normalizePrinterSlots(this.config?.printers || []).map((printer) => {
+      const st = statuses.find((x) => x.slot === slotOfPrinter(printer));
+      return connectorHealth({
+        printer,
+        connected: !!st?.connected,
+        disconnectReason: printer.enabled === false ? 'SLOT_OFF' : (st?.disconnectReason ?? null),
+        discovery: this.lastDiscovery,
+        testRecords: this.config?.testPrintPassed,
+      });
+    });
+  }
+  private updatesDir(): string { return path.join(this.dataDir, 'updates'); }
+
+  /** P08 background update check: on start, then every 6 hours. */
+  private scheduleUpdateChecks(): void {
+    const run = () => { void this.refreshUpdateInfo().catch(() => undefined); };
+    run();
+    if (!this.updateTimer) {
+      this.updateTimer = setInterval(run, 6 * 60 * 60 * 1000);
+      this.updateTimer.unref?.();
     }
   }
 
-  await transports.probeAll();
-  transports.startAutoReconnectLoop(5000);
-
-  const lanServer = new LocalLanIntakeServer(
-    {
-      bindHost: config.lanBindHost,
-      port: config.lanPort || 18181,
-      tenantId: config.tenantId,
-      branchId: config.branchId,
-      stationId: config.stationId,
-      agentVersion: AGENT_VERSION,
-      lanSharedSecret,
-    },
-    queue,
-    transports
-  );
-  const bound = await lanServer.start();
-  const lanEndpointUrl = `http://${bound.host}:${bound.port}`;
-
-  const worker = new CloudRelayAndQueueWorker(
-    {
-      cloudBaseUrl: config.cloudBaseUrl.replace(/\/+$/, ''),
-      tenantId: config.tenantId,
-      branchId: config.branchId,
-      stationId: config.stationId,
+  private async refreshUpdateInfo(): Promise<UpdateInfo> {
+    if (!this.config) throw new Error('Enroll this computer first.');
+    const agentToken = await unprotectSecretAsync(this.config.agentTokenProtected);
+    this.updateInfo = await checkForUpdate({
+      cloudBaseUrl: this.config.cloudBaseUrl,
+      tenantId: this.config.tenantId,
       agentToken,
-      agentVersion: AGENT_VERSION,
-      lanEndpointUrl,
-    },
-    queue,
-    transports
-  );
+      currentVersion: AGENT_VERSION,
+    });
+    if (this.updateInfo.updateAvailable) {
+      log(`Desktop app update available: v${this.updateInfo.latestVersion} (running v${AGENT_VERSION}). Open the app window to install it.`);
+    }
+    return this.updateInfo;
+  }
 
-  await worker.sendHeartbeat();
-  worker.start();
+  private updateStatus() {
+    const staged = readStagedUpdate(this.updatesDir());
+    const previous = readPreviousInstaller(this.updatesDir());
+    return {
+      currentVersion: AGENT_VERSION,
+      latestVersion: this.updateInfo?.latestVersion || staged?.version || null,
+      updateAvailable: Boolean(this.updateInfo?.updateAvailable),
+      notes: this.updateInfo?.notes || '',
+      checkedAt: this.updateInfo?.checkedAt || null,
+      stagedVersion: staged?.version || null,
+      previousVersion: previous?.version || null,
+    };
+  }
 
-  console.log(
-    `[ZillBillPrintAgent] Started v${AGENT_VERSION} (${AGENT_PUBLISHER}) — Station "${config.stationName}" | LAN intake ${lanEndpointUrl}`
-  );
+  /** P08 cashier-friendly backup: database + config, timestamped. */
+  private backupNow(): { ok: boolean; message: string } {
+    const dir = path.join(this.dataDir, 'edge-backups');
+    fs.mkdirSync(dir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const made: string[] = [];
+    const dbPath = path.join(this.dataDir, 'edge-hub.db');
+    if (this.edgeHub) {
+      const target = path.join(dir, `edge-hub-manual-${stamp}.db`);
+      this.edgeHub.backupTo(target);
+      made.push(path.basename(target));
+    } else if (fs.existsSync(dbPath)) {
+      const target = path.join(dir, `edge-hub-manual-${stamp}.db`);
+      fs.copyFileSync(dbPath, target);
+      made.push(path.basename(target));
+    }
+    if (fs.existsSync(this.configPath())) {
+      const target = path.join(dir, `agent-config-${stamp}.json`);
+      fs.copyFileSync(this.configPath(), target);
+      made.push(path.basename(target));
+    }
+    if (!made.length) return { ok: false, message: 'Nothing to back up yet. Enroll this computer first.' };
+    return { ok: true, message: `Backup saved: ${made.join(', ')} (folder: ${dir}). Daily automatic backups also run; the last 7 are kept.` };
+  }
+
+  private listBackups(): string[] {
+    try {
+      return fs.readdirSync(path.join(this.dataDir, 'edge-backups'))
+        .filter((f) => f.startsWith('edge-hub-') && f.endsWith('.db'))
+        .sort().reverse();
+    } catch { return []; }
+  }
+
+  private persistConfig(): void {
+    if (this.config) fs.writeFileSync(this.configPath(), JSON.stringify(this.config, null, 2), 'utf8');
+  }
+  /** P05: COM badle to Bluetooth naam se khud pehchan, background mein. */
+  private async remapBluetoothByName(): Promise<void> {
+    if (!this.config) return;
+    try {
+      const discovery = await discoverPrinters(true);
+      this.lastDiscovery = discovery;
+      const { printers, changes } = remapBluetoothPorts(normalizePrinterSlots(this.config.printers), discovery);
+      if (!changes.length) return;
+      this.config.printers = printers;
+      this.persistConfig();
+      for (const printer of printers) this.transports.registerPrinter(printer);
+      for (const c of changes) log(`Bluetooth printer "${c.name}" moved ${c.from} -> ${c.to}; ${c.slot} slot remapped by name.`);
+      await this.transports.probeAll();
+    } catch { /* discovery fail par saved COM hi chalega */ }
+  }
+  // P03 status ka ek sach: GUI Connected sirf taaza heartbeat par
+  // (<=20s, server badge wali hadd); purana Connected kabhi nahi.
+  private noteHeartbeat(ok: boolean): void { this.cloudOk = ok; if (ok) this.lastHeartbeatOkAt = Date.now(); }
+  private heartbeatAgeSec(): number | null { return this.lastHeartbeatOkAt ? Math.max(0, Math.round((Date.now() - this.lastHeartbeatOkAt) / 1000)) : null; }
+  private cloudConnectedNow(): boolean | null { const age = this.heartbeatAgeSec(); if (age === null) return this.cloudOk; return age <= 20; }
+
+  /** P06 stable local name for this tenant (mDNS), IP-independent. */
+  private localName(): string {
+    return this.config ? stableLocalName(this.config.cloudBaseUrl) : '';
+  }
+
+  /** P06 DHCP check: async ipconfig on Windows, cached; never blocks GUI. */
+  private refreshDhcpInfo(): void {
+    if (process.platform !== 'win32' || Date.now() - this.dhcpCheckAt < 5 * 60_000) return;
+    this.dhcpCheckAt = Date.now();
+    execFile('ipconfig.exe', ['/all'], { encoding: 'utf8', windowsHide: true, timeout: 10000 }, (err, stdout) => {
+      if (err) return;
+      const ip = this.config?.lanBindHost || detectLanIpv4();
+      this.dhcpInfo = parseIpconfigDhcp(String(stdout || ''), ip);
+      this.worker?.setLanIdentity({ dhcpEnabled: this.dhcpInfo.dhcpEnabled, macAddress: macForIp(ip) });
+    });
+  }
+
+  private dhcpCheck(): DhcpCheck {
+    this.refreshDhcpInfo();
+    const ip = this.config?.lanBindHost || detectLanIpv4();
+    return evaluateDhcpCheck({
+      ip,
+      previousIp: this.previousLanIp || this.config?.previousLanIp || null,
+      macAddress: macForIp(ip),
+      dhcp: this.dhcpInfo,
+    });
+  }
+
+  private loadTls(): { cert: string; key: string; port: number } | null {
+    try {
+      const cert = fs.readFileSync(path.join(this.dataDir, 'tls', 'cert.pem'), 'utf8');
+      const key = fs.readFileSync(path.join(this.dataDir, 'tls', 'key.pem'), 'utf8');
+      if (cert.includes('BEGIN CERTIFICATE') && key.includes('PRIVATE KEY')) {
+        return { cert, key, port: 18443 };
+      }
+    } catch { /* no provisioned certificate: honest LAN HTTP */ }
+    return null;
+  }
+
+  /**
+   * P06 IP-change survival: router gave a new address -> rebind the LAN
+   * server, re-announce the stable name, heartbeat the new address.
+   */
+  private watchLanIp(): void {
+    if (this.ipWatchTimer) return;
+    this.ipWatchTimer = setInterval(() => {
+      void (async () => {
+        if (!this.running || !this.config) return;
+        const detected = detectLanIpv4();
+        if (!detected || detected === this.config.lanBindHost) return;
+        const oldIp = this.config.lanBindHost;
+        log(`LAN address changed ${oldIp} -> ${detected}; rebinding Edge Hub and updating terminals. Reserve the address in router DHCP to stop this.`);
+        this.previousLanIp = oldIp;
+        this.config.previousLanIp = oldIp;
+        this.config.lanBindHost = detected;
+        this.persistConfig();
+        await this.lanServer?.stop();
+        this.lanServer = null;
+        await this.startLanServer();
+        this.mdns?.updateIp(detected);
+        this.worker?.setLanIdentity({ lanEndpointUrl: this.lanEndpointUrl, macAddress: macForIp(detected) });
+        if (this.worker) { const hb = await this.worker.sendHeartbeat(); this.noteHeartbeat(hb.ok); }
+      })().catch((err) => log(`LAN address watch failed: ${(err as Error).message}`));
+    }, 60_000);
+    this.ipWatchTimer.unref?.();
+  }
+
+  private async startLanServer(): Promise<void> {
+    const config = this.config!;
+    const agentToken = await unprotectSecretAsync(config.agentTokenProtected);
+    const lanSharedSecret = await unprotectSecretAsync(config.lanSharedSecretProtected);
+    this.lanServer = new LocalLanIntakeServer(
+      {
+        bindHost: config.lanBindHost, port: config.lanPort || 18181,
+        tenantId: config.tenantId, branchId: config.branchId, stationId: config.stationId,
+        agentVersion: AGENT_VERSION, lanSharedSecret, agentToken,
+        edgeHub: this.edgeHub,
+        localName: this.localName(),
+        tls: this.loadTls(),
+        cloudStatus: () => ({ connected: this.cloudConnectedNow(), heartbeatAgeSec: this.heartbeatAgeSec() }),
+        onEdgeOrder: () => { void this.worker?.drainDiskQueue().catch(() => undefined); void this.edgeSync?.syncOnce().catch(() => undefined); },
+      },
+      this.queue!, this.transports
+    );
+    const bound = await this.lanServer.start();
+    this.lanEndpointUrl = `http://${bound.host}:${bound.port}`;
+  }
+
+  constructor(private readonly dataDir: string) {}
+
+  private configPath(): string { return path.join(this.dataDir, 'agent-config.json'); }
+
+  loadConfig(): boolean {
+    if (!fs.existsSync(this.configPath())) { this.config = null; return false; }
+    this.config = JSON.parse(fs.readFileSync(this.configPath(), 'utf8')) as StoredAgentConfig;
+    this.config.printers = normalizePrinterSlots(this.config.printers);
+    // Printer Fallback defaults ON for configs saved before v1.2.1.
+    if (this.config.printerFallbackEnabled === undefined) this.config.printerFallbackEnabled = true;
+    return true;
+  }
+
+  /** Hamesha connected: services band hon to khud dobara uthao. */
+  startSupervisor(): void {
+    if (this.supervisorTimer) return;
+    this.supervisorTimer = setInterval(() => {
+      if (this.intentionalStop || this.running || this.starting || !this.config) return;
+      log('Supervisor: services band hain, dobara chala raha hun (Edge Hub hamesha connected).');
+      void this.startServices().catch((err) =>
+        log(`Supervisor restart fail: ${(err as Error).message}. 5 second mein dobara koshish hogi.`));
+    }, 5000);
+    this.supervisorTimer.unref?.();
+  }
+
+  async startServices(): Promise<void> {
+    if (this.running || this.starting) return;
+    this.intentionalStop = false;
+    this.starting = true;
+    try {
+      await this.startServicesInner();
+    } finally {
+      this.starting = false;
+    }
+  }
+
+  private async startServicesInner(): Promise<void> {
+    if (!this.config && !this.loadConfig()) {
+      log('Not enrolled yet. Application window is open for enrollment.');
+      return;
+    }
+    const config = this.config!;
+    // P06: saved IP may no longer exist (router gave a new one).
+    // Binding to it would fail the whole start; re-detect instead and
+    // remember the old address as reservation evidence.
+    const localIps = Object.values(os.networkInterfaces()).flatMap((l) => (l || []).map((n) => n.address));
+    if (config.lanBindHost !== '127.0.0.1' && !localIps.includes(config.lanBindHost)) {
+      const detected = detectLanIpv4();
+      if (detected) {
+        log(`Saved LAN address ${config.lanBindHost} is not on this PC any more; using ${detected}. Reserve the address in router DHCP (MAC ${macForIp(detected) || 'see app'}) so it stops changing.`);
+        this.previousLanIp = config.lanBindHost;
+        config.previousLanIp = config.lanBindHost;
+        config.lanBindHost = detected;
+        this.persistConfig();
+      }
+    }
+    const agentToken = await unprotectSecretAsync(config.agentTokenProtected);
+    this.queue = new DurableDiskQueue(path.join(this.dataDir, 'queue'));
+    this.transports = new PrinterTransportManager({
+      fallbackEnabled: config.printerFallbackEnabled !== false,
+    });
+    for (const printer of config.printers) {
+      const reg = this.transports.registerPrinter(printer);
+      if (!reg.ok) log(`Rejected printer "${printer.displayName}": ${reg.error} - ${reg.message}`);
+    }
+    await this.transports.probeAll();
+    this.transports.startAutoReconnectLoop(5000);
+    void this.remapBluetoothByName();
+    // Edge Hub: local SQLite order store on this cashier PC.
+    // If node:sqlite is unavailable the hub stays off with a clear error
+    // and printing continues exactly as before.
+    if (!this.edgeHub) {
+      try {
+        const printers = normalizePrinterSlots(config.printers);
+        this.edgeHub = new EdgeHubStore(this.dataDir, {
+          tenantId: config.tenantId, branchId: config.branchId, stationId: config.stationId,
+          resolveKitchenSlot: (kitchenId, kitchenName) => {
+            const norm = (v?: string) => (v || '').trim().toLowerCase();
+            const kitchens = printers.filter((x) => slotOfPrinter(x) !== 'BILL' && x.enabled !== false);
+            const named = kitchens.find(
+              (x) => (norm(kitchenId) && norm(x.kitchenId) === norm(kitchenId)) ||
+                     (norm(kitchenName) && norm(x.kitchenName) === norm(kitchenName))
+            );
+            if (named) return slotOfPrinter(named);
+            const first = kitchens.find((x) => slotOfPrinter(x) === 'KOT1') || kitchens[0];
+            return first ? slotOfPrinter(first) : null;
+          },
+        });
+        this.edgeError = null;
+        const mirrored = this.edgeHub.reconcilePrintJobs(this.queue);
+        log(`Edge Hub ready: local order database ${this.edgeHub.dbPath} | ${mirrored.mirrored} queued KOT job(s) restored to print queue.`);
+      } catch (err) {
+        this.edgeHub = null;
+        this.edgeError = (err as Error)?.message || 'Edge Hub could not start.';
+        log(`Edge Hub OFF: ${this.edgeError}`);
+      }
+    }
+    await this.startLanServer();
+    // P06 stable name: <tenant>-pos.local answers on this LAN even if
+    // the IP changes. Best-effort; IP link remains the fallback.
+    if (!this.mdns) {
+      this.mdns = new MdnsResponder(localNamesFor(config.cloudBaseUrl), config.lanBindHost, log);
+      const mdnsOk = await this.mdns.start();
+      log(mdnsOk
+        ? `Stable local name ready: http://${this.localName()}:${config.lanPort || 18181}/app (IP link ${this.lanEndpointUrl}/app also works).`
+        : 'Stable local name could not start (mDNS busy); IP link still works.');
+    } else {
+      this.mdns.updateIp(config.lanBindHost);
+    }
+    this.refreshDhcpInfo();
+    this.worker = new CloudRelayAndQueueWorker(
+      {
+        cloudBaseUrl: config.cloudBaseUrl.replace(/\/+$/, ''),
+        tenantId: config.tenantId, branchId: config.branchId, stationId: config.stationId,
+        agentToken, agentVersion: AGENT_VERSION, lanEndpointUrl: this.lanEndpointUrl, log,
+        lanLocalName: this.localName(), macAddress: macForIp(config.lanBindHost), dhcpEnabled: this.dhcpInfo?.dhcpEnabled ?? null,
+        onHeartbeat: (ok) => this.noteHeartbeat(ok),
+      },
+      this.queue, this.transports
+    );
+    const hb = await this.worker.sendHeartbeat();
+    this.noteHeartbeat(hb.ok);
+    this.lastHeartbeatCheck = Date.now();
+    this.worker.start();
+    if (this.edgeHub) {
+      this.edgeSync = new EdgeSyncWorker(
+        {
+          cloudBaseUrl: config.cloudBaseUrl.replace(/\/+$/, ''),
+          tenantId: config.tenantId, branchId: config.branchId, stationId: config.stationId,
+          agentToken, agentVersion: AGENT_VERSION, log,
+        },
+        this.edgeHub
+      );
+      this.edgeSync.start();
+    }
+    this.running = true;
+    this.watchLanIp();
+    this.scheduleUpdateChecks();
+    log(`Agent started v${AGENT_VERSION} (${AGENT_PUBLISHER}) - Station "${config.stationName}" | LAN intake ${this.lanEndpointUrl} | Cloud ${hb.ok ? 'connected' : 'offline'} | Printer Fallback ${this.transports.isFallbackEnabled() ? 'ON' : 'OFF'}`);
+  }
+
+  async stopServices(): Promise<void> {
+    this.intentionalStop = true;
+    this.edgeSync?.stop();
+    this.edgeSync = null;
+    this.worker?.stop();
+    this.worker = null;
+    await this.transports.releaseAll();
+    await this.lanServer?.stop();
+    this.lanServer = null;
+    await this.mdns?.stop();
+    this.mdns = null;
+    if (this.ipWatchTimer) { clearInterval(this.ipWatchTimer); this.ipWatchTimer = null; }
+    this.running = false;
+    this.cloudOk = null;
+    this.lastHeartbeatOkAt = 0;
+    log('Agent services stopped from application window.');
+  }
+
+  private printerCards(): GuiStatus['printers'] {
+    const statuses = this.transports.getStatuses();
+    const health = this.connectorSlots();
+    const printers = normalizePrinterSlots(this.config?.printers || []);
+    return printers.map((printer) => {
+      const slot = slotOfPrinter(printer)!;
+      const st = statuses.find((x) => x.slot === slot);
+      const h = health.find((x) => x.slot === slot);
+      return {
+        role: slot,
+        title: SLOT_TITLES[slot],
+        detail: SLOT_DETAILS[slot],
+        transport: printer.transport,
+        device: deviceLabel(printer),
+        comPort: printer.comPort || '',
+        enabled: printer.enabled !== false,
+        connected: !!st?.connected,
+        lastConnectedAt: st?.lastConnectedAt ?? null,
+        disconnectReason: printer.enabled === false ? 'SLOT_OFF' : (st?.disconnectReason ?? (this.config ? null : 'NOT_ENROLLED')),
+        reconnectAttempts: st?.reconnectAttempts ?? 0,
+        connectorState: h?.state || 'NOT_CONNECTED',
+        guidance: h?.guidance || '',
+        guidanceAction: h?.action || null,
+        testPassed: !!h?.testPassed,
+      };
+    });
+  }
+
+  private autoStartCache: { at: number; value: boolean | null } | null = null;
+  private autoStartState(): boolean | null {
+    if (process.platform !== 'win32') return null;
+    if (this.autoStartCache && Date.now() - this.autoStartCache.at < 60000) return this.autoStartCache.value;
+    const stale = this.autoStartCache?.value ?? null;
+    this.autoStartCache = { at: Date.now(), value: stale };
+    execFile('schtasks.exe', ['/Query', '/TN', 'ZillBill Print Agent', '/FO', 'LIST'],
+      { encoding: 'utf8', windowsHide: true, timeout: 5000 },
+      (err, stdout) => { this.autoStartCache = { at: Date.now(), value: err ? false : !/Disabled/i.test(String(stdout||'')) }; });
+    return stale;
+  }
+
+  async status(): Promise<GuiStatus> {
+    if (this.running && this.worker && Date.now() - this.lastHeartbeatCheck > 15000) {
+      this.lastHeartbeatCheck = Date.now();
+      const hb = await this.worker.sendHeartbeat();
+      this.noteHeartbeat(hb.ok);
+    }
+    const slots = normalizePrinterSlots(this.config?.printers || []);
+    return {
+      version: AGENT_VERSION,
+      publisher: AGENT_PUBLISHER,
+      running: this.running,
+      cloudConnected: this.cloudConnectedNow(),
+      heartbeatAgeSec: this.heartbeatAgeSec(),
+      enrolled: !!this.config,
+      stationName: this.config?.stationName || '',
+      cloudBaseUrl: this.config?.cloudBaseUrl || '',
+      lanEndpointUrl: this.lanEndpointUrl,
+      autoStart: this.autoStartState(),
+      printers: this.printerCards(),
+      setup: this.config ? setupGate(this.connectorSlots()) : { complete: false, message: 'Enroll this computer first, then set printers and run a test print on each slot.', slots: [] },
+      settings: {
+        printerFallbackEnabled: this.config?.printerFallbackEnabled !== false,
+        lanHost: this.config?.lanBindHost || detectLanIpv4(),
+        detectedLanHost: detectLanIpv4(),
+        slots: slots.map((printer) => ({
+          slot: slotOfPrinter(printer)!,
+          title: SLOT_TITLES[slotOfPrinter(printer)!],
+          enabled: printer.enabled !== false,
+          transport: printer.transport,
+          deviceName: printer.deviceName || printer.bluetoothName || '',
+          comPort: printer.comPort || '',
+          lanHost: printer.lanHost || '',
+          lanPort: printer.lanPort || 9100,
+          kitchenName: printer.kitchenName || '',
+        })),
+      },
+      edge: this.edgeHub
+        ? {
+            available: true,
+            ...(() => { const st = this.edgeHub!.stats(); return {
+              localOrders: st.localOrders, openOrders: st.openOrders,
+              pendingSync: st.pendingSync, queuedPrintJobs: st.queuedPrintJobs,
+              lastSyncAt: st.lastSyncAt,
+            }; })(),
+            lanAddress: this.lanEndpointUrl ? `${this.lanEndpointUrl}/edge` : '',
+            localName: this.localName(),
+            localNameUrl: this.config ? `http://${this.localName()}:${this.config.lanPort || 18181}/app?t=${deriveEdgeDeviceToken(cachedSecret(this.config.lanSharedSecretProtected))}` : '',
+            httpsUrl: this.lanServer?.httpsActive() && this.config ? `https://${this.localName()}:18443/app?t=${deriveEdgeDeviceToken(cachedSecret(this.config.lanSharedSecretProtected))}` : '',
+            dhcp: this.dhcpCheck(),
+            deviceToken: this.config
+              ? deriveEdgeDeviceToken(cachedSecret(this.config.lanSharedSecretProtected))
+              : '',
+            ...(await (async () => {
+              const localAppUrl = this.config && this.lanEndpointUrl
+                ? `${this.lanEndpointUrl}/app?t=${deriveEdgeDeviceToken(cachedSecret(this.config.lanSharedSecretProtected))}`
+                : '';
+              return { localAppUrl, localAppQrSvg: localAppUrl ? await qrSvgFor(localAppUrl) : '' };
+            })()),
+            error: null,
+          }
+        : {
+            available: false, localOrders: 0, openOrders: 0, pendingSync: 0,
+            queuedPrintJobs: 0, lastSyncAt: null, lanAddress: '', deviceToken: '', localAppUrl: '', localAppQrSvg: '',
+            localName: this.localName(), localNameUrl: '', httpsUrl: '', dhcp: this.config ? this.dhcpCheck() : null,
+            error: this.edgeError,
+          },
+      jobs: (this.queue?.listJobs() || []).slice(-20).reverse().map((j) => ({
+        id: j.id, documentType: j.documentType, origin: j.origin, state: j.state,
+        attempts: j.attempts, createdAt: j.createdAt, updatedAt: j.updatedAt, lastError: j.lastError,
+        preferredSlot: j.preferredSlot, printedSlot: j.printedSlot,
+        printedPrinter: j.printedPrinter, fallbackUsed: j.fallbackUsed === true,
+      })),
+      update: this.updateStatus(),
+      backups: this.listBackups().slice(0, 7),
+      logs: logLines.slice(-80),
+    };
+  }
+
+  async reconnect(target: string): Promise<{ ok: boolean; message: string }> {
+    if (!this.config) return { ok: false, message: 'Enroll this computer first.' };
+    const slot = (target === 'KOT' ? 'KOT1' : target) as AgentPrinterSlot;
+    const printer = normalizePrinterSlots(this.config.printers).find((p) => slotOfPrinter(p) === slot);
+    if (!printer || printer.enabled === false) {
+      return { ok: false, message: `${SLOT_TITLES[slot] || target} is not set. Set it in Printer Settings and save.` };
+    }
+    if (!this.running) await this.startServices();
+    const statuses = await this.transports.probeAll();
+    const st = statuses.find((x) => x.slot === slot);
+    if (this.worker) { const hb = await this.worker.sendHeartbeat(); this.noteHeartbeat(hb.ok); }
+    log(`Reconnect requested for ${slot} (${deviceLabel(printer)}): ${st?.connected ? 'connected' : 'not connected'}.`);
+    return {
+      ok: !!st?.connected,
+      message: st?.connected
+        ? `${SLOT_TITLES[slot]} (${deviceLabel(printer)}) is connected.`
+        : `${SLOT_TITLES[slot]} (${deviceLabel(printer)}) is not connected (${st?.disconnectReason || 'no response'}). Check power, range and the saved connection. It will keep retrying automatically.`,
+    };
+  }
+
+  async testPrint(target: string): Promise<{ ok: boolean; message: string }> {
+    if (!this.config) return { ok: false, message: 'Enroll this computer first.' };
+    const slot = (target === 'KOT' ? 'KOT1' : target) as AgentPrinterSlot;
+    if (!SLOT_TITLES[slot]) return { ok: false, message: `Unknown printer slot "${target}".` };
+    const assigned = normalizePrinterSlots(this.config.printers).find((p) => slotOfPrinter(p) === slot)!;
+    if (!this.running) await this.startServices();
+    await this.transports.probeAll();
+    const docType = slot === 'BILL' ? 'DOCUMENT' as const : 'KOT' as const;
+    const fallbackOn = this.transports.isFallbackEnabled();
+    try {
+      const result = await this.transports.printWithFallback(
+        docType,
+        (candidate) => Buffer.from([
+          '\x1b@', '\x1ba\x01', '\x1bE\x01', 'ZillBill Print Agent\n', '\x1bE\x00',
+          `TEST PRINT - ${SLOT_TITLES[slot].toUpperCase()}\n`,
+          candidate.isFallback
+            ? `FALLBACK: ${SLOT_TITLES[slot]} unavailable, printed on\n${describePrinter(candidate.printer)}\n`
+            : `${describePrinter(candidate.printer)}\n`,
+          `${this.config!.stationName}\n${new Date().toLocaleString()}\n`,
+          candidate.isFallback ? 'Printer Fallback OK\n' : 'Owner printer assignment OK\n',
+          '\n\n\n', '\x1dV\x00',
+        ].join(''), 'utf8'),
+        {
+          preferredSlot: slot,
+          kitchenId: assigned.kitchenId,
+          kitchenName: assigned.kitchenName,
+          onAttempt: (attempt) => {
+            if (attempt.outcome !== 'PRINTED') {
+              log(`Test print for ${SLOT_TITLES[slot]}: ${attempt.printerLabel} did not print (${attempt.outcome}: ${attempt.error || 'no detail'}).`);
+            }
+          },
+        }
+      );
+      if (!result.fallbackUsed) {
+        // P05 gate: sirf apne slot printer par pass; fallback pass nahi.
+        this.config!.testPrintPassed = {
+          ...(this.config!.testPrintPassed || {}),
+          [slot]: { identity: printerIdentity(assigned), at: new Date().toISOString() },
+        };
+        this.persistConfig();
+      }
+      const gate = setupGate(this.connectorSlots());
+      const message = (result.fallbackUsed
+        ? `Test print FALLBACK: ${SLOT_TITLES[slot]} (${deviceLabel(assigned)}) is unavailable, so it printed on ${result.printerLabel}. This does not pass the ${SLOT_TITLES[slot]} test-print gate.`
+        : `Test print sent to ${result.printerLabel} (owner slot, no fallback). Test-print gate passed for ${SLOT_TITLES[slot]}.`)
+        + ` ${gate.message}`;
+      log(message);
+      return { ok: true, message };
+    } catch (err) {
+      const writeErr = err instanceof PrintWriteError ? err : null;
+      if (writeErr?.outcome === 'UNKNOWN') {
+        const message =
+          `Test print on ${SLOT_TITLES[slot]} may have partially printed (${writeErr.message}). ` +
+          `It was NOT resent to another printer. Check the paper first.`;
+        log(message);
+        return { ok: false, message };
+      }
+      const message = fallbackOn
+        ? `Test print not sent: no printer is available. ${SLOT_TITLES[slot]} (${deviceLabel(assigned)}) and every fallback printer are off/not connected.`
+        : `Test print not sent: ${SLOT_TITLES[slot]} (${deviceLabel(assigned)}) is not connected and Printer Fallback is OFF, so it was not sent to any other printer.`;
+      log(message);
+      return { ok: false, message };
+    }
+  }
+
+  async enroll(input: Record<string, string>): Promise<{ ok: boolean; message: string }> {
+    try {
+      await this.stopServices();
+      this.config = await enrollWithValues({
+        url: input.url, code: input.code, usbCom: input.usbCom,
+        kotCom: input.kotCom, kot2Com: input.kot2Com, slots: input.slots,
+        lanHost: input.lanHost,
+      });
+      try { await this.startServices(); } catch (e) {
+        return { ok: true, message: `Enrolled: station "${this.config.stationName}". But services did not start: ${(e as Error).message}. Check the LAN IP and printer slots in Printer Settings and save.` };
+      }
+      return { ok: true, message: `Enrolled: station "${this.config.stationName}". Agent is running. ${setupGate(this.connectorSlots()).message}` };
+    } catch (err) {
+      return { ok: false, message: (err as Error).message };
+    }
+  }
+
+  async saveSettings(input: Record<string, string>): Promise<{ ok: boolean; message: string }> {
+    if (!this.config) return { ok: false, message: 'Enroll this computer first, then save settings.' };
+    let lanHost = (input.lanHost || '').trim();
+    if (!lanHost) lanHost = detectLanIpv4() || '127.0.0.1';
+    if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(lanHost)) return { ok: false, message: 'LAN IP is not valid: "' + lanHost + '". Example: 192.168.1.33 — or leave it empty.' };
+    let parsed: Array<Record<string, unknown>>;
+    try {
+      parsed = JSON.parse(input.slots || '[]') as Array<Record<string, unknown>>;
+    } catch {
+      return { ok: false, message: 'Printer settings could not be read. Refresh the window and save again.' };
+    }
+    const transports: AgentTransportType[] = ['USB', 'COM', 'BLUETOOTH', 'LAN_9100'];
+    const discovery = await discoverPrinters();
+    const printers: AgentPrinterDescriptor[] = [];
+    for (const slot of ['BILL', 'KOT1', 'KOT2'] as AgentPrinterSlot[]) {
+      const row = parsed.find((r) => String(r.slot) === slot) || {};
+      const transportRaw = String(row.transport || (slot === 'BILL' ? 'USB' : 'BLUETOOTH')).toUpperCase();
+      const transport = (transportRaw === 'USB' ? 'COM' : transportRaw) as AgentTransportType;
+      if (!transports.includes(transport)) {
+        return { ok: false, message: `${SLOT_TITLES[slot]}: choose USB, Bluetooth or LAN.` };
+      }
+      let deviceName = String(row.deviceName || '').trim();
+      let comPort = String(row.comPort || '').trim().toUpperCase();
+      const enabled = row.enabled === true || row.enabled === 'true';
+      // Bluetooth naam select hua hai, COM likhna nahi parta: Windows ka
+      // outgoing serial port naam se khud map ho jata hai.
+      if (transport === 'BLUETOOTH' && deviceName && !comPort) {
+        comPort = comPortForBluetoothName(discovery, deviceName);
+        if (!comPort && enabled) {
+          return { ok: false, message: `${SLOT_TITLES[slot]}: Bluetooth printer "${deviceName}" paired hai lekin Windows ne us ka serial port nahi diya. Windows Bluetooth Settings mein printer remove karke dobara pair karen, phir Refresh Devices dabakar naam select karen.` };
+        }
+      }
+      if (transport === 'BLUETOOTH' && comPort && !deviceName) {
+        deviceName = discovery.comPorts.find((d) => d.port === comPort)?.bluetoothName || '';
+      }
+      const printer: AgentPrinterDescriptor = {
+        stableHardwareId: `slot-${slot.toLowerCase()}`,
+        displayName: SLOT_TITLES[slot],
+        transport,
+        purpose: purposeForSlot(slot),
+        slot,
+        enabled,
+        deviceName,
+        bluetoothName: transport === 'BLUETOOTH' ? deviceName : '',
+        comPort,
+        lanHost: String(row.lanHost || '').trim(),
+        lanPort: Number(row.lanPort || 9100),
+        kitchenName: slot === 'BILL' ? '' : String(row.kitchenName || '').trim(),
+        kitchenId: slot === 'BILL' ? '' : String(row.kitchenId || '').trim(),
+      };
+      const check = validateAgentPrinterBinding(printer);
+      if (!check.ok) return { ok: false, message: `${SLOT_TITLES[slot]}: ${check.message}` };
+      printers.push(printer);
+    }
+    if (!printers.some((p) => p.enabled !== false)) {
+      return { ok: false, message: 'Turn on at least one printer slot.' };
+    }
+    const warnings = duplicateDeviceWarnings(printers);
+    const printerFallbackEnabled = input.printerFallbackEnabled === undefined || input.printerFallbackEnabled === ''
+      ? this.config.printerFallbackEnabled !== false
+      : input.printerFallbackEnabled === 'true';
+    await this.stopServices();
+    this.config.printers = printers;
+    this.config.lanBindHost = lanHost;
+    this.config.printerFallbackEnabled = printerFallbackEnabled;
+    fs.writeFileSync(this.configPath(), JSON.stringify(this.config, null, 2), 'utf8');
+    await this.startServices();
+    log(`Printer assignment saved by owner: ${printers.map((p) => `${slotOfPrinter(p)}=${deviceLabel(p)}`).join(', ')}. Printer Fallback ${printerFallbackEnabled ? 'ON' : 'OFF'}. LAN ${lanHost}.`);
+    return {
+      ok: true,
+      message: `Printer settings saved. The printers you set will run after refresh and restart. Printer Fallback is ${printerFallbackEnabled ? 'ON: if a slot printer is off, prints go to another available printer (marked FALLBACK)' : 'OFF: every job waits for its own slot printer'}.`
+        + (warnings.length ? ' ' + warnings.join(' ') : '')
+        + ' ' + setupGate(this.connectorSlots()).message,
+    };
+  }
+
+  async agentAction(action: string): Promise<{ ok: boolean; message: string }> {
+    try {
+      if (action === 'local-shortcut') {
+        // Desktop shortcut to the local app on THIS cashier PC
+        // (loopback link; token auto-injected for the local user).
+        const port = this.config?.lanPort || 18181;
+        const url = `http://127.0.0.1:${port}/app`;
+        const desktop = process.platform === 'win32'
+          ? path.join(process.env.USERPROFILE || '', 'Desktop')
+          : path.join(process.env.HOME || '', 'Desktop');
+        fs.mkdirSync(desktop, { recursive: true });
+        fs.writeFileSync(
+          path.join(desktop, 'ZillBill Local POS.url'),
+          `[InternetShortcut]\r\nURL=${url}\r\n`,
+          'utf8'
+        );
+        return { ok: true, message: `Desktop shortcut "ZillBill Local POS" created (${url}). Double-click it to open the local app; waiter mobiles scan the QR code above.` };
+      }
+      if (action === 'check-update') {
+        const info = await this.refreshUpdateInfo();
+        return {
+          ok: true,
+          message: info.updateAvailable
+            ? `Update available: v${info.latestVersion} (you are on v${AGENT_VERSION}). Press "Download & Install Update".`
+            : `You are on the latest version (v${AGENT_VERSION}).`,
+        };
+      }
+      if (action === 'download-update') {
+        if (!this.config) return { ok: false, message: 'Enroll this computer first.' };
+        const info = this.updateInfo?.updateAvailable ? this.updateInfo : await this.refreshUpdateInfo();
+        if (!info.updateAvailable) return { ok: true, message: `You are on the latest version (v${AGENT_VERSION}).` };
+        const agentToken = await unprotectSecretAsync(this.config.agentTokenProtected);
+        const staged: StagedUpdate = await downloadAndStageUpdate({
+          cloudBaseUrl: this.config.cloudBaseUrl, tenantId: this.config.tenantId, agentToken, info, updatesDir: this.updatesDir(),
+        });
+        log(`Update v${staged.version} downloaded and verified (SHA-256 OK), staged for install.`);
+        return { ok: true, message: `Update v${staged.version} downloaded and verified. Press "Install Staged Update" when the counter is free — the app will restart itself.` };
+      }
+      if (action === 'install-update' || action === 'rollback-update') {
+        const target = action === 'install-update'
+          ? readStagedUpdate(this.updatesDir())
+          : readPreviousInstaller(this.updatesDir());
+        if (!target) {
+          return { ok: false, message: action === 'install-update'
+            ? 'No staged update. Press "Check for Update" first.'
+            : 'No previous version is saved for rollback yet.' };
+        }
+        if (action === 'install-update') {
+          const prev = readPreviousInstaller(this.updatesDir());
+          if (!prev) {
+            // First update from this build: the staged zip becomes the
+            // rollback point only after it installs; record current
+            // version name so the GUI can say what it rolled back from.
+            rememberCurrentInstaller(this.updatesDir(), AGENT_VERSION, target.zipPath);
+          }
+        }
+        const workDir = path.join(this.updatesDir(), 'apply');
+        fs.mkdirSync(workDir, { recursive: true });
+        const scriptPath = path.join(workDir, 'apply-update.ps1');
+        fs.writeFileSync(scriptPath, updaterScript({ zipPath: target.zipPath, workDir, waitForPid: process.pid }), 'utf8');
+        log(`Applying ${action === 'install-update' ? 'update' : 'rollback'} v${target.version}; agent will exit and the installer will run silently.`);
+        spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
+          { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+        setTimeout(() => process.exit(0), 1500).unref?.();
+        return { ok: true, message: `Installing v${target.version}. The app will close and reopen by itself. Enrollment and printer settings are preserved.` };
+      }
+      if (action === 'backup-now') return this.backupNow();
+      if (action.startsWith('restore-backup:')) {
+        const name = path.basename(action.slice('restore-backup:'.length));
+        const source = path.join(this.dataDir, 'edge-backups', name);
+        if (!name.startsWith('edge-hub-') || !name.endsWith('.db') || !fs.existsSync(source)) {
+          return { ok: false, message: 'That backup was not found.' };
+        }
+        // Safety copy of the live database first, then restore, then
+        // restart services so the hub reopens the restored file.
+        const safety = this.backupNow();
+        await this.stopServices();
+        this.edgeHub?.close();
+        this.edgeHub = null;
+        fs.copyFileSync(source, path.join(this.dataDir, 'edge-hub.db'));
+        for (const suffix of ['-wal', '-shm']) {
+          try { fs.unlinkSync(path.join(this.dataDir, `edge-hub.db${suffix}`)); } catch { /* none */ }
+        }
+        await this.startServices();
+        log(`Edge Hub database restored from ${name}.`);
+        return { ok: true, message: `Restored backup ${name}. ${safety.ok ? 'A safety backup of the previous database was saved first.' : ''} Check Held/Open orders now.` };
+      }
+      if (action === 'stop') { await this.stopServices(); return { ok: true, message: 'Agent stopped. Watchdog may restart it; use Uninstall to remove it fully.' }; }
+      if (action === 'restart') { await this.stopServices(); await this.startServices(); return { ok: this.running, message: this.running ? 'Agent restarted.' : 'Agent restarted but is not enrolled yet.' }; }
+      await this.startServices();
+      return { ok: this.running, message: this.running ? 'Agent is running.' : 'Enroll this computer first.' };
+    } catch (err) {
+      return { ok: false, message: (err as Error).message };
+    }
+  }
+
+  async setAutoStart(enabled: boolean): Promise<{ ok: boolean; message: string }> {
+    if (process.platform !== 'win32') return { ok: false, message: 'Auto-start is managed by the Windows installer.' };
+    try {
+      await new Promise<void>((resolve, reject) => {
+        execFile('schtasks.exe', ['/Change', '/TN', 'ZillBill Print Agent', enabled ? '/ENABLE' : '/DISABLE'],
+          { encoding: 'utf8', windowsHide: true, timeout: 5000 },
+          (err) => err ? reject(err) : resolve());
+      });
+      this.autoStartCache = null;
+      log(`Auto-start ${enabled ? 'enabled' : 'disabled'} from application window.`);
+      return { ok: true, message: enabled ? 'Auto-start is on.' : 'Auto-start is off.' };
+    } catch (err) {
+      return { ok: false, message: `Could not change auto-start: ${(err as Error).message}` };
+    }
+  }
+
+
+  async deviceCheck(): Promise<DeviceCheckReport> {
+    const slots = normalizePrinterSlots(this.config?.printers || []);
+    const report = await runDeviceCheck({
+      configuredBluetoothNames: slots.filter((x) => x.transport === 'BLUETOOTH').map((x) => x.bluetoothName || x.deviceName || '').filter(Boolean),
+      lanIp: detectLanIpv4() || this.config?.lanBindHost || '',
+      cloudBaseUrl: this.config?.cloudBaseUrl || '',
+      cloudConnected: this.cloudConnectedNow(),
+      enrolled: !!this.config,
+    });
+    log(`Device Check chala: ${report.items.map((i) => `${i.key}=${i.ok === null ? '?' : i.ok ? 'ok' : 'masla'}`).join(', ')}.`);
+    return report;
+  }
+
+  async deviceAction(action: DeviceAction): Promise<{ ok: boolean; message: string }> {
+    const allowed: DeviceAction[] = ['bluetooth-settings', 'device-manager', 'windows-update', 'install-drivers'];
+    if (!allowed.includes(action)) return { ok: false, message: 'Unknown device action.' };
+    const result = await runDeviceAction(action);
+    log(`Device action ${action}: ${result.ok ? 'shuru' : 'nahi chala'}.`);
+    return result;
+  }
+
+  async listPorts(): Promise<string[]> {
+    // Sirf asal system ports — COM1..COM16 ki jaali list nahi.
+    const discovery = await discoverPrinters();
+    return discovery.comPorts.map((d) => d.port);
+  }
+
+  async listDevices(force = false): Promise<PrinterDiscovery> {
+    const discovery = await discoverPrinters(force);
+    this.lastDiscovery = discovery;
+    if (force) void this.remapBluetoothByName();
+    return discovery;
+  }
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  if (args.includes('--version') || args.includes('-v')) {
+    console.log(`ZillBill Print Agent v${AGENT_VERSION} (${AGENT_PUBLISHER})`);
+    return;
+  }
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log('ZillBill Print Agent - desktop application. Double-click to open the application window.');
+    console.log('Options: --service (background, no window), enroll --url <tenant> --code <ZB-...> --usb-com COM3 --kot-com COM5 --kot2-com COM6 --lan-host <ip>');
+    return;
+  }
+  const dataDir = getAgentDataDir();
+  fs.mkdirSync(dataDir, { recursive: true });
+  const token = guiToken(dataDir);
+  const guiPort = Number(process.env.ZILLBILL_GUI_PORT || 18182);
+  const guiUrl = `http://127.0.0.1:${guiPort}/?t=${token}`;
+  const serviceMode = args.includes('--service') || args.includes('--no-open');
+
+  let releaseLock: () => void;
+  try {
+    releaseLock = acquireSingleInstanceLock(dataDir);
+  } catch {
+    // Already running: this double-click just opens the application window.
+    if (!serviceMode) openAppWindow(guiUrl);
+    return;
+  }
+
+  // Hamesha connected: koi bhi unexpected error process ko band na kare;
+  // log karke services dobara uthayein, watchdog bhi peeche hai.
+  process.on('unhandledRejection', (err) => log(`Recovered from error: ${(err as Error)?.message || err}`));
+  process.on('uncaughtException', (err) => log(`Recovered from error: ${err?.message || err}`));
+  const runtime = new AgentRuntime(dataDir);
+  runtime.loadConfig();
+  const gui = new GuiServer(runtime, token, guiPort);
+  let url = guiUrl;
+  try {
+    url = await gui.start();
+    log(`Application window ready on this computer (127.0.0.1:${guiPort}).`);
+  } catch (err) {
+    // GUI port busy ho to bhi Edge Hub/print services lazmi chalen.
+    log(`Application window port nahi mila (${(err as Error).message}); services phir bhi chala raha hun.`);
+  }
+  runtime.startSupervisor();
+  try {
+    await runtime.startServices();
+  } catch (err) {
+    log(`Agent services could not start: ${(err as Error).message}. Fix settings in the application window.`);
+  }
+  if (process.platform === 'win32') {
+    const trayScript = path.join(path.dirname(process.execPath), 'Tray-ZillBill-Print-Agent.ps1');
+    if (fs.existsSync(trayScript)) {
+      try {
+        const tray = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', trayScript], { detached: true, stdio: 'ignore', windowsHide: true });
+        tray.on('error', () => undefined);
+        tray.unref();
+      } catch { /* tray is optional; application window still works */ }
+    }
+  }
+  if (!serviceMode) openAppWindow(url);
 
   const shutdown = async () => {
-    worker.stop();
-    transports.stopAutoReconnectLoop();
-    await lanServer.stop();
+    await runtime.stopServices().catch(() => undefined);
+    await gui.stop().catch(() => undefined);
     releaseLock();
     process.exit(0);
   };
-
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
 }
@@ -282,6 +1440,7 @@ const entryName = (process.argv[1] || '').replace(/\\/g, '/').split('/').pop() |
 if (
   import.meta.url === `file://${process.argv[1]}` ||
   entryName === 'index.js' ||
+  entryName === 'bundle.cjs' ||
   entryName.toLowerCase().startsWith('zillbill-print-agent')
 ) {
   if (process.argv[2] === 'enroll') {

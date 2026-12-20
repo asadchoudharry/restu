@@ -1,20 +1,30 @@
 # Zill Bill Windows Desktop Print Agent
 
 **Publisher:** Rektrs (Private) Limited  
-**Version:** 1.0.0  
+**Version:** 1.2.1  
 **Supported OS:** Windows 10 (64-bit) / Windows 11 (64-bit)
 
 ## Overview
 
-The Zill Bill Windows Print Agent runs on the cashier counter Windows PC and owns physical connections to:
-1. **Attached USB / COM Receipt Printer** — **Hard-locked** for Bills, Pre-Bills, Z-Reports, and Documents.
-2. **Bluetooth Kitchen Printer (`JP80M_A6CF`)** — **Hard-locked** for Kitchen Order Tickets (KOT).
+The Zill Bill Windows Print Agent runs on the cashier counter Windows PC.
+The owner sets every printer slot in the application window — **Bill**,
+**Kitchen 1 KOT**, **Kitchen 2 KOT** — each USB, Bluetooth or LAN. No hard
+lock: whatever the owner saves is what runs, after refresh and restart.
 
-### Immutable Routing Locks Enforced Inside the Agent
-- **Bills, Pre-Bills, Z-Reports, and Documents** print **only** on the attached USB/COM printer. Cross-fallback to Bluetooth or Windows OS/PDF print dialogs is disabled.
-- **Kitchen Order Tickets (KOT)** print **only** on Bluetooth printer **`JP80M_A6CF`**. Cross-fallback to USB is disabled.
-- **`JP80M_02DC`** is the POS/USB printer's Bluetooth name and is **explicitly rejected** by the agent if configured for KOT.
-- **No WAN Port Forwarding:** The agent uses outbound HTTPS polling only. TCP 9100 is restricted strictly to private RFC1918 local LAN addresses.
+### Printer Fallback (v1.2.1, default ON)
+- Every job (cloud, Edge Hub KOT, local LAN, test print) first tries the
+  printer the owner set on its slot.
+- If that printer is off / not found / cannot be opened before any byte
+  is sent, the job prints on another available printer — a Bill may print
+  on the Bluetooth printer and a KOT may print on the USB printer.
+- The job record, log and application window show which printer actually
+  printed and mark **FALLBACK** clearly.
+- Duplicate protection: if a write may have partially printed (UNKNOWN),
+  the job is never resent in full to another printer; it stays UNKNOWN
+  for the operator to verify on paper.
+- Fallback can be turned OFF in Printer Settings (saved); then every job
+  waits in queue for its own slot printer.
+- **No WAN Port Forwarding:** The agent uses outbound HTTPS polling only. TCP 9100 is restricted strictly to private RFC1918 local LAN addresses. No Windows OS/PDF print dialog fallback.
 
 ---
 
@@ -98,5 +108,5 @@ When the restaurant's internet goes down, waiter mobiles on the **same Wi-Fi rou
 
 - Connecting `JP80M_A6CF` in the Windows Print Agent immediately mirrors **`Connected`** status and `lastConnectedAt` to the web app via outbound heartbeats (`/api/v1/agents/heartbeat`).
 - After Windows sleep/wake or a Bluetooth drop, the agent automatically probes and reconnects every 5 seconds.
-- While a printer is disconnected, queued jobs stay safely on disk (`%LOCALAPPDATA%\ZillBillPrintAgent\queue\print-queue-state.json`) **without burning retry attempts**, and print automatically as soon as the printer reconnects.
+- While no printer is available, queued jobs stay safely on disk (`%LOCALAPPDATA%\ZillBillPrintAgent\queue\print-queue-state.json`) **without burning retry attempts**, and print automatically as soon as a printer reconnects (owner slot first, then fallback when ON).
 - If the agent crashes **after** sending bytes to a printer (`sendIntentAt` recorded), the job is marked **`UNKNOWN`** on restart and requires operator verification before any reprint — preventing duplicate bills or KOTs.
