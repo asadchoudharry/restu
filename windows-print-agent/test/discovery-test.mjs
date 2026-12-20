@@ -76,7 +76,7 @@ ok(legacy.length === 3 && legacy[2].comPort === 'COM6', 'purana rasta bhi Kitche
 /* GUI source markers: naam dropdown, select-par-connect, COM typing nahi. */
 const gui = fs.readFileSync(new URL('../src/gui.ts', import.meta.url), 'utf8');
 ok(gui.includes('enSlot-KOT2') && gui.includes('Kitchen 2 KOT Printer'), 'GUI enrollment mein Kitchen 2 slot');
-ok(gui.includes('Paired Bluetooth Printer (naam se chunen)'), 'GUI Bluetooth naam dropdown');
+ok(gui.includes('Paired Bluetooth Printer (choose by name)'), 'GUI Bluetooth naam dropdown');
 ok(gui.includes('Select Automatically'), 'GUI Select Automatically');
 ok(gui.includes('slotDeviceSelected') && gui.includes("post('/api/reconnect'"), 'select par save + connect test');
 ok(!gui.includes('list="comPorts"') && !gui.includes('khud likhen, misal COM3'), 'COM haath se likhne wala field khatam');

@@ -37,7 +37,7 @@ try {
   assert(html.includes('heroTitle'), 'hero status maujood');
   assert(html.includes('data:image/png;base64,'), 'asal logo embedded');
   assert(html.includes('id="printerSettings"'), 'printer settings section');
-  assert(html.includes('tray mein zinda'), 'tray note');
+  assert(html.includes('keeps running in the system tray'), 'tray note');
   const m = html.match(/<script>([\s\S]*)<\/script>/);
   assert(m, 'script mila');
   new Function(m[1]); // syntax check - quoting bug yahin pakra jata hai

@@ -238,7 +238,7 @@ function normalizeTenantUrl(raw: string): string {
   if (!/^https?:\/\//i.test(url)) url = 'https://' + url;
   let parsed: URL;
   try { parsed = new URL(url); } catch {
-    throw new Error('Tenant URL ghalat hai. Misal: https://sarayenawab.zillbill.com');
+    throw new Error('Invalid tenant URL. Example: https://sarayenawab.zillbill.com');
   }
   return parsed.origin;
 }
@@ -783,9 +783,9 @@ class AgentRuntime implements GuiController {
     if (this.supervisorTimer) return;
     this.supervisorTimer = setInterval(() => {
       if (this.intentionalStop || this.running || this.starting || !this.config) return;
-      log('Supervisor: services band hain, dobara chala raha hun (Edge Hub hamesha connected).');
+      log('Supervisor: services are stopped; restarting them (Edge Hub always connected).');
       void this.startServices().catch((err) =>
-        log(`Supervisor restart fail: ${(err as Error).message}. 5 second mein dobara koshish hogi.`));
+        log(`Supervisor restart failed: ${(err as Error).message}. Retrying in 5 seconds.`));
     }, 5000);
     this.supervisorTimer.unref?.();
   }
@@ -1173,7 +1173,7 @@ class AgentRuntime implements GuiController {
       if (transport === 'BLUETOOTH' && deviceName && !comPort) {
         comPort = comPortForBluetoothName(discovery, deviceName);
         if (!comPort && enabled) {
-          return { ok: false, message: `${SLOT_TITLES[slot]}: Bluetooth printer "${deviceName}" paired hai lekin Windows ne us ka serial port nahi diya. Windows Bluetooth Settings mein printer remove karke dobara pair karen, phir Refresh Devices dabakar naam select karen.` };
+          return { ok: false, message: `${SLOT_TITLES[slot]}: Bluetooth printer "${deviceName}" is paired, but Windows gave it no serial port. Remove it in Windows Bluetooth settings, pair it again, then press Refresh Devices and select it by name.` };
         }
       }
       if (transport === 'BLUETOOTH' && comPort && !deviceName) {
@@ -1342,7 +1342,7 @@ class AgentRuntime implements GuiController {
       cloudConnected: this.cloudConnectedNow(),
       enrolled: !!this.config,
     });
-    log(`Device Check chala: ${report.items.map((i) => `${i.key}=${i.ok === null ? '?' : i.ok ? 'ok' : 'masla'}`).join(', ')}.`);
+    log(`Device check ran: ${report.items.map((i) => `${i.key}=${i.ok === null ? '?' : i.ok ? 'ok' : 'issue'}`).join(', ')}.`);
     return report;
   }
 
@@ -1350,7 +1350,7 @@ class AgentRuntime implements GuiController {
     const allowed: DeviceAction[] = ['bluetooth-settings', 'device-manager', 'windows-update', 'install-drivers'];
     if (!allowed.includes(action)) return { ok: false, message: 'Unknown device action.' };
     const result = await runDeviceAction(action);
-    log(`Device action ${action}: ${result.ok ? 'shuru' : 'nahi chala'}.`);
+    log(`Device action ${action}: ${result.ok ? 'started' : 'did not start'}.`);
     return result;
   }
 
@@ -1410,7 +1410,7 @@ async function main(): Promise<void> {
     log(`Application window ready on this computer (127.0.0.1:${guiPort}).`);
   } catch (err) {
     // GUI port busy ho to bhi Edge Hub/print services lazmi chalen.
-    log(`Application window port nahi mila (${(err as Error).message}); services phir bhi chala raha hun.`);
+    log(`Application window port unavailable (${(err as Error).message}); services are still starting.`);
   }
   runtime.startSupervisor();
   try {

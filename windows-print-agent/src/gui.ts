@@ -197,7 +197,7 @@ details.card>.dbody .detail{margin-top:0}
   <section class="hero">
     <div class="big"><span class="bigdot" id="heroDot"></span><div>
       <h2 id="heroTitle">Checking...</h2>
-      <div class="hsub" id="heroSub">Printers aur Edge Hub ki halat dekh rahe hain.</div>
+      <div class="hsub" id="heroSub">Checking printers and Edge Hub status.</div>
     </div></div>
     <div class="facts">
       <div class="fact"><b id="factPrinters">–</b><span>Printers connected</span></div>
@@ -205,7 +205,7 @@ details.card>.dbody .detail{margin-top:0}
       <div class="fact"><b id="factQueue">–</b><span>Print queue</span></div>
     </div>
   </section>
-  <div class="sect">Printers — konsa printer kis slot par</div>
+  <div class="sect">Printers — which printer is on each slot</div>
   <section class="grid" id="printers"></section>
 
   <details class="card" id="edgeCard"><summary>Edge Hub — Offline Orders</summary><div class="dbody">
@@ -226,7 +226,7 @@ details.card>.dbody .detail{margin-top:0}
   </div></details>
 
   <details class="card" id="enrollCard"><summary>Enrollment</summary><div class="dbody">
-    <div class="detail">Generate a one-time code in the web app: Hardware &amp; Peripherals, Desktop Print Agent, Generate Enrollment Code. <strong>Code sirf 15 minute chalta hai</strong> — naya code bana kar foran yahan dalen. Teen slots hain: Bill, Kitchen 1 KOT, Kitchen 2 KOT. Har slot par <strong>Select Automatically</strong> rehne dein ya dropdown se apna printer naam se chunen — paired Bluetooth devices naam se aate hain, COM likhna nahi parta. Printer baad mein Printer Settings se bhi badal sakte hain.</div>
+    <div class="detail">Generate a one-time code in the web app: Hardware &amp; Peripherals, Desktop Print Agent, Generate Enrollment Code. <strong>The code is valid for 15 minutes.</strong> Generate a new code and enter it here right away. There are three slots: Bill, Kitchen 1 KOT and Kitchen 2 KOT. Keep <strong>Select Automatically</strong> on each slot, or choose your printer by name from the dropdown. Paired Bluetooth devices appear by name, so you never type a COM port. You can change printers later in Printer Settings.</div>
     <label>Tenant URL</label><input id="enUrl" value="https://sarayenawab.zillbill.com">
     <label>Enrollment Code</label><input id="enCode" placeholder="ZB-XXXXXXXX">
     <div class="grid">
@@ -245,7 +245,7 @@ details.card>.dbody .detail{margin-top:0}
     <div class="detail">Three slots, always: Bill, Kitchen 1 KOT and Kitchen 2 KOT. For each slot choose USB, Bluetooth or LAN, then pick the device from the dropdown — paired Bluetooth devices appear <strong>by name</strong>, no COM port typing, and only devices actually present on this system are listed. Selecting a device saves the slot and runs a connect test. <strong>Select Automatically</strong> lets the system choose the right printer.</div>
     <div style="border:1px solid var(--line);border-radius:12px;padding:14px;margin:10px 0">
       <label class="switch" style="margin:0"><input type="checkbox" id="printerFallback" style="width:auto" checked onchange="window._settingsDirty=true"> Printer Fallback</label>
-      <div class="meta" style="margin-top:6px"><strong>ON (default):</strong> if a slot printer is off or not found, the job prints on another available printer — Bill on Bluetooth, KOT on USB included. The job and log show exactly which printer printed and whether <strong>FALLBACK</strong> was used. A possibly-partial print is never resent in full to another printer.<br><strong>OFF:</strong> every job prints only on its own slot printer; if that is off, the job waits in the queue.</div>
+      <div class="meta" style="margin-top:6px"><strong>ON (default):</strong> if a slot printer is off or not found, the job prints on another available printer — Bill on Bluetooth, KOT on USB included. The job and log show exactly which printer printed and whether <strong>Fallback</strong> was used. A possibly-partial print is never resent in full to another printer.<br><strong>OFF:</strong> every job prints only on its own slot printer; if that is off, the job waits in the queue.</div>
     </div>
     <div id="slotEditors"></div>
     <div id="dupWarning" style="display:none;background:#fffbeb;border:1px solid #f59e0b;color:#92400e;border-radius:10px;padding:10px 12px;font-size:13px;margin:10px 0"></div>
@@ -289,14 +289,24 @@ details.card>.dbody .detail{margin-top:0}
     <div class="detail">Latest agent activity on this computer.</div>
     <pre id="logs">Loading...</pre>
   </div></details>
-  <div class="foot">Window band karne se app band nahi hoti — system tray (clock ke paas ZillBill icon) mein chalti rehti hai.<br>Windows start par khud chalti hai.</div>
+  <div class="foot">Closing this window does not stop the app. It keeps running in the system tray (the ZillBill icon near the clock).<br>It starts automatically with Windows.</div>
 </main>
 <div id="toast"></div>
 <script>
 var token = new URLSearchParams(location.search).get('t') || '';
 function headers(){ return {'Content-Type':'application/json','x-zb-gui-token':token}; }
 function toast(msg){ var el=document.getElementById('toast'); el.textContent=msg; el.style.display='block'; setTimeout(function(){el.style.display='none';},7000); }
-function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}
+function friendlyReason(r){ if(!r) return ''; var s=String(r);
+ if(s.indexOf('PORT_UNAVAILABLE')===0) return 'Printer port unavailable';
+ if(s==='COM_PORT_NOT_CONFIGURED') return 'Printer port not set';
+ if(s==='CONNECTING') return 'Connecting';
+ if(s==='WAN_9100_FORBIDDEN') return 'LAN printer must use a local network address';
+ if(s==='LAN_9100_TIMEOUT') return 'LAN printer did not answer';
+ if(s.indexOf('LAN_9100_ERROR')===0) return 'LAN printer connection failed';
+ if(/^[A-Z][A-Z0-9_]+$/.test(s)) return 'Not connected';
+ return s; }
+[c];}); }
 function showMsg(msg, ok){
   var el=document.getElementById('actionMsg');
   el.style.display='block';
@@ -340,14 +350,14 @@ function agentAct(action,btn){ return post('/api/agent/action',{action:action},b
 function copyLocalLink(btn){
   var e=(window._edge||{});
   if(!e.localAppUrl) return;
-  if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(e.localAppUrl).then(function(){ toast('Local link copy ho gaya.'); },function(){ toast('Copy nahi hua — link select karke khud copy karen.'); }); }
+  if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(e.localAppUrl).then(function(){ toast('Local link copied.'); },function(){ toast('Copy failed. Select the link and copy it manually.'); }); }
 }
 function copyEdgeToken(btn){
   var el=document.getElementById('edgeDeviceToken');
   if(!el) return;
-  var done=function(){ toast('Edge token copy ho gaya.'); showMsg('Edge token copy ho gaya — web app mein Hardware / Router-LAN settings ke Edge Token field mein paste karke Save karen.', true); };
-  if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(el.textContent).then(done,function(){ toast('Copy nahi hua — token select karke khud copy karen.'); }); }
-  else { var r=document.createRange(); r.selectNodeContents(el); var sel=window.getSelection(); sel.removeAllRanges(); sel.addRange(r); toast('Token select ho gaya — Ctrl+C dabayen.'); }
+  var done=function(){ toast('Edge token copied.'); showMsg('Edge token copied. Paste it into the Edge Token field under Hardware / Router-LAN settings in the web app, then save.', true); };
+  if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(el.textContent).then(done,function(){ toast('Copy failed. Select the token and copy it manually.'); }); }
+  else { var r=document.createRange(); r.selectNodeContents(el); var sel=window.getSelection(); sel.removeAllRanges(); sel.addRange(r); toast('Token selected. Press Ctrl+C to copy.'); }
 }
 async function setAuto(el){
   var want=el.checked;
@@ -482,13 +492,13 @@ async function slotDeviceSelected(slot,kind,el){
     if(kind==='BLUETOOTH'){
       var b=(d.bluetoothDevices||[]).filter(function(x){return x.comPort && used.indexOf(x.comPort)<0;})[0]
         || (d.bluetoothDevices||[]).filter(function(x){return x.comPort;})[0];
-      if(!b){ showMsg('Select Automatically: koi paired Bluetooth printer port ke sath nahi mila. Windows Bluetooth Settings se printer pair karen, phir Refresh Devices dabayen.',false); return; }
+      if(!b){ showMsg('Select Automatically: no paired Bluetooth printer with a serial port was found. Pair the printer in Windows Bluetooth settings, then press Refresh Devices.',false); return; }
       slotField(slot,'deviceName').value=b.name; slotField(slot,'comPort').value=b.comPort;
       el.value=deviceOptionValue('BLUETOOTH',b.comPort,b.name);
     } else {
       var p=(d.comPorts||[]).filter(function(x){return x.kind!=='BLUETOOTH' && used.indexOf(x.port)<0;})[0]
         || (d.comPorts||[]).filter(function(x){return x.kind!=='BLUETOOTH';})[0];
-      if(!p){ showMsg('Select Automatically: system mein koi USB printer port nahi mila. Printer lagakar Refresh Devices dabayen.',false); return; }
+      if(!p){ showMsg('Select Automatically: no USB printer port was found on this computer. Connect the printer, then press Refresh Devices.',false); return; }
       slotField(slot,'deviceName').value=''; slotField(slot,'comPort').value=p.port;
       el.value=deviceOptionValue('USB',p.port,'');
     }
@@ -501,11 +511,11 @@ async function slotDeviceSelected(slot,kind,el){
   }
   slotField(slot,'enabled').checked=true;
   window._settingsDirty=true; dupCheck();
-  showMsg('Device select ho gaya, save karke connect test ho raha hai...',null);
+  showMsg('Device selected. Saving and testing the connection...',null);
   var saved=await saveSettings(null);
   if(saved && saved.ok){
     var r=await post('/api/reconnect',{target:slot},null);
-    if(r && r.ok) showMsg('Connect ho gaya: '+r.message,true);
+    if(r && r.ok) showMsg('Connected: '+r.message,true);
   }
 }
 function renderSlotEditors(slotsIn){
@@ -522,8 +532,8 @@ function renderSlotEditors(slotsIn){
       +'<option value="USB"'+(x.transport==='USB'?' selected':'')+'>USB</option>'
       +'<option value="BLUETOOTH"'+(x.transport==='BLUETOOTH'?' selected':'')+'>Bluetooth</option>'
       +'<option value="LAN_9100"'+(x.transport==='LAN_9100'?' selected':'')+'>LAN (network printer)</option></select></div>'
-      +'<div id="slot-'+x.slot+'-btWrap"><label>Paired Bluetooth Printer (naam se chunen)</label><select id="slot-'+x.slot+'-btDevice" onchange="slotDeviceSelected(\\''+x.slot+'\\',\\'BLUETOOTH\\',this)">'+optionsHtml(bluetoothOptions(x),btCurrent)+'</select></div>'
-      +'<div id="slot-'+x.slot+'-comWrap"><label>USB Printer (system se mila hua)</label><select id="slot-'+x.slot+'-usbDevice" onchange="slotDeviceSelected(\\''+x.slot+'\\',\\'USB\\',this)">'+optionsHtml(usbOptions(x),usbCurrent)+'</select></div>'
+      +'<div id="slot-'+x.slot+'-btWrap"><label>Paired Bluetooth Printer (choose by name)</label><select id="slot-'+x.slot+'-btDevice" onchange="slotDeviceSelected(\\''+x.slot+'\\',\\'BLUETOOTH\\',this)">'+optionsHtml(bluetoothOptions(x),btCurrent)+'</select></div>'
+      +'<div id="slot-'+x.slot+'-comWrap"><label>USB Printer (detected on this computer)</label><select id="slot-'+x.slot+'-usbDevice" onchange="slotDeviceSelected(\\''+x.slot+'\\',\\'USB\\',this)">'+optionsHtml(usbOptions(x),usbCurrent)+'</select></div>'
       +'<div id="slot-'+x.slot+'-lanWrap"><label>Printer LAN IP</label><input id="slot-'+x.slot+'-lanHost" value="'+esc(x.lanHost)+'" placeholder="192.168.1.60" oninput="window._settingsDirty=true;dupCheck()">'
       +'<label>Printer Port</label><input id="slot-'+x.slot+'-lanPort" value="'+esc(x.lanPort||9100)+'" oninput="window._settingsDirty=true;dupCheck()"></div>'
       +(x.slot==='BILL'?'':'<div><label>Kitchen Name (as in web app)</label><input id="slot-'+x.slot+'-kitchenName" value="'+esc(x.kitchenName)+'" placeholder="Kitchen 1" oninput="window._settingsDirty=true"></div>')
@@ -534,7 +544,7 @@ function renderSlotEditors(slotsIn){
 function val(id){ return document.getElementById(id).value.trim(); }
 async function loadDevices(btn){
   busy(btn,true);
-  if(btn) showMsg('System se Bluetooth aur USB devices dhoond rahe hain, ruken...', null);
+  if(btn) showMsg('Searching for Bluetooth and USB devices on this computer...', null);
   try{
     var r=await fetchTimeout('/api/devices'+(btn?'?force=1':''),{headers:headers()},45000); var d=await r.json();
     if(!r.ok) throw new Error(d.message||('server jawab '+r.status));
@@ -549,17 +559,17 @@ async function loadDevices(btn){
       window._slotsSig='';
       renderSlotEditors(window._lastSlots);
     }
-    if(btn) showMsg('Devices mil gaye: '+((d.bluetoothDevices||[]).map(function(b){return b.name;}).join(', ')||'koi paired Bluetooth nahi')
-      +' | System ports: '+((d.comPorts||[]).map(function(p){return p.port;}).join(', ')||'koi nahi')
-      +'. Har slot par naam se select karen, khud connect ho jayega.', true);
+    if(btn) showMsg('Devices found: '+((d.bluetoothDevices||[]).map(function(b){return b.name;}).join(', ')||'no paired Bluetooth devices')
+      +' | System ports: '+((d.comPorts||[]).map(function(p){return p.port;}).join(', ')||'none')
+      +'. Select a device by name on each slot and it will connect automatically.', true);
   }catch(e){
-    if(btn) showMsg('Devices nahi mile: '+(e&&e.message?e.message:e)+'. Dobara Refresh Devices dabayen.', false);
+    if(btn) showMsg('No devices found: '+(e&&e.message?e.message:e)+'. Press Refresh Devices to try again.', false);
   }finally{ busy(btn,false); }
 }
 async function refresh(){
   try{
     var r=await fetchTimeout('/api/status',{headers:headers()},20000);
-    if(!r.ok){ var p0=document.getElementById('agentPill'); p0.textContent='Agent se rabta nahi'; p0.className='pill off'; return; }
+    if(!r.ok){ var p0=document.getElementById('agentPill'); p0.textContent='Agent unreachable'; p0.className='pill off'; return; }
     var s=await r.json();
     var pill=document.getElementById('agentPill');
     var age=(s.heartbeatAgeSec===null||s.heartbeatAgeSec===undefined)?null:s.heartbeatAgeSec; var ageTxt=age===null?'never':(age<60?age+'s ago':Math.floor(age/60)+'m ago'); pill.textContent=!s.running?'Agent Offline':(s.cloudConnected===true?'Agent Connected - heartbeat '+ageTxt:(age!==null&&age<=40?'Agent Stale - last heartbeat '+ageTxt:'Agent Running - Cloud Offline - last heartbeat '+ageTxt));
@@ -567,10 +577,10 @@ async function refresh(){
     var connCount=s.printers.filter(function(p){return p.connected;}).length;
     var enabledCount=s.printers.filter(function(p){return p.enabled;}).length;
     var heroDot=document.getElementById('heroDot'), heroTitle=document.getElementById('heroTitle'), heroSub=document.getElementById('heroSub');
-    if(!s.enrolled){ heroDot.className='bigdot warn'; heroTitle.textContent='Setup baqi hai'; heroSub.textContent='Neeche Enrollment khol kar is PC ko enroll karen.'; var ec=document.getElementById('enrollCard'); if(ec) ec.open=true; }
-    else if(s.running&&s.cloudConnected===true&&connCount>0){ heroDot.className='bigdot on'; heroTitle.textContent='Connected'; heroSub.textContent='Printing aur Edge Hub chal rahe hain. Window band kar dein, app tray mein zinda rahegi.'; }
-    else if(s.running){ heroDot.className='bigdot warn'; heroTitle.textContent=connCount>0?'Local chal raha hai':'Printer check karen'; heroSub.textContent=s.cloudConnected===true?'Cloud connected hai, printer connected nahi — neeche slot check karen.':'Internet/cloud offline hai — Edge Hub local orders leta rahega, sync baad mein hoga.'; }
-    else { heroDot.className='bigdot'; heroTitle.textContent='Agent band hai'; heroSub.textContent='Agent Control se Start dabayen, ya tray icon se Restart karen.'; }
+    if(!s.enrolled){ heroDot.className='bigdot warn'; heroTitle.textContent='Setup incomplete'; heroSub.textContent='Open Enrollment below to enroll this PC.'; var ec=document.getElementById('enrollCard'); if(ec) ec.open=true; }
+    else if(s.running&&s.cloudConnected===true&&connCount>0){ heroDot.className='bigdot on'; heroTitle.textContent='Connected'; heroSub.textContent='Printing and Edge Hub are running. You can close this window; the app stays in the tray.'; }
+    else if(s.running){ heroDot.className='bigdot warn'; heroTitle.textContent=connCount>0?'Running locally':'Check printer'; heroSub.textContent=s.cloudConnected===true?'Cloud is connected, but no printer is. Check the slots below.':'Internet/cloud is offline. Edge Hub keeps taking local orders and will sync later.'; }
+    else { heroDot.className='bigdot'; heroTitle.textContent='Agent stopped'; heroSub.textContent='Press Start under Agent Control, or Restart from the tray icon.'; }
     document.getElementById('factPrinters').textContent=connCount+' / '+enabledCount;
     document.getElementById('factEdge').textContent=(s.edge&&s.edge.available)?'Running':'Off';
     document.getElementById('factQueue').textContent=String((s.edge&&s.edge.queuedPrintJobs)||0);
@@ -587,7 +597,7 @@ async function refresh(){
       var st=p.enabled?(p.connected?'Connected':'Not Connected'):'Off';
       return '<div class="prow"><span class="dot'+(p.connected?' on':'')+'"></span>'
         +'<div class="pinfo"><div class="ptitle">'+esc(p.title)+'</div>'
-        +'<div class="pmeta">'+esc(p.device||'Printer set nahi')+(p.disconnectReason&&!p.connected&&p.enabled?' · '+esc(p.disconnectReason):'')+'</div>'
+        +'<div class="pmeta">'+esc(p.device||'No printer selected')+(p.disconnectReason&&!p.connected&&p.enabled?' · '+esc(friendlyReason(p.disconnectReason)):'')+'</div>'
         +(p.guidance&&p.connectorState!=='READY'?'<div class="pmeta" style="font-weight:600;color:var(--amb)">'+esc(p.guidance)+'</div>':'')
         +'</div>'
         +'<div style="text-align:right"><div class="pstate '+(p.connected?'on':'off')+'">'+st+'</div>'
@@ -615,19 +625,19 @@ async function refresh(){
         +'<br>Kitchen print jobs waiting: '+e.queuedPrintJobs
         +'<br>Last cloud sync: '+esc(e.lastSyncAt?new Date(e.lastSyncAt).toLocaleString():'Not yet')
         +'<br>LAN address for waiter/Till: '+esc(e.lanAddress||'Not started')
-        +(e.localName ? '<br><strong>Stable local name (IP badle to bhi yahi chalega):</strong> <code style="word-break:break-all">'+esc(e.localNameUrl||e.localName)+'</code>' : '')
+        +(e.localName ? '<br><strong>Stable local name (keeps working if the IP changes):</strong> <code style="word-break:break-all">'+esc(e.localNameUrl||e.localName)+'</code>' : '')
         +(e.httpsUrl ? '<br><strong>Local HTTPS:</strong> <code style="word-break:break-all">'+esc(e.httpsUrl)+'</code>' : '')
         +(e.dhcp ? '<br><strong>Router reservation check:</strong> '+esc(e.dhcp.message) : '')
         +'<br>Waiter phones must be on the same Wi-Fi as this PC — not guest Wi-Fi. Keep AP/client isolation OFF in the router. Never port-forward 18181 or 9100 to the internet.'
         +(e.localAppUrl
-          ? '<br><strong>Local link (waiter mobile + cashier):</strong> <code style="word-break:break-all">'+esc(e.localAppUrl)+'</code>'
-            +'<br>Waiter mobile se QR scan karein, phir Chrome menu se <strong>Add to Home screen</strong> — wahi local link shortcut se khulega, internet ho ya na ho order isi PC ko jayega.'
+          ? '<br><strong>Local link (waiter phone and cashier):</strong> <code style="word-break:break-all">'+esc(e.localAppUrl)+'</code>'
+            +'<br>Scan the QR code with the waiter phone, then choose <strong>Add to Home screen</strong> in Chrome. The shortcut opens the local link, and orders reach this PC with or without internet.'
             +(e.localAppQrSvg ? '<div style="width:190px;height:190px;margin:10px 0">'+e.localAppQrSvg+'</div>' : '')
             +'<button class="ghost" onclick="copyLocalLink(this)">Copy Local Link</button>'
             +'<button class="ghost" onclick="act(\\'/api/agent/local-shortcut\\',this)">Create Desktop Shortcut</button>'
           : '')
         +(e.deviceToken
-          ? '<br>Edge device token (waiter/Till khud cloud se le lete hain; manual zaroorat par ye copy karke web app Hardware settings mein Edge Token field mein dalen):'
+          ? '<br>Edge device token (waiter and Till fetch it from the cloud automatically; only if needed, copy it into the Edge Token field in the web app Hardware settings):'
             +'<br><code id="edgeDeviceToken" style="word-break:break-all">'+esc(e.deviceToken)+'</code>'
             +'<br><button class="ghost" onclick="copyEdgeToken(this)">Copy Edge Token</button>'
           : '')
@@ -636,7 +646,7 @@ async function refresh(){
         +'<div class="meta">'+esc(e.error||'Enroll this computer and start the agent; Edge Hub starts with it.')+'</div>';
     document.getElementById('jobs').innerHTML=s.jobs.length?s.jobs.map(function(j){
       var printer=j.printedPrinter?esc(j.printedPrinter):(j.preferredSlot?('Owner slot: '+esc(j.preferredSlot)):'—');
-      var fb=j.fallbackUsed?' <span style="background:#fef3c7;color:#92400e;border:1px solid #f59e0b;border-radius:999px;padding:1px 8px;font-weight:700;font-size:11px">FALLBACK</span>':'';
+      var fb=j.fallbackUsed?' <span style="background:#fef3c7;color:#92400e;border:1px solid #f59e0b;border-radius:999px;padding:1px 8px;font-weight:700;font-size:11px">Fallback</span>':'';
       var err=j.lastError?'<div class="meta">'+esc(j.lastError)+'</div>':'';
       return '<tr><td>'+esc(j.documentType)+'</td><td>'+esc(j.origin)+'</td><td>'+esc(j.state)+err+'</td><td>'+printer+fb+'</td><td>'+j.attempts+'</td><td>'+esc(j.updatedAt)+'</td></tr>';
     }).join(''):'<tr><td colspan="6">No jobs yet.</td></tr>';
@@ -655,19 +665,19 @@ async function refresh(){
     }).join('');
     document.getElementById('logs').textContent=s.logs.length?s.logs.join('\\n'):'No log entries yet.';
   }catch(e){
-    var p1=document.getElementById('agentPill'); p1.textContent='Agent se rabta nahi'; p1.className='pill off';
+    var p1=document.getElementById('agentPill'); p1.textContent='Agent unreachable'; p1.className='pill off';
   }
 }
 
 async function checkDevices(btn){
   btn=btn||document.getElementById('checkBtn');
-  busy(btn,true); btn.textContent='Check ho raha hai...';
-  showMsg('Devices check ho rahe hain, kuch second ruken...', null);
+  busy(btn,true); btn.textContent='Checking...';
+  showMsg('Checking devices. This can take a few seconds...', null);
   var box=document.getElementById('deviceReport');
-  box.innerHTML='<div class="meta">Devices check ho rahe hain, kuch second ruken...</div>';
+  box.innerHTML='<div class="meta">Checking devices. This can take a few seconds...</div>';
   try{
     var r=await fetchTimeout('/api/device-check',{headers:headers()},120000); var d=await r.json();
-    if(!r.ok){ box.innerHTML='<div style="color:var(--red);font-weight:600">'+esc(d.message||'Check nahi hua.')+'</div>'; showMsg(d.message||'Device check nahi hua. Dobara Check Devices dabayen.', false); return; }
+    if(!r.ok){ box.innerHTML='<div style="color:var(--red);font-weight:600">'+esc(d.message||'Check failed.')+'</div>'; showMsg(d.message||'Device check failed. Press Check Devices to try again.', false); return; }
     showMsg('Device check complete. The Device Check card below shows each item in green or red.', true);
     box.innerHTML=d.items.map(function(it){
       var col=it.ok===null?'var(--amb)':(it.ok?'var(--grn)':'var(--red)');
@@ -676,11 +686,11 @@ async function checkDevices(btn){
         +'<strong style="color:'+col+'">'+mark+' '+esc(it.title)+'</strong>'
         +'<div class="meta" style="margin-top:3px">'+esc(it.detail)+'</div></div>';
     }).join('')
-    +'<div class="meta" style="margin-top:10px"><strong>Bluetooth printer pair karne ke steps:</strong><br>'
+    +'<div class="meta" style="margin-top:10px"><strong>How to pair a Bluetooth printer:</strong><br>'
     +d.pairSteps.map(function(x,i){return (i+1)+'. '+esc(x);}).join('<br>')
     +'<br><br>'+esc(d.driverNote)+'</div>';
   }catch(e){
-    var m=(e&&e.name==='AbortError')?'Device check mein bohat dair lag gayi. Dobara Check Devices dabayen.':'Device check nahi hua: '+(e&&e.message?e.message:e)+'. Desktop shortcut se app dobara khol kar try karen.';
+    var m=(e&&e.name==='AbortError')?'Device check timed out. Press Check Devices to try again.':'Device check failed: '+(e&&e.message?e.message:e)+'. Reopen the app from the desktop shortcut and try again.';
     box.innerHTML='<div style="color:var(--red);font-weight:600">'+esc(m)+'</div>';
     showMsg(m,false);
   }

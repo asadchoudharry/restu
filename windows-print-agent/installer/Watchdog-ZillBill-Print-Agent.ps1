@@ -45,7 +45,7 @@ if ($running) {
     if (Test-Path $StateFile) { Remove-Item $StateFile -Force }
     exit 0
   }
-  Write-WatchdogLog 'Agent process hai lekin jawab nahi de raha (hang). Band karke dobara chala raha hun.'
+  Write-WatchdogLog 'Agent process is not responding. Restarting it.'
   $running | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   Start-Sleep -Seconds 2
 }
@@ -61,10 +61,10 @@ if (Test-Path $StateFile) {
 if ($recent.Count -ge 5) {
   $lastRestart = ($recent | Measure-Object -Maximum).Maximum
   if (($now - $lastRestart).TotalMinutes -lt 10) {
-    Write-WatchdogLog 'Agent bar bar band ho raha hai; agli koshish 10 minute baad hogi (watchdog rukega nahi).'
+    Write-WatchdogLog 'Agent keeps stopping; next attempt in 10 minutes (the watchdog will not give up).'
     exit 0
   }
-  Write-WatchdogLog 'Agent bar bar band hua tha; 10 minute baad dobara chala raha hun.'
+  Write-WatchdogLog 'Agent had stopped repeatedly; restarting after the 10-minute pause.'
 }
 
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null

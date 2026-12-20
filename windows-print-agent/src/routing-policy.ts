@@ -136,7 +136,7 @@ export function validateAgentPrinterBinding(
     return {
       ok: false,
       error: 'COM_PORT_NOT_SET',
-      message: `Dropdown se printer select karen "${printer.displayName}" ke liye (${printer.transport === 'BLUETOOTH' ? 'paired Bluetooth naam se chunen' : 'system se mila USB printer chunen'}), ya Select Automatically chunen.`,
+      message: `Select a printer for "${printer.displayName}" from the dropdown (${printer.transport === 'BLUETOOTH' ? 'choose the paired Bluetooth printer by name' : 'choose a USB printer detected on this computer'}), or choose Select Automatically.`,
     };
   }
   return { ok: true };

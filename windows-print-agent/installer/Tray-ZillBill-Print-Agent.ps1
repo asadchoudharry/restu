@@ -87,9 +87,9 @@ function Invoke-AgentApi($path, $body) {
 function Send-TestPrint($target, $label) {
   $r = Invoke-AgentApi '/api/test-print' @{ target = $target }
   if ($r -and $r.ok) {
-    $notify.ShowBalloonTip(4000, 'ZillBill Print Agent', "Test print bhej diya: $label", [System.Windows.Forms.ToolTipIcon]::Info)
+    $notify.ShowBalloonTip(4000, 'ZillBill Print Agent', "Test print sent: $label", [System.Windows.Forms.ToolTipIcon]::Info)
   } else {
-    $msg = if ($r -and $r.message) { $r.message } else { 'Test print nahi gaya. App khol kar printer check karen.' }
+    $msg = if ($r -and $r.message) { $r.message } else { 'Test print could not be sent. Open the app and check the printer.' }
     $notify.ShowBalloonTip(6000, 'ZillBill Print Agent', $msg, [System.Windows.Forms.ToolTipIcon]::Warning)
   }
 }
@@ -111,7 +111,7 @@ $restartItem.add_Click({
     $exe = Join-Path $InstallDir 'zillbill-print-agent.exe'
     if (Test-Path $exe) { Start-Process $exe -ArgumentList '--service' -WorkingDirectory $InstallDir -WindowStyle Hidden }
   }
-  $notify.ShowBalloonTip(3000, 'ZillBill Print Agent', 'Agent restart ho raha hai...', [System.Windows.Forms.ToolTipIcon]::Info)
+  $notify.ShowBalloonTip(3000, 'ZillBill Print Agent', 'Restarting the agent...', [System.Windows.Forms.ToolTipIcon]::Info)
 })
 $quitItem.add_Click({
   # Quit matlab asal band: flag likho taake watchdog dobara na uthaye.
@@ -141,7 +141,7 @@ function Update-TrayStatus {
     if ($script:failCount -ge 2) {
       $notify.Icon = $iconRed
       $notify.Text = 'ZillBill Print Agent - Not Running'
-      $statusItem.Text = 'Not Running - Restart karen'
+      $statusItem.Text = 'Not Running - Restart'
     }
     return
   }
@@ -150,21 +150,21 @@ function Update-TrayStatus {
   $enabled = @($status.printers | Where-Object { $_.enabled }).Count
   if (-not $status.enrolled) {
     $notify.Icon = $iconAmber
-    $notify.Text = 'ZillBill Print Agent - Setup baqi hai'
-    $statusItem.Text = 'Setup baqi hai - Enrollment karen'
+    $notify.Text = 'ZillBill Print Agent - Setup incomplete'
+    $statusItem.Text = 'Setup incomplete - Enroll this PC'
   } elseif ($status.running -and $status.cloudConnected -eq $true -and $connected -gt 0) {
     $notify.Icon = $iconGreen
     $notify.Text = "ZillBill Print Agent - Connected ($connected/$enabled printers)"
     $statusItem.Text = "Connected - $connected/$enabled printers"
   } elseif ($status.running) {
     $notify.Icon = $iconAmber
-    $why = if ($connected -eq 0) { 'Printer connected nahi' } else { 'Cloud offline, local chal raha hai' }
+    $why = if ($connected -eq 0) { 'Printer not connected' } else { 'Cloud offline, running locally' }
     $notify.Text = "ZillBill Print Agent - $why"
     $statusItem.Text = $why
   } else {
     $notify.Icon = $iconRed
     $notify.Text = 'ZillBill Print Agent - Not Running'
-    $statusItem.Text = 'Not Running - Restart karen'
+    $statusItem.Text = 'Not Running - Restart'
   }
 }
 $timer = New-Object System.Windows.Forms.Timer

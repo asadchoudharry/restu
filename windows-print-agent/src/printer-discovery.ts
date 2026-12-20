@@ -176,7 +176,7 @@ export async function discoverPrinters(force = false): Promise<PrinterDiscovery>
     value = {
       comPorts: [], bluetoothDevices: [], usbPrinters: [],
       fetchedAt: new Date().toISOString(),
-      note: 'Printer discovery sirf Windows cashier PC par chalti hai.',
+      note: 'Printer discovery runs only on the Windows cashier PC.',
     };
   } else {
     value = await new Promise<PrinterDiscovery>((resolve) => {
@@ -190,7 +190,7 @@ export async function discoverPrinters(force = false): Promise<PrinterDiscovery>
             resolve({
               comPorts: [], bluetoothDevices: [], usbPrinters: [],
               fetchedAt: new Date().toISOString(),
-              note: 'Windows se devices fetch nahi hue' + (err ? ': ' + err.message : '') + '. Refresh Devices dobara dabayen.',
+              note: 'Could not fetch devices from Windows' + (err ? ': ' + err.message : '') + '. Press Refresh Devices to try again.',
             });
             return;
           }
@@ -200,7 +200,7 @@ export async function discoverPrinters(force = false): Promise<PrinterDiscovery>
             resolve({
               comPorts: [], bluetoothDevices: [], usbPrinters: [],
               fetchedAt: new Date().toISOString(),
-              note: 'Windows device list parhi nahi gayi. Refresh Devices dobara dabayen.',
+              note: 'Could not read the Windows device list. Press Refresh Devices to try again.',
             });
           }
         }

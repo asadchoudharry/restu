@@ -62,43 +62,49 @@ fall back to another connected printer (fallback is ON by default and can be tur
 
 ## What is new in v1.4.0
 
-- Naya saaf compact design: choti window, upar asal ZillBill logo,
-  bari wazeh status (Connected / masla), har printer ek line mein -
-  konsa printer kis slot par, ek click Test Print. Baqi settings
-  band sections mein hain, clutter khatam.
-- App hamesha background mein: window band karne se app system tray
-  (clock ke paas asal ZillBill icon) mein zinda rehti hai; Windows
-  start par khud chalti hai.
-- Tray icon ka rang sach batata hai: sabz = Connected, peela =
-  local chal raha hai / printer ya cloud ka masla, laal = band.
-  Click se window, right-click se Open, Printer Settings, Test Print,
-  Restart, Quit.
-- Quit asal band karta hai (watchdog dobara nahi uthata); desktop
-  shortcut se dobara chal jati hai.
-- Do Bluetooth + Edge Hub always-connected, owner slots aur
-  Printer Fallback ON - sab barqarar.
+- Clean, compact design: a small window with the ZillBill logo, a clear
+  status at the top, and one line per printer showing which printer is on
+  which slot, with one-click Test Print. Everything else sits in collapsed
+  sections, so there is no clutter.
+- Always on in the background: closing the window keeps the app running in
+  the system tray (the ZillBill icon near the clock), and it starts
+  automatically with Windows.
+- The tray icon colour tells the truth: green = Connected, amber = running
+  locally or a printer/cloud problem, red = stopped. Click to open the
+  window; right-click for Open, Printer Settings, Test Print, Restart, Quit.
+- Quit stops the app for real; start it again from the desktop shortcut.
+- Two Bluetooth printers connected at the same time, Edge Hub always
+  connected, owner-set slots and Printer Fallback ON are unchanged.
+- All messages, notices and errors are in professional English.
 
-## What was new in v1.3.2
+## Earlier improvements included
 
-- Edge Hub hamesha connected: heartbeat har 5 second, fail ho to 1-2 second mein retry, services band hon to supervisor khud dobara uthata hai, watchdog kabhi haar nahi manta (har 1 minute check). "Not Running" wala jhoota flash khatam.
-- Two Bluetooth printers stay connected at the same time (v1.3.1 fix included): each printer keeps its own persistent connection, Bill and Kitchen KOT can print at the same time.
-- Installer purani tamam versions pehle delete karta hai (files, shortcuts, tasks, service, registry), sirf nayi version rehti hai; enrollment settings mehfooz rehti hain.
-
-- Two Bluetooth printers stay connected at the same time: each printer keeps its own persistent connection, Bill and Kitchen KOT can print at the same time, and neither disconnects the other. Owner slot assignment (Bill / Kitchen 1 / Kitchen 2, USB/Bluetooth/LAN) and Printer Fallback ON are unchanged; a single printer on all slots still works.
-
-- P06: stable local name sarayenawab-pos.local - IP badle to bhi local link
-  aur waiter mobiles chalte rehte hain; DHCP check app khud karta hai.
-- P07: offline sirf cash PAID hota hai; card/digital reference ke baghair
-  record nahi hota, reference ke sath payment pending reconcile rehta hai.
-- P08: wahi PC dobara enroll ho to wahi station rehta hai (duplicate nahi);
-  enrollment errors saaf wajah ke sath; auto-update check admin panel se
-  (Download and Verify SHA-256, staged install, rollback); Back Up Now aur
-  Restore GUI se.
-- P01+P03+P04+P05 fix shamil: merge sync + poora ack, status ek sach
-  (Running/Stale/Not Running), Online/Local badge, connector sakhti aur
-  test-print gate.
-- Teen slots Bill/Kitchen 1/Kitchen 2, Bluetooth naam dropdown, fallback ON,
-  blue blink fix barqarar.
+- Edge Hub always connected: heartbeat every 5 seconds, retry within
+  1-2 seconds after a failure, a supervisor that restarts stopped
+  services, and a watchdog that never gives up (checked every minute).
+  No false "Not Running" flash.
+- Two Bluetooth printers stay connected at the same time: each printer
+  keeps its own persistent connection, Bill and Kitchen KOT can print at
+  the same time, and neither disconnects the other. Owner slot assignment
+  (Bill / Kitchen 1 / Kitchen 2, USB/Bluetooth/LAN) and Printer Fallback
+  ON are unchanged; a single printer on all slots still works.
+- The installer removes every older version first (files, shortcuts,
+  tasks, service, registry), so only the new version remains; enrollment
+  settings are preserved.
+- Stable local name (for example sarayenawab-pos.local): the local link and
+  waiter phones keep working even if the IP changes; the app checks DHCP
+  itself.
+- Offline, only cash is marked PAID. Card/digital payments need a
+  reference and stay pending reconciliation.
+- Re-enrolling the same PC keeps the same station (no duplicates);
+  enrollment errors show the exact reason; auto-update checks the admin
+  panel (download, SHA-256 verification, staged install, rollback);
+  Back Up Now and Restore are in the app.
+- Merge sync with full acknowledgement, one true status
+  (Running/Stale/Not Running), Online/Local badge, strict connector
+  guidance and the test-print gate.
+- Three slots (Bill / Kitchen 1 / Kitchen 2), Bluetooth selection by name,
+  fallback ON.
 
 ## What was new in v1.1.3
 
@@ -135,8 +141,7 @@ connected router, internet, and ZillBill server connection.
 
 Buttons in the same card: **Open Bluetooth Settings** (pair the printer
 there; steps are shown in the app), **Open Device Manager**,
-**Open Windows Update**, and **Install Missing Drivers (Windows
-Tareeqa)** — that runs Windows' own device scan (pnputil, admin prompt:
+**Open Windows Update**, and **Install Missing Drivers (Windows Update)** — that runs Windows' own device scan (pnputil, admin prompt:
 tap Yes) and then opens Windows Update. A driver Windows does not have
 must be downloaded from the printer manufacturer's own website; the app
 never gives a guessed download link.
