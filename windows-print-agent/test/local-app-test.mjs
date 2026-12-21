@@ -1,9 +1,9 @@
 /**
- * Local app design acceptance (owner order 2026-12-19): the local
+ * Local app design acceptance (requirement dated 2026-12-19): the local
  * design must match the main system — same login screen, same
  * order-booker headline, same brand tokens. Also proves the inline
  * page script parses (a quoting error once killed every GUI button)
- * and no Roman-Urdu helper copy remains in the product UI.
+ * and no non-English helper copy remains in the product UI.
  *
  *   npm run build && npm run test:local
  */
@@ -32,7 +32,10 @@ ok(html.includes('Unlock Staff Terminal'), 'login unlock button like main');
 ok(html.includes('Owner &amp; Manager Workspace'), 'login right panel like main');
 ok(html.includes('Rektrs ID Management Sign-In'), 'login management label like main');
 ok(html.includes('Secure Tenant Workspace · Role-Based Access · Offline Order Queue'), 'login footer like main');
-ok(html.includes("fetch('/edge/menu-snapshot'"), 'login verifies passcode against Edge Hub (no fake PIN)');
+ok(html.includes("fetchWithTimeout('/edge/menu-snapshot'"), 'login verifies passcode against Edge Hub (no fake PIN)');
+ok(!html.includes('if (token && waiterName) enterApp()'), 'saved name se auto-unlock nahi (Phase4 lane C)');
+ok(html.includes('pendingPayload') && html.includes('Retry Same Order'), 'frozen retry payload (Phase4 lane C)');
+ok(html.includes('paymentFingerprint'), 'payment idempotency fingerprint (Phase4 lane C)');
 
 // Brand tokens from main index.css.
 for (const token of ['#101820', '#C8F546', '#F7F8F3', '#020617', '#059669', 'Manrope', 'Plus Jakarta Sans']) {
@@ -47,7 +50,7 @@ ok(html.includes('Sent to kitchen'), 'order status professional English, FIRED c
 ok(!html.includes('Zill Bill'), 'brand spelling ZillBill har jagah');
 ok(html.includes('Select a table first'), 'table ke baghair order nahi jata');
 
-// Professional English only — no Roman-Urdu helper copy in product UI.
+// Professional English only: no non-English helper copy in the product UI.
 for (const phrase of ['karein', 'bhejein', 'ho gaya', 'nahi hai', 'Cashier PC se', 'Order Bhejein']) {
   ok(!html.toLowerCase().includes(phrase.toLowerCase()), `no Roman-Urdu copy: ${phrase}`);
 }
@@ -63,7 +66,7 @@ ok(html.includes("'/pay'"), 'pay endpoint kept');
 ok(html.includes('idempotencyKey'), 'pay idempotency kept');
 ok(html.includes('pendingUuid'), 'order UUID dedupe kept');
 
-// P04 ek screen Online/Local: badge dynamic, snapshot age + warning.
+// One screen, Online/Local: dynamic badge, snapshot age and warning.
 ok(html.includes('id="modeBadge"'), 'P04 mode badge present');
 ok(html.includes("api('/edge/health')"), 'P04 badge polls Edge health truth');
 ok(html.includes('Online · Edge Hub Running'), 'P04 Online badge text');

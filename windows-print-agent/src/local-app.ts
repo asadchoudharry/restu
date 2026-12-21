@@ -2,12 +2,12 @@
  * ZillBill Local App — the light LAN web app served by the Cashier PC
  * agent itself (http://<cashier-pc-ip>:18181/app).
  *
- * Owner order 2026-12-18: the system installs locally, opens from the
+ * Requirement (2026-12-18): the system installs locally, opens from the
  * local link, and data syncs to the live system automatically. Waiter
  * mobiles open the same LAN link (QR scan / home-screen shortcut);
  * orders reach the Edge Hub with or without internet.
  *
- * Owner order 2026-12-19: the local design must match the main system
+ * Design requirement (2026-12-19): the local design must match the main system
  * design — the same login screen, the same order-booker headline
  * ("ZillBill Waiter Pro" command bar), the same colours, cards and
  * buttons as the live Waiter / Auth screens. Design tokens below are
@@ -15,7 +15,7 @@
  * #C8F546, soft ivory #F7F8F3, slate-950 command bar, emerald-600
  * primary actions, Manrope / Plus Jakarta Sans type.
  *
- * Scope stays honest: this is NOT a copy of the full cloud web app.
+ * Scope is deliberately limited: this is not a copy of the full cloud web app.
  * It is the offline essentials — waiter order pad, Held/Open checks,
  * cash/manual payment — menu/tables from the Edge Hub snapshot,
  * orders in the same SQLite + KOT + sync outbox, cloud sync on its
@@ -23,10 +23,11 @@
  *
  * Auth: the QR/shortcut link carries the Edge device token (?t=...),
  * kept in localStorage. On the Cashier PC itself (127.0.0.1) the
- * server injects the token. The login screen then asks for the staff
- * name (and the Edge passcode only when no token is present) and
- * verifies the token against the Edge Hub before unlocking — the
- * same shape as the main Staff Terminal login, no fake PIN check.
+ * server injects the token. The passcode/token is the credential and
+ * is verified against the Edge Hub on every unlock; the staff name
+ * is attribution only (it labels orders, it authenticates nobody)
+ * and the screen copy says so. A saved name never auto-unlocks the
+ * terminal, and an idle terminal locks itself again.
  *
  * PWA note: manifest + icon give Chrome an "Add to Home screen"
  * shortcut. LAN http is not a secure context, so waiter mobiles load
@@ -220,15 +221,15 @@ main{max-width:1152px;margin:0 auto;padding:12px 12px 110px;display:grid;gap:14p
         </div>
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#94a3b8" stroke-width="2" stroke-linecap="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
       </div>
-      <p class="hint">Cashier, Waiter &amp; Kitchen Staff: sign in to the local terminal.</p>
-      <label class="field-label" for="staffName">Staff Name</label>
+      <p class="hint">Cashier, Waiter &amp; Kitchen Staff: sign in to the local terminal. The Edge passcode is the sign-in; your name only labels your orders.</p>
+      <label class="field-label" for="staffName">Staff Name (shown on orders)</label>
       <input class="field" id="staffName" placeholder="Your name" autocomplete="name">
       <div id="passcodeBox">
         <label class="field-label" for="tokenInput">Edge Passcode</label>
         <input class="field" id="tokenInput" type="password" placeholder="Scan the Cashier PC QR, or paste the passcode" autocomplete="off">
       </div>
       <div class="connected-note" id="connectedNote" style="display:none">
-        <span>Saved passcode found — enter your name to unlock.</span>
+        <span>Saved passcode found on this device. Confirm your name and unlock — the passcode is verified with the Cashier PC every time.</span>
       </div>
       <div class="login-error" id="loginError"></div>
       <button class="unlock-btn" id="unlockBtn" onclick="unlock()">Unlock Staff Terminal</button>
@@ -305,6 +306,7 @@ main{max-width:1152px;margin:0 auto;padding:12px 12px 110px;display:grid;gap:14p
 <div class="cart-bar" id="cartBar" style="display:none">
   <div class="lines" id="cartLines"></div>
   <span class="total" id="cartTotal">Rs 0</span>
+  <button class="ghost-btn" id="discardPendingBtn" style="display:none" onclick="discardPending()">Discard Pending Retry</button>
   <button class="send-btn" id="sendBtn" onclick="sendOrder()">Send to Kitchen</button>
 </div>
 </div>
@@ -328,7 +330,7 @@ window.addEventListener('beforeinstallprompt', function(e){ e.preventDefault(); 
 function installApp(){ if (deferredInstall) deferredInstall.prompt(); }
 function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
 function rs(paisa){ return 'Rs ' + (Math.round(paisa)/100).toLocaleString('en-PK', {maximumFractionDigits: 2}); }
-// P04 ek screen Online/Local: snapshot age always shown; older than
+// One screen, Online/Local: snapshot age always shown; older than
 // 24 hours = warning only, ordering never blocks.
 function snapshotAgeSec(storedAt){
   if (!storedAt) return null;
@@ -343,25 +345,40 @@ function ageLabel(sec){
   if (sec < 86400) return Math.floor(sec / 3600) + 'h ago';
   return Math.floor(sec / 86400) + 'd ago';
 }
-async function pollMode(){
-  var badge = document.getElementById('modeBadge');
-  var text = document.getElementById('modeBadgeText');
-  try {
-    var d = await api('/edge/health');
-    if (d.mode === 'ONLINE') {
-      badge.className = 'edge-badge';
-      text.textContent = 'Online · Edge Hub Running';
-      badge.title = 'Online — live system connected, orders sync immediately';
-    } else {
-      badge.className = 'edge-badge local';
-      text.textContent = 'Local · Edge Hub Running' + (d.pendingSync ? ' · ' + d.pendingSync + ' pending sync' : '');
-      badge.title = 'Local — internet/cloud unreachable. Same screen, orders run on the Cashier PC and sync when internet returns';
+// Single-flight health poll with failure hysteresis: overlapping
+// polls (10 s timer + unlock + tab switches) must not race each
+// other, and one dropped Wi-Fi packet must not flash the terminal
+// to "not answering" — only two consecutive failures do.
+var pollInFlight = null, pollFailures = 0;
+function pollMode(){
+  if (pollInFlight) return pollInFlight;
+  pollInFlight = (async function(){
+    var badge = document.getElementById('modeBadge');
+    var text = document.getElementById('modeBadgeText');
+    try {
+      var d = await api('/edge/health');
+      pollFailures = 0;
+      if (d.mode === 'ONLINE') {
+        badge.className = 'edge-badge';
+        text.textContent = 'Online · Edge Hub Running';
+        badge.title = 'Online — live system connected, orders sync immediately';
+      } else {
+        badge.className = 'edge-badge local';
+        text.textContent = 'Local · Edge Hub Running' + (d.pendingSync ? ' · ' + d.pendingSync + ' pending sync' : '');
+        badge.title = 'Local — internet/cloud unreachable. Same screen, orders run on the Cashier PC and sync when internet returns';
+      }
+    } catch (e) {
+      pollFailures += 1;
+      if (pollFailures >= 2) {
+        badge.className = 'edge-badge down';
+        text.textContent = 'Cashier PC not answering';
+        badge.title = 'Cashier PC did not answer — check restaurant Wi-Fi and that ZillBill Print Agent is running';
+      }
+    } finally {
+      pollInFlight = null;
     }
-  } catch (e) {
-    badge.className = 'edge-badge down';
-    text.textContent = 'Cashier PC not answering';
-    badge.title = 'Cashier PC did not answer — check restaurant Wi-Fi and that ZillBill Print Agent is running';
-  }
+  })();
+  return pollInFlight;
 }
 function toast(msg,isError){ var el=document.getElementById('toast'); el.textContent=msg; el.style.background=isError?'#b91c1c':'#059669'; el.style.display='block'; setTimeout(function(){el.style.display='none';},8000); }
 function friendlyError(e,fallback){
@@ -371,10 +388,26 @@ function friendlyError(e,fallback){
   return m;
 }
 function headers(){ return {'Content-Type':'application/json','x-edge-token':token}; }
+// Every LAN call is time-bounded: a half-open Wi-Fi socket must not
+// leave Send/Pay spinning forever with the cart frozen.
+function fetchWithTimeout(path, opts, timeoutMs){
+  var controller = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+  var timer = controller ? setTimeout(function(){ controller.abort(); }, timeoutMs || 15000) : null;
+  var finalOpts = Object.assign({}, opts || {});
+  if (controller && !finalOpts.signal) finalOpts.signal = controller.signal;
+  return fetch(path, finalOpts).finally(function(){ if (timer) clearTimeout(timer); });
+}
 async function api(path, opts){
-  var r = await fetch(path, Object.assign({headers: headers()}, opts || {}));
+  var r = await fetchWithTimeout(path, Object.assign({headers: headers()}, opts || {}), 15000);
   var d = await r.json().catch(function(){ return {}; });
-  if (r.status === 401) { showLogin('Passcode is not valid — scan the Cashier PC QR code again.'); throw new Error('Invalid passcode.'); }
+  if (r.status === 401) {
+    // The saved passcode is dead (rotated/revoked): forget it so the
+    // login screen asks for a fresh QR scan instead of looping.
+    token = '';
+    try { localStorage.removeItem('zb_edge_token'); } catch(e){}
+    showLogin('Passcode is not valid — scan the Cashier PC QR code again.');
+    throw new Error('Invalid passcode.');
+  }
   if (!r.ok) throw new Error(friendlyError({message:d.message},'The Cashier PC could not complete that request. Please try again.'));
   return d;
 }
@@ -401,7 +434,7 @@ async function unlock(){
   try {
     // Real verification against the Edge Hub: 401 = wrong passcode.
     // 404 only means no menu snapshot yet — the passcode is still valid.
-    var r = await fetch('/edge/menu-snapshot', { headers: headers() });
+    var r = await fetchWithTimeout('/edge/menu-snapshot', { headers: headers() }, 15000);
     if (r.status === 401) throw new Error('Passcode is not valid — scan the Cashier PC QR code again.');
     if (!r.ok && r.status !== 404) throw new Error('The Cashier PC could not verify the passcode right now. Please try again in a moment.');
     waiterName = name;
@@ -422,9 +455,25 @@ function lockUser(){
   try { localStorage.removeItem('zb_waiter_name'); } catch(e){}
   showLogin('');
 }
+// Idle lock: a waiter phone left on a table must not stay an open
+// order/payment terminal. Any touch/key press resets the timer.
+var idleTimer = null;
+function armIdleLock(){
+  if (idleTimer) clearTimeout(idleTimer);
+  idleTimer = setTimeout(function(){
+    if (document.getElementById('appScreen').style.display !== 'none' && !sending) lockUser();
+    else armIdleLock();
+  }, 30 * 60 * 1000);
+}
+['pointerdown','keydown','touchstart'].forEach(function(evt){
+  document.addEventListener(evt, function(){
+    if (document.getElementById('appScreen').style.display !== 'none') armIdleLock();
+  }, { passive: true });
+});
 function enterApp(){
   document.getElementById('loginScreen').style.display = 'none';
   document.getElementById('appScreen').style.display = '';
+  armIdleLock();
   updateHeadSub();
   loadMenu();
   loadHeld();
@@ -451,7 +500,13 @@ function showTab(which){
   if (which==='held') loadHeld();
 }
 var menuItems = [], cart = {}, activeCat = 'All', branchName = '';
-async function loadMenu(){
+var loadMenuInFlight = null;
+function loadMenu(){
+  if (loadMenuInFlight) return loadMenuInFlight;
+  loadMenuInFlight = loadMenuOnce().finally(function(){ loadMenuInFlight = null; });
+  return loadMenuInFlight;
+}
+async function loadMenuOnce(){
   try {
     var d = await api('/edge/menu-snapshot');
     var snap = d.snapshot || {};
@@ -522,8 +577,8 @@ function renderMenu(){
       + (i.urduName ? '<div class="urdu">'+esc(i.urduName)+'</div>' : '')
       + (i.category ? '<div class="cat">'+esc(i.category)+'</div>' : '')
       + '<div class="price">'+rs(i.pricePaisa)+'</div>'
-      + '<div class="qty"><button data-bump="-1" data-id="'+esc(i.id)+'" aria-label="Remove one">−</button><strong>'+q+'</strong>'
-      + '<button class="plus" data-bump="1" data-id="'+esc(i.id)+'" aria-label="Add one">+</button></div></div>';
+      + '<div class="qty"><button data-bump="-1" data-id="'+esc(i.id)+'" aria-label="Remove one"' + (sending ? ' disabled' : '') + '>−</button><strong>'+q+'</strong>'
+      + '<button class="plus" data-bump="1" data-id="'+esc(i.id)+'" aria-label="Add one"' + (sending ? ' disabled' : '') + '>+</button></div></div>';
   }).join('') : '<div class="meta">No items match.</div>';
   var total = 0, lines = [];
   menuItems.forEach(function(i){ var q = cart[i.id]||0; if (q>0){ total += q*i.pricePaisa; lines.push(q+' × '+i.name); } });
@@ -535,9 +590,14 @@ function renderMenu(){
   cc.textContent = n;
   cc.style.display = n > 0 ? '' : 'none';
   document.getElementById('cartBar').style.display =
-    document.getElementById('orderCard').style.display !== 'none' && n > 0 ? 'flex' : 'none';
+    document.getElementById('orderCard').style.display !== 'none' && (n > 0 || pendingPayload) ? 'flex' : 'none';
+  var discardBtn = document.getElementById('discardPendingBtn');
+  if (discardBtn) discardBtn.style.display = pendingPayload && !sending ? '' : 'none';
+  var sendBtn = document.getElementById('sendBtn');
+  if (sendBtn && !sending) sendBtn.textContent = pendingPayload ? 'Retry Same Order' : 'Send to Kitchen';
 }
 document.getElementById('menu').addEventListener('click', function(e){
+  if (sending) return; // cart is frozen while an order is in flight
   var btn = e.target.closest('[data-bump]');
   if (!btn) return;
   var id = btn.getAttribute('data-id');
@@ -546,39 +606,89 @@ document.getElementById('menu').addEventListener('click', function(e){
   if (!cart[id]) delete cart[id];
   renderMenu();
 });
-var sending = false, pendingUuid = null;
+// Order send state machine:
+// - The payload is frozen (deep-copied) with its UUID before the
+//   first attempt. A retry re-sends the identical body; editing the
+//   cart after a failure can never mutate the retry into a different
+//   order under the same UUID (the hub would deduplicate it and the
+//   changed items would silently vanish).
+// - The cart is frozen while a send is in flight, and on confirmed
+//   success only the sent quantities are subtracted — anything added
+//   afterwards stays for the next order.
+// - The cart/pending state clears ONLY on a confirmed hub response
+//   carrying the same UUID. A malformed/empty response is treated as
+//   unconfirmed: keep everything and retry the same order.
+var sending = false, pendingUuid = null, pendingPayload = null;
+function discardPending(){
+  if (sending || !pendingPayload) return;
+  if (!confirm('Discard the pending retry? If the Cashier PC already received that order, sending the cart again will create a second order. Check Held/Open first.')) return;
+  pendingUuid = null;
+  pendingPayload = null;
+  renderMenu();
+}
 async function sendOrder(){
   if (sending) return;
-  var items = menuItems.filter(function(i){ return cart[i.id]>0; }).map(function(i){
-    return { itemId: i.id, name: i.name, urduName: i.urduName, station: i.station, qty: cart[i.id], unitPricePaisa: i.pricePaisa, discountPaisa: 0, modifiers: [] };
-  });
-  if (!items.length) { toast('Select an item from the menu first.', true); return; }
-  var sel = document.getElementById('tableSel');
-  if (!sel.value) { toast('Select a table first, then send the order to the kitchen.', true); return; }
-  var opt = sel.options[sel.selectedIndex];
-  if (!pendingUuid) pendingUuid = (crypto.randomUUID ? crypto.randomUUID() : 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2,9));
-  sending = true;
-  document.getElementById('sendBtn').disabled = true;
-  try {
-    var d = await api('/edge/orders', { method: 'POST', body: JSON.stringify({
+  if (!pendingPayload) {
+    var items = menuItems.filter(function(i){ return cart[i.id]>0; }).map(function(i){
+      return { itemId: i.id, name: i.name, urduName: i.urduName, station: i.station, qty: cart[i.id], unitPricePaisa: i.pricePaisa, discountPaisa: 0, modifiers: [] };
+    });
+    if (!items.length) { toast('Select an item from the menu first.', true); return; }
+    var sel = document.getElementById('tableSel');
+    if (!sel.value) { toast('Select a table first, then send the order to the kitchen.', true); return; }
+    var opt = sel.options[sel.selectedIndex];
+    pendingUuid = (crypto.randomUUID ? crypto.randomUUID() : 'local-' + Date.now() + '-' + Math.random().toString(36).slice(2,9));
+    pendingPayload = JSON.parse(JSON.stringify({
       uuid: pendingUuid,
       tableId: sel.value || undefined,
       tableName: opt ? (opt.getAttribute('data-name') || opt.textContent) : undefined,
       waiterName: waiterName || 'Waiter',
       orderType: 'DINE_IN',
       items: items
-    })});
-    var o = d.order || {};
-    toast('Order sent to kitchen · ' + (o.localNumber || '') + ' · ' + rs(o.totalPaisa || 0) + (o.deduplicated ? ' (already received — no duplicate)' : ''));
-    cart = {}; pendingUuid = null; renderMenu(); loadHeld();
+    }));
+  }
+  var payload = pendingPayload;
+  sending = true;
+  document.getElementById('sendBtn').disabled = true;
+  document.getElementById('tableSel').disabled = true;
+  renderMenu();
+  try {
+    var d = await api('/edge/orders', { method: 'POST', body: JSON.stringify(payload) });
+    var o = (d && d.order) || null;
+    if (!o || o.uuid !== payload.uuid || !o.localNumber) {
+      throw new Error('The Cashier PC reply did not confirm this order. Press Retry Same Order; no duplicate will be created.');
+    }
+    toast('Order sent to kitchen · ' + o.localNumber + ' · ' + rs(o.totalPaisa || 0) + (o.deduplicated ? ' (already received — no duplicate)' : ''));
+    payload.items.forEach(function(sentItem){
+      var left = (cart[sentItem.itemId] || 0) - sentItem.qty;
+      if (left > 0) cart[sentItem.itemId] = left; else delete cart[sentItem.itemId];
+    });
+    pendingUuid = null;
+    pendingPayload = null;
+    loadHeld();
   } catch (e) {
-    toast('Order did not go through. ' + friendlyError(e) + ' Try again; no duplicate will be created.', true);
+    toast('Order did not go through. ' + friendlyError(e) + ' Press Retry Same Order; the identical order is re-sent, so no duplicate will be created.', true);
   } finally {
     sending = false;
     document.getElementById('sendBtn').disabled = false;
+    document.getElementById('tableSel').disabled = false;
+    renderMenu();
   }
 }
-async function loadHeld(){
+// Single-flight with one coalesced re-run: the 10 s timer, tab
+// switches and post-send refreshes overlap, and a slow older
+// response must never overwrite a newer Held/Open list.
+var loadHeldInFlight = null, loadHeldAgain = false;
+function loadHeld(){
+  if (loadHeldInFlight) { loadHeldAgain = true; return loadHeldInFlight; }
+  loadHeldInFlight = (async function(){
+    do {
+      loadHeldAgain = false;
+      await loadHeldOnce();
+    } while (loadHeldAgain);
+  })().finally(function(){ loadHeldInFlight = null; });
+  return loadHeldInFlight;
+}
+async function loadHeldOnce(){
   try {
     var d = await api('/edge/orders?status=HELD,FIRED');
     var orders = d.orders || [];
@@ -596,8 +706,8 @@ async function loadHeld(){
         + '<span class="grow"></span><span class="total">'+rs(o.totalPaisa)+'</span></div>'
         + '<div class="meta" style="margin-top:6px">'+esc(lines)+'</div>'
         + '<div class="meta">Subtotal '+rs(o.subtotalPaisa)+' · Service '+rs(o.serviceChargePaisa)+' · Tax '+rs(o.taxPaisa)+' · Balance '+rs(o.balancePaisa)+'</div>'
-        + '<div class="row" style="margin-top:10px"><button class="pay-btn" data-pay="CASH" data-uuid="'+esc(o.uuid)+'" data-amount="'+o.balancePaisa+'">Cash Pay</button>'
-        + '<button class="ghost-btn" data-pay="MANUAL" data-uuid="'+esc(o.uuid)+'" data-amount="'+o.balancePaisa+'">Manual Pay</button></div></div>';
+        + '<div class="row" style="margin-top:10px"><button class="pay-btn" data-pay="CASH" data-uuid="'+esc(o.uuid)+'" data-amount="'+o.balancePaisa+'"' + (paying[o.uuid] ? ' disabled' : '') + '>Cash Pay</button>'
+        + '<button class="ghost-btn" data-pay="MANUAL" data-uuid="'+esc(o.uuid)+'" data-amount="'+o.balancePaisa+'"' + (paying[o.uuid] ? ' disabled' : '') + '>Manual Pay</button></div></div>';
     }).join('') : '<div class="meta" style="margin-top:10px">No Held/Open checks.</div>';
   } catch (e) {
     document.getElementById('heldList').innerHTML = '<div class="meta" style="margin-top:10px">' + esc(friendlyError(e,'Checks could not load. Check restaurant Wi-Fi and press Refresh.')) + '</div>';
@@ -609,28 +719,55 @@ document.getElementById('heldList').addEventListener('click', function(e){
   payOrder(btn.getAttribute('data-uuid'), btn.getAttribute('data-pay'), Number(btn.getAttribute('data-amount')) || 0);
 });
 var paying = {};
+// Payment idempotency key carries a fingerprint of the payment
+// intent: retrying the same payment reuses the key (hub deduplicates),
+// while a different method/amount/reference is a different payment
+// with a different key — it can never be silently swallowed as a
+// "retry" of the first one.
+function paymentFingerprint(uuid, method, amountPaisa, reference){
+  var text = [uuid, method, amountPaisa, reference || ''].join('|');
+  var h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (var i = 0; i < text.length; i++) {
+    var ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0');
+}
 async function payOrder(uuid, method, amountPaisa){
   if (paying[uuid]) return;
   var reference;
   if (method === 'MANUAL') {
     reference = prompt('Manual payment reference (Raast/JazzCash transaction ID):', '');
     if (!reference) { toast('A reference is required for manual payment.', true); return; }
+    reference = reference.trim();
   }
+  if (!(amountPaisa > 0)) { toast('This check has no balance to pay. Press Refresh.', true); return; }
   paying[uuid] = true;
   try {
     var d = await api('/edge/orders/' + encodeURIComponent(uuid) + '/pay', { method: 'POST', body: JSON.stringify({
       method: method, amountPaisa: amountPaisa, reference: reference || undefined,
-      idempotencyKey: 'local-app-pay-' + uuid
+      idempotencyKey: 'local-app-pay-' + uuid + '-' + paymentFingerprint(uuid, method, amountPaisa, reference)
     })});
-    toast('Paid · ' + ((d.order||{}).localNumber || '') + ' · syncs to the live system when internet returns.');
+    var paidOrder = (d && d.order) || null;
+    if (!paidOrder || paidOrder.uuid !== uuid) {
+      throw new Error('The Cashier PC reply did not confirm this payment. Check Held/Open before paying again.');
+    }
+    toast('Paid · ' + (paidOrder.localNumber || '') + ' · syncs to the live system when internet returns.');
     loadHeld();
   } catch (e) { toast('Payment did not go through. ' + friendlyError(e), true); }
   finally { delete paying[uuid]; }
 }
 document.getElementById('staffName').addEventListener('keydown', function(e){ if (e.key === 'Enter') unlock(); });
 document.getElementById('tokenInput').addEventListener('keydown', function(e){ if (e.key === 'Enter') unlock(); });
-if (token && waiterName) enterApp(); else showLogin('');
+// Never auto-unlock from a saved name/passcode: every terminal open
+// verifies the passcode with the Cashier PC (one Unlock tap; the
+// name is prefilled for attribution only).
+showLogin('');
 setInterval(function(){
+  if (document.hidden) return;
   if (document.getElementById('appScreen').style.display !== 'none') { loadHeld(); pollMode(); }
 }, 10000);
 </script></body></html>`;

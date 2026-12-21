@@ -1,4 +1,4 @@
-// Audit part 3 (v1.4.2): GUI/tray/enrollment/installer guardrails.
+// Regression tests (v1.4.3): GUI, tray, enrollment and installer guardrails.
 //   npm run build && node test/audit-part3-test.mjs
 import assert from 'node:assert';
 import fs from 'node:fs';
@@ -12,7 +12,7 @@ const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 let checks = 0;
 const ok = (cond, label) => { checks += 1; assert.ok(cond, label); console.log(`ok ${checks} - ${label}`); };
 
-// Device check: honest amber on non-Windows, professional copy.
+// Device check: accurate amber status on non-Windows, professional copy.
 const report = await runDeviceCheck({
   configuredBluetoothNames: [], lanIp: '', cloudBaseUrl: '',
   cloudConnected: null, enrolled: false,
@@ -63,17 +63,22 @@ ok(!indexSrc.includes("url = 'https://sarayenawab.zillbill.com'"), 'default tena
 ok(indexSrc.includes('--start-maximized'), 'full desktop window maximized khulta hai');
 ok(indexSrc.includes("action === 'start'"), 'unknown agent action agent start nahi karta');
 
-// Tray: truthful colour, full window, quit confirm, asal logo fallback.
+// Tray: truthful colour, full window, quit confirmation, actual logo fallback.
 const tray = read('installer/Tray-ZillBill-Print-Agent.ps1');
 ok(tray.includes('$connected -eq $enabled'), 'tray green sirf saare enabled printers par');
 ok(tray.includes('--start-maximized'), 'tray se full desktop window');
 ok(tray.includes('MessageBox]::Show'), 'tray Quit par confirm, galti se printing band nahi');
 ok(tray.includes('ExtractAssociatedIcon'), 'icon missing ho to exe ka asal ZillBill logo');
-ok(tray.includes('v1.4.2'), 'tray version 1.4.2');
+ok(!/(?<![\d.])\d+\.\d+\.\d+(?![\d.])/.test(tray), 'tray carries no hardcoded release version');
+ok(tray.includes('states.cloud') && tray.includes('states.edge') && tray.includes('states.sync'),
+  'tray reports cloud, Edge Hub and sync as separate states');
 
-// Installer: cleanup-first, enrollment mehfooz, asal logo, one auto-start.
+// Installer: cleanup-first, enrollment preserved, actual logo, one auto-start.
 const iss = read('installer/zillbill-print-agent.iss');
-ok(iss.includes('#define MyAppVersion "1.4.2"'), 'installer version 1.4.2');
+ok(iss.includes('package.json') && iss.includes('StringChange(MyAppVersion, ".", "")'),
+  'installer version and default exe path derive from package.json');
+ok(!/package-v\d+/.test(iss) && !/#define MyAppVersion "/.test(iss),
+  'installer has no stale default exe version');
 ok(iss.includes('PrepareToInstall') && iss.includes('Remove-AllOldZillBillAgent'),
   'installer cleanup-first');
 ok(iss.includes('RestoreEnrollmentBackup'), 'installer enrollment restore karta hai');

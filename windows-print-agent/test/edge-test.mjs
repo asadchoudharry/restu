@@ -210,7 +210,8 @@ try {
   ok(dup.status === 200 && dupJson.order.deduplicated === true && dupJson.order.localNumber === 'OFF-001'
     && dupJson.order.printJobs.length === 1, 'dobara POST wahi order, duplicate KOT nahi');
 
-  // Printer Fallback E2E: KOT Bluetooth (COM99) band hai, KOT USB Bill (COM98) par gaya.
+  // Printer Fallback end-to-end: KOT Bluetooth (COM99) is unavailable,
+  // so the KOT prints on the USB Bill printer (COM98).
   let kotPrinted = null;
   for (let i = 0; i < 30 && !kotPrinted; i++) {
     const cur = await (await fetch(`${EDGE}/orders/${uuid}`, { headers: auth })).json();
@@ -271,7 +272,7 @@ try {
 
   const guiToken = fs.readFileSync(path.join(dataDir, 'gui-token.txt'), 'utf8').trim();
   const guiStatus = await (await fetch(`http://127.0.0.1:${GUI_PORT}/api/status`, { headers: { 'x-zb-gui-token': guiToken } })).json();
-  ok(guiStatus.version === '1.4.2' && guiStatus.settings.printerFallbackEnabled === true && guiStatus.edge.available && guiStatus.edge.localOrders === 2
+  ok(guiStatus.version === '1.4.8' && guiStatus.settings.printerFallbackEnabled === true && guiStatus.edge.available && guiStatus.edge.localOrders === 2
     && !!guiStatus.edge.lastSyncAt && guiStatus.edge.lanAddress.includes(String(LAN_PORT))
     && guiStatus.edge.deviceToken === EDGE_TOKEN,
     'GUI Edge Hub status + device token copy ke liye', JSON.stringify({ ...guiStatus.edge, deviceToken: '<redacted>' }));
@@ -369,7 +370,7 @@ try {
     && statusOn.jobs.some((j) => j.fallbackUsed === true && j.printedSlot === 'BILL'),
     'Printer Fallback wapas ON save + GUI jobs mein FALLBACK job dikha');
 
-  /* ---- restart: data barqarar ---- */
+  /* ---- restart: data preserved ---- */
   await stopAgent();
   startAgent();
   const health2 = await waitHealth();

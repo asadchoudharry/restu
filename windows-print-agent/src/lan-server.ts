@@ -17,8 +17,16 @@
  *   5. Matching payloadHash (SHA-256 of decoded ESC/POS bytes)
  * - Jobs print on the owner-assigned slot first; with Printer Fallback
  *   ON (default) another available printer takes over when that slot's
- *   printer is off/not found. No transport hard lock.
+ *   printer is off/not found. No hard transport lock.
  * - Deduplicates via shared DurableDiskQueue so cloud reconnect never double-prints.
+ * - Host-header allowlist (DNS-rebinding defence), per-device rate
+ *   limits (general + failed-auth), per-route body size caps and
+ *   schema bounds, and generic 500s (internal detail stays in the log).
+ * - Unauthenticated surface reveals no identity: /local/health answers
+ *   only { ok: true } without auth, and the /app shell holds no data.
+ * - Edge auth is least-privilege: the shared waiter device token may
+ *   order/pay/read, but menu-snapshot writes need an elevated
+ *   credential (raw LAN secret / agent token) or loopback.
  */
 
 import crypto from 'node:crypto';
@@ -30,7 +38,7 @@ import {
 } from './routing-policy.js';
 import { DurableDiskQueue, sha256Hex } from './disk-queue.js';
 import { PrinterTransportManager } from './transports.js';
-import { deriveEdgeDeviceToken, EdgeError, type EdgeHubStore, type EdgeOrderStatus } from './edge-hub.js';
+import { deriveEdgeDeviceToken, verifyEdgeDeviceToken, EdgeError, type EdgeHubStore, type EdgeOrderStatus } from './edge-hub.js';
 import { LOCAL_APP_ICON_SVG, LOCAL_APP_SW_JS, localAppHtml, localAppManifest } from './local-app.js';
 
 export interface LanServerConfig {
@@ -49,21 +57,33 @@ export interface LanServerConfig {
   /** Called after an Edge order intake so queued KOTs print immediately. */
   onEdgeOrder?: () => void;
   /**
-   * P04 ek screen Online/Local: cloud reachability truth from the
+   * One screen, Online/Local: cloud reachability state from the
    * agent heartbeat, so the local screen badge shows Online when
    * internet/cloud answers and Local when it does not. Null =
    * not checked yet (badge must not claim Online).
    */
   cloudStatus?: () => { connected: boolean | null; heartbeatAgeSec: number | null };
-  /** P06 stable local name (mDNS), e.g. sarayenawab-pos.local. */
+  /** Stable local name (mDNS), e.g. sarayenawab-pos.local. */
   localName?: string;
   /**
-   * P06 local HTTPS readiness: only when a trusted certificate is
+   * Local HTTPS readiness: only when a trusted certificate is
    * provisioned (DNS-01 per station) does the same app also serve
    * HTTPS on tlsPort. No self-signed fallback — browser warnings on
-   * waiter phones would be worse than honest LAN HTTP.
+   * waiter phones would be worse than plain LAN HTTP.
    */
   tls?: { cert: string; key: string; port: number } | null;
+  /**
+   * Per-source-IP rate limits (fixed window). Defaults are generous
+   * for a full restaurant of waiter phones polling every 10 s, but
+   * stop credential guessing and request floods from one LAN device.
+   * Loopback (the Cashier PC itself) is exempt unless disabled.
+   */
+  rateLimit?: {
+    windowMs?: number;
+    maxRequests?: number;
+    maxAuthFailures?: number;
+    exemptLoopback?: boolean;
+  };
 }
 
 /**
@@ -95,11 +115,106 @@ export function signLocalLanRequest(params: {
 
 const VALID_DOC_TYPES = new Set<AgentDocumentType>(['BILL', 'PRE_BILL', 'Z_REPORT', 'DOCUMENT', 'KOT']);
 
+/** Body size caps per route family (bytes of JSON on the wire). */
+export const LAN_BODY_LIMITS = {
+  printJob: 1024 * 1024,
+  edgeOrder: 256 * 1024,
+  edgePay: 64 * 1024,
+  menuSnapshot: 4 * 1024 * 1024,
+} as const;
+
+export function isLoopbackAddress(remote: string | undefined | null): boolean {
+  const r = String(remote || '').trim().toLowerCase();
+  return r === '127.0.0.1' || r === '::1' || r === '::ffff:127.0.0.1' || r.startsWith('127.');
+}
+
+/**
+ * Host-header allowlist (DNS-rebinding defence): the hub answers only
+ * when addressed by its LAN IP, a private IP literal, localhost, or
+ * its mDNS name. A public hostname that resolves to the Cashier PC
+ * (rebinding) is refused even though the TCP connection is local.
+ * A missing Host (HTTP/1.0 tooling) carries no rebinding risk.
+ */
+export function isAllowedLanHost(
+  hostHeader: string | undefined,
+  config: { bindHost: string; localName?: string }
+): boolean {
+  if (!hostHeader) return true;
+  let host = hostHeader.trim().toLowerCase();
+  if (host.startsWith('[')) {
+    const end = host.indexOf(']');
+    host = end > 0 ? host.slice(1, end) : host;
+  } else {
+    host = host.split(':')[0];
+  }
+  if (!host) return false;
+  if (host === 'localhost' || host === '::1') return true;
+  if (host === config.bindHost.toLowerCase()) return true;
+  if (config.localName && host === config.localName.toLowerCase()) return true;
+  if (host === 'zillbill-pos.local') return true;
+  return isPrivateIpv4Address(host);
+}
+
+export type EdgeAuthLevel = 'none' | 'device' | 'elevated';
+
+/**
+ * Edge auth levels. The derived device token is what every waiter
+ * phone/Till browser holds: it may read the menu, place orders and
+ * take payment, but it must not rewrite the menu/prices. Snapshot
+ * writes need an elevated credential (raw LAN secret / agent token,
+ * i.e. cloud/Till provisioning) or a loopback request from the
+ * Cashier PC itself.
+ */
+export function classifyEdgeAuth(params: {
+  candidates: string[];
+  remoteAddress?: string | null;
+  lanSharedSecret: string;
+  agentToken?: string;
+}): EdgeAuthLevel {
+  const candidates = params.candidates.map((v) => v.trim()).filter(Boolean);
+  if (!candidates.length) return 'none';
+  const matches = (secret: string) =>
+    !!secret && candidates.some((candidate) => {
+      const a = Buffer.from(candidate, 'utf8');
+      const b = Buffer.from(secret, 'utf8');
+      return a.length === b.length && crypto.timingSafeEqual(a, b);
+    });
+  if (matches(params.lanSharedSecret) || matches(params.agentToken || '')) return 'elevated';
+  if (candidates.some((c) => verifyEdgeDeviceToken(params.lanSharedSecret, c))) {
+    return isLoopbackAddress(params.remoteAddress) ? 'elevated' : 'device';
+  }
+  return 'none';
+}
+
+/** Fixed-window per-key counter with bounded memory. */
+export class LanRateLimiter {
+  private readonly buckets = new Map<string, { count: number; resetAt: number }>();
+  constructor(private readonly windowMs: number) {}
+  /** Returns true when this hit is within the limit. */
+  hit(key: string, max: number, nowMs = Date.now()): boolean {
+    let bucket = this.buckets.get(key);
+    if (!bucket || bucket.resetAt <= nowMs) {
+      bucket = { count: 0, resetAt: nowMs + this.windowMs };
+      this.buckets.set(key, bucket);
+      if (this.buckets.size > 10_000) {
+        for (const [k, v] of this.buckets) if (v.resetAt <= nowMs) this.buckets.delete(k);
+      }
+    }
+    bucket.count += 1;
+    return bucket.count <= max;
+  }
+  count(key: string, nowMs = Date.now()): number {
+    const bucket = this.buckets.get(key);
+    return bucket && bucket.resetAt > nowMs ? bucket.count : 0;
+  }
+}
+
 export class LocalLanIntakeServer {
   private readonly config: LanServerConfig;
   private readonly queue: DurableDiskQueue;
   private readonly transports: PrinterTransportManager;
   private readonly seenNonces = new Map<string, number>();
+  private readonly rateLimiter: LanRateLimiter;
   private server: http.Server | null = null;
   private tlsServer: https.Server | null = null;
 
@@ -112,6 +227,24 @@ export class LocalLanIntakeServer {
     this.config = config;
     this.queue = queue;
     this.transports = transports;
+    this.rateLimiter = new LanRateLimiter(config.rateLimit?.windowMs ?? 60_000);
+  }
+
+  private rateLimitExempt(req: IncomingMessage): boolean {
+    return (this.config.rateLimit?.exemptLoopback ?? true) &&
+      isLoopbackAddress(req.socket.remoteAddress);
+  }
+
+  private noteAuthFailure(req: IncomingMessage): void {
+    if (this.rateLimitExempt(req)) return;
+    this.rateLimiter.hit(`authfail:${req.socket.remoteAddress || 'unknown'}`,
+      this.config.rateLimit?.maxAuthFailures ?? 30);
+  }
+
+  private authFailuresExceeded(req: IncomingMessage): boolean {
+    if (this.rateLimitExempt(req)) return false;
+    return this.rateLimiter.count(`authfail:${req.socket.remoteAddress || 'unknown'}`) >=
+      (this.config.rateLimit?.maxAuthFailures ?? 30);
   }
 
   private pruneNonces(nowMs: number): void {
@@ -120,10 +253,19 @@ export class LocalLanIntakeServer {
     }
   }
 
-  private sendJson(res: ServerResponse, status: number, body: Record<string, unknown>, origin?: string): void {
+  private sendJson(
+    res: ServerResponse, status: number, body: Record<string, unknown>, origin?: string,
+    extraHeaders?: Record<string, string>
+  ): void {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      // The local-app link carries the device token in its query; no
+      // response from this hub may leak a URL to another origin.
+      'Referrer-Policy': 'no-referrer',
+      'X-Frame-Options': 'DENY',
+      ...extraHeaders,
     };
     if (origin && (this.config.allowedOrigins?.includes(origin) || isAllowedEdgeOrigin(origin))) {
       headers['Access-Control-Allow-Origin'] = origin;
@@ -133,22 +275,34 @@ export class LocalLanIntakeServer {
     res.end(JSON.stringify(body));
   }
 
-  private readBody(req: IncomingMessage): Promise<string> {
+  private readBody(req: IncomingMessage, maxBytes = LAN_BODY_LIMITS.printJob): Promise<string> {
     return new Promise((resolve, reject) => {
+      const declared = Number(req.headers['content-length'] || 0);
       const chunks: Buffer[] = [];
       let total = 0;
+      let settled = false;
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        // Reject now but drain the upload: destroying the socket here
+        // turns the clean 413 into a client-side connection reset.
+        settled = true;
+        req.on('data', () => { /* discard */ });
+        req.resume();
+        reject(new Error('PAYLOAD_TOO_LARGE'));
+        return;
+      }
       req.on('data', (chunk: Buffer) => {
+        if (settled) return; // discard the rest of an oversized upload
         total += chunk.length;
-        if (total > 1024 * 1024) {
+        if (total > maxBytes) {
+          settled = true;
           chunks.length = 0;
           reject(new Error('PAYLOAD_TOO_LARGE'));
-          req.destroy();
           return;
         }
         chunks.push(chunk);
       });
-      req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-      req.on('error', reject);
+      req.on('end', () => { if (!settled) { settled = true; resolve(Buffer.concat(chunks).toString('utf8')); } });
+      req.on('error', (err) => { if (!settled) { settled = true; reject(err); } });
     });
   }
 
@@ -159,35 +313,42 @@ export class LocalLanIntakeServer {
    * terminals — the LAN HMAC secret itself never reaches browsers.
    * The raw LAN secret / agent token remain accepted for local tooling.
    */
-  private edgeAuthorized(req: IncomingMessage): boolean {
-    const candidates = [
-      String(req.headers['x-zillbill-edge-token'] || ''),
-      String(req.headers['x-edge-token'] || ''),
-      String(req.headers['x-zillbill-lan-secret'] || ''),
-      String(req.headers['authorization'] || '').replace(/^Bearer\s+/i, ''),
-    ].map((v) => v.trim()).filter(Boolean);
-    const secrets = [
-      deriveEdgeDeviceToken(this.config.lanSharedSecret),
-      this.config.lanSharedSecret,
-      this.config.agentToken || '',
-    ].filter(Boolean);
-    return candidates.some((candidate) =>
-      secrets.some((secret) => {
-        const a = Buffer.from(candidate, 'utf8');
-        const b = Buffer.from(secret, 'utf8');
-        return a.length === b.length && crypto.timingSafeEqual(a, b);
-      })
-    );
+  private edgeAuthLevel(req: IncomingMessage): EdgeAuthLevel {
+    return classifyEdgeAuth({
+      candidates: [
+        String(req.headers['x-zillbill-edge-token'] || ''),
+        String(req.headers['x-edge-token'] || ''),
+        String(req.headers['x-zillbill-lan-secret'] || ''),
+        String(req.headers['authorization'] || '').replace(/^Bearer\s+/i, ''),
+      ],
+      remoteAddress: req.socket.remoteAddress,
+      lanSharedSecret: this.config.lanSharedSecret,
+      agentToken: this.config.agentToken,
+    });
   }
 
-  private async readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-    const raw = await this.readBody(req);
-    if (!raw.trim()) return {};
+  private async readJsonBody(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (contentType && !contentType.includes('application/json')) {
+      throw new EdgeError(415, 'UNSUPPORTED_MEDIA_TYPE', 'Request body must be application/json.');
+    }
+    let raw: string;
     try {
-      return JSON.parse(raw) as Record<string, unknown>;
+      raw = await this.readBody(req, maxBytes);
+    } catch {
+      throw new EdgeError(413, 'PAYLOAD_TOO_LARGE', 'Request body is too large.');
+    }
+    if (!raw.trim()) return {};
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw) as unknown;
     } catch {
       throw new EdgeError(400, 'INVALID_JSON', 'Request body must be valid JSON.');
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new EdgeError(400, 'INVALID_BODY', 'Request body must be a JSON object.');
+    }
+    return parsed as Record<string, unknown>;
   }
 
   /**
@@ -201,7 +362,9 @@ export class LocalLanIntakeServer {
    * Every /edge/* route requires device auth (401 without it).
    */
   private async handleEdge(req: IncomingMessage, res: ServerResponse, url: URL, origin?: string): Promise<void> {
-    if (!this.edgeAuthorized(req)) {
+    const authLevel = this.edgeAuthLevel(req);
+    if (authLevel === 'none') {
+      this.noteAuthFailure(req);
       this.sendJson(res, 401, { error: 'EDGE_AUTH_REQUIRED', message: 'Edge Hub device token header is required (X-ZillBill-Edge-Token).' }, origin);
       return;
     }
@@ -215,7 +378,7 @@ export class LocalLanIntakeServer {
       if (req.method === 'GET' && pathName === '/edge/health') {
         hub.reconcilePrintJobs(this.queue);
         const stats = hub.stats();
-        // P04: one screen, badge only changes Online/Local. Mode is
+        // One screen; only the badge changes between Online and Local. Mode is
         // ONLINE only on a fresh cloud heartbeat; anything else is
         // LOCAL (orders keep running on this PC, sync pending).
         const cloud = this.config.cloudStatus?.() || { connected: null, heartbeatAgeSec: null };
@@ -245,7 +408,12 @@ export class LocalLanIntakeServer {
         return;
       }
       if (req.method === 'POST' && pathName === '/edge/orders') {
-        const body = await this.readJsonBody(req);
+        const body = await this.readJsonBody(req, LAN_BODY_LIMITS.edgeOrder);
+        if (!Array.isArray(body.items) || body.items.length === 0 || body.items.length > 200 ||
+            body.items.some((i) => !i || typeof i !== 'object' || Array.isArray(i))) {
+          this.sendJson(res, 400, { error: 'INVALID_ORDER', message: 'Order items must be a list of 1 to 200 items.' }, origin);
+          return;
+        }
         const order = hub.createOrder(body);
         if (!order.deduplicated) {
           hub.reconcilePrintJobs(this.queue);
@@ -268,7 +436,13 @@ export class LocalLanIntakeServer {
       }
       const payMatch = pathName.match(/^\/edge\/orders\/([^/]+)\/pay$/);
       if (req.method === 'POST' && payMatch) {
-        const body = await this.readJsonBody(req);
+        const body = await this.readJsonBody(req, LAN_BODY_LIMITS.edgePay);
+        if ((body.method !== undefined && typeof body.method !== 'string') ||
+            (body.reference !== undefined && body.reference !== null && typeof body.reference !== 'string') ||
+            (body.idempotencyKey !== undefined && typeof body.idempotencyKey !== 'string')) {
+          this.sendJson(res, 400, { error: 'INVALID_PAYMENT', message: 'Payment fields are not valid.' }, origin);
+          return;
+        }
         const order = hub.payOrder(decodeURIComponent(payMatch[1]), body);
         if (!order.deduplicated) this.config.onEdgeOrder?.();
         this.sendJson(res, 200, { ok: true, order }, origin);
@@ -305,7 +479,15 @@ export class LocalLanIntakeServer {
         return;
       }
       if (pathName === '/edge/menu-snapshot' && req.method === 'PUT') {
-        const body = await this.readJsonBody(req);
+        // Least privilege: the shared waiter device token must not be
+        // able to rewrite menu prices/rules for the whole restaurant.
+        // Snapshot writes are provisioning (cloud pull runs inside the
+        // agent; Till/cloud pushes carry an elevated credential).
+        if (authLevel !== 'elevated') {
+          this.sendJson(res, 403, { error: 'SNAPSHOT_WRITE_FORBIDDEN', message: 'This device token cannot update the menu snapshot.' }, origin);
+          return;
+        }
+        const body = await this.readJsonBody(req, LAN_BODY_LIMITS.menuSnapshot);
         const snapshot = hub.putMenuSnapshot(body);
         this.sendJson(res, 200, { ok: true, snapshot }, origin);
         return;
@@ -316,20 +498,44 @@ export class LocalLanIntakeServer {
         this.sendJson(res, err.status, { error: err.code, message: err.message }, origin);
         return;
       }
-      this.sendJson(res, 500, { error: 'EDGE_INTERNAL_ERROR', message: (err as Error)?.message || 'Edge Hub error.' }, origin);
+      // Internal detail (SQLite paths, parser messages) stays in the
+      // agent log; LAN clients get a clean, professional message.
+      console.error('[lan] Edge Hub internal error:', err);
+      this.sendJson(res, 500, { error: 'EDGE_INTERNAL_ERROR', message: 'The Edge Hub could not complete that request. Please try again.' }, origin);
     }
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
 
+    // DNS-rebinding defence before anything else answers.
+    if (!isAllowedLanHost(req.headers.host, this.config)) {
+      this.sendJson(res, 421, { error: 'HOST_NOT_ALLOWED', message: 'This address does not belong to the local hub.' }, origin);
+      return;
+    }
+    // Per-device rate limits: general flood + credential guessing.
+    if (!this.rateLimitExempt(req)) {
+      const ip = req.socket.remoteAddress || 'unknown';
+      if (!this.rateLimiter.hit(`req:${ip}`, this.config.rateLimit?.maxRequests ?? 300)) {
+        this.sendJson(res, 429, { error: 'RATE_LIMITED', message: 'Too many requests. Please wait a moment and try again.' }, origin, { 'Retry-After': '60' });
+        return;
+      }
+      const pathOnly = String(req.url || '').split('?')[0];
+      if ((pathOnly.startsWith('/edge/') || pathOnly === '/local/print/jobs') && this.authFailuresExceeded(req)) {
+        this.sendJson(res, 429, { error: 'RATE_LIMITED', message: 'Too many failed sign-in attempts. Please wait a moment and try again.' }, origin, { 'Retry-After': '60' });
+        return;
+      }
+    }
+
     if (req.method === 'OPTIONS') {
       // Chrome Local Network Access: an HTTPS tenant page calling this
       // http://192.168.x.x hub sends a preflight with
       // Access-Control-Request-Private-Network: true; the reply must carry
       // Access-Control-Allow-Private-Network: true or Chrome blocks it.
+      // Only for an allowlisted origin — a bare preflight grant to any
+      // caller would hand private-network access to arbitrary sites.
       if (!origin) {
-        res.writeHead(204, { 'Access-Control-Allow-Private-Network': 'true' });
+        res.writeHead(403);
         res.end();
         return;
       }
@@ -356,27 +562,47 @@ export class LocalLanIntakeServer {
     // http://<cashier-pc-ip>:18181/app — QR/shortcut link carries the
     // Edge device token; the page itself holds no data without it.
     if (req.method === 'GET' && (parsedUrl.pathname === '/app' || parsedUrl.pathname === '/app/')) {
-      const remote = req.socket.remoteAddress || '';
-      const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+      const loopback = isLoopbackAddress(req.socket.remoteAddress);
       const html = localAppHtml(loopback ? deriveEdgeDeviceToken(this.config.lanSharedSecret) : '');
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+        'X-Frame-Options': 'DENY',
+        'Content-Security-Policy':
+          "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+          "img-src 'self' data:; connect-src 'self'; manifest-src 'self'; " +
+          "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+      });
       res.end(html);
       return;
     }
     if (req.method === 'GET' && parsedUrl.pathname === '/app/manifest.webmanifest') {
       const t = parsedUrl.searchParams.get('t') || '';
-      const valid = t && deriveEdgeDeviceToken(this.config.lanSharedSecret) === t;
-      res.writeHead(200, { 'Content-Type': 'application/manifest+json; charset=utf-8', 'Cache-Control': 'no-store' });
+      const valid = verifyEdgeDeviceToken(this.config.lanSharedSecret, t);
+      res.writeHead(200, {
+        'Content-Type': 'application/manifest+json; charset=utf-8', 'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+      });
       res.end(JSON.stringify(localAppManifest(valid ? t : '')));
       return;
     }
     if (req.method === 'GET' && parsedUrl.pathname === '/app/icon.svg') {
-      res.writeHead(200, { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=86400' });
+      res.writeHead(200, {
+        'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+      });
       res.end(LOCAL_APP_ICON_SVG);
       return;
     }
     if (req.method === 'GET' && parsedUrl.pathname === '/app/sw.js') {
-      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store', 'Service-Worker-Allowed': '/app' });
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'no-store',
+        'Service-Worker-Allowed': '/app', 'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+      });
       res.end(LOCAL_APP_SW_JS);
       return;
     }
@@ -385,7 +611,14 @@ export class LocalLanIntakeServer {
       return;
     }
 
-    if (req.method === 'GET' && req.url === '/local/health') {
+    if (req.method === 'GET' && parsedUrl.pathname === '/local/health') {
+      // Unauthenticated callers (hub discovery) learn only that a hub
+      // answers — station/branch identity, printer devices and queue
+      // depth are for authenticated terminals only.
+      if (this.edgeAuthLevel(req) === 'none') {
+        this.sendJson(res, 200, { ok: true }, origin);
+        return;
+      }
       this.sendJson(
         res,
         200,
@@ -408,14 +641,17 @@ export class LocalLanIntakeServer {
       const nonce = String(req.headers['x-zillbill-nonce'] || '').trim();
       const signature = String(req.headers['x-zillbill-signature'] || '').trim();
 
-      if (!timestamp || !nonce || !signature) {
+      if (!timestamp || !nonce || !signature ||
+          nonce.length < 8 || nonce.length > 128 || !/^[0-9a-f]{64}$/i.test(signature)) {
+        this.noteAuthFailure(req);
         this.sendJson(res, 401, { error: 'MISSING_LAN_AUTH_HEADERS', message: 'Signed LAN headers are required.' }, origin);
         return;
       }
 
       const nowMs = Date.now();
       const tsMs = Number(timestamp);
-      if (!Number.isFinite(tsMs) || Math.abs(nowMs - tsMs) > 120_000) {
+      if (!Number.isInteger(tsMs) || Math.abs(nowMs - tsMs) > 120_000) {
+        this.noteAuthFailure(req);
         this.sendJson(res, 401, { error: 'STALE_TIMESTAMP', message: 'Request timestamp is outside the allowed 120-second window.' }, origin);
         return;
       }
@@ -428,7 +664,7 @@ export class LocalLanIntakeServer {
 
       let rawBody = '';
       try {
-        rawBody = await this.readBody(req);
+        rawBody = await this.readBody(req, LAN_BODY_LIMITS.printJob);
       } catch {
         this.sendJson(res, 413, { error: 'PAYLOAD_TOO_LARGE', message: 'Print payload exceeds 1 MB limit.' }, origin);
         return;
@@ -444,6 +680,7 @@ export class LocalLanIntakeServer {
       const sigBuf = Buffer.from(signature, 'utf8');
       const expBuf = Buffer.from(expectedSig, 'utf8');
       if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+        this.noteAuthFailure(req);
         this.sendJson(res, 401, { error: 'INVALID_LAN_SIGNATURE', message: 'HMAC signature verification failed.' }, origin);
         return;
       }
@@ -455,11 +692,17 @@ export class LocalLanIntakeServer {
         this.sendJson(res, 409, { error: 'REPLAY_DETECTED', message: 'Nonce has already been used.' }, origin);
         return;
       }
+      if (this.seenNonces.size > 10_000) {
+        this.sendJson(res, 429, { error: 'RATE_LIMITED', message: 'Too many requests. Please wait a moment and try again.' }, origin, { 'Retry-After': '60' });
+        return;
+      }
       this.seenNonces.set(nonce, Date.now() + 180_000);
 
       let body: Record<string, unknown>;
       try {
-        body = JSON.parse(rawBody) as Record<string, unknown>;
+        const parsed = JSON.parse(rawBody) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
+        body = parsed as Record<string, unknown>;
       } catch {
         this.sendJson(res, 400, { error: 'INVALID_JSON', message: 'Request body must be valid JSON.' }, origin);
         return;
@@ -483,10 +726,33 @@ export class LocalLanIntakeServer {
         this.sendJson(res, 400, { error: 'MISSING_FIELDS', message: 'sourceId and payloadBase64 are required.' }, origin);
         return;
       }
+      // Schema bounds: identifiers are short, the payload is strict
+      // base64 (Node's decoder silently skips junk characters, which
+      // would print different bytes than the sender hashed), and the
+      // numeric fields are sane integers.
+      const schemaBad =
+        sourceId.length > 128 ||
+        (typeof body.idempotencyKey === 'string' && body.idempotencyKey.length > 200) ||
+        (typeof body.kitchenId === 'string' && body.kitchenId.length > 128) ||
+        (typeof body.kitchenName === 'string' && body.kitchenName.length > 128) ||
+        !/^[A-Za-z0-9+/]+={0,2}$/.test(payloadBase64) || payloadBase64.length % 4 !== 0 ||
+        (expectedPayloadHash !== '' && !/^[0-9a-f]{64}$/.test(expectedPayloadHash)) ||
+        (body.sourceRevision !== undefined &&
+          (!Number.isInteger(body.sourceRevision) || (body.sourceRevision as number) < 1 || (body.sourceRevision as number) > 1_000_000)) ||
+        (body.copyNumber !== undefined &&
+          (!Number.isInteger(body.copyNumber) || (body.copyNumber as number) < 1 || (body.copyNumber as number) > 100));
+      if (schemaBad) {
+        this.sendJson(res, 400, { error: 'INVALID_PRINT_JOB', message: 'Print job fields are not valid.' }, origin);
+        return;
+      }
 
       const decoded = Buffer.from(payloadBase64, 'base64');
       if (decoded.length === 0) {
         this.sendJson(res, 400, { error: 'EMPTY_PAYLOAD', message: 'payloadBase64 does not decode to any print bytes.' }, origin);
+        return;
+      }
+      if (decoded.length > 512 * 1024) {
+        this.sendJson(res, 413, { error: 'PAYLOAD_TOO_LARGE', message: 'Print payload exceeds the size limit.' }, origin);
         return;
       }
       const actualHash = sha256Hex(decoded);
@@ -556,14 +822,16 @@ export class LocalLanIntakeServer {
     }
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res).catch(() => {
-        // A handler throw must answer, not hang the waiter phone socket.
+        // A handler error must still produce a response, not leave the
+      // waiter phone socket hanging.
         try { this.sendJson(res, 500, { error: 'LAN_INTERNAL_ERROR', message: 'Local hub error. Try again.' }); }
         catch { try { res.destroy(); } catch { /* already gone */ } }
       });
     });
-    // Slow/stalled LAN clients must not pin sockets forever.
+    // Slow or stalled LAN clients must not hold sockets open indefinitely.
     this.server.requestTimeout = 30_000;
     this.server.headersTimeout = 15_000;
+    this.server.maxConnections = 200;
     const bound = await new Promise<{ host: string; port: number }>((resolve, reject) => {
       this.server!.once('error', (err) => { this.server = null; reject(err); });
       this.server!.listen(this.config.port, this.config.bindHost, () => {

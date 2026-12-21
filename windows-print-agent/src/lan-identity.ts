@@ -1,20 +1,20 @@
 /**
- * P06 — LAN naam aur transport (owner order 2026-12-19).
+ * Stable LAN name and transport (2026-12-19).
  * Publisher: Rektrs (Private) Limited
  *
  * Problem: the local link was only http://<cashier-pc-ip>:18181/app.
  * Router gives a new IP -> saved link, QR and waiter shortcut all break,
  * and the cashier gets a silent "not connected".
  *
- * Fix, in order of what actually works at single-restaurant scale:
+ * Approach, in order of effectiveness at single-restaurant scale:
  * 1. Stable local name via mDNS: this PC answers
  *    http://<tenant>-pos.local:18181/app (and zillbill-pos.local) on the
  *    restaurant LAN itself — no internet, no router setting, IP change
  *    does not break the name. The IP link stays as fallback (some
  *    Android builds resolve .local poorly, so QR keeps the IP).
- * 2. IP-change survival: the agent re-detects its LAN IP, rebinds and
+ * 2. IP-change handling: the agent re-detects its LAN IP, rebinds and
  *    re-announces; cloud heartbeat carries the new address so waiter
- *    terminals pick it up without owner copy-paste (web side P06).
+ *    terminals pick it up without manual reconfiguration.
  * 3. DHCP reservation check: the app itself reports MAC + current IP +
  *    whether DHCP is on and whether the IP changed since last run, with
  *    the exact router step. It never claims a reservation it cannot see.
@@ -22,7 +22,7 @@
  *    the data dir (tls/cert.pem + tls/key.pem — DNS-01 per station is
  *    the scale-correct issuer), the same app also serves HTTPS on
  *    18443. No self-signed certificate is generated: a browser warning
- *    on every waiter phone is worse than honest LAN HTTP + the Chrome
+ *    on every waiter phone is worse than plain LAN HTTP and the Chrome
  *    Local Network Access permission flow already in place.
  * Port-forwarding 18181/9100 to the internet stays forbidden.
  */
@@ -251,9 +251,9 @@ export class MdnsResponder {
       this.ip = ip;
       this.announce();
     }
-    // Self-heal: if the socket died earlier (error handler closed it),
+    // Self-heal: if the socket closed earlier (error handler closed it),
     // an IP update / periodic caller revives the stable name instead
-    // of it staying dead until agent restart.
+    // of it remaining unavailable until the agent restarts.
     if (!this.socket && !this.stopped) void this.start();
   }
   private stopped = false;

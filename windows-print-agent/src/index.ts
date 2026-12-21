@@ -6,7 +6,7 @@
  * - Single-instance lockfile guard (prevents two agents from racing over COM/Bluetooth ports).
  * - Windows DPAPI secret storage for agentToken & lanSharedSecret (via ProtectedData CurrentUser scope).
  * - Owner-assigned printer slots (Bill, Kitchen 1 KOT, Kitchen 2 KOT; USB/Bluetooth/LAN) transport manager with auto-reconnect.
- * - Printer Fallback (v1.2.1, owner order 2026-12-18 18:46 PKT, default
+ * - Printer Fallback (v1.2.1, default
  *   ON, GUI ON/OFF saved in config): owner slot first; if that printer is
  *   off/not found the job prints on another available printer (Bill on
  *   Bluetooth, KOT on USB included), clearly marked FALLBACK in job/log/GUI.
@@ -26,6 +26,7 @@ import { LocalLanIntakeServer } from './lan-server.js';
 import {
   describePrinter,
   duplicateDeviceWarnings,
+  normalizeBluetoothAddress,
   purposeForSlot,
   slotOfPrinter,
   validateAgentPrinterBinding,
@@ -58,8 +59,8 @@ async function qrSvgFor(url: string): Promise<string> {
 }
 import { runDeviceAction, runDeviceCheck, type DeviceAction, type DeviceCheckReport } from './device-check.js';
 import {
-  comPortForBluetoothName,
   discoverPrinters,
+  resolveBluetoothDevice,
   type PrinterDiscovery,
 } from './printer-discovery.js';
 import {
@@ -93,9 +94,19 @@ import {
   type StagedUpdate,
   type UpdateInfo,
 } from './auto-update.js';
+import {
+  CloudStatusTracker,
+  PrinterConnectionTracker,
+  deriveEdgeLocalState,
+  deriveStatusSummary,
+  type PrinterStatusSnapshot,
+} from './status-state.js';
 
 export const AGENT_PUBLISHER = 'Rektrs (Private) Limited';
-export const AGENT_VERSION = '1.4.2';
+/** Release version. package.json is the single source of truth: the
+ *  installer derives its version and default exe path from it, and
+ *  the update test fails if this constant drifts from package.json. */
+export const AGENT_VERSION = '1.4.8';
 
 export interface StoredAgentConfig {
   cloudBaseUrl: string;
@@ -105,18 +116,18 @@ export interface StoredAgentConfig {
   stationName: string;
   lanBindHost: string;
   lanPort: number;
-  /** P06: previous LAN IP, to prove whether the router reservation held. */
+  /** Previous LAN IP, used to check whether the router reservation held. */
   previousLanIp?: string;
   /** Printer Fallback ON/OFF (GUI setting). Undefined in old configs = ON. */
   printerFallbackEnabled?: boolean;
   printers: AgentPrinterDescriptor[];
-  /** P05 test-print gate: pass record per slot, void when device changes. */
+  /** Test-print gate: pass record per slot, void when the device changes. */
   testPrintPassed?: TestPrintRecords;
   agentTokenProtected: string;
   lanSharedSecretProtected: string;
 }
 
-/** P08 station identity: one persistent id per PC, survives reinstall. */
+/** Station identity: one persistent id per PC, survives reinstall. */
 export function machineIdentity(dataDir = getAgentDataDir()): { machineId: string; hostname: string } {
   const file = path.join(dataDir, 'machine-id.txt');
   let machineId = '';
@@ -142,7 +153,7 @@ export function getAgentDataDir(): string {
 }
 
 /**
- * P05: DPAPI secret storage is async only. The old synchronous
+ * DPAPI secret storage is asynchronous only. The old synchronous
  * PowerShell calls (spawnSync ETIMEDOUT) blocked every service and
  * are deleted — one slow call must never stop the agent.
  */
@@ -219,7 +230,7 @@ function argValue(args: string[], name: string): string {
 }
 
 /**
- * Gate merge-fix: enrollment CLI (was missing — main() exited telling the
+ * Enrollment CLI (previously missing: main() exited telling the
  * operator to "run enrollment first" but no enrollment command existed).
  * Usage:
  *   node dist/index.js enroll --url https://<tenant>.zillbill.com --code ZB-XXXXXXXX \
@@ -265,16 +276,18 @@ function normalizeTenantUrl(raw: string): string {
 interface EnrollSlotInput {
   slot?: string; auto?: boolean; enabled?: boolean;
   transport?: string; comPort?: string; deviceName?: string;
+  bluetoothAddress?: string;
 }
 
 /**
- * Teen slots (Bill / Kitchen 1 / Kitchen 2) enrollment par bhi hamesha
- * bante hain. "Select Automatically" system se fetch kiye hue asal
- * devices mein se chun leta hai: Bill pehle USB, Kitchen slots pehle
- * paired Bluetooth naam se. Ek device do slots ko auto nahi milta —
- * lekin sirf EK printer ho (single Bluetooth printer setup, Assad
- * 2026-12-19) to wahi ek printer teenon slots par lagta hai, fallback
- * ON ke sath saari KOT aur receipt usi par nikalti hain.
+ * All three slots (Bill / Kitchen 1 / Kitchen 2) are always created
+ * at enrollment. "Select Automatically" chooses from the actual
+ * devices fetched from the system: Bill prefers USB and the kitchen
+ * slots prefer paired Bluetooth printers by name. One device is not
+ * auto-assigned to two slots, except in a single-printer setup (one
+ * Bluetooth printer, 2026-12-19), where that printer is assigned to
+ * all three slots and, with fallback ON, every KOT and receipt
+ * prints on it.
  */
 export async function resolveEnrollPrinters(values: {
   usbCom?: string; kotCom?: string; kot2Com?: string; slots?: string;
@@ -291,7 +304,7 @@ export async function resolveEnrollPrinters(values: {
     ];
   }
   const discovery = await discoverPrinters();
-  // Single-printer setup: kul ek hi device hai to teenon slots usi par.
+  // Single-printer setup: with only one device, all three slots use it.
   const allPorts = new Set<string>([
     ...discovery.bluetoothDevices.filter((d) => d.comPort).map((d) => d.comPort),
     ...discovery.comPorts.filter((d) => d.kind !== 'BLUETOOTH').map((d) => d.port),
@@ -307,6 +320,7 @@ export async function resolveEnrollPrinters(values: {
       throw new Error(SLOT_TITLES[slot] + ': choose USB, Bluetooth, or Select Automatically. The enrollment code has not been used yet.');
     }
     let deviceName = String(row.deviceName || '').trim();
+    let bluetoothAddress = normalizeBluetoothAddress(row.bluetoothAddress);
     let comPort = String(row.comPort || '').trim().toUpperCase().replace(/\s+/g, '');
     let enabled = row.enabled !== false;
 
@@ -314,27 +328,39 @@ export async function resolveEnrollPrinters(values: {
       const bt = discovery.bluetoothDevices.filter((d) => d.comPort && (singlePrinter || !used.has(d.comPort)));
       const usb = discovery.comPorts.filter((d) => d.kind !== 'BLUETOOTH' && (singlePrinter || !used.has(d.port)));
       if (slot === 'BILL' && usb.length) {
-        transport = 'USB'; comPort = usb[0].port; deviceName = '';
+        transport = 'USB'; comPort = usb[0].port; deviceName = ''; bluetoothAddress = '';
       } else if (bt.length) {
         transport = 'BLUETOOTH'; comPort = bt[0].comPort; deviceName = bt[0].name;
+        bluetoothAddress = normalizeBluetoothAddress(bt[0].mac);
       } else if (usb.length) {
-        transport = 'USB'; comPort = usb[0].port; deviceName = '';
+        transport = 'USB'; comPort = usb[0].port; deviceName = ''; bluetoothAddress = '';
       } else {
-        enabled = false; comPort = ''; deviceName = '';
+        enabled = false; comPort = ''; deviceName = ''; bluetoothAddress = '';
       }
     }
-    if (transport === 'BLUETOOTH' && deviceName && !comPort) {
-      comPort = comPortForBluetoothName(discovery, deviceName);
-      if (!comPort && enabled) {
+    if (transport === 'BLUETOOTH') {
+      // The MAC address is the slot identity; the name is display only
+      // and the COM port is resolved from the address. A legacy
+      // name-only selection migrates to the address here.
+      const device = resolveBluetoothDevice(discovery, { bluetoothAddress, deviceName, comPort });
+      if (device) {
+        bluetoothAddress = normalizeBluetoothAddress(device.mac) || bluetoothAddress;
+        deviceName = device.name;
+        comPort = device.comPort;
+      } else if (!deviceName && comPort) {
+        deviceName = discovery.comPorts.find((d) => d.port === comPort)?.bluetoothName || '';
+        bluetoothAddress = normalizeBluetoothAddress(
+          discovery.comPorts.find((d) => d.port === comPort)?.mac) || bluetoothAddress;
+      }
+      if ((deviceName || bluetoothAddress) && !comPort && enabled) {
         throw new Error(
-          'Bluetooth printer "' + deviceName + '" is paired but Windows has not given it a serial port. ' +
-          'Remove the printer in Windows Bluetooth settings, pair it again, then press Refresh Devices and select its name. ' +
+          'Bluetooth printer "' + (deviceName || 'selected printer') + '" is paired but Windows has not given it a serial port. ' +
+          'Remove the printer in Windows Bluetooth settings, pair it again, then press Refresh Devices and select it again. ' +
           'The enrollment code has not been used yet.'
         );
       }
-    }
-    if (transport === 'BLUETOOTH' && comPort && !deviceName) {
-      deviceName = discovery.comPorts.find((d) => d.port === comPort)?.bluetoothName || '';
+    } else {
+      bluetoothAddress = '';
     }
     if (comPort && !/^COM[0-9]+$/.test(comPort)) {
       throw new Error(SLOT_TITLES[slot] + ' device is not valid. Select a name from the dropdown or leave Select Automatically.');
@@ -350,6 +376,7 @@ export async function resolveEnrollPrinters(values: {
       enabled,
       deviceName,
       bluetoothName: transport === 'BLUETOOTH' ? deviceName : '',
+      bluetoothAddress: transport === 'BLUETOOTH' ? bluetoothAddress : '',
       comPort,
       kitchenName: slot === 'BILL' ? '' : (slot === 'KOT1' ? 'Kitchen 1' : 'Kitchen 2'),
     });
@@ -432,7 +459,8 @@ async function enrollWithValues(values: {url:string;code:string;usbCom?:string;k
   };
   const dataDir = getAgentDataDir();
   fs.mkdirSync(dataDir, { recursive: true });
-  // Tray Quit flag: agent dobara chale to flag saaf, watchdog phir hifazat karega.
+  // Tray Quit flag: clear it when the agent starts again so the
+  // watchdog resumes protection.
   try { fs.unlinkSync(path.join(dataDir, 'agent-quit.txt')); } catch { /* no flag */ }
   const configPath = path.join(dataDir, 'agent-config.json');
   const configTmp = `${configPath}.tmp-${process.pid}`;
@@ -488,7 +516,7 @@ function openAppWindow(url: string): void {
     log('Application window ready on this computer (127.0.0.1:18182).');
     return;
   }
-  // Prefer an Edge/Chrome app window so it feels like a desktop application,
+  // Prefer an Edge/Chrome app window so it behaves as a desktop application,
   // not a browser tab or CLI. Fall back to the default browser.
   const localAppData = process.env.LOCALAPPDATA || '';
   const candidates = [
@@ -540,6 +568,8 @@ export function normalizePrinterSlots(printers: AgentPrinterDescriptor[]): Agent
     if (existing) {
       return {
         ...existing,
+        bluetoothAddress: existing.transport === 'BLUETOOTH'
+          ? normalizeBluetoothAddress(existing.bluetoothAddress) : '',
         stableHardwareId: `slot-${slot.toLowerCase()}`,
         displayName: SLOT_TITLES[slot],
         purpose: purposeForSlot(slot),
@@ -555,6 +585,7 @@ export function normalizePrinterSlots(printers: AgentPrinterDescriptor[]): Agent
       slot,
       enabled: false,
       bluetoothName: '',
+      bluetoothAddress: '',
       comPort: '',
     };
   });
@@ -581,8 +612,8 @@ class AgentRuntime implements GuiController {
   private intentionalStop = false;
   private supervisorTimer: NodeJS.Timeout | null = null;
   private lanEndpointUrl = '';
-  private cloudOk: boolean | null = null;
-  private lastHeartbeatOkAt = 0;
+  private readonly cloudStatus = new CloudStatusTracker();
+  private readonly printerTrackers = new Map<string, PrinterConnectionTracker>();
   private lastHeartbeatCheck = 0;
   private lastDiscovery: PrinterDiscovery | null = null;
   private mdns: MdnsResponder | null = null;
@@ -616,7 +647,7 @@ class AgentRuntime implements GuiController {
   }
   private updatesDir(): string { return path.join(this.dataDir, 'updates'); }
 
-  /** P08 background update check: on start, then every 6 hours. */
+  /** Background update check: on start, then every 6 hours. */
   private scheduleUpdateChecks(): void {
     const run = () => { void this.refreshUpdateInfo().catch(() => undefined); };
     run();
@@ -655,7 +686,7 @@ class AgentRuntime implements GuiController {
     };
   }
 
-  /** P08 cashier-friendly backup: database + config, timestamped. */
+  /** Operator backup: database and configuration, timestamped. */
   private backupNow(): { ok: boolean; message: string } {
     const dir = path.join(this.dataDir, 'edge-backups');
     fs.mkdirSync(dir, { recursive: true });
@@ -694,7 +725,8 @@ class AgentRuntime implements GuiController {
     fs.writeFileSync(tmp, JSON.stringify(this.config, null, 2), 'utf8');
     fs.renameSync(tmp, this.configPath());
   }
-  /** P05: COM badle to Bluetooth naam se khud pehchan, background mein. */
+  /** Background remapping: if a COM port changes, re-identify the
+   *  printer by Bluetooth name. */
   private async remapBluetoothByName(): Promise<void> {
     if (!this.config) return;
     try {
@@ -712,7 +744,8 @@ class AgentRuntime implements GuiController {
         const repaired = current.map((printer) => {
           const row = plan.slots.find((x) => x.slot === slotOfPrinter(printer))!;
           return { ...printer, transport: 'BLUETOOTH' as AgentTransportType, enabled: row.enabled,
-            deviceName: row.deviceName, bluetoothName: row.deviceName, comPort: row.comPort,
+            deviceName: row.deviceName, bluetoothName: row.deviceName,
+            bluetoothAddress: row.bluetoothAddress, comPort: row.comPort,
             kitchenName: row.kitchenName };
         });
         this.config.printers = repaired;
@@ -727,22 +760,43 @@ class AgentRuntime implements GuiController {
       this.config.printers = printers;
       this.persistConfig();
       for (const printer of printers) this.transports.registerPrinter(printer);
-      for (const c of changes) log(`Bluetooth printer "${c.name}" moved ${c.from} -> ${c.to}; ${c.slot} slot remapped by name.`);
+      for (const c of changes) {
+        log(c.from !== c.to
+          ? `Bluetooth printer "${c.name}" moved ${c.from} -> ${c.to}; ${c.slot} slot followed its MAC address.`
+          : `Bluetooth printer "${c.name}" on ${c.slot} slot migrated to its MAC address identity.`);
+      }
       await this.transports.probeAll();
-    } catch { /* discovery fail par saved COM hi chalega */ }
+    } catch { /* discovery failed: keep using the saved COM port */ }
   }
-  // P03 status ka ek sach: GUI Connected sirf taaza heartbeat par
-  // (<=20s, server badge wali hadd); purana Connected kabhi nahi.
-  private noteHeartbeat(ok: boolean): void { this.cloudOk = ok; if (ok) this.lastHeartbeatOkAt = Date.now(); }
-  private heartbeatAgeSec(): number | null { return this.lastHeartbeatOkAt ? Math.max(0, Math.round((Date.now() - this.lastHeartbeatOkAt) / 1000)) : null; }
-  private cloudConnectedNow(): boolean | null { const age = this.heartbeatAgeSec(); if (age === null) return this.cloudOk; return age <= 20; }
+  // Cloud state has hysteresis: one slow or failed heartbeat does
+  // not flash offline, sustained failure reports offline, and the
+  // state before the first result is Checking, never Offline.
+  private noteHeartbeat(ok: boolean): void { this.cloudStatus.note(ok); }
+  private heartbeatAgeSec(): number | null { return this.cloudStatus.snapshot().heartbeatAgeSec; }
+  private cloudConnectedNow(): boolean | null { return this.cloudStatus.snapshot().connected; }
+  /** Shared printer-state tracker: the window, the tray and the
+   *  cloud heartbeat mirror all report the same printer state. */
+  private printerState(
+    slot: string,
+    connected: boolean,
+    disconnectReason: string | null,
+    enabled: boolean,
+  ): PrinterStatusSnapshot {
+    let tracker = this.printerTrackers.get(slot);
+    if (!tracker) {
+      tracker = new PrinterConnectionTracker();
+      this.printerTrackers.set(slot, tracker);
+    }
+    return tracker.note({ enabled, connected, disconnectReason });
+  }
 
-  /** P06 stable local name for this tenant (mDNS), IP-independent. */
+  /** Stable local name for this tenant (mDNS), IP-independent. */
   private localName(): string {
     return this.config ? stableLocalName(this.config.cloudBaseUrl) : '';
   }
 
-  /** P06 DHCP check: async ipconfig on Windows, cached; never blocks GUI. */
+  /** DHCP check: asynchronous ipconfig on Windows, cached; never
+   *  blocks the GUI. */
   private refreshDhcpInfo(): void {
     if (process.platform !== 'win32' || Date.now() - this.dhcpCheckAt < 5 * 60_000) return;
     this.dhcpCheckAt = Date.now();
@@ -772,12 +826,12 @@ class AgentRuntime implements GuiController {
       if (cert.includes('BEGIN CERTIFICATE') && key.includes('PRIVATE KEY')) {
         return { cert, key, port: 18443 };
       }
-    } catch { /* no provisioned certificate: honest LAN HTTP */ }
+    } catch { /* no provisioned certificate: plain LAN HTTP */ }
     return null;
   }
 
   /**
-   * P06 IP-change survival: router gave a new address -> rebind the LAN
+   * IP-change handling: the router assigned a new address, so rebind the LAN
    * server, re-announce the stable name, heartbeat the new address.
    */
   private ipWatchBusy = false;
@@ -876,7 +930,7 @@ class AgentRuntime implements GuiController {
     return true;
   }
 
-  /** Hamesha connected: services band hon to khud dobara uthao. */
+  /** Always connected: restart services automatically if they stop. */
   startSupervisor(): void {
     if (this.supervisorTimer) return;
     this.supervisorTimer = setInterval(() => {
@@ -924,7 +978,7 @@ class AgentRuntime implements GuiController {
       return;
     }
     const config = this.config!;
-    // P06: saved IP may no longer exist (router gave a new one).
+    // The saved IP may no longer exist (the router assigned a new one).
     // Binding to it would fail the whole start; re-detect instead and
     // remember the old address as reservation evidence.
     const localIps = Object.values(os.networkInterfaces()).flatMap((l) => (l || []).map((n) => n.address));
@@ -980,7 +1034,7 @@ class AgentRuntime implements GuiController {
       }
     }
     await this.startLanServer();
-    // P06 stable name: <tenant>-pos.local answers on this LAN even if
+    // Stable name: <tenant>-pos.local answers on this LAN even if
     // the IP changes. Best-effort; IP link remains the fallback.
     if (!this.mdns) {
       this.mdns = new MdnsResponder(localNamesFor(config.cloudBaseUrl), config.lanBindHost, log);
@@ -999,6 +1053,8 @@ class AgentRuntime implements GuiController {
         agentToken, agentVersion: AGENT_VERSION, lanEndpointUrl: this.lanEndpointUrl, log,
         lanLocalName: this.localName(), macAddress: macForIp(config.lanBindHost), dhcpEnabled: this.dhcpInfo?.dhcpEnabled ?? null,
         onHeartbeat: (ok) => this.noteHeartbeat(ok),
+        printerConnectionState: (slot, connected, reason, enabled) =>
+          this.printerState(slot, connected, reason, enabled),
       },
       this.queue, this.transports
     );
@@ -1037,8 +1093,8 @@ class AgentRuntime implements GuiController {
     if (this.ipWatchTimer) { clearInterval(this.ipWatchTimer); this.ipWatchTimer = null; }
     if (this.updateTimer) { clearInterval(this.updateTimer); this.updateTimer = null; }
     this.running = false;
-    this.cloudOk = null;
-    this.lastHeartbeatOkAt = 0;
+    this.cloudStatus.reset();
+    for (const tracker of this.printerTrackers.values()) tracker.reset();
     log('Agent services stopped from application window.');
   }
 
@@ -1059,6 +1115,11 @@ class AgentRuntime implements GuiController {
         comPort: printer.comPort || '',
         enabled: printer.enabled !== false,
         connected: !!st?.connected,
+        connectionState: this.printerState(
+          slot, !!st?.connected,
+          printer.enabled === false ? 'SLOT_OFF' : (st?.disconnectReason ?? null),
+          printer.enabled !== false,
+        ).state,
         lastConnectedAt: st?.lastConnectedAt ?? null,
         disconnectReason: printer.enabled === false ? 'SLOT_OFF' : (st?.disconnectReason ?? (this.config ? null : 'NOT_ENROLLED')),
         reconnectAttempts: st?.reconnectAttempts ?? 0,
@@ -1092,18 +1153,33 @@ class AgentRuntime implements GuiController {
       await unprotectSecretAsync(this.config.lanSharedSecretProtected).catch(() => '');
     }
     const slots = normalizePrinterSlots(this.config?.printers || []);
+    const printerCards = this.printerCards();
+    // Separate states: cloud, Edge Hub local, printers and sync are
+    // derived independently and reported side by side.
+    const summary = deriveStatusSummary({
+      enrolled: !!this.config,
+      running: this.running,
+      cloud: this.cloudStatus.snapshot().state,
+      edge: deriveEdgeLocalState({ enrolled: !!this.config, available: !!this.edgeHub }),
+      pendingSync: this.edgeHub?.stats().pendingSync || 0,
+      printerStates: printerCards.map(
+        (card) => (card.connectionState || 'NOT_CONNECTED') as
+          'CONNECTED' | 'RECONNECTING' | 'NOT_CONNECTED' | 'OFF'),
+    });
     return {
       version: AGENT_VERSION,
       publisher: AGENT_PUBLISHER,
       running: this.running,
       cloudConnected: this.cloudConnectedNow(),
       heartbeatAgeSec: this.heartbeatAgeSec(),
+      states: summary.states,
+      summary,
       enrolled: !!this.config,
       stationName: this.config?.stationName || '',
       cloudBaseUrl: this.config?.cloudBaseUrl || '',
       lanEndpointUrl: this.lanEndpointUrl,
       autoStart: this.autoStartState(),
-      printers: this.printerCards(),
+      printers: printerCards,
       setup: this.config ? setupGate(this.connectorSlots()) : { complete: false, message: 'Enroll this computer first, then set printers and run a test print on each slot.', slots: [] },
       bluetoothSetup: (() => {
         const plan = planBluetoothSetup(slots, this.lastDiscovery, Object.fromEntries(
@@ -1120,6 +1196,7 @@ class AgentRuntime implements GuiController {
           enabled: printer.enabled !== false,
           transport: printer.transport,
           deviceName: printer.deviceName || printer.bluetoothName || '',
+          bluetoothAddress: normalizeBluetoothAddress(printer.bluetoothAddress),
           comPort: printer.comPort || '',
           lanHost: printer.lanHost || '',
           lanPort: printer.lanPort || 9100,
@@ -1222,7 +1299,8 @@ class AgentRuntime implements GuiController {
         }
       );
       if (!result.fallbackUsed) {
-        // P05 gate: sirf apne slot printer par pass; fallback pass nahi.
+        // Test-print gate: a pass counts only on the slot's own printer;
+        // a fallback pass does not count.
         this.config!.testPrintPassed = {
           ...(this.config!.testPrintPassed || {}),
           [slot]: { identity: printerIdentity(assigned), at: new Date().toISOString() },
@@ -1311,18 +1389,28 @@ class AgentRuntime implements GuiController {
         return { ok: false, message: `${SLOT_TITLES[slot]}: choose USB, Bluetooth or LAN.` };
       }
       let deviceName = String(row.deviceName || '').trim();
+      let bluetoothAddress = normalizeBluetoothAddress(String(row.bluetoothAddress || ''));
       let comPort = String(row.comPort || '').trim().toUpperCase();
       const enabled = row.enabled === true || row.enabled === 'true';
-      // Bluetooth naam select hua hai, COM likhna nahi parta: Windows ka
-      // outgoing serial port naam se khud map ho jata hai.
-      if (transport === 'BLUETOOTH' && deviceName && !comPort) {
-        comPort = comPortForBluetoothName(discovery, deviceName);
-        if (!comPort && enabled) {
-          return { ok: false, message: `${SLOT_TITLES[slot]}: Bluetooth printer "${deviceName}" is paired, but Windows gave it no serial port. Remove it in Windows Bluetooth settings, pair it again, then press Refresh Devices and select it by name.` };
+      if (transport === 'BLUETOOTH') {
+        // The MAC address is the slot identity; the name is display
+        // only and the COM port is resolved from the address. A legacy
+        // name-only selection migrates to the address on save.
+        const device = resolveBluetoothDevice(discovery, { bluetoothAddress, deviceName, comPort });
+        if (device) {
+          bluetoothAddress = normalizeBluetoothAddress(device.mac) || bluetoothAddress;
+          deviceName = device.name;
+          comPort = device.comPort;
+        } else if (!deviceName && comPort) {
+          deviceName = discovery.comPorts.find((d) => d.port === comPort)?.bluetoothName || '';
+          bluetoothAddress = normalizeBluetoothAddress(
+            discovery.comPorts.find((d) => d.port === comPort)?.mac) || bluetoothAddress;
         }
-      }
-      if (transport === 'BLUETOOTH' && comPort && !deviceName) {
-        deviceName = discovery.comPorts.find((d) => d.port === comPort)?.bluetoothName || '';
+        if ((deviceName || bluetoothAddress) && !comPort && enabled) {
+          return { ok: false, message: `${SLOT_TITLES[slot]}: Bluetooth printer "${deviceName || 'selected printer'}" is paired, but Windows gave it no serial port. Remove it in Windows Bluetooth settings, pair it again, then press Refresh Devices and select it again.` };
+        }
+      } else {
+        bluetoothAddress = '';
       }
       const printer: AgentPrinterDescriptor = {
         stableHardwareId: `slot-${slot.toLowerCase()}`,
@@ -1333,6 +1421,7 @@ class AgentRuntime implements GuiController {
         enabled,
         deviceName,
         bluetoothName: transport === 'BLUETOOTH' ? deviceName : '',
+        bluetoothAddress: transport === 'BLUETOOTH' ? bluetoothAddress : '',
         comPort,
         lanHost: String(row.lanHost || '').trim(),
         lanPort: Number(row.lanPort || 9100),
@@ -1399,7 +1488,7 @@ class AgentRuntime implements GuiController {
         if (!saved.ok) return saved;
         const names = plan.slots.filter((x) => x.enabled).map((x) => `${SLOT_TITLES[x.slot]}: ${x.deviceName}`).join(', ');
         log(`One-click Bluetooth setup applied: ${names}. Old slot connection cleared.`);
-        return { ok: true, message: `Bluetooth printers set up by name — ${names}. The old saved connection has been cleared. Now run a test print on Bill and Kitchen 1.` };
+        return { ok: true, message: `Bluetooth printers set up — ${names}. The old saved connection has been cleared. Now run a test print on Bill and Kitchen 1.` };
       }
       if (action === 'check-update') {
         const info = await this.refreshUpdateInfo();
@@ -1441,10 +1530,37 @@ class AgentRuntime implements GuiController {
             try { fs.unlinkSync(path.join(this.updatesDir(), 'previous.json')); } catch { /* none */ }
           }
         }
+        // Rollback package for a failed update = the retained installer
+        // of the running version recorded just above. A rollback action
+        // itself gets no second-level rollback: if it fails, the updater
+        // relaunches the existing agent instead of reinstalling the
+        // staged newer version the operator just backed away from.
+        const rollback = action === 'install-update'
+          ? readPreviousInstaller(this.updatesDir()) : null;
         const workDir = path.join(this.updatesDir(), 'apply');
         fs.mkdirSync(workDir, { recursive: true });
         const scriptPath = path.join(workDir, 'apply-update.ps1');
-        fs.writeFileSync(scriptPath, updaterScript({ zipPath: target.zipPath, workDir, waitForPid: process.pid }), 'utf8');
+        fs.writeFileSync(scriptPath, updaterScript({
+          zipPath: target.zipPath,
+          workDir,
+          waitForPid: process.pid,
+          // Re-verify the exact package hash at apply time and refuse a
+          // package whose exe version is not the version being applied.
+          expectedSha256: target.sha256 || null,
+          expectedVersion: target.version,
+          rollbackZipPath: rollback?.zipPath || null,
+          rollbackSha256: rollback?.sha256 || null,
+          // Relaunch fallback needs the real installed exe; under
+          // `node dist/index.js` execPath is node itself, so only pass
+          // it when this process IS the packaged agent.
+          agentExePath: /^zillbill-print-agent(\.exe)?$/i.test(path.basename(process.execPath))
+            ? process.execPath : null,
+          // Releases are not code-signed yet, so unsigned stays a logged
+          // warning. Once signed releases ship, the installer sets
+          // ZILLBILL_REQUIRE_SIGNED_INSTALLER=1 and an unsigned update
+          // is refused outright.
+          requireSignedInstaller: process.env.ZILLBILL_REQUIRE_SIGNED_INSTALLER === '1',
+        }), 'utf8');
         log(`Applying ${action === 'install-update' ? 'update' : 'rollback'} v${target.version}; agent will exit and the installer will run silently.`);
         spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', scriptPath],
           { detached: true, stdio: 'ignore', windowsHide: true }).unref();
@@ -1498,7 +1614,7 @@ class AgentRuntime implements GuiController {
       } catch {
         if (!enabled) throw new Error('missing');
         // Task was removed (for example by old-version cleanup): create
-        // it again so the toggle in the window always tells the truth.
+        // it again so the toggle in the window reports the actual state.
         await run(['/Create', '/TN', 'ZillBill Print Agent', '/SC', 'ONLOGON', '/RL', 'LIMITED',
           '/TR', `"${process.execPath}" --service`, '/F']);
       }
@@ -1512,8 +1628,18 @@ class AgentRuntime implements GuiController {
 
   async deviceCheck(): Promise<DeviceCheckReport> {
     const slots = normalizePrinterSlots(this.config?.printers || []);
+    const bluetoothSlots = slots.filter((x) => x.transport === 'BLUETOOTH');
     const report = await runDeviceCheck({
-      configuredBluetoothNames: slots.filter((x) => x.transport === 'BLUETOOTH').map((x) => x.bluetoothName || x.deviceName || '').filter(Boolean),
+      configuredBluetoothNames: bluetoothSlots.map((x) => x.bluetoothName || x.deviceName || '').filter(Boolean),
+      // Slot identity is the Bluetooth MAC address: two paired printers
+      // can share one display name, so the check must match by address
+      // (name-only legacy slots still ride along for exact-name match).
+      configuredBluetoothDevices: bluetoothSlots
+        .map((x) => ({
+          name: x.bluetoothName || x.deviceName || '',
+          bluetoothAddress: normalizeBluetoothAddress(x.bluetoothAddress),
+        }))
+        .filter((x) => x.name || x.bluetoothAddress),
       lanIp: detectLanIpv4() || this.config?.lanBindHost || '',
       cloudBaseUrl: this.config?.cloudBaseUrl || '',
       cloudConnected: this.cloudConnectedNow(),
@@ -1532,7 +1658,7 @@ class AgentRuntime implements GuiController {
   }
 
   async listPorts(): Promise<string[]> {
-    // Sirf asal system ports — COM1..COM16 ki jaali list nahi.
+    // Only actual system ports; no fabricated COM1..COM16 list.
     const discovery = await discoverPrinters();
     return discovery.comPorts.map((d) => d.port);
   }
@@ -1558,8 +1684,6 @@ async function main(): Promise<void> {
   }
   const dataDir = getAgentDataDir();
   fs.mkdirSync(dataDir, { recursive: true });
-  // Tray Quit flag: agent dobara chale to flag saaf, watchdog phir hifazat karega.
-  try { fs.unlinkSync(path.join(dataDir, 'agent-quit.txt')); } catch { /* no flag */ }
   const token = guiToken(dataDir);
   const guiPort = Number(process.env.ZILLBILL_GUI_PORT || 18182);
   const guiUrl = `http://127.0.0.1:${guiPort}/?t=${token}`;
@@ -1574,19 +1698,47 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Hamesha connected: koi bhi unexpected error process ko band na kare;
-  // log karke services dobara uthayein, watchdog bhi peeche hai.
+  // Always connected: no unexpected error may stop the process. Log
+  // it, restart the services, and let the watchdog act as a backstop.
   process.on('unhandledRejection', (err) => log(`Recovered from error: ${(err as Error)?.message || err}`));
   process.on('uncaughtException', (err) => log(`Recovered from error: ${err?.message || err}`));
+  // Tray Quit flag: clear it when the agent starts again so the
+  // watchdog resumes protection. Only the lock owner clears it — a
+  // second double-click must not cancel a quit already in progress.
+  const quitFlagPath = path.join(dataDir, 'agent-quit.txt');
+  try { fs.unlinkSync(quitFlagPath); } catch { /* no flag */ }
   const runtime = new AgentRuntime(dataDir);
   runtime.loadConfig();
   const gui = new GuiServer(runtime, token, guiPort);
+  // Tray Quit writes agent-quit.txt, stops services through the API,
+  // then closes the process. A service process has no window to close,
+  // so without this poll Quit only worked by force-killing the agent.
+  // Poll the flag and shut down cleanly (services, GUI, lock) instead;
+  // the flag itself stays on disk so the watchdog does not restart the
+  // agent — the next manual start clears it above.
+  let shuttingDown = false;
+  const quitPoll = setInterval(() => {
+    if (!fs.existsSync(quitFlagPath)) return;
+    log('Quit requested from the system tray; shutting down.');
+    void shutdown();
+  }, 1000);
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    clearInterval(quitPoll);
+    await runtime.stopServices().catch(() => undefined);
+    await gui.stop().catch(() => undefined);
+    releaseLock();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => void shutdown());
+  process.on('SIGTERM', () => void shutdown());
   let url = guiUrl;
   try {
     url = await gui.start();
     log(`Application window ready on this computer (127.0.0.1:${guiPort}).`);
   } catch (err) {
-    // GUI port busy ho to bhi Edge Hub/print services lazmi chalen.
+    // Even if the GUI port is busy, Edge Hub and print services must start.
     log(`Application window port unavailable (${(err as Error).message}); services are still starting.`);
   }
   runtime.startSupervisor();
@@ -1606,15 +1758,6 @@ async function main(): Promise<void> {
     }
   }
   if (!serviceMode) openAppWindow(url);
-
-  const shutdown = async () => {
-    await runtime.stopServices().catch(() => undefined);
-    await gui.stop().catch(() => undefined);
-    releaseLock();
-    process.exit(0);
-  };
-  process.on('SIGINT', () => void shutdown());
-  process.on('SIGTERM', () => void shutdown());
 }
 
 const entryName = (process.argv[1] || '').replace(/\\/g, '/').split('/').pop() || '';

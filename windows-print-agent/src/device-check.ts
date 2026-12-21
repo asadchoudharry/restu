@@ -16,7 +16,7 @@ import { execFile, spawn } from 'node:child_process';
 export interface DeviceCheckItem {
   key: string;
   title: string;
-  ok: boolean | null; // null = is computer par check nahi ho sakta (honest)
+  ok: boolean | null; // null = this check cannot run on this computer
   detail: string;
 }
 
@@ -32,12 +32,82 @@ export interface DeviceCheckReport {
   driverNote: string;
 }
 
+export interface ConfiguredBluetoothDevice {
+  /** Display label only; two paired printers may share it. */
+  name?: string;
+  /** Primary identity: paired-device MAC (12 hex digits, any separator). */
+  bluetoothAddress?: string;
+}
+
 export interface DeviceCheckContext {
+  /**
+   * Legacy name-only slot config. A name matches only when exactly one
+   * paired device carries it (exact, never substring); two same-name
+   * printers make a name-only slot ambiguous, not "paired".
+   */
   configuredBluetoothNames: string[];
+  /** MAC-identified slot config; takes precedence over names. */
+  configuredBluetoothDevices?: ConfiguredBluetoothDevice[];
   lanIp: string;
   cloudBaseUrl: string;
   cloudConnected: boolean | null;
   enrolled: boolean;
+}
+
+/** Normalise a Bluetooth MAC to 12 uppercase hex digits ('' if invalid). */
+export function normalizeBluetoothMac(raw: string | undefined | null): string {
+  const hex = String(raw || '').toUpperCase().replace(/[^0-9A-F]/g, '');
+  return /^[0-9A-F]{12}$/.test(hex) && hex !== '000000000000' ? hex : '';
+}
+
+/** MAC identity from a Windows PnP instance id (BTHENUM\DEV_<MAC>\...). */
+export function bluetoothMacOfInstanceId(instanceId: string | undefined | null): string {
+  const id = String(instanceId || '').toUpperCase();
+  const m = id.match(/DEV_([0-9A-F]{12})/) || id.match(/[_&]([0-9A-F]{12})(?:[_&\\]|$)/);
+  return m ? normalizeBluetoothMac(m[1]) : '';
+}
+
+export interface PairedBluetoothDevice {
+  name: string;
+  mac: string;
+  ready: boolean;
+}
+
+export interface ConfiguredBluetoothEvaluation {
+  ok: boolean;
+  /** Configured devices with no matching paired device. */
+  missing: string[];
+  /** Name-only configured devices matching more than one paired device. */
+  ambiguous: string[];
+}
+
+/**
+ * Is every configured Bluetooth printer actually paired? Identity is
+ * the MAC address: a renamed printer still matches, and a different
+ * printer that happens to share the name does not. Name-only legacy
+ * config matches an exact unique name; substring matching (JP80M
+ * "matching" JP80M_A6CF) is never accepted.
+ */
+export function evaluateConfiguredBluetooth(
+  configured: ConfiguredBluetoothDevice[],
+  paired: PairedBluetoothDevice[]
+): ConfiguredBluetoothEvaluation {
+  const missing: string[] = [];
+  const ambiguous: string[] = [];
+  for (const want of configured) {
+    const mac = normalizeBluetoothMac(want.bluetoothAddress);
+    const label = (want.name || '').trim() || (mac ? `Bluetooth printer …${mac.slice(-4)}` : 'Bluetooth printer');
+    if (mac) {
+      if (!paired.some((p) => p.mac === mac)) missing.push(label);
+      continue;
+    }
+    const name = (want.name || '').trim().toUpperCase();
+    if (!name) continue;
+    const matches = paired.filter((p) => p.name.trim().toUpperCase() === name);
+    if (matches.length === 0) missing.push(label);
+    else if (matches.length > 1) ambiguous.push(label);
+  }
+  return { ok: missing.length === 0 && ambiguous.length === 0, missing, ambiguous };
 }
 
 interface PnpDevice {
@@ -79,7 +149,7 @@ async function windowsDevices(): Promise<{
 }> {
   // ONE PowerShell call for everything. Six parallel PowerShell processes each
   // enumerating PnP devices made Check Devices take up to a minute on a slow
-  // cashier PC, so the button looked dead.
+  // cashier PC, so the button appeared unresponsive.
   const script = [
     `$bt=@(Get-PnpDevice -Class Bluetooth -PresentOnly -ErrorAction SilentlyContinue | Select-Object ${PNP_FIELDS})`,
     `$ports=@(Get-PnpDevice -Class Ports -PresentOnly -ErrorAction SilentlyContinue | Select-Object ${PNP_FIELDS})`,
@@ -182,10 +252,32 @@ export async function runDeviceCheck(ctx: DeviceCheckContext): Promise<DeviceChe
       );
     } else {
 
-    // Bluetooth adapter + paired devices
-    const adapters = dev.bluetooth.filter((d) => /adapter|radio|bluetooth/i.test(d.FriendlyName || '') && !/enumerator|protocol|service|rfcomm|pan|audio|hands/i.test(d.FriendlyName || ''));
-    const paired = dev.bluetooth.filter((d) => !adapters.includes(d) && !/enumerator|protocol|service|rfcomm|pan/i.test(d.FriendlyName || ''));
-    bluetoothDevices = paired.map((d) => `${d.FriendlyName || 'Bluetooth device'}${d.Status === 'OK' ? '' : ' (not ready)'}`);
+    // Bluetooth adapter + paired devices. Service/profile nodes
+    // (Generic Access Profile etc.) are not devices — counting them
+    // as "paired" hid the real printer in the field.
+    const btNoise = /enumerator|protocol|service|profile|rfcomm|\bpan\b|audio|hands-?free|headset|a2dp|avrcp|\bhid\b|keyboard|mouse|generic access|generic attribute|device information/i;
+    const adapters = dev.bluetooth.filter((d) =>
+      (/adapter|radio|dongle|receiver/i.test(d.FriendlyName || '') ||
+        /^bluetooth$/i.test((d.FriendlyName || '').trim())) &&
+      !btNoise.test(d.FriendlyName || ''));
+    const pairedRaw = dev.bluetooth.filter((d) => !adapters.includes(d) && !btNoise.test(d.FriendlyName || ''));
+    // One entry per physical device: the same printer appears as
+    // several PnP nodes sharing one MAC in their instance ids.
+    const pairedByMac = new Map<string, PairedBluetoothDevice>();
+    for (const d of pairedRaw) {
+      const mac = bluetoothMacOfInstanceId(d.InstanceId);
+      const name = (d.FriendlyName || 'Bluetooth device').trim();
+      const key = mac || `name:${name.toUpperCase()}`;
+      const existing = pairedByMac.get(key);
+      if (!existing) {
+        pairedByMac.set(key, { name, mac, ready: d.Status === 'OK' });
+      } else if (d.Status === 'OK') {
+        existing.ready = true;
+      }
+    }
+    const paired = [...pairedByMac.values()];
+    bluetoothDevices = paired.map((d) =>
+      `${d.name}${d.mac ? ` (…${d.mac.slice(-4)})` : ''}${d.ready ? '' : ' (not ready)'}`);
     const adapterOk = adapters.some((d) => d.Status === 'OK');
     const svcOk = /running/i.test(dev.bluetoothService);
     items.push({
@@ -196,15 +288,30 @@ export async function runDeviceCheck(ctx: DeviceCheckContext): Promise<DeviceChe
         ? 'No Bluetooth adapter found on this PC. Plug in a USB Bluetooth dongle or install the PC Bluetooth driver (see the drivers section below).'
         : `Bluetooth adapter found: ${adapters.map((d) => d.FriendlyName).join(', ') || 'yes'}. Bluetooth is ${svcOk ? 'on' : 'off'}.${svcOk ? '' : ' Turn Bluetooth ON in Bluetooth settings.'}`,
     });
-    const wanted = ctx.configuredBluetoothNames.filter(Boolean);
-    const pairedNames = paired.map((d) => (d.FriendlyName || '').toUpperCase());
+    // Configured slots are identified by MAC address; legacy
+    // name-only config matches an exact unique name only.
+    const configured: ConfiguredBluetoothDevice[] = (ctx.configuredBluetoothDevices?.length
+      ? ctx.configuredBluetoothDevices
+      : ctx.configuredBluetoothNames.filter(Boolean).map((name) => ({ name })));
+    const evaluation = evaluateConfiguredBluetooth(configured, paired);
+    const wantedLabels = configured
+      .map((c) => (c.name || '').trim() || (normalizeBluetoothMac(c.bluetoothAddress)
+        ? `…${normalizeBluetoothMac(c.bluetoothAddress).slice(-4)}` : ''))
+      .filter(Boolean);
     items.push({
       key: 'bluetooth-paired',
       title: 'Paired Bluetooth Devices / Printer',
-      ok: paired.length > 0 && wanted.every((w) => pairedNames.some((p) => p.includes(w.toUpperCase()) || w.toUpperCase().includes(p))),
+      ok: paired.length > 0 && evaluation.ok,
       detail: paired.length === 0
         ? 'No Bluetooth device is paired. Pair the printer using the steps below.'
-        : `Paired: ${bluetoothDevices.join(', ')}.${wanted.length ? ` Set in Printer Settings: ${wanted.join(', ')}.${wanted.every((w) => pairedNames.some((p) => p.includes(w.toUpperCase()) || w.toUpperCase().includes(p))) ? '' : ' One set printer is not paired on this PC — pair it below or choose another name in Printer Settings.'}` : ''}`,
+        : `Paired: ${bluetoothDevices.join(', ')}.` +
+          (wantedLabels.length ? ` Set in Printer Settings: ${wantedLabels.join(', ')}.` : '') +
+          (evaluation.missing.length
+            ? ` Not paired on this PC: ${evaluation.missing.join(', ')} — pair it below or choose the printer again in Printer Settings.`
+            : '') +
+          (evaluation.ambiguous.length
+            ? ` More than one paired printer has the name ${evaluation.ambiguous.join(', ')} — choose the exact printer again in Printer Settings so the slot is saved by its device identity.`
+            : ''),
     });
 
     // USB printer
@@ -280,9 +387,9 @@ export async function runDeviceCheck(ctx: DeviceCheckContext): Promise<DeviceChe
 export type DeviceAction = 'bluetooth-settings' | 'device-manager' | 'windows-update' | 'install-drivers';
 
 function launchVisible(file: string, args: string[]): Promise<string | null> {
-  // Returns an error message if the process could not even start, else null.
+  // Returns an error message if the process could not start, else null.
   // The error listener matters: an unhandled spawn 'error' event crashes the
-  // agent, and a silent spawn failure made buttons look dead.
+  // agent, and a silent spawn failure made buttons appear unresponsive.
   return new Promise((resolve) => {
     let settled = false;
     try {
@@ -301,8 +408,8 @@ export async function runDeviceAction(action: DeviceAction): Promise<{ ok: boole
     return { ok: false, message: 'This button only works on the Windows cashier PC.' };
   }
   // ms-settings: pages are UWP activations. Launching them with
-  // cmd /c start from an elevated (admin) agent fails SILENTLY - the owner
-  // pressed the buttons and nothing happened. explorer.exe hands the URI to
+  // cmd /c start from an elevated (admin) agent fails silently: button
+  // presses had no visible effect. explorer.exe hands the URI to
   // the signed-in user's shell, which opens Settings reliably.
   const targets: Record<DeviceAction, { file: string; args: string[]; ok: string }> = {
     'bluetooth-settings': {

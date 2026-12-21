@@ -1,19 +1,17 @@
 /**
- * ZillBill Print Agent — Printer Discovery (v1.2.3)
+ * ZillBill Print Agent — Printer Discovery
  * Publisher: Rektrs (Private) Limited
  *
- * Owner order 2026-12-19: desktop app mein sirf 2 slots aa rahe thay aur
- * COM5/COM3 haath se likhna par raha tha. Ab:
- * - Teen slots hamesha: Bill, Kitchen 1 KOT, Kitchen 2 KOT.
- * - System se asal ports/devices fetch hote hain — jitne Windows mein
- *   maujood/allowed hain utne hi dropdown mein aate hain. COM1..COM16
- *   ki jaali list nahi banti.
- * - Paired Bluetooth devices NAAM se dropdown mein aate hain (jaise
- *   mobile Bluetooth pair list), COM likhna nahi parta. Naam ke peeche
- *   Windows ka outgoing serial port khud map ho jata hai.
+ * Three slots always exist (Bill, Kitchen 1 KOT, Kitchen 2 KOT). Only
+ * devices Windows actually reports are listed; no synthetic port list
+ * is generated. A paired Bluetooth printer is identified by its MAC
+ * address: the name is a display label only, because two printers can
+ * share one name. The outgoing COM port is resolved from the MAC
+ * address, so same-name printers keep separate slots and ports.
  */
 
 import { execFile } from 'node:child_process';
+import { normalizeBluetoothAddress } from './routing-policy.js';
 
 export interface DiscoveredComPort {
   port: string;
@@ -21,15 +19,17 @@ export interface DiscoveredComPort {
   kind: 'BLUETOOTH' | 'USB' | 'SERIAL';
   bluetoothName: string;
   status: string;
-  /** Bluetooth MAC from the instance id ('' when none / incoming port). */
+  /** Bluetooth MAC identity from the instance id ('' when none / incoming port). */
   mac?: string;
 }
 
 export interface DiscoveredBluetoothDevice {
+  /** Display label only; two paired printers may share it. */
   name: string;
   /** Windows outgoing serial port mapped to this paired device ('' if none). */
   comPort: string;
   status: string;
+  /** Primary identity: 12 uppercase hex digits ('' when Windows reports none). */
   mac?: string;
 }
 
@@ -38,7 +38,8 @@ export interface PrinterDiscovery {
   bluetoothDevices: DiscoveredBluetoothDevice[];
   usbPrinters: string[];
   fetchedAt: string;
-  /** Honest note when discovery cannot run (non-Windows / PowerShell fail). */
+  /** Explicit note when discovery cannot run (non-Windows or
+   *  PowerShell failure). */
   note: string;
 }
 
@@ -52,7 +53,7 @@ interface RawPnp {
 
 // Service/profile nodes are NOT devices: a paired printer also creates
 // "Generic Access Profile" / "Generic Attribute Profile" / SPP nodes in
-// Class Bluetooth. Owner screenshot 2026-12-21: dropdown showed three
+// Class Bluetooth. Field case (2026-12-21): the dropdown showed three
 // "Generic Access Profile (paired, no port yet)" and no JP80M names.
 const BT_NOISE = /adapter|radio|enumerator|protocol|service|profile|rfcomm|\bpan\b|audio|hands-?free|headset|a2dp|avrcp|\bhid\b|keyboard|mouse|wireless bluetooth|bluetooth\(r\)|bluetooth le generic|generic access|generic attribute|device information/i;
 
@@ -64,6 +65,8 @@ function asArray<T>(v: T | T[] | null | undefined): T[] {
 function macOf(instanceId: string): string {
   const m = String(instanceId || '').toUpperCase().match(/DEV_([0-9A-F]{12})/)
     || String(instanceId || '').toUpperCase().match(/[_&]([0-9A-F]{12})(?:[_&\\]|$)/);
+  // The all-zero address is kept here so incoming ports can be told
+  // apart from outgoing ones; it is never a device identity.
   return m ? m[1] : '';
 }
 
@@ -89,9 +92,10 @@ export function parsePrinterDiscovery(raw: {
     .map((p) => String(p).trim().toUpperCase())
     .filter((p) => /^COM[0-9]+$/.test(p));
 
-  // Paired Bluetooth devices by NAME. Service/adapter entries are noise;
+  // Paired Bluetooth devices keyed by MAC address. Service and
+  // adapter entries are not printers;
   // a real paired device usually carries DEV_<MAC> in its InstanceId.
-  const pairedByName = new Map<string, { name: string; status: string; mac: string; instanceId: string }>();
+  const pairedByMac = new Map<string, { name: string; status: string; mac: string; instanceId: string }>();
   // One physical device can appear twice: a PnP node keyed by name only
   // (no MAC in its InstanceId) plus the registry entry keyed by MAC.
   // Merge those, or the dropdown shows the same printer twice (one entry
@@ -99,17 +103,17 @@ export function parsePrinterDiscovery(raw: {
   // but have different MACs stay separate entries.
   const addPaired = (name: string, status: string, mac: string, instanceId: string) => {
     const key = mac || name.toUpperCase();
-    let existing = pairedByName.get(key);
+    let existing = pairedByMac.get(key);
     let existingKey = key;
     if (!existing) {
-      for (const [k, v] of pairedByName) {
+      for (const [k, v] of pairedByMac) {
         if (v.name.toUpperCase() === name.toUpperCase() && (!v.mac || !mac)) {
           existing = v; existingKey = k; break;
         }
       }
     }
-    if (existing && existingKey !== key) pairedByName.delete(existingKey);
-    pairedByName.set(key, {
+    if (existing && existingKey !== key) pairedByMac.delete(existingKey);
+    pairedByMac.set(key, {
       name,
       status: status === 'OK' || existing?.status === 'OK' ? 'OK' : (status || existing?.status || 'OK'),
       mac: mac || existing?.mac || '',
@@ -124,7 +128,7 @@ export function parsePrinterDiscovery(raw: {
 
   // Registry paired names override/complete PnP: JP80M_02DC etc. by MAC.
   for (const r of asArray(raw.btRegistry)) {
-    const mac = String(r.Mac || '').toUpperCase().replace(/[^0-9A-F]/g, '');
+    const mac = normalizeBluetoothAddress(r.Mac);
     const name = String(r.Name || '').replace(/\0/g, '').trim();
     if (!name || BT_NOISE.test(name)) continue;
     addPaired(name, '', mac, '');
@@ -146,8 +150,8 @@ export function parsePrinterDiscovery(raw: {
     if (isBt && !isIncomingBtPort) {
       // MAC identity first: two printers can share one name (both just
       // "JP80M"), and a name substring match must never beat the MAC.
-      const byMac = mac ? [...pairedByName.values()].find((dev) => dev.mac && dev.mac === mac) : undefined;
-      const byName = byMac ? undefined : [...pairedByName.values()]
+      const byMac = mac ? [...pairedByMac.values()].find((dev) => dev.mac && dev.mac === mac) : undefined;
+      const byName = byMac ? undefined : [...pairedByMac.values()]
         .find((dev) => friendlyName.toUpperCase().includes(dev.name.toUpperCase()));
       bluetoothName = byMac?.name || byName?.name || '';
     }
@@ -167,15 +171,15 @@ export function parsePrinterDiscovery(raw: {
   }
   const comPorts = [...portMap.values()].sort((a, b) => Number(a.port.slice(3)) - Number(b.port.slice(3)));
 
-  // Map each paired Bluetooth name to its outgoing serial port. When
-  // exactly one Bluetooth serial port exists and exactly one paired
-  // device has no mapping, that port belongs to that device (the usual
-  // one-kitchen-printer cashier PC) — naam select karte hi connect.
-  // Map by MAC first and claim each port once: name-only mapping gave
-  // two same-named printers ("JP80M" x2) the SAME first port, so one
+  // Map each paired Bluetooth device to its outgoing serial port by
+  // MAC address, claiming each port once: name-only mapping gave two
+  // same-named printers ("JP80M" twice) the same first port, so one
   // physical printer took both slots and the other never printed.
+  // When exactly one Bluetooth serial port exists and exactly one
+  // paired device has no mapping, that port belongs to that device
+  // (the usual one-kitchen-printer cashier PC).
   const claimedPorts = new Set<string>();
-  const bluetoothDevices: DiscoveredBluetoothDevice[] = [...pairedByName.values()].map((dev) => {
+  const bluetoothDevices: DiscoveredBluetoothDevice[] = [...pairedByMac.values()].map((dev) => {
     const btPorts = comPorts.filter((p) => p.kind === 'BLUETOOTH' && p.mac !== '000000000000' && !claimedPorts.has(p.port));
     const mapped = (dev.mac ? btPorts.find((p) => p.mac === dev.mac) : undefined)
       || btPorts.find((p) => p.bluetoothName.toUpperCase() === dev.name.toUpperCase());
@@ -188,7 +192,7 @@ export function parsePrinterDiscovery(raw: {
   const unmappedDevices = bluetoothDevices.filter((d) => !d.comPort);
   // Only when the port carries no MAC identity at all. A leftover port
   // from a removed pairing has a different real MAC: mapping it to this
-  // device would hide the honest "paired but no port" guidance and send
+  // device would hide the accurate "paired but no port" guidance and send
   // jobs to a dead port.
   if (unmappedBtPorts.length === 1 && unmappedDevices.length === 1 && !unmappedBtPorts[0].mac) {
     unmappedDevices[0].comPort = unmappedBtPorts[0].port;
@@ -197,7 +201,11 @@ export function parsePrinterDiscovery(raw: {
 
   return {
     comPorts,
-    bluetoothDevices: bluetoothDevices.sort((a, b) => a.name.localeCompare(b.name)),
+    // Display order by name; MAC address breaks ties so two same-name
+    // printers keep a stable, distinct order in the dropdown.
+    bluetoothDevices: bluetoothDevices.sort(
+      (a, b) => a.name.localeCompare(b.name) || String(a.mac || '').localeCompare(String(b.mac || '')),
+    ),
     usbPrinters: [...new Set(printersRaw.map((d) => String(d.FriendlyName || '').trim()).filter(Boolean))],
     fetchedAt: new Date().toISOString(),
     note: '',
@@ -205,12 +213,12 @@ export function parsePrinterDiscovery(raw: {
 }
 
 const PS_SCRIPT = [
-  "$bt=@(Get-PnpDevice -PresentOnly -Class Bluetooth -ErrorAction SilentlyContinue | Select-Object FriendlyName,Status,Class,InstanceId)",
+  "$bt=@(Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | Select-Object FriendlyName,Status,Class,InstanceId)",
   "$ports=@(Get-PnpDevice -PresentOnly -Class Ports -ErrorAction SilentlyContinue | ForEach-Object { $pn=''; try { $pn=[string](Get-ItemProperty -Path ('HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\'+$_.InstanceId+'\\Device Parameters') -Name PortName -ErrorAction Stop).PortName } catch {}; [pscustomobject]@{FriendlyName=$_.FriendlyName;Status=$_.Status;Class=$_.Class;InstanceId=$_.InstanceId;PortName=$pn} })",
   "$printers=@(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.Class -eq 'Printer' -or $_.InstanceId -like 'USBPRINT*' } | Select-Object FriendlyName,Status,Class,InstanceId)",
   "$com=@([System.IO.Ports.SerialPort]::GetPortNames())",
   // BTHPORT Name is REG_BINARY (UTF-8 bytes) on most builds but can be a
-  // plain string; a blind [byte[]] cast throws on the string form and
+  // plain string; an unconditional [byte[]] cast throws on the string form and
   // that device silently loses its real name (Generic Access Profile
   // class of bug). Decode whichever form Windows returns.
   "$reg=@(); try { $reg=@(Get-ChildItem 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\BTHPORT\\Parameters\\Devices' -ErrorAction Stop | ForEach-Object { $n=$null; try { $n=(Get-ItemProperty -Path $_.PSPath -Name Name -ErrorAction Stop).Name } catch {}; if ($n) { $name=''; try { $name=if ($n -is [string]) { $n } else { [System.Text.Encoding]::UTF8.GetString([byte[]]$n) } } catch {}; if ($name) { [pscustomobject]@{Mac=$_.PSChildName;Name=$name.Trim([char]0)} } } }) } catch {}",
@@ -262,11 +270,79 @@ export async function discoverPrinters(force = false): Promise<PrinterDiscovery>
   return value;
 }
 
-/** Resolve a paired Bluetooth NAME to its Windows outgoing serial port. */
+/** The paired Bluetooth device with this MAC address, if present. */
+export function bluetoothDeviceForAddress(
+  discovery: PrinterDiscovery,
+  address: string | undefined | null,
+): DiscoveredBluetoothDevice | undefined {
+  const mac = normalizeBluetoothAddress(address);
+  if (!mac) return undefined;
+  return discovery.bluetoothDevices.find((d) => normalizeBluetoothAddress(d.mac) === mac);
+}
+
+/** Resolve a Bluetooth MAC address to its Windows outgoing serial port. */
+export function comPortForBluetoothAddress(
+  discovery: PrinterDiscovery,
+  address: string | undefined | null,
+): string {
+  const mac = normalizeBluetoothAddress(address);
+  if (!mac) return '';
+  return bluetoothDeviceForAddress(discovery, mac)?.comPort
+    || discovery.comPorts.find((p) => p.kind === 'BLUETOOTH' && normalizeBluetoothAddress(p.mac) === mac)?.port
+    || '';
+}
+
+/**
+ * Legacy migration helper: resolve a saved display name to a port only
+ * when exactly one paired device carries that name. When two printers
+ * share the name the result is empty rather than a guess, so a legacy
+ * slot can never silently move to the other same-name printer; the
+ * saved COM port or a fresh selection must disambiguate it.
+ */
 export function comPortForBluetoothName(discovery: PrinterDiscovery, name: string): string {
   const wanted = String(name || '').trim().toUpperCase();
   if (!wanted) return '';
-  return discovery.bluetoothDevices.find((d) => d.name.toUpperCase() === wanted)?.comPort
-    || discovery.comPorts.find((p) => p.bluetoothName.toUpperCase() === wanted)?.port
-    || '';
+  const matches = discovery.bluetoothDevices.filter((d) => d.name.toUpperCase() === wanted);
+  if (matches.length === 1) return matches[0].comPort;
+  if (matches.length > 1) return '';
+  const portMatches = discovery.comPorts.filter((p) => p.bluetoothName.toUpperCase() === wanted);
+  return portMatches.length === 1 ? portMatches[0].port : '';
+}
+
+/**
+ * Resolve a slot's Bluetooth device from discovery. The MAC address is
+ * the primary key; a legacy name-only slot migrates through a unique
+ * name match, or through its saved COM port when that port's MAC
+ * address (or the device mapped to it) identifies one printer. An
+ * ambiguous same-name legacy slot resolves to nothing instead of
+ * guessing between two physical printers.
+ */
+export function resolveBluetoothDevice(
+  discovery: PrinterDiscovery,
+  identity: { bluetoothAddress?: string; deviceName?: string; comPort?: string },
+): DiscoveredBluetoothDevice | undefined {
+  const byMac = bluetoothDeviceForAddress(discovery, identity.bluetoothAddress);
+  if (byMac) return byMac;
+  if (normalizeBluetoothAddress(identity.bluetoothAddress)) return undefined;
+  const savedPort = String(identity.comPort || '').trim().toUpperCase();
+  const wanted = String(identity.deviceName || '').trim().toUpperCase();
+  const nameMatches = wanted
+    ? discovery.bluetoothDevices.filter((d) => d.name.toUpperCase() === wanted)
+    : [];
+  // A unique legacy name outranks the saved port, which Windows may
+  // have reassigned to another printer since the slot was saved.
+  if (nameMatches.length === 1) return nameMatches[0];
+  if (nameMatches.length > 1) {
+    return savedPort ? nameMatches.find((d) => d.comPort === savedPort) : undefined;
+  }
+  // No name match (for example the printer was renamed): the saved
+  // port's MAC address still identifies the physical device.
+  if (savedPort) {
+    const portMac = normalizeBluetoothAddress(
+      discovery.comPorts.find((p) => p.port === savedPort)?.mac,
+    );
+    return bluetoothDeviceForAddress(discovery, portMac)
+      || discovery.bluetoothDevices.find((d) => d.comPort === savedPort);
+  }
+  return undefined;
 }

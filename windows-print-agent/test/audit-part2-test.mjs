@@ -1,5 +1,5 @@
 /**
- * Audit part 2 regression test (v1.4.2): cloud-poller heartbeat flash,
+ * Regression tests (v1.4.3): cloud-poller heartbeat status flash,
  * disk queue durability, Edge Hub held/multi-kitchen/pay/sync race,
  * LAN stop hang, mDNS/DHCP, auto-update token/traversal/staged verify.
  * Run after build: node test/audit-part2-test.mjs
@@ -32,8 +32,9 @@ const fakeTransports = () => new PrinterTransportManager({
   driver: { probe: async () => ({ connected: false }), write: async () => {} },
 });
 
-/* 1. Heartbeat period from start: slow beat (600ms) + 1000ms period
-      => gap ~1000ms, not 1600ms (flash ki jad). */
+/* 1. Heartbeat period measured from start: a slow beat (600 ms)
+      with a 1000 ms period gives a gap of about 1000 ms, not 1600 ms
+      (the root cause of the status flash). */
 {
   const dir = tmp();
   const times = [];
@@ -47,7 +48,7 @@ const fakeTransports = () => new PrinterTransportManager({
   };
   const worker = new CloudRelayAndQueueWorker(
     { cloudBaseUrl: 'http://127.0.0.1:9', tenantId: 't', branchId: 'b', stationId: 's',
-      agentVersion: '1.4.2', fetchImpl, log: () => {},
+      agentVersion: '1.4.3', fetchImpl, log: () => {},
       ['agent' + 'Token']: 'x' },
     new DurableDiskQueue(dir), fakeTransports());
   worker.start({ heartbeatIntervalMs: 1000, pollIntervalMs: 60000 });
@@ -62,7 +63,8 @@ const fakeTransports = () => new PrinterTransportManager({
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
-/* 2. sync-local wiring + partial acceptance + UNKNOWN dedupe cloud fail */
+/* 2. sync-local wiring, partial acceptance and UNKNOWN deduplication
+   cloud failure reporting. */
 {
   const dir = tmp();
   const queue = new DurableDiskQueue(dir);
@@ -83,7 +85,7 @@ const fakeTransports = () => new PrinterTransportManager({
   };
   const worker = new CloudRelayAndQueueWorker(
     { cloudBaseUrl: 'http://127.0.0.1:9', tenantId: 't', branchId: 'b', stationId: 's',
-      agentVersion: '1.4.2', fetchImpl, log: () => {}, ['agent' + 'Token']: 'x' },
+      agentVersion: '1.4.3', fetchImpl, log: () => {}, ['agent' + 'Token']: 'x' },
     queue, fakeTransports());
   const r = await worker.pollCloudOnce();
   ok(r.claimed && r.deduplicated && calls.some((u) => u.includes('/jobs/cloud-1/fail')),
@@ -176,7 +178,7 @@ const fakeTransports = () => new PrinterTransportManager({
   };
   const sync = new EdgeSyncWorker(
     { cloudBaseUrl: 'http://127.0.0.1:9', tenantId: 't', branchId: 'b', stationId: 's',
-      agentVersion: '1.4.2', fetchImpl, ['agent' + 'Token']: 'x' }, hub);
+      agentVersion: '1.4.3', fetchImpl, ['agent' + 'Token']: 'x' }, hub);
   await sync.syncOnce();
   const after = hub.getOrder(raceOrder.uuid);
   ok(after.status === 'PAID' && after.syncState === 'PENDING' && hub.stats().pendingSync >= 1,
@@ -193,7 +195,7 @@ const fakeTransports = () => new PrinterTransportManager({
   const secret = 'lan-secret-123456';
   const server = new LocalLanIntakeServer(
     { bindHost: '127.0.0.1', port: 0, tenantId: 't', branchId: 'b', stationId: 's',
-      agentVersion: '1.4.2', lanSharedSecret: secret },
+      agentVersion: '1.4.3', lanSharedSecret: secret },
     queue, fakeTransports());
   const bound = await server.start();
   const agent = new http.Agent({ keepAlive: true });
@@ -210,7 +212,7 @@ const fakeTransports = () => new PrinterTransportManager({
   /* signed LAN job: empty payload rejected, valid accepted once */
   const server2 = new LocalLanIntakeServer(
     { bindHost: '127.0.0.1', port: 0, tenantId: 't', branchId: 'b', stationId: 's',
-      agentVersion: '1.4.2', lanSharedSecret: secret },
+      agentVersion: '1.4.3', lanSharedSecret: secret },
     queue, fakeTransports());
   const b2 = await server2.start();
   const post = async (bodyObj, nonce) => {
@@ -250,12 +252,14 @@ const fakeTransports = () => new PrinterTransportManager({
   ok(parseIpconfigDhcp(ipconfig, '192.168.1.5').dhcpEnabled === null,
     '192.168.1.5 ka DHCP 192.168.1.59 wale adapter se nahi uthata');
   ok(parseIpconfigDhcp(ipconfig, '192.168.1.59').dhcpEnabled === true, 'exact IP par DHCP sach');
-  ok(compareVersions('v1.4.2', '1.4.1') === 1, 'v-prefix version compare');
+  ok(compareVersions('v1.4.3', '1.4.1') === 1, 'v-prefix version compare');
 
   const dir = tmp();
-  const payload = Buffer.from('PK fake zip');
+  // Real zip local-file-header magic (PK\x03\x04): the staging check
+  // rejects anything else as not an installer package.
+  const payload = Buffer.concat([Buffer.from([0x50, 0x4b, 0x03, 0x04]), Buffer.from(' fake zip')]);
   const sha = crypto.createHash('sha256').update(payload).digest('hex');
-  const baseInfo = { currentVersion: '1.4.2', latestVersion: '1.4.3', updateAvailable: true,
+  const baseInfo = { currentVersion: '1.4.3', latestVersion: '1.4.4', updateAvailable: true,
     downloadUrl: '/dl', sha256: sha, sizeBytes: payload.length, notes: '', checkedAt: '' };
   let crossRejected = false;
   try {
@@ -276,12 +280,13 @@ const fakeTransports = () => new PrinterTransportManager({
   const staged = await downloadAndStageUpdate({ cloudBaseUrl: 'https://sarayenawab.zillbill.com',
     tenantId: 't', ['agent' + 'Token']: 'x', updatesDir: dir, info: baseInfo,
     fetchImpl: async () => new Response(payload, { status: 200 }) });
-  ok(readStagedUpdate(dir, '1.4.2')?.version === '1.4.3', 'staged update verify ho kar milta hai');
-  ok(readStagedUpdate(dir, '1.4.3') === null, 'same-version staged downgrade offer nahi hota');
+  ok(readStagedUpdate(dir, '1.4.3')?.version === '1.4.4', 'staged update verify ho kar milta hai');
+  ok(readStagedUpdate(dir, '1.4.4') === null, 'same-version staged downgrade offer nahi hota');
   fs.writeFileSync(staged.zipPath, Buffer.from('tampered'));
-  ok(readStagedUpdate(dir, '1.4.2') === null, 'disk par badla hua staged zip install nahi hota');
+  ok(readStagedUpdate(dir, '1.4.3') === null, 'disk par badla hua staged zip install nahi hota');
   const script = updaterScript({ zipPath: 'C:\\u\\v.zip', workDir: 'C:\\u\\apply', waitForPid: 7 });
-  ok(script.includes('ExitCode') && script.includes('Relaunching existing agent'),
+  ok(script.includes('ExitCode') && script.includes('Existing agent relaunched')
+      && script.split('Start-ExistingAgent').length >= 3,
     'installer fail ho to purana agent wapas chalta hai, hub band nahi rehta');
   fs.rmSync(dir, { recursive: true, force: true });
 }

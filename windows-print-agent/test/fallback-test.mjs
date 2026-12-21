@@ -1,10 +1,10 @@
 /**
- * Printer Fallback v1.2.1 test — fake transport driver, real routing,
+ * Printer Fallback v1.2.1 tests: test transport driver, real routing,
  * queue and cloud-drain code from dist/.
  *
  *   npm run build && npm run test:fallback
  *
- * Proves (owner order 2026-12-18 18:46 PKT):
+ * Proves (requirement dated 2026-12-18):
  * - owner slot first; Bill falls back to Bluetooth, KOT falls back to USB
  * - fallback OFF: job waits, nothing prints on another printer
  * - NOT_SENT write failure (nothing printed) -> fallback prints once
@@ -19,7 +19,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PrinterTransportManager, PrintWriteError } from '../dist/transports.js';
-import { isPrivateIpv4Address } from '../dist/routing-policy.js';
+import { isPrivateIpv4Address, validateAgentPrinterBinding, describePrinter, duplicateDeviceWarnings } from '../dist/routing-policy.js';
 import { DurableDiskQueue } from '../dist/disk-queue.js';
 import { CloudRelayAndQueueWorker } from '../dist/cloud-poller.js';
 
@@ -49,7 +49,8 @@ const KOT2_BT = {
   comPort: 'COM6', kitchenName: 'Kitchen 2',
 };
 
-/** Fake driver: connected set + per-slot write behaviour; records deliveries. */
+/** Test driver: connected set and per-slot write behaviour; records
+ *  deliveries. */
 function fakeDriver({ connected = [], writeBehaviour = {} } = {}) {
   const delivered = []; // {slot, bytes}
   const attempts = [];
@@ -237,7 +238,7 @@ const payload = Buffer.from('TEST PAYLOAD\n');
 {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zb-fallback-drain-'));
   const q = new DurableDiskQueue(dir);
-  const driver = fakeDriver({ connected: ['BILL'] }); // KOT Bluetooth band, USB chal raha
+  const driver = fakeDriver({ connected: ['BILL'] }); // KOT Bluetooth unavailable; USB available
   const m = await manager(driver);
   const logs = [];
   const cloudCalls = [];
@@ -313,7 +314,7 @@ const payload = Buffer.from('TEST PAYLOAD\n');
     },
     async write(printer, payload) {
       if (printer.slot === 'BILL') {
-        kotConnected = true; // Bluetooth printer wapas aa gaya
+        kotConnected = true; // Bluetooth printer is available again
         const err = new Error('ENOENT: COM3 gone'); err.code = 'ENOENT'; throw err;
       }
       delivered.push(printer.slot);
@@ -325,7 +326,7 @@ const payload = Buffer.from('TEST PAYLOAD\n');
     'Fallback printer pehle stale-off tha, re-probe ke baad wahi print hua');
 }
 
-/* 15. KOT kitchen name kisi slot se match nahi: print hoga lekin FALLBACK mark */
+/* 15. KOT kitchen name matches no slot: it prints, marked FALLBACK. */
 {
   const driver = fakeDriver({ connected: ['KOT1'] });
   const m = await manager(driver);
@@ -341,8 +342,8 @@ const payload = Buffer.from('TEST PAYLOAD\n');
 }
 
 
-/* 16. v1.4.2 audit: Fallback OFF par wajah record hoti hai, aur LAN
-   private-IP guard hex/leading-zero forms ko nahi manta. */
+/* 16. v1.4.3 regression: with Fallback OFF the reason is recorded,
+   and the LAN private-IP guard rejects hex and leading-zero forms. */
 {
   const driver = fakeDriver({ connected: ['KOT1'] });
   const m = await manager(driver, { fallbackEnabled: false });
@@ -353,6 +354,211 @@ const payload = Buffer.from('TEST PAYLOAD\n');
     && !isPrivateIpv4Address('8.8.8.8') && !isPrivateIpv4Address('0xC0.168.1.1')
     && !isPrivateIpv4Address('192.168.001.1') && !isPrivateIpv4Address('192.168.1.999'),
     'LAN 9100 sirf asal private decimal IP par');
+}
+
+
+/* 17. Disk queue claim/lease/receipt state machine (Phase 1-2 lane A):
+   only the claim holder records intent/receipt/failure, terminal
+   receipts never flip back, UNKNOWN needs operator confirmation. */
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zb-queue-claim-'));
+  const q = new DurableDiskQueue(dir);
+  const enq = q.enqueue({
+    tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL',
+    sourceId: 'claim-1', payloadBase64: payload.toString('base64'),
+  });
+  ok(q.markAcked(enq.job.id, {}) === null && q.listJobs()[0].state === 'QUEUED',
+    'QUEUED job seedha ACKED nahi ho sakta (jhooti receipt nahi)');
+  ok(q.markFailedOrUnknown(enq.job.id, 'x', { outcome: 'NOT_SENT' }) === null,
+    'QUEUED job bina claim fail/requeue nahi hota');
+  const claim = q.markSending(enq.job.id);
+  ok(!!claim.claimToken && Date.parse(claim.leaseExpiresAt) > Date.now(),
+    'markSending claim token + lease deta hai');
+  ok(q.markSending(enq.job.id) === null, 'doosra drain wahi job claim nahi kar sakta');
+  ok(q.markSendIntent(enq.job.id, 'wrong-token') === null
+    && q.markAcked(enq.job.id, { claimToken: 'wrong-token' }) === null,
+    'ghalat claim token wala stale worker intent/receipt nahi likh sakta');
+  q.markSendIntent(enq.job.id, claim.claimToken);
+  const acked = q.markAcked(enq.job.id, {
+    claimToken: claim.claimToken, printedSlot: 'BILL',
+    printedPrinter: 'Bill Printer (Bluetooth JP80M MAC AABBCCDDEE01 COM5)',
+    printedDeviceKey: 'BT:AABBCCDDEE01', printedBluetoothAddress: 'AABBCCDDEE01',
+  });
+  ok(acked.state === 'ACKED' && acked.printedDeviceKey === 'BT:AABBCCDDEE01' && !acked.claimToken,
+    'receipt MAC identity ke sath record, claim saaf');
+  ok(q.markFailedOrUnknown(enq.job.id, 'late', { outcome: 'NOT_SENT' }) === null
+    && q.listJobs()[0].state === 'ACKED',
+    'ACKED receipt late failure se wapas QUEUED nahi hota (duplicate print rok)');
+  ok(q.markAcked(enq.job.id, {}).state === 'ACKED', 'ACKED dobara ack idempotent');
+
+  const enq2 = q.enqueue({
+    tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'KOT',
+    sourceId: 'claim-2', payloadBase64: payload.toString('base64'),
+  });
+  const claim2 = q.markSending(enq2.job.id);
+  q.markSendIntent(enq2.job.id, claim2.claimToken);
+  q.markFailedOrUnknown(enq2.job.id, 'partial', { outcome: 'UNKNOWN', claimToken: claim2.claimToken });
+  ok(q.markAcked(enq2.job.id, {}) === null && q.listJobs().find((j) => j.id === enq2.job.id).state === 'UNKNOWN',
+    'UNKNOWN bina operator confirmation ACKED nahi hota');
+  ok(q.markAcked(enq2.job.id, { operatorConfirmed: true }).state === 'ACKED',
+    'operator paper confirm kare to UNKNOWN receipt ban sakta hai');
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+/* 18. Lease expiry recovery + poison-job cap + intake validation. */
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zb-queue-lease-'));
+  const q = new DurableDiskQueue(dir, { maxAttempts: 3, maxPayloadBytes: 64 });
+  const a = q.enqueue({ tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL', sourceId: 'lease-a', payloadBase64: payload.toString('base64') });
+  q.markSending(a.job.id);
+  q.listJobs().find((j) => j.id === a.job.id).leaseExpiresAt = new Date(Date.now() - 1000).toISOString();
+  ok(q.getQueuedJobs().some((j) => j.id === a.job.id),
+    'lease expire + send intent nahi: job wapas QUEUED (restart ka intezar nahi)');
+  const claimA = q.markSending(a.job.id);
+  q.markSendIntent(a.job.id, claimA.claimToken);
+  q.listJobs().find((j) => j.id === a.job.id).leaseExpiresAt = new Date(Date.now() - 1000).toISOString();
+  ok(q.recoverExpiredLeases() === 1
+    && q.listJobs().find((j) => j.id === a.job.id).state === 'UNKNOWN'
+    && !q.getQueuedJobs().some((j) => j.id === a.job.id),
+    'lease expire + send intent tha: UNKNOWN, auto-reprint nahi');
+
+  const poison = q.enqueue({ tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL', sourceId: 'poison', payloadBase64: payload.toString('base64') });
+  let last = null;
+  for (let i = 0; i < 3; i++) {
+    const c = q.markSending(poison.job.id, { force: true });
+    last = q.markFailedOrUnknown(poison.job.id, 'port busy', { outcome: 'NOT_SENT', retryBackoffMs: 0, claimToken: c.claimToken });
+  }
+  ok(last.state === 'FAILED' && /MAX_ATTEMPTS/.test(last.lastError)
+    && !q.getQueuedJobs().some((j) => j.id === poison.job.id),
+    'poison job attempt cap par terminal FAILED, hamesha retry nahi');
+
+  ok(q.enqueue({ tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL', sourceId: 'bad1', payloadBase64: '' }).error === 'INVALID_PAYLOAD',
+    'khali payload intake par reject');
+  ok(q.enqueue({ tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL', sourceId: 'bad2', payloadBase64: '!!!not-base64!!!' }).error === 'INVALID_PAYLOAD',
+    'ghalat base64 intake par reject');
+  ok(q.enqueue({ tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL', sourceId: 'bad3', payloadBase64: Buffer.alloc(100).toString('base64') }).error === 'PAYLOAD_TOO_LARGE',
+    'bara payload intake par reject (queue cap poison nahi)');
+  ok(q.enqueue({ tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'NOPE', sourceId: 'bad4', payloadBase64: payload.toString('base64') }).error === 'INVALID_JOB',
+    'unknown document type intake par reject');
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+/* 19. Retention: tombstone dedupe after prune, maxJobs bound,
+   backup-snapshot recovery, malformed record drop. */
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zb-queue-retention-'));
+  const q = new DurableDiskQueue(dir, { maxJobs: 2 });
+  const a = q.enqueue({ tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL', sourceId: 'ret-a', idempotencyKey: 'ret-a', payloadBase64: payload.toString('base64') });
+  const b = q.enqueue({ tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL', sourceId: 'ret-b', payloadBase64: payload.toString('base64') });
+  ok(q.enqueue({ tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL', sourceId: 'ret-c', payloadBase64: payload.toString('base64') }).error === 'QUEUE_FULL',
+    'queue full of live jobs: intake saaf QUEUE_FULL, unbounded growth nahi');
+  const claimA = q.markSending(a.job.id);
+  q.markAcked(a.job.id, { claimToken: claimA.claimToken, printedSlot: 'BILL', printedDeviceKey: 'BT:AABBCCDDEE01' });
+  const c = q.enqueue({ tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL', sourceId: 'ret-c', payloadBase64: payload.toString('base64') });
+  ok(c.ok && q.listJobs().length === 2 && q.listTombstones().length === 1,
+    'maxJobs par purana ACKED tombstone chhor kar prune hota hai');
+  const again = q.enqueue({ tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL', sourceId: 'ret-a', idempotencyKey: 'ret-a', payloadBase64: payload.toString('base64') });
+  ok(again.ok && again.deduplicated && again.job.state === 'ACKED' && q.listJobs().length === 2,
+    'prune ke baad bhi wahi job dobara print nahi hota (tombstone dedupe)');
+  ok(q.enqueue({ tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL', sourceId: 'ret-a', idempotencyKey: 'ret-a', payloadBase64: Buffer.from('OTHER').toString('base64') }).error === 'IDEMPOTENCY_PAYLOAD_MISMATCH',
+    'tombstone par alag payload bhi saaf mismatch error');
+  ok(b.ok, 'retention test setup job b queued raha');
+  fs.rmSync(dir, { recursive: true, force: true });
+
+  const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'zb-queue-backup-'));
+  const q2 = new DurableDiskQueue(dir2);
+  q2.enqueue({ tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL', sourceId: 'bak-a', payloadBase64: payload.toString('base64') });
+  q2.enqueue({ tenantId: 't', branchId: 'b', origin: 'CLOUD', documentType: 'BILL', sourceId: 'bak-b', payloadBase64: payload.toString('base64') });
+  fs.writeFileSync(path.join(dir2, 'print-queue-state.json'), '{corrupt-main');
+  const recovered = new DurableDiskQueue(dir2);
+  ok(recovered.recovery.source === 'backup'
+    && recovered.listJobs().map((j) => j.sourceId).join(',') === 'bak-a'
+    && fs.readdirSync(dir2).some((f) => f.includes('corrupt-')),
+    'main corrupt: .bak snapshot se recovery, khali queue se dedupe nahi khoya');
+  fs.rmSync(dir2, { recursive: true, force: true });
+
+  const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'zb-queue-malformed-'));
+  fs.writeFileSync(path.join(dir3, 'print-queue-state.json'), JSON.stringify({
+    version: 1, savedAt: new Date().toISOString(),
+    jobs: [
+      { id: 'lj-good', idempotencyKey: 'k-good', payloadBase64: payload.toString('base64'), payloadHash: 'x', state: 'QUEUED' },
+      { id: '', state: 'QUEUED' },
+      { id: 'lj-bad', idempotencyKey: 'k-bad', payloadBase64: payload.toString('base64'), payloadHash: 'y', state: 'WEDGED' },
+    ],
+  }));
+  const q3 = new DurableDiskQueue(dir3);
+  ok(q3.listJobs().length === 1 && q3.recovery.droppedMalformedJobs === 2,
+    'malformed job records drop + count, queue wedge nahi hoti');
+  fs.rmSync(dir3, { recursive: true, force: true });
+}
+
+/* 20. Routing identity/endpoint validation + audit identity. */
+{
+  const badMac = { ...KOT1_BT, bluetoothAddress: 'ZZZ-not-a-mac' };
+  ok(validateAgentPrinterBinding(badMac).error === 'BLUETOOTH_ADDRESS_INVALID',
+    'ghalat Bluetooth MAC chup chaap ignore nahi, saaf error (COM identity par girna band)');
+  ok(!validateAgentPrinterBinding({ ...BILL_USB, comPort: 'COM0' }).ok
+    && !validateAgentPrinterBinding({ ...BILL_USB, comPort: 'COM999' }).ok
+    && validateAgentPrinterBinding({ ...BILL_USB, comPort: 'COM256' }).ok,
+    'COM port range validate (COM0/COM999 reject)');
+  ok(!validateAgentPrinterBinding({ ...BILL_USB, transport: 'SERIAL' }).ok
+    && !validateAgentPrinterBinding({ ...BILL_USB, stableHardwareId: '' }).ok,
+    'unknown transport / khali identity reject');
+  const billMac = { ...BILL_USB, transport: 'BLUETOOTH', bluetoothName: 'JP80M', bluetoothAddress: 'AABBCCDDEE01', comPort: 'COM5' };
+  const kotMacSamePort = { ...KOT1_BT, bluetoothName: 'JP80M', bluetoothAddress: 'AABBCCDDEE02', comPort: 'COM5' };
+  ok(duplicateDeviceWarnings([billMac, kotMacSamePort]).some((w) => /same connection/.test(w)),
+    'alag MAC lekin ek hi COM endpoint: save par warning');
+  ok(describePrinter(billMac).includes('MAC AABBCCDDEE01'),
+    'audit label mein Bluetooth MAC identity shamil');
+
+  const driver = fakeDriver({ connected: ['BILL', 'KOT1'] });
+  const m = await manager(driver, { printers: [billMac, kotMacSamePort] });
+  const route = m.resolvePrintRoute('BILL');
+  ok(route.candidates.length === 1
+    && route.unavailable.some((u) => u.slot === 'KOT1' && u.reason === 'SAME_ENDPOINT_AS_EARLIER_SLOT'),
+    'ek endpoint doosra slot fallback nahi banta (record jhoota printer nahi dikhata)');
+  const r = await m.printWithFallback('BILL', payload);
+  ok(r.printedDeviceKey === 'BT:AABBCCDDEE01'
+    && r.attempts[0].deviceKey === 'BT:AABBCCDDEE01'
+    && r.attempts[0].endpointKey === 'COM:COM5'
+    && r.printerLabel.includes('MAC AABBCCDDEE01'),
+    'print result + attempt record MAC identity ke sath');
+}
+
+/* 21. Stale assignment, raw-error sanitization, empty payload. */
+{
+  const driver = fakeDriver({ connected: ['BILL'] });
+  const m = await manager(driver, { printers: [BILL_USB] });
+  m.registerPrinter({ ...BILL_USB, comPort: 'COM9' });
+  let err = null;
+  try { await m.writeRaw('BILL', { ...BILL_USB }, payload); } catch (e) { err = e; }
+  ok(err?.code === 'STALE_ASSIGNMENT' && err.outcome === 'NOT_SENT' && driver.attempts.length === 0,
+    'assignment badal gaya: purana descriptor print nahi karta');
+
+  const rawDriver = {
+    async probe() { return { connected: true }; },
+    async write() {
+      const e = new Error('EACCES: permission denied, open C:\\\\Users\\\\owner\\\\secret\\\\COM3');
+      e.code = 'EACCES';
+      throw e;
+    },
+  };
+  const m2 = await manager(rawDriver, { printers: [BILL_USB] });
+  err = null;
+  try { await m2.printWithFallback('BILL', payload); } catch (e) { err = e; }
+  ok(err?.outcome === 'NOT_SENT' && !/secret|Users/.test(err.message)
+    && !/secret|Users/.test(m2.getStatuses()[0].disconnectReason || '')
+    && err.attempts.every((a) => !/secret|Users/.test(a.error || '')),
+    'raw OS error/path log, status aur attempt record mein nahi jata');
+  ok(err.code === 'EACCES' && err.attempts[0].error.startsWith('EACCES:'),
+    'error mein sirf stable code + saaf wajah rehti hai');
+
+  const driver3 = fakeDriver({ connected: ['BILL'] });
+  const m3 = await manager(driver3, { printers: [BILL_USB] });
+  err = null;
+  try { await m3.printWithFallback('BILL', Buffer.alloc(0)); } catch (e) { err = e; }
+  ok(err?.code === 'EMPTY_PAYLOAD' && driver3.attempts.length === 0,
+    'khali payload printer tak nahi jata, PRINTED ka jhoota dawa nahi');
 }
 
 console.log(`\nFALLBACK TEST PASS: ${checks} checks.`);

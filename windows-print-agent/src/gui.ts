@@ -5,10 +5,10 @@
  * The agent serves its own application window on 127.0.0.1 only. Double-clicking
  * the exe opens this window (Edge/Chrome app mode when available); the CLI is
  * only a fallback. A per-install token in the URL protects the local API.
- * Owner ruling 2026-12-18: no hard lock. The owner sets every slot
+ * Design rule (2026-12-18): no hard lock. The owner sets every slot
  * (Bill, Kitchen 1 KOT, Kitchen 2 KOT): USB / Bluetooth / LAN and device.
  * Whatever is saved here is what runs, across refresh and restart.
- * Printer Fallback (owner order 2026-12-18 18:46 PKT, default ON): if a
+ * Printer Fallback (default ON): if a
  * slot's printer is off/not found the job prints on another available
  * printer; jobs and logs show the actual printer and FALLBACK clearly.
  */
@@ -16,6 +16,7 @@
 import http from 'node:http';
 import type { DeviceAction, DeviceCheckReport } from './device-check.js';
 import type { PrinterDiscovery } from './printer-discovery.js';
+import type { SeparateStatusStates, StatusSummary } from './status-state.js';
 
 export interface GuiStatus {
   version: string;
@@ -23,6 +24,10 @@ export interface GuiStatus {
   running: boolean;
   cloudConnected: boolean | null;
   heartbeatAgeSec?: number | null;
+  /** Each dimension is reported separately: cloud, Edge Hub local,
+   *  and sync are never merged into one badge. */
+  states?: SeparateStatusStates;
+  summary?: StatusSummary;
   enrolled: boolean;
   stationName: string;
   cloudBaseUrl: string;
@@ -37,6 +42,8 @@ export interface GuiStatus {
     comPort: string;
     enabled: boolean;
     connected: boolean;
+    /** CONNECTED / RECONNECTING / NOT_CONNECTED / OFF, with hysteresis. */
+    connectionState?: string;
     lastConnectedAt: string | null;
     disconnectReason: string | null;
     reconnectAttempts: number;
@@ -53,7 +60,8 @@ export interface GuiStatus {
     detectedLanHost?: string;
     slots: Array<{
       slot: string; title: string; enabled: boolean; transport: string;
-      deviceName: string; comPort: string; lanHost: string; lanPort: number;
+      deviceName: string; bluetoothAddress: string; comPort: string;
+      lanHost: string; lanPort: number;
       kitchenName: string;
     }>;
   };
@@ -71,7 +79,7 @@ export interface GuiStatus {
     localAppUrl: string;
     /** QR SVG of localAppUrl for waiter mobile scan. */
     localAppQrSvg: string;
-    /** P06 stable local name link (survives IP change) + DHCP check. */
+    /** Stable local name link (survives IP change) and DHCP check. */
     localName?: string;
     localNameUrl?: string;
     httpsUrl?: string;
@@ -211,10 +219,10 @@ pre{background:#0b1220;color:#cbd5e1;border-radius:12px;padding:14px;font-size:1
       <div class="hsub" id="heroSub">Checking printers and Edge Hub status.</div>
     </div></div>
     <div class="facts">
-      <div class="fact"><b id="factPrinters">–</b><span>Printers connected</span></div>
-      <div class="fact"><b id="factEdge">–</b><span>Edge Hub</span></div>
-      <div class="fact"><b id="factQueue">–</b><span>Print queue</span></div>
-      <div class="fact"><b id="factCloud">–</b><span>Cloud connection</span></div>
+      <div class="fact"><b id="factPrinters">–</b><span>Printers</span></div>
+      <div class="fact"><b id="factEdge">–</b><span>Edge Hub (local)</span></div>
+      <div class="fact"><b id="factCloud">–</b><span>Cloud</span></div>
+      <div class="fact"><b id="factSync">–</b><span>Sync to cloud</span></div>
     </div>
   </section>
   <div class="sect span12" id="printersHead">Printers — which printer is on each slot</div>
@@ -407,16 +415,23 @@ function reconnect(target,btn){ return post('/api/reconnect',{target:target},btn
 function setupBluetoothPrinters(btn){ return post('/api/agent/action',{action:'setup-bluetooth-printers'},btn); }
 function testPrint(target,btn){ return post('/api/test-print',{target:target},btn); }
 function discovery(){ return window._discovery || {comPorts:[],bluetoothDevices:[],usbPrinters:[],note:''}; }
-function deviceOptionValue(transport, comPort, deviceName){
-  return transport+'|'+(comPort||'')+'|'+encodeURIComponent(deviceName||'');
+// A Bluetooth option carries the printer MAC address as its identity;
+// the name in the label is display only, because two paired printers
+// can share one name. The COM port rides along as the current endpoint.
+function deviceOptionValue(transport, comPort, deviceName, bluetoothAddress){
+  return transport+'|'+(comPort||'')+'|'+encodeURIComponent(deviceName||'')+'|'+(bluetoothAddress||'');
 }
 function parseDeviceOption(v){
   var parts=String(v||'').split('|');
-  return {transport:parts[0]||'', comPort:parts[1]||'', deviceName:decodeURIComponent(parts.slice(2).join('|')||'')};
+  return {transport:parts[0]||'', comPort:parts[1]||'', deviceName:decodeURIComponent(parts[2]||''), bluetoothAddress:parts[3]||''};
+}
+function bluetoothLabel(b, devices){
+  var shared=(devices||[]).filter(function(x){return x.name.toUpperCase()===b.name.toUpperCase();}).length>1;
+  return b.name+(shared&&b.mac?' ('+String(b.mac).slice(-4)+')':'');
 }
 function enrollDeviceOptions(){
   var d=discovery(); var opts=[{value:'AUTO',label:'Select Automatically'},{value:'NONE',label:'Not now — set up later'}];
-  (d.bluetoothDevices||[]).forEach(function(b){ opts.push({value:deviceOptionValue('BLUETOOTH',b.comPort,b.name),label:'Bluetooth: '+b.name}); });
+  (d.bluetoothDevices||[]).forEach(function(b){ opts.push({value:deviceOptionValue('BLUETOOTH',b.comPort,b.name,b.mac),label:'Bluetooth: '+bluetoothLabel(b,d.bluetoothDevices)}); });
   (d.comPorts||[]).filter(function(x){return x.kind!=='BLUETOOTH';}).forEach(function(x){
     opts.push({value:deviceOptionValue('USB',x.port,''),label:'USB: '+(x.friendlyName||x.port)});
   });
@@ -445,7 +460,7 @@ async function enroll(btn){
     if(v==='AUTO') return {slot:slot,auto:true};
     if(v==='NONE') return {slot:slot,enabled:false};
     var d=parseDeviceOption(v);
-    return {slot:slot,enabled:true,transport:d.transport,comPort:d.comPort,deviceName:d.deviceName};
+    return {slot:slot,enabled:true,transport:d.transport,comPort:d.comPort,deviceName:d.deviceName,bluetoothAddress:d.bluetoothAddress};
   });
   var d=await post('/api/enroll',{url:val('enUrl'),code:val('enCode'),slots:JSON.stringify(slots),lanHost:val('enLan')},btn,180000);
   if(d.ok) document.getElementById('enCode').value='';
@@ -464,9 +479,9 @@ function autoSelect(slot,kind){
 }
 function slotField(slot,field){ return document.getElementById('slot-'+slot+'-'+field); }
 var SLOT_DEFAULTS=[
-  {slot:'BILL',title:'Bill Printer',enabled:false,transport:'USB',deviceName:'',comPort:'',lanHost:'',lanPort:9100,kitchenName:''},
-  {slot:'KOT1',title:'Kitchen 1 KOT Printer',enabled:false,transport:'BLUETOOTH',deviceName:'',comPort:'',lanHost:'',lanPort:9100,kitchenName:'Kitchen 1'},
-  {slot:'KOT2',title:'Kitchen 2 KOT Printer',enabled:false,transport:'BLUETOOTH',deviceName:'',comPort:'',lanHost:'',lanPort:9100,kitchenName:'Kitchen 2'}
+  {slot:'BILL',title:'Bill Printer',enabled:false,transport:'USB',deviceName:'',bluetoothAddress:'',comPort:'',lanHost:'',lanPort:9100,kitchenName:''},
+  {slot:'KOT1',title:'Kitchen 1 KOT Printer',enabled:false,transport:'BLUETOOTH',deviceName:'',bluetoothAddress:'',comPort:'',lanHost:'',lanPort:9100,kitchenName:'Kitchen 1'},
+  {slot:'KOT2',title:'Kitchen 2 KOT Printer',enabled:false,transport:'BLUETOOTH',deviceName:'',bluetoothAddress:'',comPort:'',lanHost:'',lanPort:9100,kitchenName:'Kitchen 2'}
 ];
 function normalizeSlots(slots){
   return SLOT_DEFAULTS.map(function(def){
@@ -483,6 +498,7 @@ function readSlots(){
       enabled: slotField(slot,'enabled').checked,
       transport: slotField(slot,'transport').value,
       deviceName: slotField(slot,'deviceName').value.trim(),
+      bluetoothAddress: slotField(slot,'bluetoothAddress').value.trim(),
       comPort: slotField(slot,'comPort').value.trim(),
       lanHost: slotField(slot,'lanHost').value.trim(),
       lanPort: slotField(slot,'lanPort').value.trim(),
@@ -494,10 +510,11 @@ function dupCheck(){
   var warn='';
   for(var i=0;i<slots.length;i++)for(var j=i+1;j<slots.length;j++){
     var a=slots[i],b=slots[j];
-    var ka=a.transport==='LAN_9100'?('LAN:'+a.lanHost+':'+(a.lanPort||9100)):('COM:'+a.comPort);
-    var kb=b.transport==='LAN_9100'?('LAN:'+b.lanHost+':'+(b.lanPort||9100)):('COM:'+b.comPort);
+    var ka=a.transport==='LAN_9100'?('LAN:'+a.lanHost+':'+(a.lanPort||9100)):(a.bluetoothAddress?('BT:'+a.bluetoothAddress.toUpperCase()):('COM:'+a.comPort));
+    var kb=b.transport==='LAN_9100'?('LAN:'+b.lanHost+':'+(b.lanPort||9100)):(b.bluetoothAddress?('BT:'+b.bluetoothAddress.toUpperCase()):('COM:'+b.comPort));
     if(ka===kb && ka!=='COM:' && ka!=='LAN::9100') warn='Warning: the same device is set on two printer slots. Both will print on that one printer.';
-    if(a.deviceName && b.deviceName && a.deviceName.toUpperCase()===b.deviceName.toUpperCase()) warn='Warning: the same device name is set on two printer slots.';
+    // Same display name with different MAC addresses is two printers.
+    if(!a.bluetoothAddress && !b.bluetoothAddress && a.deviceName && b.deviceName && a.deviceName.toUpperCase()===b.deviceName.toUpperCase()) warn='Warning: the same device name is set on two printer slots.';
   }
   var el=document.getElementById('dupWarning'); el.textContent=warn; el.style.display=warn?'block':'none';
 }
@@ -511,10 +528,14 @@ function slotTransportChanged(slot){
 function bluetoothOptions(x){
   var d=discovery(); var opts=[{value:'AUTO',label:'Select Automatically'}];
   (d.bluetoothDevices||[]).forEach(function(b){
-    opts.push({value:deviceOptionValue('BLUETOOTH',b.comPort,b.name),label:b.name+(b.comPort?'':' (paired, no port yet)')});
+    opts.push({value:deviceOptionValue('BLUETOOTH',b.comPort,b.name,b.mac),label:bluetoothLabel(b,d.bluetoothDevices)+(b.comPort?'':' (paired, no port yet)')});
   });
-  if(x.deviceName && !(d.bluetoothDevices||[]).some(function(b){return b.name.toUpperCase()===x.deviceName.toUpperCase();})){
-    opts.push({value:deviceOptionValue('BLUETOOTH',x.comPort,x.deviceName),label:x.deviceName+' (saved)'});
+  var savedPresent=(d.bluetoothDevices||[]).some(function(b){
+    return x.bluetoothAddress ? String(b.mac||'').toUpperCase()===x.bluetoothAddress.toUpperCase()
+      : b.name.toUpperCase()===(x.deviceName||'').toUpperCase();
+  });
+  if((x.deviceName||x.bluetoothAddress) && !savedPresent){
+    opts.push({value:deviceOptionValue('BLUETOOTH',x.comPort,x.deviceName,x.bluetoothAddress),label:(x.deviceName||'Bluetooth printer')+' (saved)'});
   }
   if(!(d.bluetoothDevices||[]).length && !x.deviceName) opts.push({value:'',label:'No paired Bluetooth found — pair in Windows, then Refresh Devices'});
   return opts;
@@ -537,18 +558,20 @@ async function slotDeviceSelected(slot,kind,el){
   var v=el.value;
   if(v==='AUTO'){
     var d=discovery();
-    var used=readSlots().filter(function(x){return x.slot!==slot;}).map(function(x){return x.comPort;});
+    var others=readSlots().filter(function(x){return x.slot!==slot;});
+    var used=others.map(function(x){return x.comPort;});
+    var usedMac=others.map(function(x){return (x.bluetoothAddress||'').toUpperCase();});
     if(kind==='BLUETOOTH'){
-      var b=(d.bluetoothDevices||[]).filter(function(x){return x.comPort && used.indexOf(x.comPort)<0;})[0]
+      var b=(d.bluetoothDevices||[]).filter(function(x){return x.comPort && used.indexOf(x.comPort)<0 && usedMac.indexOf(String(x.mac||'').toUpperCase())<0;})[0]
         || (d.bluetoothDevices||[]).filter(function(x){return x.comPort;})[0];
       if(!b){ showMsg('Select Automatically: no paired Bluetooth printer with a serial port was found. Pair the printer in Windows Bluetooth settings, then press Refresh Devices.',false); return; }
-      slotField(slot,'deviceName').value=b.name; slotField(slot,'comPort').value=b.comPort;
-      el.value=deviceOptionValue('BLUETOOTH',b.comPort,b.name);
+      slotField(slot,'deviceName').value=b.name; slotField(slot,'bluetoothAddress').value=b.mac||''; slotField(slot,'comPort').value=b.comPort;
+      el.value=deviceOptionValue('BLUETOOTH',b.comPort,b.name,b.mac);
     } else {
       var p=(d.comPorts||[]).filter(function(x){return x.kind!=='BLUETOOTH' && used.indexOf(x.port)<0;})[0]
         || (d.comPorts||[]).filter(function(x){return x.kind!=='BLUETOOTH';})[0];
       if(!p){ showMsg('Select Automatically: no USB printer port was found on this computer. Connect the printer, then press Refresh Devices.',false); return; }
-      slotField(slot,'deviceName').value=''; slotField(slot,'comPort').value=p.port;
+      slotField(slot,'deviceName').value=''; slotField(slot,'bluetoothAddress').value=''; slotField(slot,'comPort').value=p.port;
       el.value=deviceOptionValue('USB',p.port,'');
     }
   } else if(!v){
@@ -556,6 +579,7 @@ async function slotDeviceSelected(slot,kind,el){
   } else {
     var parsed=parseDeviceOption(v);
     slotField(slot,'deviceName').value=parsed.deviceName;
+    slotField(slot,'bluetoothAddress').value=parsed.bluetoothAddress||'';
     slotField(slot,'comPort').value=parsed.comPort;
   }
   slotField(slot,'enabled').checked=true;
@@ -570,12 +594,18 @@ async function slotDeviceSelected(slot,kind,el){
 function renderSlotEditors(slotsIn){
   var slots=normalizeSlots(slotsIn);
   document.getElementById('slotEditors').innerHTML=slots.map(function(x){
-    var btCurrent=x.deviceName?deviceOptionValue('BLUETOOTH',x.comPort,x.deviceName):'AUTO';
+    var btDevice=(discovery().bluetoothDevices||[]).filter(function(b){
+      return x.bluetoothAddress ? String(b.mac||'').toUpperCase()===x.bluetoothAddress.toUpperCase()
+        : b.name.toUpperCase()===(x.deviceName||'').toUpperCase();
+    })[0];
+    var btCurrent=btDevice?deviceOptionValue('BLUETOOTH',btDevice.comPort,btDevice.name,btDevice.mac)
+      :((x.deviceName||x.bluetoothAddress)?deviceOptionValue('BLUETOOTH',x.comPort,x.deviceName,x.bluetoothAddress):'AUTO');
     var usbCurrent=(x.transport==='USB'&&x.comPort)?deviceOptionValue('USB',x.comPort,''):'AUTO';
     return '<div style="border:1px solid var(--line);border-radius:12px;padding:14px;margin:10px 0">'
       +'<div class="row"><strong class="grow">'+esc(x.title)+'</strong>'
       +'<label class="switch" style="margin:0"><input type="checkbox" id="slot-'+x.slot+'-enabled" style="width:auto" '+(x.enabled?'checked':'')+' onchange="window._settingsDirty=true;dupCheck()"> On</label></div>'
       +'<input type="hidden" id="slot-'+x.slot+'-deviceName" value="'+esc(x.deviceName)+'">'
+      +'<input type="hidden" id="slot-'+x.slot+'-bluetoothAddress" value="'+esc(x.bluetoothAddress||'')+'">'
       +'<input type="hidden" id="slot-'+x.slot+'-comPort" value="'+esc(x.comPort)+'">'
       +'<div class="grid"><div><label>Connection</label><select id="slot-'+x.slot+'-transport" onchange="window._settingsDirty=true;slotTransportChanged(\\''+x.slot+'\\')">'
       +'<option value="USB"'+(x.transport==='USB'?' selected':'')+'>USB</option>'
@@ -620,25 +650,33 @@ async function refresh(){
   window._refreshing=true;
   try{
     var r=await fetchTimeout('/api/status',{headers:headers()},20000);
-    if(!r.ok){ var p0=document.getElementById('agentPill'); p0.textContent='Agent Not Responding'; p0.className='pill off'; return; }
+    if(!r.ok) throw new Error('status read failed');
     var s=await r.json();
+    window._statusFailures=0;
     var pill=document.getElementById('agentPill');
     var connCount=s.printers.filter(function(p){return p.enabled&&p.connected;}).length;
     var enabledCount=s.printers.filter(function(p){return p.enabled;}).length;
     var allPrintersOk=enabledCount>0&&connCount===enabledCount;
+    // Separate states: cloud, Edge Hub local, printers and sync each
+    // tell their own truth; the headline only names the problem area.
+    var st8=s.states||{};
+    var sum=s.summary||{};
+    var cloudState=st8.cloud||(s.cloudConnected===true?'CONNECTED':(s.cloudConnected===false?'OFFLINE':'CHECKING'));
+    var edgeState=st8.edge||((s.edge&&s.edge.available)?'RUNNING':(s.enrolled?'NOT_RUNNING':'NOT_SET_UP'));
+    var syncState=st8.sync||(((s.edge&&s.edge.pendingSync)||0)>0?'WAITING_FOR_CLOUD':'SYNCED');
     if(!s.enrolled){ pill.textContent='Setup Incomplete'; pill.className='pill'; }
-    else if(s.running&&s.cloudConnected===true&&allPrintersOk){ pill.textContent='Connected'; pill.className='pill on'; }
-    else if(s.running){ pill.textContent=s.cloudConnected===true?('Check Printer ('+connCount+'/'+enabledCount+' connected)'):'Running Locally — Cloud Offline'; pill.className='pill'; }
+    else if(sum.tone==='ok'){ pill.textContent='Connected'; pill.className='pill on'; }
+    else if(s.running){ pill.textContent=sum.title||'Check status'; pill.className='pill'; }
     else { pill.textContent='Agent Stopped'; pill.className='pill off'; }
     var heroDot=document.getElementById('heroDot'), heroTitle=document.getElementById('heroTitle'), heroSub=document.getElementById('heroSub');
-    if(!s.enrolled){ heroDot.className='bigdot warn'; heroTitle.textContent='Setup incomplete'; heroSub.textContent='Complete Enrollment below to enroll this PC.'; var ec=document.getElementById('enrollCard'); if(ec && !window._enrollScrolled){ window._enrollScrolled=true; ec.scrollIntoView({behavior:'smooth'}); } }
-    else if(s.running&&s.cloudConnected===true&&allPrintersOk){ heroDot.className='bigdot on'; heroTitle.textContent='Connected'; heroSub.textContent='Printing and Edge Hub are running. You can close this window; the app stays in the tray.'; }
-    else if(s.running){ heroDot.className='bigdot warn'; heroTitle.textContent=!allPrintersOk?'Check printer':'Running locally'; heroSub.textContent=!allPrintersOk?('Only '+connCount+' of '+enabledCount+' printer(s) are connected. Check the printer cards below; Printer Fallback may cover the missing slot.'):'Internet or cloud is offline. Edge Hub keeps taking local orders and will sync later.'; }
-    else { heroDot.className='bigdot'; heroTitle.textContent='Agent stopped'; heroSub.textContent='Press Start under Agent Control, or Restart from the tray icon.'; }
-    document.getElementById('factPrinters').textContent=connCount+' / '+enabledCount;
-    document.getElementById('factEdge').textContent=(s.edge&&s.edge.available)?'Running':(s.enrolled?'Not running':'Not set up');
-    document.getElementById('factQueue').textContent=String((s.edge&&s.edge.queuedPrintJobs)||0);
-    document.getElementById('factCloud').textContent=!s.enrolled?'Not enrolled':(s.cloudConnected===true?'Connected':(s.running?'Offline — local mode':'Agent stopped'));
+    heroDot.className='bigdot'+(sum.tone==='ok'?' on':(sum.tone==='bad'?'':' warn'));
+    heroTitle.textContent=sum.title||'Checking...';
+    heroSub.textContent=sum.detail||'Checking cloud, Edge Hub, printers and sync.';
+    if(!s.enrolled){ var ec=document.getElementById('enrollCard'); if(ec && !window._enrollScrolled){ window._enrollScrolled=true; ec.scrollIntoView({behavior:'smooth'}); } }
+    document.getElementById('factPrinters').textContent=connCount+' / '+enabledCount+' connected';
+    document.getElementById('factEdge').textContent={'RUNNING':'Running','NOT_RUNNING':'Not running','NOT_SET_UP':'Not set up'}[edgeState]||edgeState;
+    document.getElementById('factCloud').textContent=!s.enrolled?'Not enrolled':(!s.running?'Agent stopped':({'CONNECTED':'Connected','RECONNECTING':'Reconnecting','OFFLINE':'Offline — local mode','CHECKING':'Checking'}[cloudState]||cloudState));
+    document.getElementById('factSync').textContent={'SYNCED':'Up to date','SYNCING':(((s.edge&&s.edge.pendingSync)||0)+' syncing'),'WAITING_FOR_CLOUD':(((s.edge&&s.edge.pendingSync)||0)+' waiting'),'EDGE_OFF':'Edge Hub off'}[syncState]||syncState;
     document.getElementById('station').textContent=(s.stationName||'Not enrolled yet')+'  |  v'+s.version+'  |  '+s.publisher;
     var sb=document.getElementById('setupBanner');
     if(s.setup){ sb.style.display='block'; sb.textContent=(s.setup.complete?'\u2713 ':'\u26a0 ')+friendlyText(s.setup.message);
@@ -654,13 +692,13 @@ async function refresh(){
     if(s.enrolled&&s.cloudBaseUrl&&!document.getElementById('enUrl').value) document.getElementById('enUrl').value=s.cloudBaseUrl;
     if(s.autoStart!==null) document.getElementById('autoStart').checked=!!s.autoStart;
     if(!document.querySelector('button:disabled')) document.getElementById('printers').innerHTML=s.printers.map(function(p){
-      var st=p.enabled?(p.connected?'Connected':'Not Connected'):'Off';
+      var st=!p.enabled?'Off':({'CONNECTED':'Connected','RECONNECTING':'Reconnecting','NOT_CONNECTED':'Not Connected','OFF':'Off'}[p.connectionState]||(p.connected?'Connected':'Not Connected'));
       return '<div class="prow">'
         +'<div class="pinfo"><div class="ptitle"><span class="dot'+(p.connected?' on':'')+'"></span>'+esc(p.title)+'</div>'
         +'<div class="pmeta">'+esc(friendlyDevice(p.device))+(p.disconnectReason&&!p.connected&&p.enabled?' · '+esc(friendlyReason(p.disconnectReason)):'')+'</div>'
         +(p.guidance&&p.connectorState!=='READY'?'<div class="pmeta" style="font-weight:600;color:var(--amb)">'+esc(friendlyText(p.guidance))+'</div>':'')
         +'</div>'
-        +'<div class="pactions"><span class="pstate '+(p.connected?'on':'off')+'" style="align-self:center;margin-right:4px">'+st+'</span>'
+        +'<div class="pactions"><span class="pstate '+(p.connected?'on':'off')+'"'+(p.connectionState==='RECONNECTING'?' style="align-self:center;margin-right:4px;color:var(--amb)"':' style="align-self:center;margin-right:4px"')+'>'+st+'</span>'
         +'<button class="lime" onclick="testPrint(\\''+p.role+'\\',this)">Test Print'+(p.testPassed?' \u2713':'')+'</button>'
         +'<button class="ghost" onclick="reconnect(\\''+p.role+'\\',this)">Reconnect</button></div></div>';
     }).join('');
@@ -725,7 +763,12 @@ async function refresh(){
     }).join('');
     document.getElementById('logs').textContent=s.logs.length?s.logs.map(friendlyLog).join('\\n'):'No activity yet.';
   }catch(e){
-    var p1=document.getElementById('agentPill'); p1.textContent='Agent Not Responding'; p1.className='pill off';
+    // Hysteresis: one slow or failed status read keeps the last
+    // truth on screen; only repeated failure reports Not Responding.
+    window._statusFailures=(window._statusFailures||0)+1;
+    if(window._statusFailures>=2){
+      var p1=document.getElementById('agentPill'); p1.textContent='Agent Not Responding'; p1.className='pill off';
+    }
   }finally{ window._refreshing=false; }
 }
 

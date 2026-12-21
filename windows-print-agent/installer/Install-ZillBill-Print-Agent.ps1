@@ -1,4 +1,4 @@
-# ZillBill Print Agent - Windows 10 Installer v1.4.2 - Desktop Application
+# ZillBill Print Agent - Windows 10 Installer v1.4.8 - Desktop Application
 # Publisher: Rektrs (Private) Limited | Windows PowerShell 5.1 compatible.
 $ErrorActionPreference = 'Stop'
 
@@ -27,9 +27,9 @@ function Fail($msg) {
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principalCheck = New-Object Security.Principal.WindowsPrincipal($identity)
 if (-not $principalCheck.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-  Write-Host 'Administrator rights needed - relaunching elevated...'
-  Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
-  exit 0
+  Write-Host 'Administrator rights needed - relaunching elevated and waiting for it to finish...'
+  $elevated = Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+  exit $elevated.ExitCode
 }
 
 # Windows 10 + 64-bit checks with clear messages.
@@ -56,7 +56,7 @@ try {
   $ver = ''
   if (Test-Path $verOut) { $ver = (Get-Content $verOut -Raw).Trim() }
   if ($proc.ExitCode -ne 0) { throw "exit code $($proc.ExitCode) : $ver" }
-  if ($ver -notmatch 'ZillBill Print Agent v1.4.2') { throw "unexpected version output: $ver" }
+  if ($ver -notmatch 'ZillBill Print Agent v1.4.8') { throw "unexpected version output: $ver" }
   Write-Host "Exe OK: $ver"
 } catch {
   Write-Host ''
@@ -76,8 +76,21 @@ $backupDir = Join-Path $env:TEMP 'ZillBillAgentConfigBackup'
 if (Test-Path $backupDir) { Remove-Item $backupDir -Recurse -Force -ErrorAction SilentlyContinue }
 $cleanupScript = Join-Path $PSScriptRoot 'Cleanup-Old-ZillBill-Agent.ps1'
 if (-not (Test-Path $cleanupScript)) { Fail 'Missing Cleanup-Old-ZillBill-Agent.ps1. Extract the whole zip first, then run Install.bat.' }
-. $cleanupScript
-Remove-AllOldZillBillAgent -BackupDir $backupDir
+# Dot-sourcing binds the cleanup script's param() block in this scope;
+# pass explicit values and restore installer paths afterwards so its
+# empty parameter defaults can never overwrite them (v1.4.8 field
+# failure: $DataDir became an empty string and New-Item failed).
+$savedInstallDir = $InstallDir
+$savedDataDir = $DataDir
+. $cleanupScript -BackupDir $backupDir -DataDir $DataDir -TargetLocalAppData $env:LOCALAPPDATA
+$InstallDir = $savedInstallDir
+$DataDir = $savedDataDir
+Remove-AllOldZillBillAgent -BackupDir $backupDir -DataDir $DataDir -TargetLocalAppData $env:LOCALAPPDATA
+if ([string]::IsNullOrWhiteSpace($InstallDir)) { $InstallDir = Join-Path $env:ProgramFiles 'ZillBillPrintAgent' }
+if ([string]::IsNullOrWhiteSpace($DataDir)) { $DataDir = Join-Path $env:LOCALAPPDATA 'ZillBillPrintAgent' }
+if ([string]::IsNullOrWhiteSpace($InstallDir) -or [string]::IsNullOrWhiteSpace($DataDir)) {
+  Fail 'The install or data folder path could not be resolved on this PC. No further changes were made.'
+}
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null

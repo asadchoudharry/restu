@@ -2,7 +2,7 @@
  * ZillBill Edge Hub (agent v1.2.1) — Cashier-PC local order store.
  * Publisher: Rektrs (Private) Limited
  *
- * Owner decision 2026-12-18: the cashier PC agent is the restaurant's local
+ * Design decision (2026-12-18): the cashier PC agent is the restaurant's local
  * hub (Toast Local Sync / Lightspeed local-network pattern). When the
  * internet is down but the router LAN is up, waiter mobiles and the Till
  * send orders to this agent over Wi-Fi; orders live in a local SQLite
@@ -12,20 +12,21 @@
  *
  * Storage: Node's built-in `node:sqlite` (embedded Node 22+/24 in the exe;
  * no native dependency, nothing extra to install on Windows). WAL mode +
- * synchronous=FULL so a power cut does not lose a punched order.
+ * synchronous=FULL so a power cut does not lose a placed order.
  *
  * Fallback if `node:sqlite` is unavailable in the runtime: Edge Hub refuses
  * to start with a clear EDGE_SQLITE_UNAVAILABLE error and the print agent
  * keeps running exactly as before (printing is never taken down by Edge
  * Hub). There is deliberately no silent JSON-file fallback for orders:
- * order money data must not live in a store without transactions.
+ * order and payment data must not live in a store without transactions.
  *
  * Money: ONE contract everywhere (web LAN API, this store, cloud sync):
- * integer paisa in *Paisa fields. Legacy rupees fields are accepted on
+ * integer paisa in *Paisa fields. Legacy rupee-denominated fields are
+ * accepted on
  * intake only (older clients) and never emitted.
  * Tax: charged ONLY when the menu snapshot rules say a fiscal/tax plugin is
  * configured (`rules.taxConfigured === true`) with a rate. No tax plugin =
- * tax exactly 0, enforced here server-side (owner ruling 2026-12-14).
+ * tax exactly 0, enforced here server-side (2026-12-14).
  * Printer slots: owner-set, no hard lock. A KOT first tries the kitchen
  * slot the owner assigned; with Printer Fallback ON (default) it prints
  * on another available printer when that one is off/not found, and the
@@ -95,6 +96,9 @@ export interface EdgeOrderItemView {
 
 export interface EdgePaymentView {
   id: string;
+  /** Client idempotency key, echoed to cloud sync so a re-sent order
+   *  can never duplicate a payment cloud-side. */
+  idempotencyKey: string | null;
   method: string;
   amountPaisa: number;
   tenderedPaisa: number | null;
@@ -126,6 +130,13 @@ export interface EdgeOrderView {
   cloudNumber: string | null;
   status: EdgeOrderStatus;
   syncState: string;
+  /**
+   * Monotonic per-order revision: 1 at creation, +1 on every local
+   * mutation (fire, payment). This — not a wall-clock timestamp — is
+   * the sync ordering/ACK token: two mutations inside one millisecond
+   * or a skewed PC clock can no longer make newer state look older.
+   */
+  revision: number;
   tenantId: string;
   branchId: string;
   tableId: string | null;
@@ -159,7 +170,7 @@ export class EdgeError extends Error {
   }
 }
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS edge_meta (
@@ -188,6 +199,7 @@ CREATE TABLE IF NOT EXISTS local_orders (
   paid_minor INTEGER NOT NULL DEFAULT 0,
   cloud_order_id TEXT,
   cloud_number TEXT,
+  revision INTEGER NOT NULL DEFAULT 1,
   sync_state TEXT NOT NULL DEFAULT 'PENDING',
   payload_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
@@ -221,6 +233,7 @@ CREATE TABLE IF NOT EXISTS local_payments (
   change_minor INTEGER,
   reference TEXT,
   idempotency_key TEXT UNIQUE,
+  fingerprint TEXT,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_local_payments_order ON local_payments(order_uuid);
@@ -283,6 +296,19 @@ function str(v: unknown): string {
 function num(v: unknown): number {
   const n = Number(v);
   return Number.isFinite(n) ? n : NaN;
+}
+function parseModifiers(raw: unknown): Array<Record<string, unknown>> {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(String(raw)) as unknown;
+    return Array.isArray(parsed) ? (parsed as Array<Record<string, unknown>>) : [];
+  } catch {
+    return [];
+  }
+}
+/** Stable payload fingerprint for idempotency-key reuse checks. */
+function fingerprintOf(parts: unknown[]): string {
+  return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -410,6 +436,7 @@ export class EdgeHubStore {
       this.db.exec(SCHEMA_SQL);
       this.ensureItemColumns();
       this.ensurePrintJobColumns();
+      this.ensureRevisionColumns();
       return;
     }
     if (existed) {
@@ -426,6 +453,7 @@ export class EdgeHubStore {
       this.db.exec(SCHEMA_SQL);
       this.ensureItemColumns();
       this.ensurePrintJobColumns();
+      this.ensureRevisionColumns();
       this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
       this.db.exec('COMMIT');
     } catch (err) {
@@ -461,6 +489,21 @@ export class EdgeHubStore {
     }
   }
 
+  /** v4 columns on a v1–v3 database (idempotent): order revision +
+   *  payment payload fingerprint. Existing orders start at revision 1;
+   *  their next mutation makes them revision 2, so a pre-upgrade sync
+   *  snapshot can never ACK over post-upgrade state. */
+  private ensureRevisionColumns(): void {
+    const orderCols = (this.db.prepare('PRAGMA table_info(local_orders)').all() as Array<{ name: string }>).map((c) => c.name);
+    if (!orderCols.includes('revision')) {
+      this.db.exec('ALTER TABLE local_orders ADD COLUMN revision INTEGER NOT NULL DEFAULT 1');
+    }
+    const payCols = (this.db.prepare('PRAGMA table_info(local_payments)').all() as Array<{ name: string }>).map((c) => c.name);
+    if (!payCols.includes('fingerprint')) {
+      this.db.exec('ALTER TABLE local_payments ADD COLUMN fingerprint TEXT');
+    }
+  }
+
   /** Daily VACUUM INTO backup under <dataDir>/edge-backups, keep last 7. */
   private backupIfDue(dataDir: string): void {
     try {
@@ -485,7 +528,7 @@ export class EdgeHubStore {
     }
   }
 
-  /** P08 manual backup (GUI button): consistent VACUUM INTO copy. */
+  /** Manual backup (GUI button): consistent VACUUM INTO copy. */
   backupTo(targetPath: string): void {
     const tmp = `${targetPath}.tmp-${process.pid}`;
     try { fs.unlinkSync(tmp); } catch { /* none */ }
@@ -520,7 +563,14 @@ export class EdgeHubStore {
       | { version: string | null; payload_json: string; updated_at: string }
       | undefined;
     if (!row) return null;
-    const parsed = JSON.parse(row.payload_json) as EdgeMenuSnapshot;
+    let parsed: EdgeMenuSnapshot;
+    try {
+      parsed = JSON.parse(row.payload_json) as EdgeMenuSnapshot;
+    } catch {
+      // A corrupt stored snapshot must surface as a clean, generic
+      // error — never a raw parser/SQLite message to a LAN client.
+      throw new EdgeError(503, 'MENU_SNAPSHOT_CORRUPT', 'The stored menu snapshot could not be read. It will be refreshed from the live system.');
+    }
     return { ...parsed, version: parsed.version || row.version || undefined, storedAt: row.updated_at };
   }
 
@@ -534,7 +584,7 @@ export class EdgeHubStore {
    * Legacy accepted: web { menu:[pricePaisa], settings:{taxConfig,
    * serviceChargeBps/Enabled, taxMode} }, cloud { items, settings:{tax:
    * {chargeable,cashTaxBps}, serviceCharge:{enabled,bps,apply*}} },
-   * agent-v1 { items:[price rupees], rules:{serviceChargePercent,
+   * agent-v1 { items:[price in rupees], rules:{serviceChargePercent,
    * taxPercent, taxConfigured} }.
    */
   putMenuSnapshot(input: Record<string, unknown>): EdgeMenuSnapshot & { storedAt: string } {
@@ -542,9 +592,19 @@ export class EdgeHubStore {
     if (tenantIn && tenantIn !== this.config.tenantId) {
       throw new EdgeError(403, 'SNAPSHOT_TENANT_MISMATCH', 'Menu snapshot belongs to another tenant.');
     }
+    const branchIn = str(input.branchId);
+    if (branchIn && branchIn !== this.config.branchId) {
+      throw new EdgeError(403, 'SNAPSHOT_BRANCH_MISMATCH', 'Menu snapshot belongs to another branch.');
+    }
     const rawItems = (Array.isArray(input.items) ? input.items : Array.isArray(input.menu) ? input.menu : null) as unknown[] | null;
     if (!rawItems) throw new EdgeError(400, 'INVALID_MENU_SNAPSHOT', 'menu snapshot requires an items array.');
-    // A cloud glitch returning an empty menu must not wipe the last
+    if (rawItems.length > 5000) {
+      throw new EdgeError(400, 'INVALID_MENU_SNAPSHOT', 'menu snapshot has too many items.');
+    }
+    if (Array.isArray(input.tables) && input.tables.length > 1000) {
+      throw new EdgeError(400, 'INVALID_MENU_SNAPSHOT', 'menu snapshot has too many tables.');
+    }
+    // A cloud fault returning an empty menu must not wipe the last
     // good snapshot that offline ordering depends on.
     if (rawItems.length === 0 && this.getMenuSnapshot()) {
       throw new EdgeError(400, 'EMPTY_MENU_SNAPSHOT', 'Empty menu snapshot refused; keeping the previous snapshot for offline ordering.');
@@ -564,7 +624,8 @@ export class EdgeHubStore {
         : Number.isFinite(num(r.price ?? r.unitPrice))
           ? toMinor(num(r.price ?? r.unitPrice))
           : NaN;
-      if (!id || !name || !Number.isFinite(pricePaisa) || pricePaisa < 0) {
+      if (!id || id.length > 128 || !name || name.length > 200 ||
+          !Number.isFinite(pricePaisa) || pricePaisa < 0 || pricePaisa > 100_000_000) {
         throw new EdgeError(400, 'INVALID_MENU_ITEM', `items[${i}] needs id, name and a non-negative pricePaisa.`);
       }
       return {
@@ -579,6 +640,11 @@ export class EdgeHubStore {
         soldOut86: r.soldOut86 === true || undefined,
       };
     });
+    // Duplicate item ids would make offline pricing ambiguous (the
+    // last one silently wins in the lookup map) — refuse the snapshot.
+    if (new Set(items.map((i) => i.id)).size !== items.length) {
+      throw new EdgeError(400, 'INVALID_MENU_SNAPSHOT', 'menu snapshot contains duplicate item ids.');
+    }
     const rules = normalizeSnapshotRules(input);
     const tablesRaw = Array.isArray(input.tables) ? input.tables : [];
     const snapshot: EdgeMenuSnapshot = {
@@ -600,6 +666,16 @@ export class EdgeHubStore {
       }).filter((t) => t.id && t.name),
       rules,
     };
+    // Byte-identical re-push (cloud pull every 5 minutes, Till retry):
+    // a no-op. Bumping storedAt would make an old menu look freshly
+    // updated and defeat the snapshot-age warning on waiter phones.
+    if (existingSnap) {
+      const { storedAt: _s, updatedAt: _u, ...existingBody } = existingSnap;
+      const { updatedAt: _u2, ...incomingBody } = snapshot;
+      if (JSON.stringify(existingBody) === JSON.stringify(incomingBody)) {
+        return existingSnap;
+      }
+    }
     const now = new Date().toISOString();
     this.db
       .prepare(
@@ -631,7 +707,7 @@ export class EdgeHubStore {
         note: r.note == null ? null : String(r.note),
         seatNo: r.seat_no == null ? null : Number(r.seat_no),
         courseNo: r.course_no == null ? null : Number(r.course_no),
-        modifiers: r.modifiers_json ? (JSON.parse(String(r.modifiers_json)) as Array<Record<string, unknown>>) : [],
+        modifiers: parseModifiers(r.modifiers_json),
         kitchenId: r.kitchen_id == null ? null : String(r.kitchen_id),
         kitchenName: r.kitchen_name == null ? null : String(r.kitchen_name),
         station: r.kitchen_name == null ? null : String(r.kitchen_name),
@@ -640,6 +716,7 @@ export class EdgeHubStore {
     const payments = (this.db.prepare('SELECT * FROM local_payments WHERE order_uuid = ? ORDER BY created_at, id').all(uuid) as Record<string, unknown>[]).map(
       (r): EdgePaymentView => ({
         id: String(r.id),
+        idempotencyKey: r.idempotency_key == null ? null : String(r.idempotency_key),
         method: String(r.method),
         amountPaisa: Number(r.amount_minor),
         tenderedPaisa: r.tendered_minor == null ? null : Number(r.tendered_minor),
@@ -672,6 +749,7 @@ export class EdgeHubStore {
       cloudNumber: row.cloud_number == null ? null : String(row.cloud_number),
       status: String(row.status) as EdgeOrderStatus,
       syncState: String(row.sync_state),
+      revision: Math.max(1, Number(row.revision || 1)),
       tenantId: String(row.tenant_id),
       branchId: String(row.branch_id),
       tableId: row.table_id == null ? null : String(row.table_id),
@@ -700,11 +778,12 @@ export class EdgeHubStore {
     return row ? this.view(row) : null;
   }
 
-  listOrders(statuses: EdgeOrderStatus[]): EdgeOrderView[] {
+  listOrders(statuses: EdgeOrderStatus[], limit = 500): EdgeOrderView[] {
     const marks = statuses.map(() => '?').join(',');
+    const capped = Math.max(1, Math.min(1000, Math.floor(limit) || 500));
     const rows = this.db
-      .prepare(`SELECT * FROM local_orders WHERE status IN (${marks}) ORDER BY created_at ASC, local_seq ASC`)
-      .all(...statuses) as Record<string, unknown>[];
+      .prepare(`SELECT * FROM local_orders WHERE status IN (${marks}) ORDER BY created_at ASC, local_seq ASC LIMIT ?`)
+      .all(...statuses, capped) as Record<string, unknown>[];
     return rows.map((r) => this.view(r));
   }
 
@@ -717,19 +796,22 @@ export class EdgeHubStore {
    */
   createOrder(input: Record<string, unknown>): EdgeOrderView {
     const uuid = str(input.uuid ?? input.id ?? input.clientOrderId ?? input.idempotencyKey) || crypto.randomUUID();
-    const existing = this.orderRow(uuid);
-    if (existing) {
-      const v = this.view(existing);
-      v.deduplicated = true;
-      return v;
+    if (uuid.length > 128 || /[\u0000-\u001f\u007f]/.test(uuid)) {
+      throw new EdgeError(400, 'INVALID_ORDER_UUID', 'Order reference is not valid.');
     }
     const tenantId = str(input.tenantId) || this.config.tenantId;
     const branchId = str(input.branchId) || this.config.branchId;
     if (tenantId !== this.config.tenantId || branchId !== this.config.branchId) {
       throw new EdgeError(403, 'BRANCH_SCOPE_MISMATCH', 'Order tenant/branch does not match this Edge Hub station.');
     }
+    for (const field of ['tableId', 'tableName', 'sectionName', 'customerName', 'waiterName'] as const) {
+      if (str(input[field]).length > 200) {
+        throw new EdgeError(400, 'INVALID_ORDER', `${field} is too long.`);
+      }
+    }
     const rawItems = Array.isArray(input.items) ? input.items : [];
     if (!rawItems.length) throw new EdgeError(400, 'EMPTY_ORDER', 'Order needs at least one item.');
+    if (rawItems.length > 200) throw new EdgeError(400, 'INVALID_ORDER', 'Order has too many items.');
 
     const snapshot = this.getMenuSnapshot();
     const menuById = new Map((snapshot?.items || []).map((i) => [i.id, i]));
@@ -748,13 +830,17 @@ export class EdgeHubStore {
       if (!menuItemId) throw new EdgeError(400, 'INVALID_ITEM', `items[${i}] needs itemId.`);
       const qty = num(r.qty ?? r.quantity ?? 1);
       if (!Number.isFinite(qty) || qty <= 0 || qty > 999) throw new EdgeError(400, 'INVALID_QTY', `items[${i}] qty must be between 1 and 999.`);
-      const menuEarly = menuById.get(menuItemId);
-      if (menuEarly?.soldOut86) throw new EdgeError(422, 'ITEM_SOLD_OUT', `${menuEarly.name} is sold out (86) and cannot be ordered offline.`);
       const menu = menuById.get(menuItemId);
       // Menu snapshot price is authoritative when we have it; a client-sent
       // pricePaisa is only a fallback before the first snapshot arrives.
       // (Waiter cart unitPricePaisa may include modifiers; the snapshot
       // base price + modifier pricePaisa reconstructs the same figure.)
+      if (Array.isArray(r.modifiers) && r.modifiers.length > 20) {
+        throw new EdgeError(400, 'INVALID_ITEM', `items[${i}] has too many modifiers.`);
+      }
+      if (str(r.note).length > 500) {
+        throw new EdgeError(400, 'INVALID_ITEM', `items[${i}] note is too long.`);
+      }
       const modifiers = (Array.isArray(r.modifiers) ? r.modifiers : [])
         .map((m) => (m && typeof m === 'object' ? (m as Record<string, unknown>) : {}))
         .filter((m) => Object.keys(m).length > 0);
@@ -770,7 +856,10 @@ export class EdgeHubStore {
       } else {
         throw new EdgeError(400, 'PRICE_REQUIRED', `items[${i}] (${menuItemId}) is not in the menu snapshot and carries no unitPricePaisa.`);
       }
-      if (unitMinor < 0) throw new EdgeError(400, 'INVALID_ITEM_PRICE', `items[${i}] price must not be negative.`);
+      if (unitMinor < 0 || unitMinor > 100_000_000) throw new EdgeError(400, 'INVALID_ITEM_PRICE', `items[${i}] price is not valid.`);
+      if (r.discountPaisa !== undefined && (!Number.isInteger(num(r.discountPaisa)) || num(r.discountPaisa) < 0)) {
+        throw new EdgeError(400, 'INVALID_ITEM', `items[${i}] discountPaisa must be a non-negative integer.`);
+      }
       const grossMinor = Math.round(unitMinor * qty);
       const discountMinor = Math.min(grossMinor, Math.max(0, Math.round(num(r.discountPaisa) || 0)));
       return {
@@ -794,6 +883,12 @@ export class EdgeHubStore {
       serviceChargeBps: 0, serviceChargeApplyTo: [], taxBps: 0, taxConfigured: false,
     };
     const orderType = str(input.orderType ?? input.channel).toUpperCase() || 'DINE_IN';
+    if (!/^[A-Z0-9_]{1,32}$/.test(orderType)) {
+      throw new EdgeError(400, 'INVALID_ORDER', 'orderType is not valid.');
+    }
+    if (input.discountPaisa !== undefined && (!Number.isInteger(num(input.discountPaisa)) || num(input.discountPaisa) < 0)) {
+      throw new EdgeError(400, 'INVALID_ORDER', 'discountPaisa must be a non-negative integer.');
+    }
     const subtotalMinor = lines.reduce((s, l) => s + l.lineMinor, 0);
     const discountMinor = Math.min(
       subtotalMinor,
@@ -801,6 +896,54 @@ export class EdgeHubStore {
         ? Math.round(num(input.discountPaisa))
         : toMinor(num(input.discountAmount) || 0))
     );
+
+    // Idempotent retry, but only for the SAME order intent. The same
+    // UUID carrying different items/table/discount is a client bug or
+    // a mutated retry payload: silently returning the first order
+    // would lose the changed items without any error anywhere.
+    // Waiter name and menu prices are excluded (attribution / snapshot
+    // may legitimately differ between the original send and a retry).
+    const canonModifiers = (mods: Array<Record<string, unknown>>) =>
+      mods.map((m) => JSON.stringify(Object.keys(m).sort().map((k) => [k, m[k]])));
+    const intentOf = (
+      tableId: string | null, tableName: string | null, sectionName: string | null,
+      type: string, orderDiscount: number,
+      items: Array<{ itemId: string; qty: number; discountPaisa: number; note: string | null; seatNo: number | null; courseNo: number | null; modifiers: Array<Record<string, unknown>> }>
+    ) => fingerprintOf([
+      // Table identity by id when known; the display name is only a
+      // fallback so a retry that adds/omits it still deduplicates.
+      tableId || tableName || '', sectionName || '', type, orderDiscount,
+      items.map((i) => [i.itemId, i.qty, i.discountPaisa, i.note || '', i.seatNo || 0, i.courseNo || 1, canonModifiers(i.modifiers)]),
+    ]);
+    const incomingIntent = intentOf(
+      str(input.tableId) || null, str(input.tableName) || null,
+      str(input.sectionName ?? input.floorName) || null,
+      orderType, discountMinor,
+      lines.map((l) => ({
+        itemId: l.menuItemId, qty: l.qty, discountPaisa: l.discountMinor,
+        note: l.note || null, seatNo: l.seatNo || null, courseNo: l.courseNo || 1,
+        modifiers: l.modifiers,
+      }))
+    );
+    const existingRow = this.orderRow(uuid);
+    if (existingRow) {
+      const v = this.view(existingRow);
+      const existingIntent = intentOf(v.tableId, v.tableName, v.sectionName, v.orderType, v.discountPaisa, v.items);
+      if (existingIntent !== incomingIntent) {
+        throw new EdgeError(409, 'ORDER_UUID_PAYLOAD_MISMATCH',
+          'This order reference was already used for a different order. Send the changed order as a new order.');
+      }
+      v.deduplicated = true;
+      return v;
+    }
+    // Sold-out is checked only for genuinely new orders: a retry of an
+    // accepted order must still deduplicate after the item is 86'd.
+    for (const l of lines) {
+      const menuItem = menuById.get(l.menuItemId);
+      if (menuItem?.soldOut86) {
+        throw new EdgeError(422, 'ITEM_SOLD_OUT', `${menuItem.name} is sold out (86) and cannot be ordered offline.`);
+      }
+    }
     const taxableMinor = subtotalMinor - discountMinor;
     const serviceMinor =
       input.serviceChargeWaived === true || !rules.serviceChargeApplyTo.includes(orderType)
@@ -825,8 +968,12 @@ export class EdgeHubStore {
       // Re-check inside the write transaction (two devices, same UUID).
       const raced = this.orderRow(uuid);
       if (raced) {
-        this.db.exec('COMMIT');
         const v = this.view(raced);
+        if (intentOf(v.tableId, v.tableName, v.sectionName, v.orderType, v.discountPaisa, v.items) !== incomingIntent) {
+          throw new EdgeError(409, 'ORDER_UUID_PAYLOAD_MISMATCH',
+            'This order reference was already used for a different order. Send the changed order as a new order.');
+        }
+        this.db.exec('COMMIT');
         v.deduplicated = true;
         return v;
       }
@@ -937,7 +1084,7 @@ export class EdgeHubStore {
     }
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare(`UPDATE local_orders SET status = 'FIRED', sync_state = 'PENDING', updated_at = ? WHERE uuid = ?`).run(now, uuid);
+      this.db.prepare(`UPDATE local_orders SET status = 'FIRED', sync_state = 'PENDING', revision = revision + 1, updated_at = ? WHERE uuid = ?`).run(now, uuid);
       let idx = 0;
       for (const g of groups.values()) {
         idx += 1;
@@ -974,16 +1121,39 @@ export class EdgeHubStore {
   /**
    * Cash / manual-reference payment. Idempotent when the caller sends an
    * idempotencyKey (or payment id): a retry returns the order unchanged.
-   * Offline card/digital is manual reference only — never fake-authorized.
+   * Offline card/digital payment is manual-reference only and is
+ * never falsely authorized.
    */
   payOrder(uuid: string, input: Record<string, unknown>): EdgeOrderView {
     const row = this.orderRow(uuid);
     if (!row) throw new EdgeError(404, 'ORDER_NOT_FOUND', 'Local order not found on this Edge Hub.');
     const idem = str(input.idempotencyKey ?? input.paymentId ?? input.id) || null;
+    if (idem && idem.length > 200) {
+      throw new EdgeError(400, 'INVALID_PAYMENT', 'Payment idempotency key is too long.');
+    }
+    if (str(input.reference).length > 128) {
+      throw new EdgeError(400, 'INVALID_PAYMENT', 'Payment reference is too long.');
+    }
+    // Fingerprint of the payment intent as sent. The same key with a
+    // different method/amount/reference is NOT a retry — silently
+    // deduplicating it would drop a real second payment (or record
+    // the wrong tender) with no error anywhere.
+    const payFingerprint = fingerprintOf([
+      (str(input.method).toUpperCase() || 'CASH').replace(/\s+/g, '_'),
+      input.amountPaisa !== undefined ? num(input.amountPaisa) : null,
+      input.amount !== undefined ? num(input.amount) : null,
+      input.tenderedPaisa !== undefined ? num(input.tenderedPaisa) : null,
+      str(input.reference) || '',
+    ]);
     if (idem) {
-      const prior = this.db.prepare('SELECT id, order_uuid FROM local_payments WHERE idempotency_key = ?').get(idem) as { id: string; order_uuid: string } | undefined;
+      const prior = this.db.prepare('SELECT id, order_uuid, fingerprint FROM local_payments WHERE idempotency_key = ?').get(idem) as
+        { id: string; order_uuid: string; fingerprint: string | null } | undefined;
       if (prior && prior.order_uuid !== uuid) {
         throw new EdgeError(409, 'PAYMENT_KEY_REUSED', 'This payment idempotency key was already used for another order.');
+      }
+      if (prior && prior.fingerprint && prior.fingerprint !== payFingerprint) {
+        throw new EdgeError(409, 'PAYMENT_KEY_PAYLOAD_MISMATCH',
+          'This payment reference was already used for a different payment. Send the new payment with a new reference.');
       }
       if (prior) {
         const v = this.view(row);
@@ -996,20 +1166,32 @@ export class EdgeHubStore {
     const paidMinor = Number(row.paid_minor);
     const balanceMinor = totalMinor - paidMinor;
     if (balanceMinor <= 0) {
-      const v = this.view(row);
-      v.deduplicated = true;
-      return v;
+      // A retry of the recorded payment already returned above via its
+      // idempotency key. Anything else here is a NEW payment against a
+      // settled bill: reporting success would hide a double charge.
+      throw new EdgeError(409, 'ORDER_ALREADY_PAID', 'This order is already fully paid.');
     }
     const method = (str(input.method).toUpperCase() || 'CASH').replace(/\s+/g, '_');
-    // P07 paisa rule: offline sirf cash PAID banta hai. Card/digital
-    // reference (saboot) ke baghair band; gift/loyalty/wallet band.
+    if (!/^[A-Z0-9_]{1,32}$/.test(method)) {
+      throw new EdgeError(400, 'INVALID_PAYMENT', 'Payment method is not valid.');
+    }
+    // Paisa fields are integer money; a fractional paisa is a client
+    // bug, not something to silently round on a payment record.
+    for (const field of ['amountPaisa', 'tenderedPaisa'] as const) {
+      if (input[field] !== undefined && (!Number.isInteger(num(input[field])) || num(input[field]) < 0)) {
+        throw new EdgeError(400, 'INVALID_PAYMENT_AMOUNT', `${field} must be a non-negative integer.`);
+      }
+    }
+    // Offline payment rule: only cash may be marked PAID without proof.
+    // Card and digital payments require a transaction reference;
+    // gift card, loyalty, wallet and corporate account are unavailable.
     if (['GIFT_CARD', 'WALLET', 'LOYALTY', 'CORPORATE_KHATA'].includes(method)) {
       throw new EdgeError(422, 'OFFLINE_TENDER_NOT_SUPPORTED', `${method.replace(/_/g, ' ')} is not available offline — its balance cannot be verified. Take cash instead.`);
     }
     if (method !== 'CASH' && !str(input.reference)) {
       throw new EdgeError(422, 'OFFLINE_REFERENCE_REQUIRED', `Offline ${method.replace(/_/g, ' ')} needs the transaction reference (RRN/auth code). Without proof it cannot be recorded — enter the reference or take cash.`);
     }
-    // Canonical amountPaisa/tenderedPaisa; legacy rupees amount/tendered
+    // Canonical amountPaisa/tenderedPaisa; legacy rupee amount/tendered
     // still accepted from older clients, never emitted back.
     // An explicitly-sent zero/negative amount is a client bug, NOT
     // "pay the full balance" (that silently took the whole bill).
@@ -1034,13 +1216,13 @@ export class EdgeHubStore {
     try {
       this.db
         .prepare(
-          `INSERT INTO local_payments (id, order_uuid, method, amount_minor, tendered_minor, change_minor, reference, idempotency_key, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO local_payments (id, order_uuid, method, amount_minor, tendered_minor, change_minor, reference, idempotency_key, fingerprint, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
-        .run(`epay-${crypto.randomUUID()}`, uuid, method, amountMinor, tenderedMinor, changeMinor, str(input.reference) || null, idem, now);
+        .run(`epay-${crypto.randomUUID()}`, uuid, method, amountMinor, tenderedMinor, changeMinor, str(input.reference) || null, idem, payFingerprint, now);
       const newPaid = paidMinor + amountMinor;
       const newStatus = newPaid >= totalMinor ? 'PAID' : String(row.status);
-      this.db.prepare('UPDATE local_orders SET paid_minor = ?, status = ?, sync_state = ?, updated_at = ? WHERE uuid = ?')
+      this.db.prepare('UPDATE local_orders SET paid_minor = ?, status = ?, sync_state = ?, revision = revision + 1, updated_at = ? WHERE uuid = ?')
         .run(newPaid, newStatus, 'PENDING', now, uuid);
       // Re-open sync even if the order already synced once: cloud upserts
       // by UUID, so the payment reaches the cloud on the next sync.
@@ -1076,7 +1258,8 @@ export class EdgeHubStore {
     const rows = this.db
       .prepare(
         `SELECT * FROM local_print_jobs
-         WHERE state IN ('QUEUED','SENDING') OR (state = 'ACKED' AND printed_slot IS NULL)
+         WHERE state IN ('QUEUED','SENDING','UNKNOWN','FAILED')
+            OR (state = 'ACKED' AND printed_slot IS NULL)
          ORDER BY created_at`
       )
       .all() as Record<string, unknown>[];
@@ -1085,6 +1268,15 @@ export class EdgeHubStore {
     for (const r of rows) {
       const key = String(r.idempotency_key);
       const disk = diskByKey.get(key);
+      if (!disk && String(r.state) !== 'QUEUED') {
+        // The disk job is gone (pruned/rotated) but SQLite says this
+        // KOT was already sending or its outcome is unknown/failed.
+        // Re-mirroring it would reprint a possibly-partial ticket.
+        // UNKNOWN/FAILED are pulled back from the disk queue below
+        // while the disk job exists; once it is gone the SQLite state
+        // stands as the operator-visible truth.
+        continue;
+      }
       if (!disk) {
         const enq = queue.enqueue({
           tenantId: this.config.tenantId,
@@ -1142,18 +1334,38 @@ export class EdgeHubStore {
     return rows.map((r) => this.view(r));
   }
 
-  markSynced(uuid: string, cloudOrderId: string | null, cloudNumber: string | null, expectedUpdatedAt?: string): boolean {
+  markSynced(
+    uuid: string, cloudOrderId: string | null, cloudNumber: string | null,
+    expectedUpdatedAt?: string, expectedRevision?: number
+  ): boolean {
     // Sync race: a payment recorded while the sync request was in
     // flight re-opened the outbox with newer state. Marking SENT here
-    // would bury that payment forever. Only close the outbox when the
-    // order has not changed since the snapshot that was sent.
-    if (expectedUpdatedAt) {
-      const row = this.orderRow(uuid);
-      if (row && String(row.updated_at) !== expectedUpdatedAt) return false;
-    }
+    // would discard that payment record. Only close the outbox when the
+    // order has not changed since the snapshot that was sent. The
+    // monotonic revision is the governing check (timestamps collide
+    // inside one millisecond and move with the PC clock); the
+    // updated_at check stays for callers that only carry that.
+    // The check runs inside the write transaction, and cloud ids are
+    // still recorded when the state moved on — only the SENT close is
+    // withheld, so the newer revision syncs next round against the
+    // same cloud order instead of creating a second one.
     const now = new Date().toISOString();
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const row = this.orderRow(uuid);
+      if (!row) { this.db.exec('ROLLBACK'); return false; }
+      const movedOn =
+        (expectedRevision !== undefined && Number(row.revision || 1) !== expectedRevision) ||
+        (expectedRevision === undefined && expectedUpdatedAt !== undefined &&
+          String(row.updated_at) !== expectedUpdatedAt);
+      if (movedOn) {
+        this.db.prepare(
+          `UPDATE local_orders SET cloud_order_id = COALESCE(?, cloud_order_id),
+             cloud_number = COALESCE(?, cloud_number) WHERE uuid = ?`
+        ).run(cloudOrderId, cloudNumber, uuid);
+        this.db.exec('COMMIT');
+        return false;
+      }
       this.db
         .prepare(
           `UPDATE local_orders SET cloud_order_id = COALESCE(?, cloud_order_id),
@@ -1172,9 +1384,16 @@ export class EdgeHubStore {
     }
   }
 
-  markSyncFailed(uuids: string[], error: string): void {
+  markSyncFailed(uuids: string[], error: string, expectedRevisions?: Map<string, number>): void {
     const now = Date.now();
     for (const uuid of uuids) {
+      // A failure for an older revision must not back off (or stamp an
+      // error on) newer state that arrived while the request was in
+      // flight — that newer revision has not failed anything yet.
+      if (expectedRevisions?.has(uuid)) {
+        const order = this.orderRow(uuid);
+        if (order && Number(order.revision || 1) !== expectedRevisions.get(uuid)) continue;
+      }
       const row = this.db.prepare('SELECT attempts FROM sync_outbox WHERE order_uuid = ?').get(uuid) as { attempts: number } | undefined;
       const attempts = Number(row?.attempts || 0) + 1;
       const backoffMs = Math.min(5 * 60_000, 5_000 * 2 ** Math.min(attempts, 6));
@@ -1249,6 +1468,14 @@ export function deriveEdgeDeviceToken(lanSharedSecret: string): string {
   return crypto.createHmac('sha256', lanSharedSecret).update('zillbill-edge-hub-v1').digest('hex');
 }
 
+/** Timing-safe check of a presented Edge device token. */
+export function verifyEdgeDeviceToken(lanSharedSecret: string, candidate: string): boolean {
+  if (!lanSharedSecret || !candidate) return false;
+  const expected = Buffer.from(deriveEdgeDeviceToken(lanSharedSecret), 'utf8');
+  const presented = Buffer.from(candidate.trim(), 'utf8');
+  return presented.length === expected.length && crypto.timingSafeEqual(presented, expected);
+}
+
 export interface EdgeSyncConfig {
   cloudBaseUrl: string;
   tenantId: string;
@@ -1263,7 +1490,7 @@ export interface EdgeSyncConfig {
 /**
  * Pushes pending local orders to the cloud when internet is back.
  *
- * Cloud contract (cloud lane implements the other side):
+ * Cloud contract (the cloud service implements the other side):
  *   POST {tenant}/api/v1/edge/sync/orders
  *   Headers: Authorization: Bearer <agentToken>, X-Agent-Token: <agentToken>,
  *            x-rektrs-tenant: <tenantId>, Content-Type: application/json
@@ -1272,16 +1499,48 @@ export interface EdgeSyncConfig {
  *     customerName, waiterName,
  *     items: [{ itemId, qty, unitPricePaisa, discountPaisa, note,
  *               seatNo, courseNo, modifiers }],
- *     payments: [{ method, amountPaisa, reference }],
+ *     payments: [{ id, idempotencyKey, method, amountPaisa, reference }],
  *     subtotalPaisa, discountPaisa, serviceChargePaisa, taxPaisa,
- *     totalPaisa, paidPaisa, balancePaisa, createdAt, updatedAt, paidAt } ] }
+ *     totalPaisa, paidPaisa, balancePaisa, createdAt, updatedAt, paidAt,
+ *     revision } ] }
  *   All money integer paisa — the same contract as the LAN API.
- *   Reply 200: { results: [ { uuid, cloudOrderId, cloudNumber } ] }
+ *   `revision` is the monotonic per-order mutation counter; cloud must
+ *   ignore an upsert whose revision is older than the stored one, and
+ *   deduplicate payments by id/idempotencyKey.
+ *   Reply 200: { results: [ { uuid, cloudOrderId, cloudNumber,
+ *     revision? } ] } — when the reply echoes `revision` (or
+ *     ack.revision) it must equal the revision sent, otherwise the
+ *     acknowledgement is incomplete and the order stays pending.
  *     (a bare { cloudOrderId, cloudNumber } for a single order is also accepted)
  *   Cloud MUST upsert by uuid: re-sending the same order (retry, or a later
  *   payment on an already-synced order) updates it, never duplicates it,
  *   and never overwrites a confirmed paid cloud order with older state.
  */
+// Store-level single-flight leases. The per-instance flags below do
+// not stop two worker instances over the same store (agent restart
+// wiring, a second start() path) from running overlapping sync loops
+// that double-send and race each other's ACK handling.
+const syncLeases = new WeakSet<object>();
+const snapshotLeases = new WeakSet<object>();
+
+/** Read a cloud JSON response with a hard size cap. */
+async function readJsonCapped(res: Response, maxBytes: number): Promise<Record<string, unknown>> {
+  if (typeof res.text === 'function') {
+    const text = await res.text().catch(() => '');
+    if (text.length > maxBytes) return {};
+    try {
+      const parsed = JSON.parse(text || '{}') as unknown;
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  }
+  const data = (await res.json().catch(() => ({}))) as unknown;
+  return data && typeof data === 'object' && !Array.isArray(data)
+    ? (data as Record<string, unknown>) : {};
+}
+
 export class EdgeSyncWorker {
   private timer: NodeJS.Timeout | null = null;
   private snapshotTimer: NodeJS.Timeout | null = null;
@@ -1296,12 +1555,16 @@ export class EdgeSyncWorker {
     this.fetchFn = config.fetchImpl ?? globalThis.fetch;
   }
 
-  async syncOnce(): Promise<{ sent: number; error?: string }> {
-    if (this.running) return { sent: 0 };
-    const orders = this.store.pendingSyncOrders(20);
-    if (!orders.length) return { sent: 0 };
+  async syncOnce(): Promise<{ sent: number; error?: string; skipped?: boolean }> {
+    if (this.running || syncLeases.has(this.store)) return { sent: 0, skipped: true };
     this.running = true;
+    syncLeases.add(this.store);
+    let orders: EdgeOrderView[] = [];
+    let sentRevisions = new Map<string, number>();
     try {
+      orders = this.store.pendingSyncOrders(20);
+      if (!orders.length) return { sent: 0 };
+      sentRevisions = new Map(orders.map((o) => [o.uuid, o.revision]));
       const res = await this.fetchFn(`${this.config.cloudBaseUrl.replace(/\/+$/, '')}/api/v1/edge/sync/orders`, {
         method: 'POST',
         headers: {
@@ -1339,9 +1602,14 @@ export class EdgeSyncWorker {
               modifiers: it.modifiers,
             })),
             payments: o.payments.map((pay) => ({
+              id: pay.id,
+              idempotencyKey: pay.idempotencyKey || undefined,
               method: pay.method,
               amountPaisa: pay.amountPaisa,
+              tenderedPaisa: pay.tenderedPaisa ?? undefined,
+              changePaisa: pay.changePaisa ?? undefined,
               reference: pay.reference || undefined,
+              createdAt: pay.createdAt,
             })),
             subtotalPaisa: o.subtotalPaisa,
             discountPaisa: o.discountPaisa,
@@ -1352,7 +1620,7 @@ export class EdgeSyncWorker {
             balancePaisa: o.balancePaisa,
             createdAt: o.createdAt,
             updatedAt: o.updatedAt,
-            revision: Date.parse(o.updatedAt) || undefined,
+            revision: o.revision,
             paidAt: o.status === 'PAID' ? o.updatedAt : undefined,
           })),
         }),
@@ -1360,44 +1628,60 @@ export class EdgeSyncWorker {
       });
       if (!res.ok) {
         const error = `HTTP_${res.status}`;
-        this.store.markSyncFailed(orders.map((o) => o.uuid), error);
+        this.store.markSyncFailed(orders.map((o) => o.uuid), error, sentRevisions);
         return { sent: 0, error };
       }
-      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      const data = await readJsonCapped(res, 1024 * 1024);
       const results = Array.isArray(data.results) ? (data.results as Record<string, unknown>[]) : null;
       let sent = 0;
       if (results) {
+        const seenResults = new Set<string>();
         for (const r of results) {
+          if (!r || typeof r !== 'object') continue;
           const uuid = str(r.uuid ?? r.clientOrderId);
           if (!uuid || !orders.some((o) => o.uuid === uuid)) continue;
-          // P01 ack = poora saboot: error ya incomplete ack par local
-          // copy mehfooz rehti hai, synced nahi mani jati.
+          // A duplicated result entry must not double-count or let a
+          // second, contradictory ACK overwrite the first decision.
+          if (seenResults.has(uuid)) continue;
+          seenResults.add(uuid);
+          // A complete acknowledgement is required: on an error or an
+          // incomplete acknowledgement the local copy is retained and
+          // is not treated as synced.
           const ack = (r.ack && typeof r.ack === 'object' ? r.ack : null) as Record<string, unknown> | null;
           const cloudOrderId = str(r.cloudOrderId ?? r.orderId) || null;
           const cloudNumber = str(r.cloudNumber ?? r.orderNumber) || null;
-          if (r.error || (ack && ack.complete === false) || (!cloudOrderId && !cloudNumber)) {
-            this.store.markSyncFailed([uuid], str(r.error) || 'ACK_INCOMPLETE');
+          const sentOrder = orders.find((o) => o.uuid === uuid)!;
+          // When cloud echoes a revision it must be the revision that
+          // was sent; an ACK for older state does not close this one.
+          const ackRevisionRaw = r.revision ?? ack?.revision;
+          const ackRevision = ackRevisionRaw === undefined ? undefined : Number(ackRevisionRaw);
+          if (r.error || (ack && ack.complete === false) || (!cloudOrderId && !cloudNumber) ||
+              (ackRevision !== undefined && ackRevision !== sentOrder.revision)) {
+            this.store.markSyncFailed([uuid], str(r.error) || 'ACK_INCOMPLETE', sentRevisions);
             continue;
           }
-          const sentOrder = orders.find((o) => o.uuid === uuid);
-          if (this.store.markSynced(uuid, cloudOrderId, cloudNumber, sentOrder?.updatedAt)) sent += 1;
+          if (this.store.markSynced(uuid, cloudOrderId, cloudNumber, sentOrder.updatedAt, sentOrder.revision)) sent += 1;
         }
-        const missing = orders.filter((o) => !results.some((r) => str(r.uuid ?? r.clientOrderId) === o.uuid));
-        if (missing.length) this.store.markSyncFailed(missing.map((o) => o.uuid), 'MISSING_IN_SYNC_RESULTS');
+        const missing = orders.filter((o) => !seenResults.has(o.uuid));
+        if (missing.length) this.store.markSyncFailed(missing.map((o) => o.uuid), 'MISSING_IN_SYNC_RESULTS', sentRevisions);
       } else if (orders.length === 1 && (data.cloudOrderId || data.cloudNumber)) {
-        if (this.store.markSynced(orders[0].uuid, str(data.cloudOrderId) || null, str(data.cloudNumber) || null, orders[0].updatedAt)) sent = 1;
+        const ackRevision = data.revision === undefined ? undefined : Number(data.revision);
+        if (ackRevision !== undefined && ackRevision !== orders[0].revision) {
+          this.store.markSyncFailed([orders[0].uuid], 'ACK_INCOMPLETE', sentRevisions);
+        } else if (this.store.markSynced(orders[0].uuid, str(data.cloudOrderId) || null, str(data.cloudNumber) || null, orders[0].updatedAt, orders[0].revision)) sent = 1;
       } else {
-        this.store.markSyncFailed(orders.map((o) => o.uuid), 'UNEXPECTED_SYNC_RESPONSE');
+        this.store.markSyncFailed(orders.map((o) => o.uuid), 'UNEXPECTED_SYNC_RESPONSE', sentRevisions);
         return { sent: 0, error: 'UNEXPECTED_SYNC_RESPONSE' };
       }
       if (sent) this.config.log?.(`Edge Hub sync: ${sent} local order(s) synced to cloud.`);
       return { sent };
     } catch (err) {
       const error = (err as Error)?.message || 'CLOUD_UNREACHABLE';
-      this.store.markSyncFailed(orders.map((o) => o.uuid), error);
+      this.store.markSyncFailed(orders.map((o) => o.uuid), error, sentRevisions);
       return { sent: 0, error };
     } finally {
       this.running = false;
+      syncLeases.delete(this.store);
     }
   }
 
@@ -1408,8 +1692,9 @@ export class EdgeSyncWorker {
    * the last stored snapshot keeps governing.
    */
   async pullMenuSnapshot(): Promise<{ ok: boolean; items?: number; error?: string }> {
-    if (this.pullingSnapshot) return { ok: false, error: 'IN_PROGRESS' };
+    if (this.pullingSnapshot || snapshotLeases.has(this.store)) return { ok: false, error: 'IN_PROGRESS' };
     this.pullingSnapshot = true;
+    snapshotLeases.add(this.store);
     try {
       const res = await this.fetchFn(
         `${this.config.cloudBaseUrl.replace(/\/+$/, '')}/api/v1/edge/menu-snapshot`,
@@ -1424,7 +1709,7 @@ export class EdgeSyncWorker {
         }
       );
       if (!res.ok) return { ok: false, error: `HTTP_${res.status}` };
-      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      const data = await readJsonCapped(res, 4 * 1024 * 1024);
       const snapshot = (data.snapshot && typeof data.snapshot === 'object'
         ? (data.snapshot as Record<string, unknown>)
         : data);
@@ -1435,6 +1720,7 @@ export class EdgeSyncWorker {
       return { ok: false, error: (err as Error)?.message || 'CLOUD_UNREACHABLE' };
     } finally {
       this.pullingSnapshot = false;
+      snapshotLeases.delete(this.store);
     }
   }
 

@@ -1,12 +1,20 @@
-// GUI design v1.4.2: FULL desktop app window (1280px, saare sections
-// visible, nav) - tray sirf icon/options. Page script syntax, asal logo,
-// printer cards one-click test print. 560px compact dobara nahi aana chahiye.
+// GUI design v1.4.3: full desktop application window (1280 px, all
+// sections visible, with navigation); the tray is only an icon with
+// options. Checks page script syntax, the actual logo and one-click
+// test print on the printer cards. The 560 px compact layout must
+// not return.
 import assert from 'node:assert';
 import { GuiServer } from '../dist/gui.js';
 
 const status = {
-  version: '1.4.2', publisher: 'Rektrs (Private) Limited', running: true,
+  version: '1.4.3', publisher: 'Rektrs (Private) Limited', running: true,
   cloudConnected: true, heartbeatAgeSec: 2, enrolled: true,
+  states: { cloud: 'CONNECTED', edge: 'RUNNING', sync: 'SYNCED',
+    printers: { connected: 0, reconnecting: 0, notConnected: 0, enabled: 0 } },
+  summary: { tone: 'ok', title: 'Connected',
+    detail: 'Cloud connected. Edge Hub running on this computer. Printers 0/0 connected. Sync up to date.',
+    states: { cloud: 'CONNECTED', edge: 'RUNNING', sync: 'SYNCED',
+      printers: { connected: 0, reconnecting: 0, notConnected: 0, enabled: 0 } } },
   stationName: 'Cashier Counter PC', cloudBaseUrl: 'https://example.test',
   lanEndpointUrl: 'http://192.168.1.59:18181', autoStart: true,
   printers: [], setup: { complete: true, message: 'ok' },
@@ -43,15 +51,15 @@ try {
   assert(html.includes('max-width:1240px'), 'full desktop width');
   assert(html.includes('class="topnav"'), 'desktop nav');
   assert(!html.includes('<details'), 'sections collapsed nahi, sab visible');
-  for (const id of ['statusCard','edgeCard','agentCard','printerSettings','enrollCard','deviceCard','jobsCard','logsCard','factCloud'])
+  for (const id of ['statusCard','edgeCard','agentCard','printerSettings','enrollCard','deviceCard','jobsCard','logsCard','factCloud','factEdge','factPrinters','factSync'])
     assert(html.includes('id="'+id+'"'), 'section maujood: '+id);
   const m = html.match(/<script>([\s\S]*)<\/script>/);
   assert(m, 'script mila');
-  new Function(m[1]); // syntax check - quoting bug yahin pakra jata hai
+  new Function(m[1]); // Syntax check: the quoting defect is caught here.
   assert(m[1].includes("testPrint(\\'"), 'test print button quoting sahi');
   assert(m[1].includes('}[c];}); }\nfunction friendlyReason'), 'esc band, friendlyReason top-level (v1.4.0 refresh-girne wala bug)');
 
-  // v1.4.2 audit part 3: truthful status, professional copy, no codes.
+  // v1.4.3 regression: truthful status, professional copy, no internal codes.
   assert(!html.includes('sarayenawab'), 'koi hardcoded tenant URL nahi');
   assert(!html.includes('server jawab'), 'Roman Urdu screen copy nahi');
   assert(html.includes('allPrintersOk'), 'green sirf saare enabled printers connected par');
@@ -61,6 +69,17 @@ try {
   assert(html.includes('Select Automatically &amp; Connect'), 'auto select button hamesha clickable');
   assert(html.includes('Recent Activity'), 'logs ki jagah professional Activity');
   assert(html.includes('your-restaurant.zillbill.com'), 'tenant URL placeholder generic');
+  // Separate status states with hysteresis on screen.
+  assert(html.includes('Edge Hub (local)') && html.includes('Sync to cloud'),
+    'cloud, Edge Hub local, printers and sync are separate tiles');
+  assert(html.includes("'RECONNECTING':'Reconnecting'") && html.includes("'OFFLINE':'Offline"),
+    'cloud Reconnecting and Offline are distinct screen states');
+  assert(html.includes('connectionState') && html.includes("'RECONNECTING':'Reconnecting'"),
+    'printer card shows Reconnecting instead of flashing Not Connected');
+  assert(html.includes('window._statusFailures') && html.includes('_statusFailures>=2'),
+    'one failed status read keeps the last truth; repeated failure reports Not Responding');
+  assert(html.includes('sum.title') && html.includes('sum.detail'),
+    'headline and detail come from the separate-state summary');
   console.log('gui-test PASS');
 } finally {
   await gui2.stop();

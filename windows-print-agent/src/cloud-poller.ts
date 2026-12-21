@@ -1,21 +1,25 @@
 /**
- * Windows Print Agent — Outbound Cloud Poller, Heartbeat Mirror & Queue Drainer
+ * Windows Print Agent — Outbound Cloud Polling, Heartbeat Reporting and Queue Drain
  * Publisher: Rektrs (Private) Limited
  *
  * Outbound HTTPS ONLY (never requires inbound router port-forwarding):
  * - Mirrors live owner-assigned printer slot connection state to the web app via /api/v1/agents/heartbeat.
  * - Claims pending cloud jobs via /api/v1/agents/jobs/claim only for connected printers.
  * - Drains durable disk queue (CLOUD, LOCAL_LAN and Edge Hub KOT jobs)
- *   without burning attempts while no printer is available. Printer
+ *   without consuming retry attempts while no printer is available. Printer
  *   Fallback (default ON): owner slot first, then another available
  *   printer; the job record and log show the actual printer and whether
  *   fallback was used. A possibly-partial (UNKNOWN) write is never
  *   resent in full to another printer.
  * - Syncs offline LOCAL_LAN printed KOTs via /api/v1/agents/jobs/sync-local upon internet reconnect
- *   so cloud dedupe guarantees a KOT never prints twice.
+ *   so cloud deduplication guarantees a KOT never prints twice.
  */
 
 import { DurableDiskQueue } from './disk-queue.js';
+import {
+  PrinterConnectionTracker,
+  type PrinterStatusSnapshot,
+} from './status-state.js';
 import type { AgentDocumentType } from './routing-policy.js';
 import { PrinterTransportManager, PrintWriteError } from './transports.js';
 
@@ -27,14 +31,24 @@ export interface CloudPollerConfig {
   agentToken: string;
   agentVersion: string;
   lanEndpointUrl?: string;
-  /** P06 stable local name + identity for DHCP reservation guidance. */
+  /** Stable local name and identity for DHCP reservation guidance. */
   lanLocalName?: string;
   macAddress?: string;
   dhcpEnabled?: boolean | null;
   fetchImpl?: typeof fetch;
   log?: (message: string) => void;
-  /** Har heartbeat result runtime ko: status sach, jhooti flash nahi. */
+  /** Every heartbeat result is reported to the runtime, which owns
+   *  the cloud status state and its hysteresis. */
   onHeartbeat?: (ok: boolean) => void;
+  /** Optional shared printer-state tracker from the runtime, so the
+   *  heartbeat mirror and the application window report the same
+   *  printer state. Without it the poller tracks state itself. */
+  printerConnectionState?: (
+    slot: string,
+    connected: boolean,
+    disconnectReason: string | null,
+    enabled: boolean,
+  ) => PrinterStatusSnapshot;
 }
 
 export class CloudRelayAndQueueWorker {
@@ -47,25 +61,27 @@ export class CloudRelayAndQueueWorker {
   private draining = false;
   private polling = false;
   /** Generation guard: stop()/start() invalidates in-flight loops so a
-   *  stopped worker (settings save, re-enroll) never resurrects its
+   *  stopped worker (settings save, re-enroll) never revives its
    *  heartbeat timer and keeps reporting Connected with old config. */
   private generation = 0;
   private heartbeatInFlight: Promise<{ ok: boolean; error?: string }> | null = null;
+  private readonly ownPrinterTrackers = new Map<string, PrinterConnectionTracker>();
 
   constructor(config: CloudPollerConfig, queue: DurableDiskQueue, transports: PrinterTransportManager) {
     this.config = config;
     this.queue = queue;
     this.transports = transports;
     const baseFetch = config.fetchImpl ?? globalThis.fetch;
-    // Har cloud call par timeout: atki hui request heartbeat/GUI status
-    // ko hamesha ke liye hang na kare (2026-12-19: GUI Connected stale,
-    // server heartbeat ruk gaya). Timeout par agli retry khud chalegi.
+    // Every cloud call has a timeout: a stuck request must never hang
+    // the heartbeat or the status display (2026-12-19: stale Connected
+    // badge while heartbeats had stopped). The next retry runs itself.
     this.fetchFn = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) =>
       baseFetch(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(8000) })) as typeof fetch;
   }
 
-  /** P06: router gave this PC a new IP — heartbeat must carry the new
-   *  address so waiter terminals follow without owner copy-paste. */
+  /** The router assigned this PC a new IP: the heartbeat must carry
+   *  the new address so waiter terminals follow without manual
+   *  reconfiguration. */
   setLanIdentity(patch: { lanEndpointUrl?: string; lanLocalName?: string; macAddress?: string; dhcpEnabled?: boolean | null }): void {
     if (patch.lanEndpointUrl) this.config.lanEndpointUrl = patch.lanEndpointUrl;
     if (patch.lanLocalName) this.config.lanLocalName = patch.lanLocalName;
@@ -95,22 +111,50 @@ export class CloudRelayAndQueueWorker {
 
   private async sendHeartbeatOnce(): Promise<{ ok: boolean; error?: string }> {
     try {
-      const devices = this.transports.getStatuses().map((s) => ({
-        stableHardwareId: s.stableHardwareId,
-        displayName: s.displayName,
-        transport: s.transport,
-        purpose: s.purpose,
-        bluetoothName: s.bluetoothName,
-        bluetoothAddress: s.bluetoothAddress,
-        comPort: s.comPort,
-        slot: s.slot,
-        connected: s.connected,
-        disconnectReason: s.disconnectReason || undefined,
-      }));
+      const devices = this.transports.getStatuses().map((s) => {
+        // Printer state carries hysteresis: one failed probe while a
+        // reconnect is in progress reports RECONNECTING instead of
+        // flashing the printer offline in the web app, and sustained
+        // failure reports NOT_CONNECTED. The boolean stays true only
+        // inside that short reconnecting grace; connectionState and
+        // rawConnected always carry the exact state alongside it.
+        const slotKey = s.slot || s.stableHardwareId;
+        let snap: PrinterStatusSnapshot;
+        if (this.config.printerConnectionState) {
+          snap = this.config.printerConnectionState(
+            slotKey, s.connected, s.disconnectReason, s.enabled !== false);
+        } else {
+          let tracker = this.ownPrinterTrackers.get(slotKey);
+          if (!tracker) {
+            tracker = new PrinterConnectionTracker();
+            this.ownPrinterTrackers.set(slotKey, tracker);
+          }
+          snap = tracker.note({
+            enabled: s.enabled !== false,
+            connected: s.connected,
+            disconnectReason: s.disconnectReason,
+          });
+        }
+        return {
+          stableHardwareId: s.stableHardwareId,
+          displayName: s.displayName,
+          transport: s.transport,
+          purpose: s.purpose,
+          bluetoothName: s.bluetoothName,
+          bluetoothAddress: s.bluetoothAddress,
+          comPort: s.comPort,
+          slot: s.slot,
+          connected: snap.displayConnected,
+          rawConnected: s.connected,
+          connectionState: snap.state,
+          disconnectReason: s.disconnectReason || undefined,
+        };
+      });
 
       const res = await this.fetchFn(`${this.config.cloudBaseUrl}/api/v1/agents/heartbeat`, {
         method: 'POST',
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(10000), // A slow server response (10-15 s) must not fail every heartbeat
+      // at a short timeout.
         headers: this.headers(),
         body: JSON.stringify({
           lanEndpointUrl: this.config.lanEndpointUrl,
@@ -181,8 +225,9 @@ export class CloudRelayAndQueueWorker {
   }
 
   /**
-   * Polls cloud for 1 eligible job whose locked printer is currently connected,
-   * enqueues it into the durable disk queue (shared dedupe protects against double-print),
+   * Polls the cloud for one eligible job whose locked printer is
+   * currently connected, enqueues it into the durable disk queue
+   * (shared deduplication protects against double-printing),
    * and immediately drains the local disk queue.
    */
   async pollCloudOnce(): Promise<{ claimed: boolean; deduplicated?: boolean }> {
@@ -245,7 +290,8 @@ export class CloudRelayAndQueueWorker {
         return { claimed: true, deduplicated: true };
       }
       if (enq.deduplicated && enq.job.state === 'ACKED') {
-        // Already printed over local Wi-Fi while internet was down — ack cloud immediately WITHOUT printing again!
+        // Already printed over local Wi-Fi while the internet was down:
+        // acknowledge to the cloud immediately without printing again.
         await this.fetchFn(`${this.config.cloudBaseUrl}/api/v1/agents/jobs/${encodeURIComponent(data.job.id)}/ack`, {
           method: 'POST',
           headers: this.headers(),
@@ -264,7 +310,8 @@ export class CloudRelayAndQueueWorker {
    * Drains queued jobs on disk. Each job tries its owner-assigned slot
    * first; with Printer Fallback ON it then tries other available
    * printers (Bill on Bluetooth, KOT on USB included). Jobs with no
-   * available printer are skipped WITHOUT burning attempts. A NOT_SENT
+   * available printer are skipped without consuming retry attempts.
+   * A NOT_SENT
    * failure (nothing printed) requeues with backoff; an UNKNOWN
    * (possibly partial) failure is never resent to another printer.
    */
@@ -305,7 +352,7 @@ export class CloudRelayAndQueueWorker {
           route = this.transports.resolvePrintRoute(job.documentType, job.kitchenId, job.kitchenName);
         }
         if (route.candidates.length === 0) {
-          // Do NOT burn attempts while no printer can take the job!
+          // Do not consume retry attempts while no printer can take the job.
           skippedOffline += 1;
           return;
         }
@@ -314,8 +361,15 @@ export class CloudRelayAndQueueWorker {
         try {
           sending = this.queue.markSending(job.id);
           if (!sending) return;
-          // Record send intent on disk & cloud BEFORE physical transport write
-          this.queue.markSendIntent(job.id);
+          // Record send intent on disk & cloud BEFORE physical transport
+          // write. The claim token ties intent, receipt and failure to
+          // THIS attempt: if the lease was lost and another worker now
+          // owns the job, intent is refused and nothing prints here, so
+          // the same job can never print twice from two drains.
+          if (!this.queue.markSendIntent(job.id, sending.claimToken)) {
+            log(`${jobLabelSafe(job)} claim was lost before printing; another worker owns it, nothing printed here.`);
+            return;
+          }
         } catch (err) {
           // Disk write failed before anything printed: job stays QUEUED
           // (queue transact rolls memory back); other lanes continue.
@@ -351,13 +405,23 @@ export class CloudRelayAndQueueWorker {
               );
             },
           });
-          this.queue.markAcked(job.id, {
+          const acked = this.queue.markAcked(job.id, {
+            claimToken: sending.claimToken,
             preferredSlot: result.preferredSlot,
             printedSlot: result.slot,
             printedPrinter: result.printerLabel,
+            printedDeviceKey: result.printedDeviceKey,
+            printedBluetoothAddress: result.printedBluetoothAddress,
             fallbackUsed: result.fallbackUsed,
             printAttempts: result.attempts,
           });
+          if (!acked) {
+            // Printed on paper but the receipt was refused (claim lost
+            // mid-print): say so loudly instead of pretending the queue
+            // record is settled; the cloud ack below still goes out so
+            // the job is not re-offered for a second print.
+            log(`${jobLabel} printed on ${result.printerLabel} but its queue receipt could not be recorded (claim lost). Verify the paper; do not reprint.`);
+          }
           printed += 1;
           log(
             `${jobLabel} printed on ${result.printerLabel}` +
@@ -388,12 +452,16 @@ export class CloudRelayAndQueueWorker {
           const writeErr = err instanceof PrintWriteError ? err : null;
           const msg = (err as Error)?.message || 'Transport write failed';
           const outcome = writeErr?.outcome ?? 'UNKNOWN';
-          this.queue.markFailedOrUnknown(job.id, msg, {
+          const recorded = this.queue.markFailedOrUnknown(job.id, msg, {
+            claimToken: sending.claimToken,
             outcome,
             preferredSlot: writeErr?.preferredSlot ?? route.preferredSlot,
             fallbackUsed: writeErr?.attempts.some((a) => a.isFallback) ?? false,
             printAttempts: writeErr?.attempts ?? [],
           });
+          if (!recorded) {
+            log(`${jobLabel} failure could not be recorded (claim lost); the worker that owns the job now decides its state.`);
+          }
           failed += 1;
           if (outcome === 'NOT_SENT') {
             log(

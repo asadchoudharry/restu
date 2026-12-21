@@ -1,18 +1,25 @@
 /**
- * ZillBill Print Agent — Connector Health (P05, 2026-12-19)
+ * ZillBill Print Agent — Connector Health
  * Publisher: Rektrs (Private) Limited
  *
- * Connector sakhti: har slot ki halat ek line wajah + guide ke sath.
- * - Bluetooth pair na ho / port na mile / driver claim kare / slot off
- *   ho — wajah screen par saaf, khamoshi se Not Connected nahi.
- * - COM badle to Bluetooth naam se khud dobara pehchan (remap).
- * - Test-print gate: setup tab mukammal jab har ON slot ka test print
- *   usi printer par pass ho (fallback print gate pass nahi karta).
- *   SLOT_OFF wala masla (enroll ho gaya, kuch print nahi) dobara nahi.
+ * Every slot reports one clear reason with guidance instead of a silent
+ * Not Connected state: not paired, paired without a serial port, held
+ * by another driver, or turned off. A Bluetooth slot is identified by
+ * MAC address (the name is a display label only), so when Windows
+ * moves the COM port the slot follows its own printer, and a legacy
+ * name-only slot migrates to the MAC identity on first discovery.
+ * The test-print gate completes setup only when every enabled slot has
+ * passed a test print on its own printer; a fallback print does not
+ * pass the gate.
  */
 import type { AgentPrinterDescriptor, AgentPrinterSlot } from './routing-policy.js';
-import { slotOfPrinter } from './routing-policy.js';
-import { comPortForBluetoothName, type PrinterDiscovery } from './printer-discovery.js';
+import { bluetoothAddressOf, normalizeBluetoothAddress, slotOfPrinter } from './routing-policy.js';
+import {
+  bluetoothDeviceForAddress,
+  comPortForBluetoothAddress,
+  resolveBluetoothDevice,
+  type PrinterDiscovery,
+} from './printer-discovery.js';
 
 export type ConnectorState =
   | 'READY'
@@ -43,10 +50,20 @@ export type TestPrintRecords = Partial<Record<AgentPrinterSlot, TestPrintRecord>
 
 /** Identity of the physical assignment; changing it voids the test pass. */
 export function printerIdentity(printer: AgentPrinterDescriptor): string {
-  const name = (printer.deviceName || printer.bluetoothName || '').trim().toUpperCase();
   if (printer.transport === 'LAN_9100') return `LAN:${printer.lanHost || ''}:${printer.lanPort || 9100}`;
-  if (printer.transport === 'BLUETOOTH') return `BT:${name}`;
+  if (printer.transport === 'BLUETOOTH') {
+    const mac = bluetoothAddressOf(printer);
+    if (mac) return `BT:${mac}`;
+    const name = (printer.deviceName || printer.bluetoothName || '').trim().toUpperCase();
+    return `BT:NAME:${name}`;
+  }
   return `USB:${(printer.comPort || '').toUpperCase()}`;
+}
+
+/** Identity recorded by older name-based versions, for migration only. */
+function legacyPrinterIdentity(printer: AgentPrinterDescriptor): string {
+  const name = (printer.deviceName || printer.bluetoothName || '').trim().toUpperCase();
+  return printer.transport === 'BLUETOOTH' && name ? `BT:${name}` : '';
 }
 
 export function testPassedFor(
@@ -54,11 +71,14 @@ export function testPassedFor(
   records: TestPrintRecords | undefined,
 ): boolean {
   if (!records) return false;
-  const identity = printerIdentity(printer);
+  const identities = new Set([printerIdentity(printer), legacyPrinterIdentity(printer)].filter(Boolean));
   // Same physical printer on several slots (single-printer setup): one
   // passed test print on that printer proves every slot mapped to it,
   // so the owner is not forced to test-print the same printer 3 times.
-  return Object.values(records).some((r) => r?.identity === identity);
+  // A pass recorded under the legacy name identity still counts after
+  // the slot migrates to its MAC address; renaming the same printer
+  // does not void it, because the name is only a display label.
+  return Object.values(records).some((r) => !!r && identities.has(r.identity));
 }
 
 const DRIVER_CLAIMED = /EBUSY|EACCES|EPERM|access is denied|being used by another|in use/i;
@@ -82,36 +102,45 @@ export function connectorHealth(input: {
     };
   }
   if (printer.transport === 'BLUETOOTH') {
-    if (!name) {
+    const mac = bluetoothAddressOf(printer);
+    if (!name && !mac) {
       return {
         slot, state: 'NO_DEVICE', testPassed, action: 'printer-settings',
         guidance: 'No Bluetooth printer is selected for this slot. Select the paired printer by name in Printer Settings.',
       };
     }
     if (discovery) {
-      const paired = discovery.bluetoothDevices.some(
-        (d) => d.name.toUpperCase() === name.toUpperCase(),
-      );
-      if (!paired) {
+      // Identity is the MAC address. A legacy name-only slot matches by
+      // name until discovery migrates it; a same-name printer with a
+      // different MAC address never counts as this slot's printer.
+      const device = mac
+        ? bluetoothDeviceForAddress(discovery, mac)
+        : resolveBluetoothDevice(discovery, {
+          deviceName: name, comPort: printer.comPort,
+        });
+      const displayName = name || device?.name || 'Bluetooth printer';
+      if (!device) {
         return {
           slot, state: 'NOT_PAIRED', testPassed, action: 'bluetooth-settings',
-          guidance: `Printer "${name}" is not paired. Pair it in Windows Bluetooth settings, then press Refresh Devices.`,
+          guidance: `Printer "${displayName}" is not paired. Pair it in Windows Bluetooth settings, then press Refresh Devices.`,
         };
       }
-      if (!comPortForBluetoothName(discovery, name)) {
+      const mappedPort = mac
+        ? comPortForBluetoothAddress(discovery, mac)
+        : device.comPort;
+      if (!mappedPort) {
         return {
           slot, state: 'PAIRED_NO_PORT', testPassed, action: 'bluetooth-settings',
-          guidance: `Printer "${name}" is paired but Windows gave it no serial port. Remove it in Windows Bluetooth settings, pair it again, then press Refresh Devices.`,
+          guidance: `Printer "${displayName}" is paired but Windows gave it no serial port. Remove it in Windows Bluetooth settings, pair it again, then press Refresh Devices.`,
         };
       }
-      const mappedPort = comPortForBluetoothName(discovery, name);
-      if (!connected && mappedPort && (printer.comPort || '').toUpperCase() !== mappedPort
+      if (!connected && (printer.comPort || '').toUpperCase() !== mappedPort
         && !(disconnectReason && DRIVER_CLAIMED.test(disconnectReason))) {
         // Slot still points at an old port (the stale COM4 case): say so
         // plainly instead of "check power and range".
         return {
           slot, state: 'NOT_CONNECTED', testPassed, action: 'refresh-devices',
-          guidance: `Printer "${name}" is paired, but this slot still points at an old connection. Press Refresh Devices and the app will reconnect it by name.`,
+          guidance: `Printer "${displayName}" is paired, but this slot still points at an old connection. Press Refresh Devices and the app will reconnect it automatically.`,
         };
       }
     }
@@ -174,29 +203,64 @@ export function setupGate(slots: ConnectorHealth[]): SetupGate {
 }
 
 /**
- * COM numbers move when Windows re-pairs a Bluetooth printer. The NAME is
- * the identity: remap each Bluetooth slot to the port Windows now gives
- * that name. Returns the printers (copies) and what changed.
+ * COM numbers move when Windows re-pairs a Bluetooth printer. The MAC
+ * address is the identity: each Bluetooth slot follows its own printer
+ * to the port Windows now gives that address, and the display name is
+ * refreshed from discovery. A legacy name-only slot migrates here: it
+ * adopts the MAC address of the one printer its name (or, for a shared
+ * name, its saved port) identifies. An ambiguous same-name slot is
+ * left unchanged rather than guessed onto the wrong printer.
+ * Returns the printers (copies) and what changed, including a pure
+ * identity migration with no port move, so the caller persists it.
  */
 export function remapBluetoothPorts(
   printers: AgentPrinterDescriptor[],
   discovery: PrinterDiscovery,
-): { printers: AgentPrinterDescriptor[]; changes: Array<{ slot: AgentPrinterSlot; name: string; from: string; to: string }> } {
-  const changes: Array<{ slot: AgentPrinterSlot; name: string; from: string; to: string }> = [];
+): {
+  printers: AgentPrinterDescriptor[];
+  changes: Array<{ slot: AgentPrinterSlot; name: string; from: string; to: string; bluetoothAddress: string; migrated: boolean }>;
+} {
+  const changes: Array<{ slot: AgentPrinterSlot; name: string; from: string; to: string; bluetoothAddress: string; migrated: boolean }> = [];
   const out = printers.map((printer) => {
     if (printer.transport !== 'BLUETOOTH') return printer;
-    const name = (printer.deviceName || printer.bluetoothName || '').trim();
-    if (!name) return printer;
-    const port = comPortForBluetoothName(discovery, name);
-    if (!port || port === (printer.comPort || '').toUpperCase()) return printer;
-    const slot = slotOfPrinter(printer) as AgentPrinterSlot;
-    changes.push({ slot, name, from: printer.comPort || '(none)', to: port });
-    return { ...printer, comPort: port };
+    const savedMac = bluetoothAddressOf(printer);
+    const device = resolveBluetoothDevice(discovery, {
+      bluetoothAddress: savedMac,
+      deviceName: printer.deviceName || printer.bluetoothName || '',
+      comPort: printer.comPort,
+    });
+    const mac = normalizeBluetoothAddress(device?.mac) || savedMac;
+    const port = (device?.comPort || '')
+      || (mac ? comPortForBluetoothAddress(discovery, mac) : '');
+    if (!device && !port) return printer;
+    const displayName = device?.name || printer.deviceName || printer.bluetoothName || '';
+    const migrated = !savedMac && !!mac;
+    const next: AgentPrinterDescriptor = {
+      ...printer,
+      deviceName: displayName,
+      bluetoothName: displayName,
+      bluetoothAddress: mac,
+      comPort: port || printer.comPort,
+    };
+    if (next.comPort === printer.comPort && next.bluetoothAddress === printer.bluetoothAddress
+      && next.deviceName === printer.deviceName && next.bluetoothName === printer.bluetoothName) {
+      return printer;
+    }
+    changes.push({
+      slot: slotOfPrinter(printer) as AgentPrinterSlot,
+      name: displayName,
+      from: printer.comPort || '(none)',
+      to: next.comPort || '(none)',
+      bluetoothAddress: mac,
+      migrated,
+    });
+    return next;
   });
   return { printers: out, changes };
 }
 
-/** Professional English for a disconnect reason; internal codes never show. */
+/** Professional English for a disconnect reason; internal codes are
+ *  never displayed. */
 export function humanDisconnectReason(reason: string | null | undefined): string {
   const s = String(reason || '');
   if (!s) return 'no response from the printer';
@@ -218,22 +282,25 @@ export interface BluetoothSetupPlan {
   needed: boolean;
   devices: string[];
   message: string;
-  slots: Array<{ slot: AgentPrinterSlot; enabled: boolean; transport: 'BLUETOOTH'; deviceName: string; comPort: string; kitchenName: string }>;
+  slots: Array<{ slot: AgentPrinterSlot; enabled: boolean; transport: 'BLUETOOTH'; deviceName: string; bluetoothAddress: string; comPort: string; kitchenName: string }>;
 }
 
 /**
- * One-click Bluetooth setup (Assad screenshot 2026-12-21): slots stuck on
- * an old USB COM port while the paired Bluetooth printers are right there.
+ * One-click Bluetooth setup (field case, 2026-12-21): slots stuck on
+ * an old USB COM port while the paired Bluetooth printers are
+ * already available.
  * "Needed" (which also drives the automatic stale-slot repair) is strict:
- * paired Bluetooth printers exist, no enabled slot uses one by name, and
+ * paired Bluetooth printers exist, no enabled slot uses one of them, and
  * NO enabled slot is connected at all. One slot merely being off while
  * another prints must never trigger a repair that reassigns the owner's
  * USB/LAN slots to Bluetooth. The manual button passes no connection
  * state, so the owner can still run setup deliberately at any time.
- * The plan assigns by name: one printer -> every slot (single-printer
- * setup); two or more -> Bill first, Kitchen 1 second, Kitchen 2 third
- * when a third real printer exists. Slots the owner already set to a
- * paired Bluetooth printer by name keep that printer (never swapped),
+ * The plan assigns by MAC address: one printer -> every slot
+ * (single-printer setup); two or more -> Bill first, Kitchen 1 second,
+ * Kitchen 2 third when a third real printer exists. Two printers that
+ * share one display name are still two devices here. Slots the owner
+ * already set to a paired Bluetooth printer keep that exact printer
+ * (matched by MAC address, never swapped),
  * and owner kitchen names are preserved. Owner can change everything
  * afterwards in Printer Settings; nothing is hard-fixed.
  */
@@ -245,49 +312,71 @@ export function planBluetoothSetup(
   const seen = new Set<string>();
   const rank = (n: string) => (/^JP\d/i.test(n) ? 0 : /thermal|pos|receipt/i.test(n) ? 1 : 2);
   const pairedAll = (discovery?.bluetoothDevices || [])
-    .filter((d) => d.comPort && !seen.has(d.comPort) && seen.add(d.comPort))
-    .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
+    .filter((d) => {
+      // One entry per physical printer: MAC address first, port second.
+      const key = normalizeBluetoothAddress(d.mac) || d.comPort;
+      return !!d.comPort && !seen.has(key) && seen.add(key);
+    })
+    .sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name)
+      || String(a.mac || '').localeCompare(String(b.mac || '')));
   // Real POS printers first (JP80M Bill/Kitchen); a third paired device
   // such as "micro-printer" must not take a slot while real printers
   // exist. It is only used when it is the only paired device.
   const realPrinters = pairedAll.filter((d) => rank(d.name) < 2);
   const paired = realPrinters.length ? realPrinters : pairedAll;
-  const devices = paired.map((d) => d.name);
+  // Display labels; a shared name gets its MAC suffix so the two
+  // printers remain distinguishable on screen.
+  const devices = paired.map((d) => {
+    const mac = normalizeBluetoothAddress(d.mac);
+    const shared = paired.filter((x) => x.name.toUpperCase() === d.name.toUpperCase()).length > 1;
+    return shared && mac ? `${d.name} (${mac.slice(-4)})` : d.name;
+  });
   const enabled = printers.filter((p) => p.enabled !== false);
   const nameOf = (p: AgentPrinterDescriptor) => (p.deviceName || p.bluetoothName || '').trim();
-  const usesBluetoothByName = enabled.some(
-    (p) => p.transport === 'BLUETOOTH'
-      && devices.some((n) => n.toUpperCase() === nameOf(p).toUpperCase()),
+  const usesPairedBluetooth = enabled.some(
+    (p) => p.transport === 'BLUETOOTH' && !!resolveBluetoothDevice(
+      discovery as PrinterDiscovery,
+      { bluetoothAddress: bluetoothAddressOf(p), deviceName: nameOf(p), comPort: p.comPort },
+    ) && paired.some((d) => {
+      const mac = normalizeBluetoothAddress(d.mac);
+      const slotMac = bluetoothAddressOf(p);
+      return slotMac ? mac === slotMac : d.name.toUpperCase() === nameOf(p).toUpperCase();
+    }),
   );
   const anyConnected = enabled.some((p) => {
     const slot = slotOfPrinter(p);
     return slot ? connectedBySlot[slot] === true : false;
   });
-  const needed = paired.length > 0 && enabled.length > 0 && !usesBluetoothByName && !anyConnected;
+  const needed = paired.length > 0 && enabled.length > 0 && !usesPairedBluetooth && !anyConnected;
 
   const bySlot = new Map<AgentPrinterSlot, AgentPrinterDescriptor>();
   for (const p of printers) {
     const slot = slotOfPrinter(p);
     if (slot && !bySlot.has(slot)) bySlot.set(slot, p);
   }
-  const mk = (slot: AgentPrinterSlot, dev: { name: string; comPort: string } | null, on: boolean) => ({
+  const mk = (slot: AgentPrinterSlot, dev: { name: string; comPort: string; mac?: string } | null, on: boolean) => ({
     slot, enabled: on, transport: 'BLUETOOTH' as const,
-    deviceName: dev?.name || '', comPort: dev?.comPort || '',
+    deviceName: dev?.name || '', bluetoothAddress: normalizeBluetoothAddress(dev?.mac),
+    comPort: dev?.comPort || '',
     kitchenName: slot === 'BILL' ? '' : ((bySlot.get(slot)?.kitchenName || '').trim() || (slot === 'KOT1' ? 'Kitchen 1' : 'Kitchen 2')),
   });
 
   let slots: BluetoothSetupPlan['slots'];
   if (paired.length === 1) {
-    // Single-printer sahulat: the one printer serves all three slots.
+    // Single-printer setup: the one printer serves all three slots.
     slots = [mk('BILL', paired[0], true), mk('KOT1', paired[0], true), mk('KOT2', paired[0], true)];
   } else {
     const pool = [...paired];
-    const assigned = new Map<AgentPrinterSlot, { name: string; comPort: string }>();
-    // Preserve owner assignments that already name a paired printer.
+    const assigned = new Map<AgentPrinterSlot, { name: string; comPort: string; mac?: string }>();
+    // Preserve owner assignments: match the exact printer by MAC
+    // address, falling back to the legacy name/port resolution.
     for (const slot of ['BILL', 'KOT1', 'KOT2'] as AgentPrinterSlot[]) {
       const p = bySlot.get(slot);
       if (!p || p.enabled === false || p.transport !== 'BLUETOOTH') continue;
-      const dev = paired.find((d) => d.name.toUpperCase() === nameOf(p).toUpperCase());
+      const resolved = discovery ? resolveBluetoothDevice(discovery, {
+        bluetoothAddress: bluetoothAddressOf(p), deviceName: nameOf(p), comPort: p.comPort,
+      }) : undefined;
+      const dev = resolved && paired.includes(resolved) ? resolved : undefined;
       if (dev) {
         assigned.set(slot, dev);
         const i = pool.indexOf(dev);
@@ -306,7 +395,7 @@ export function planBluetoothSetup(
   return {
     needed, devices, slots,
     message: needed
-      ? `${devices.length} paired Bluetooth printer${devices.length === 1 ? '' : 's'} found (${devices.join(', ')}), but the slots are still set to an old connection. Press "Set Up Bluetooth Printers" and the app will assign them by name.`
+      ? `${devices.length} paired Bluetooth printer${devices.length === 1 ? '' : 's'} found (${devices.join(', ')}), but the slots are still set to an old connection. Press "Set Up Bluetooth Printers" and the app will assign them automatically.`
       : '',
   };
 }

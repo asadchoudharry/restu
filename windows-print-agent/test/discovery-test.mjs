@@ -1,10 +1,11 @@
 /**
- * Printer discovery v1.2.5 test — owner order 2026-12-19:
- * teen slots hamesha (Bill / Kitchen 1 / Kitchen 2), system se asal
- * ports fetch, paired Bluetooth NAAM se dropdown, COM likhna nahi.
+ * Printer discovery tests (v1.2.5, requirement dated 2026-12-19):
+ * three slots are always present (Bill / Kitchen 1 / Kitchen 2),
+ * actual ports are fetched from the system, paired Bluetooth
+ * printers appear in the dropdown by name, and no COM port is typed.
  */
 import fs from 'node:fs';
-import { parsePrinterDiscovery, comPortForBluetoothName } from '../dist/printer-discovery.js';
+import { parsePrinterDiscovery, comPortForBluetoothName, comPortForBluetoothAddress, resolveBluetoothDevice } from '../dist/printer-discovery.js';
 import { resolveEnrollPrinters, normalizePrinterSlots } from '../dist/index.js';
 
 let checks = 0;
@@ -14,8 +15,9 @@ function ok(cond, label, extra = '') {
   console.log(`ok ${checks} - ${label}`);
 }
 
-/* Windows jaisi raw list: 2 paired BT printers, adapter/service noise,
-   1 USB serial, BT serial ports registry PortName ke sath. */
+/* Raw Windows-style list: two paired Bluetooth printers, adapter and
+   service entries, one USB serial port, and Bluetooth serial ports
+   with registry PortName values. */
 const d = parsePrinterDiscovery({
   bluetooth: [
     { FriendlyName: 'Intel(R) Wireless Bluetooth(R)', Status: 'OK', InstanceId: 'USB\\VID_8087&PID_0AAA\\1' },
@@ -40,7 +42,8 @@ ok(d.comPorts.map((x) => x.port).join(',') === 'COM3,COM5,COM6',
 ok(d.comPorts.find((x) => x.port === 'COM3').kind === 'USB', 'USB port alag pehchana');
 ok(d.comPorts.find((x) => x.port === 'COM5').bluetoothName === 'JP80M_A6CF', 'BT port par printer naam');
 
-/* Ek BT printer, port par naam nahi: phir bhi naam select = connect. */
+/* One Bluetooth printer with no name on the port: selecting the name
+   still connects. */
 const one = parsePrinterDiscovery({
   bluetooth: [{ FriendlyName: 'JP80M_02DC', Status: 'OK', InstanceId: 'BTHENUM\\DEV_112233445566\\8&1' }],
   ports: [{ FriendlyName: 'Standard Serial over Bluetooth link (COM7)', Status: 'OK', InstanceId: 'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}\\8&9', PortName: 'COM7' }],
@@ -48,15 +51,17 @@ const one = parsePrinterDiscovery({
 });
 ok(comPortForBluetoothName(one, 'JP80M_02DC') === 'COM7', 'ek paired printer: naam se khud map');
 
-/* Teen slots hamesha, purani 2-slot config se bhi. */
+/* Three slots are always present, including from an old two-slot
+   configuration. */
 const slots = normalizePrinterSlots([
   { stableHardwareId: 'a', displayName: 'Bill', transport: 'COM', purpose: 'BILL_DOCUMENT', slot: 'BILL', enabled: true, comPort: 'COM3' },
   { stableHardwareId: 'b', displayName: 'KOT', transport: 'BLUETOOTH', purpose: 'KOT_KITCHEN_1', slot: 'KOT1', enabled: true, comPort: 'COM5' },
 ]);
 ok(slots.map((x) => x.slot).join(',') === 'BILL,KOT1,KOT2', 'Kitchen 2 slot hamesha banta hai');
 
-/* Enrollment: teen slots, explicit naam/COM aur auto (is machine par
-   discovery khali hai to auto slots disabled, enroll nahi rukta). */
+/* Enrollment: three slots, explicit name/COM and automatic selection
+   (on this machine discovery is empty, so automatic slots are
+   disabled and enrollment is not blocked). */
 const explicit = await resolveEnrollPrinters({
   slots: JSON.stringify([
     { slot: 'BILL', enabled: true, transport: 'USB', comPort: 'COM3' },
@@ -73,7 +78,7 @@ ok(auto.length === 3, 'Select Automatically par bhi teen slots');
 const legacy = await resolveEnrollPrinters({ usbCom: 'COM3', kotCom: 'COM5', kot2Com: 'COM6' });
 ok(legacy.length === 3 && legacy[2].comPort === 'COM6', 'purana rasta bhi Kitchen 2 samet');
 
-/* GUI source markers: naam dropdown, select-par-connect, COM typing nahi. */
+/* GUI source markers: name dropdown, select-to-connect, no COM typing. */
 const gui = fs.readFileSync(new URL('../src/gui.ts', import.meta.url), 'utf8');
 ok(gui.includes('enSlot-KOT2') && gui.includes('Kitchen 2 KOT Printer'), 'GUI enrollment mein Kitchen 2 slot');
 ok(gui.includes('Paired Bluetooth Printer (choose by name)'), 'GUI Bluetooth naam dropdown');
@@ -82,8 +87,8 @@ ok(gui.includes('slotDeviceSelected') && gui.includes("post('/api/reconnect'"), 
 ok(!gui.includes('list="comPorts"') && !gui.includes('khud likhen, misal COM3'), 'COM haath se likhne wala field khatam');
 ok(!gui.includes("for(var i=1;i<=16;i++)"), 'jaali COM1..COM16 list khatam');
 
-/* Asal GUI page ka script syntax-check (quoting bug se saare button
-   dead ho jane wali ghalti dobara na ho) + devices endpoint. */
+/* Syntax-check the actual GUI page script (so the quoting defect that
+   disabled every button cannot recur) and check the devices endpoint. */
 const { GuiServer } = await import('../dist/gui.js');
 const ctl = {
   status: async () => ({}), reconnect: async () => ({ ok: true, message: '' }),
@@ -104,10 +109,11 @@ const dev = await (await fetch('http://127.0.0.1:18298/api/devices', {
 ok(dev.bluetoothDevices.length === 2 && dev.comPorts.length === 3, 'devices endpoint paired naam + asal ports deta hai');
 await guiServer.stop();
 
-/* 2026-12-21 screenshot case: PnP sirf "Generic Access Profile" nodes
-   deta hai (teen devices), asal naam JP80M registry BTHPORT mein hain,
-   SPP ports service-GUID InstanceId ke sath. Dropdown mein JP80M naam
-   aane chahiyein, GAP kabhi nahi, port map naam se. */
+/* Field case (2026-12-21): PnP returns only "Generic Access Profile"
+   nodes (three devices); the actual JP80M names are in the registry
+   BTHPORT key and the SPP ports carry service-GUID InstanceIds. The
+   dropdown must show the JP80M names, never GAP entries, and ports
+   are mapped by name. */
 const gap = parsePrinterDiscovery({
   bluetooth: [
     { FriendlyName: 'Generic Access Profile', Status: 'OK', InstanceId: 'BTHENUM\\{00001800-0000-1000-8000-00805F9B34FB}_VID&0001000F_PID&1200\\7&1&0&AABBCCDDEE01_C00000000' },
@@ -133,8 +139,8 @@ ok(comPortForBluetoothName(gap, 'JP80M_02DC') === 'COM5' && comPortForBluetoothN
   'JP80M naam se sahi COM port map, dono alag');
 
 
-/* v1.4.2 audit: do printer ek hi naam "JP80M" — MAC se alag port,
-   dono ko pehla port nahi milna chahiye. */
+/* v1.4.3 regression: two printers share the name "JP80M"; ports are
+   separated by MAC address and both must not receive the first port. */
 const sameName = parsePrinterDiscovery({
   bluetooth: [
     { FriendlyName: 'JP80M', Status: 'OK', InstanceId: 'BTHENUM\\DEV_AABBCCDDEE01\\8&1' },
@@ -150,8 +156,9 @@ ok(sameName.bluetoothDevices.length === 2
   && sameName.bluetoothDevices.map((x) => x.comPort).sort().join(',') === 'COM5,COM6',
   'ek naam ke do JP80M: MAC se alag alag port, ek port dono ko nahi', JSON.stringify(sameName.bluetoothDevices));
 
-/* Purani pairing ka bacha hua port (doosra MAC) naye device ko map
-   nahi hona chahiye — warna PAIRED_NO_PORT guidance chhup jati hai. */
+/* A leftover port from an old pairing (a different MAC address) must
+   not be mapped to the new device, or the PAIRED_NO_PORT guidance
+   would be hidden. */
 const stalePort = parsePrinterDiscovery({
   bluetooth: [{ FriendlyName: 'JP80M_02DC', Status: 'OK', InstanceId: 'BTHENUM\\DEV_AABBCCDDEE01\\8&1' }],
   ports: [{ FriendlyName: 'Standard Serial over Bluetooth link (COM8)', Status: 'OK', InstanceId: 'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0002\\7&1&0&999999999999_C00000000', PortName: 'COM8' }],
@@ -159,7 +166,8 @@ const stalePort = parsePrinterDiscovery({
 });
 ok(stalePort.bluetoothDevices[0].comPort === '', 'doosre MAC wala purana port map nahi hua, paired-no-port sach raha');
 
-/* PnP naam-only node + registry MAC entry = ek hi dropdown entry. */
+/* A PnP name-only node plus a registry MAC entry produce one
+   dropdown entry. */
 const dup = parsePrinterDiscovery({
   bluetooth: [{ FriendlyName: 'JP80M_02DC', Status: 'OK', InstanceId: 'BTHENUM\\SOMETHING\\8&1' }],
   btRegistry: [{ Mac: 'aabbccddee01', Name: 'JP80M_02DC\0' }],
@@ -178,5 +186,37 @@ const usbDup = parsePrinterDiscovery({
 });
 ok(usbDup.usbPrinters.join(',') === 'XP-80C', 'USB printer duplicate dropdown entry nahi');
 ok(usbDup.bluetoothDevices.some((x) => x.name === 'Shahid Printer'), 'naam mein hid substring wala printer noise nahi');
+
+
+/* MAC address is the primary identity: the shared name resolves to
+   nothing on its own, each address resolves to its own port, and a
+   legacy name-only slot migrates only when it is unambiguous. */
+ok(comPortForBluetoothAddress(sameName, 'AA:BB:CC:DD:EE:01') === 'COM5'
+  && comPortForBluetoothAddress(sameName, 'aabbccddee02') === 'COM6',
+  'each MAC address resolves to its own COM port');
+ok(comPortForBluetoothName(sameName, 'JP80M') === '',
+  'a shared display name never guesses between two printers');
+ok(resolveBluetoothDevice(sameName, { bluetoothAddress: 'AABBCCDDEE02', deviceName: 'JP80M', comPort: 'COM5' })?.comPort === 'COM6',
+  'MAC identity outranks a stale saved port and the shared name');
+ok(resolveBluetoothDevice(sameName, { deviceName: 'JP80M' }) === undefined,
+  'ambiguous legacy name-only slot does not migrate by guessing');
+ok(resolveBluetoothDevice(sameName, { deviceName: 'JP80M', comPort: 'COM6' })?.mac === 'AABBCCDDEE02',
+  'legacy same-name slot migrates through its saved port to that MAC address');
+ok(resolveBluetoothDevice(d, { deviceName: 'JP80M_A6CF', comPort: 'COM6' })?.mac === 'AABBCCDDEE01',
+  'unique legacy name migrates to its MAC address even on a stale port');
+
+/* Enrollment keeps two same-name printers on separate slots by MAC. */
+const sameNameSlots = await resolveEnrollPrinters({
+  slots: JSON.stringify([
+    { slot: 'BILL', enabled: true, transport: 'BLUETOOTH', comPort: 'COM5', deviceName: 'JP80M', bluetoothAddress: 'AABBCCDDEE01' },
+    { slot: 'KOT1', enabled: true, transport: 'BLUETOOTH', comPort: 'COM6', deviceName: 'JP80M', bluetoothAddress: 'AABBCCDDEE02' },
+    { slot: 'KOT2', enabled: false, transport: 'BLUETOOTH', comPort: '', deviceName: '' },
+  ]),
+});
+ok(sameNameSlots[0].bluetoothAddress === 'AABBCCDDEE01' && sameNameSlots[1].bluetoothAddress === 'AABBCCDDEE02'
+  && sameNameSlots[0].comPort !== sameNameSlots[1].comPort,
+  'same-name printers enrol on separate slots with separate MAC identities');
+ok(gui.includes('bluetoothAddress') && gui.includes('bluetoothLabel'),
+  'GUI slot options carry the MAC identity and disambiguate shared names');
 
 console.log(`\nDiscovery test PASS (${checks} checks)`);

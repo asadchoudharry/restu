@@ -1,6 +1,7 @@
 /**
- * P05 connector sakhti test — pairing wajah+guide, COM naam se remap,
- * test-print gate, sync PowerShell delete.
+ * Connector strictness tests: pairing reason and guidance, COM
+ * remapping by Bluetooth name, the test-print gate, and removal of
+ * synchronous PowerShell calls.
  */
 import fs from 'node:fs';
 import { connectorHealth, remapBluetoothPorts, setupGate, printerIdentity, planBluetoothSetup, humanDisconnectReason, testPassedFor } from '../dist/connector-health.js';
@@ -29,7 +30,7 @@ const noPort = parsePrinterDiscovery({
   ports: [], printers: [], comPorts: [],
 });
 
-// Pairing hatao -> wajah + guide button
+// Pairing removed: reason and guidance button are shown.
 let h = connectorHealth({ printer: kot1, connected: false, disconnectReason: 'PORT_UNAVAILABLE:COM5', discovery: unpaired });
 ok(h.state === 'NOT_PAIRED' && /not paired/.test(h.guidance) && h.action === 'bluetooth-settings',
   'pairing nahi to wajah + Bluetooth Settings guide', JSON.stringify(h));
@@ -40,7 +41,7 @@ ok(h.state === 'DRIVER_CLAIMED' && /holding this printer/.test(h.guidance), 'dri
 h = connectorHealth({ printer: { ...kot1, enabled: false }, connected: false, disconnectReason: 'SLOT_OFF', discovery: paired });
 ok(h.state === 'SLOT_OFF' && /slot is off/.test(h.guidance), 'SLOT_OFF khamosh nahi, wajah ke sath');
 
-// COM badlo -> naam se khud pehchan
+// COM port changed: the printer is re-identified by name.
 const remapped = remapBluetoothPorts([kot1], paired);
 ok(remapped.printers[0].comPort === 'COM9' && remapped.changes[0].from === 'COM5',
   'COM5 se COM9 naam se khud remap', JSON.stringify(remapped.changes));
@@ -54,14 +55,18 @@ ok(!gate.complete && /not complete/.test(gate.message), 'gate band jab tak test 
 const records = { KOT1: { identity: printerIdentity(remapped.printers[0]), at: new Date().toISOString() } };
 h = connectorHealth({ printer: remapped.printers[0], connected: true, disconnectReason: null, discovery: paired, testRecords: records });
 ok(h.state === 'READY' && setupGate([h]).complete, 'apne printer par test pass = setup mukammal');
-// Device badla to pass void
-const changed = { ...remapped.printers[0], deviceName: 'JP80M_NEW', bluetoothName: 'JP80M_NEW' };
+// The MAC address is the identity and the name is display only:
+// renaming the same printer keeps the pass, another printer voids it.
+const renamed = { ...remapped.printers[0], deviceName: 'JP80M_NEW', bluetoothName: 'JP80M_NEW' };
+h = connectorHealth({ printer: renamed, connected: true, disconnectReason: null, discovery: null, testRecords: records });
+ok(h.state === 'READY', 'renaming the same MAC printer keeps the test pass');
+const changed = { ...remapped.printers[0], bluetoothAddress: 'AABBCCDDEE99' };
 h = connectorHealth({ printer: changed, connected: true, disconnectReason: null, discovery: null, testRecords: records });
-ok(h.state === 'TEST_PRINT_PENDING', 'printer badla to purana test pass void');
+ok(h.state === 'TEST_PRINT_PENDING', 'a different MAC printer voids the old test pass');
 gate = setupGate([connectorHealth({ printer: { ...kot1, enabled: false }, connected: false, disconnectReason: 'SLOT_OFF', discovery: paired })]);
 ok(!gate.complete && /no printer slot is on/.test(gate.message), 'koi slot ON nahi = setup mukammal nahi (SLOT_OFF masla band)');
 
-// Sync PowerShell delete, GUI banner maujood
+// Synchronous PowerShell calls removed; GUI banner present.
 const indexSrc = fs.readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
 ok(!/execFileSync\(|spawnSync\(/.test(indexSrc), 'sync PowerShell code delete, sab async');
 const guiSrc = fs.readFileSync(new URL('../src/gui.ts', import.meta.url), 'utf8');
@@ -81,8 +86,9 @@ ok(html.includes('setupBanner'), 'GUI page script syntax theek, banner render ho
 await srv.stop();
 
 
-// 2026-12-21 screenshot: teeno slots purani USB COM4, dono JP80M paired
-// Connected + teesra micro-printer. Plan Bill=02DC Kitchen=A6CF, K2 off.
+// Field case (2026-12-21): all three slots on the old USB COM4, both
+// JP80M printers paired and connected, plus a third micro-printer.
+// The plan assigns Bill=02DC and Kitchen=A6CF, with Kitchen 2 off.
 const stale = ['BILL','KOT1','KOT2'].map((slot) => ({
   stableHardwareId: 'slot-'+slot.toLowerCase(), displayName: slot, transport: 'COM',
   purpose: slot === 'BILL' ? 'BILL' : 'KOT', slot, enabled: true, deviceName: '', bluetoothName: '', comPort: 'COM4',
@@ -114,13 +120,14 @@ ok(indexSrc.includes('setup-bluetooth-printers') && indexSrc.includes('Stale pri
   'auto-repair + one-click action dono maujood');
 
 
-/* v1.4.2 audit: ek slot connected ho to auto-repair NAHI — owner ki
-   USB/LAN assignment Bluetooth se clobber nahi honi chahiye. */
+/* v1.4.3 regression: if any slot is connected, auto-repair must not
+   run; the owner's USB/LAN assignment must not be overwritten with
+   Bluetooth assignments. */
 plan = planBluetoothSetup(stale, twoBt, { BILL: true, KOT1: false, KOT2: false });
 ok(!plan.needed, 'Bill connected, Kitchen band: auto-repair nahi chalta, owner assignment mehfooz');
 
-/* Owner ne Bill=A6CF Kitchen=02DC set kiya ho to one-click plan swap
-   nahi karta, kitchen naam bhi preserve. */
+/* If the owner set Bill=A6CF and Kitchen=02DC, the one-click plan
+   must not swap them, and kitchen names are preserved. */
 const ownerSet = [
   { stableHardwareId: 'slot-bill', displayName: 'Bill', transport: 'BLUETOOTH', purpose: 'BILL', slot: 'BILL', enabled: true, deviceName: 'JP80M_A6CF', bluetoothName: 'JP80M_A6CF', comPort: 'COM6', kitchenName: '' },
   { stableHardwareId: 'slot-kot1', displayName: 'K1', transport: 'BLUETOOTH', purpose: 'KOT', slot: 'KOT1', enabled: true, deviceName: 'JP80M_02DC', bluetoothName: 'JP80M_02DC', comPort: 'COM5', kitchenName: 'Tandoor' },
@@ -131,7 +138,7 @@ ok(plan.slots[0].deviceName === 'JP80M_A6CF' && plan.slots[1].deviceName === 'JP
   && plan.slots[1].kitchenName === 'Tandoor' && plan.slots[2].enabled === false,
   'one-click plan owner assignment swap nahi karta, kitchen naam preserve', JSON.stringify(plan.slots));
 
-/* Single Bluetooth printer: teeno slots usi par (sahulat). */
+/* Single Bluetooth printer: all three slots use it (convenience). */
 const oneBt = parsePrinterDiscovery({
   bluetooth: [{ FriendlyName: 'JP80M_02DC', Status: 'OK', InstanceId: 'BTHENUM\\DEV_AABBCCDDEE01\\8&1' }],
   ports: [{ FriendlyName: 'Standard Serial over Bluetooth link (COM5)', Status: 'OK', InstanceId: 'BTHENUM\\DEV_AABBCCDDEE01\\8&3', PortName: 'COM5' }],
@@ -141,7 +148,7 @@ plan = planBluetoothSetup(stale, oneBt, { BILL: false, KOT1: false, KOT2: false 
 ok(plan.needed && plan.slots.every((x) => x.enabled && x.deviceName === 'JP80M_02DC'),
   'single printer teeno slots map sahulat barqarar');
 
-/* Teen asal JP printer hon to Kitchen 2 ko teesra milta hai. */
+/* With three actual JP printers, Kitchen 2 receives the third. */
 const threeBt = parsePrinterDiscovery({
   bluetooth: ['JP80M_02DC', 'JP80M_A6CF', 'JP80M_K2'].map((n, i) => ({ FriendlyName: n, Status: 'OK', InstanceId: `BTHENUM\\DEV_AABBCCDDEE0${i + 1}\\8&1` })),
   ports: [5, 6, 7].map((c, i) => ({ FriendlyName: `Standard Serial over Bluetooth link (COM${c})`, Status: 'OK', InstanceId: `BTHENUM\\DEV_AABBCCDDEE0${i + 1}\\8&3`, PortName: `COM${c}` })),
@@ -150,11 +157,12 @@ const threeBt = parsePrinterDiscovery({
 plan = planBluetoothSetup(stale, threeBt, { BILL: false, KOT1: false, KOT2: false });
 ok(plan.slots[2].enabled && plan.slots[2].deviceName === 'JP80M_K2', 'teesra asal printer Kitchen 2 ko mila');
 
-/* Single printer teeno slots: ek test print sab slots ke liye kaafi. */
+/* Single printer on all three slots: one test print covers every slot. */
 const singleRec = { BILL: { identity: printerIdentity({ ...kot1, slot: 'BILL' }), at: new Date().toISOString() } };
 ok(testPassedFor(kot1, singleRec), 'ek hi printer par test pass doosre slot par bhi mana gaya');
 
-/* Slot purane COM par atka ho to wajah saaf, power/range ka jhoota mashwara nahi. */
+/* A slot stuck on an old COM port reports that reason clearly, with
+   no misleading power or range advice. */
 h = connectorHealth({ printer: kot1, connected: false, disconnectReason: 'PORT_UNAVAILABLE:COM5', discovery: paired });
 ok(h.state === 'NOT_CONNECTED' && /old connection/.test(h.guidance), 'stale COM slot: wajah saaf, Refresh se naam par reconnect', JSON.stringify(h));
 
