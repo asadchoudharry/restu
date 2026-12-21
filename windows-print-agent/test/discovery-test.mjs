@@ -219,4 +219,46 @@ ok(sameNameSlots[0].bluetoothAddress === 'AABBCCDDEE01' && sameNameSlots[1].blue
 ok(gui.includes('bluetoothAddress') && gui.includes('bluetoothLabel'),
   'GUI slot options carry the MAC identity and disambiguate shared names');
 
+/* Field case (2026-12-21, v1.5.0): Windows Bluetooth settings showed
+   COM5 outgoing for JP80M_A6CF and COM6 outgoing for JP80M_02DC, but
+   both printers were disconnected, so their SPP port nodes were
+   installed yet not present. A present-only query hid both ports and
+   the app reported "paired but no serial port". The SPP node
+   InstanceId carries the service GUID, not the MAC address; the
+   address arrives as a device property. Both ports must map by MAC
+   address, while stale non-present leftovers stay hidden. */
+const fieldPorts = parsePrinterDiscovery({
+  bluetooth: [
+    { FriendlyName: 'JP80M_02DC', Status: 'Unknown', InstanceId: 'BTHENUM\\DEV_86677AB302DC\\8&1' },
+    { FriendlyName: 'JP80M_A6CF', Status: 'Unknown', InstanceId: 'BTHENUM\\DEV_86677ADAA6CF\\8&2' },
+  ],
+  ports: [
+    { FriendlyName: 'Standard Serial over Bluetooth link (COM5)', Status: 'Unknown', InstanceId: 'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0000\\8&3', PortName: 'COM5', BluetoothAddress: '86677ADAA6CF', Present: false },
+    { FriendlyName: 'Standard Serial over Bluetooth link (COM6)', Status: 'Unknown', InstanceId: 'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0000\\8&4', PortName: 'COM6', BluetoothAddress: '86677AB302DC', Present: false },
+    { FriendlyName: 'Standard Serial over Bluetooth link (COM9)', Status: 'Unknown', InstanceId: 'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0000\\8&5', PortName: 'COM9', BluetoothAddress: '999999999999', Present: false },
+    { FriendlyName: 'USB Serial Port (COM10)', Status: 'Unknown', InstanceId: 'USB\\VID_1A86&PID_7523\\1', PortName: 'COM10', Present: false },
+  ],
+  comPorts: ['COM5', 'COM6'],
+});
+ok(comPortForBluetoothName(fieldPorts, 'JP80M_A6CF') === 'COM5',
+  'disconnected Kitchen printer maps to its outgoing COM5 by MAC address');
+ok(comPortForBluetoothName(fieldPorts, 'JP80M_02DC') === 'COM6',
+  'disconnected Bill printer maps to its outgoing COM6 by MAC address');
+ok(!fieldPorts.comPorts.some((p) => p.port === 'COM9' || p.port === 'COM10'),
+  'stale non-present leftovers with no paired owner stay hidden',
+  JSON.stringify(fieldPorts.comPorts));
+ok(fieldPorts.comPorts.find((p) => p.port === 'COM5').kind === 'BLUETOOTH'
+  && fieldPorts.comPorts.find((p) => p.port === 'COM5').bluetoothName === 'JP80M_A6CF',
+  'non-present SPP port keeps Bluetooth kind and printer name');
+
+/* The parent device node also carries the MAC identity when the
+   address property is unavailable. */
+const parentMapped = parsePrinterDiscovery({
+  bluetooth: [{ FriendlyName: 'JP80M_02DC', Status: 'Unknown', InstanceId: 'BTHENUM\\DEV_86677AB302DC\\8&1' }],
+  ports: [{ FriendlyName: 'Standard Serial over Bluetooth link (COM6)', Status: 'Unknown', InstanceId: 'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0000\\8&4', PortName: 'COM6', Parent: 'BTHENUM\\DEV_86677AB302DC\\8&1', Present: false }],
+  comPorts: ['COM6'],
+});
+ok(comPortForBluetoothName(parentMapped, 'JP80M_02DC') === 'COM6',
+  'parent DEV node identifies the disconnected SPP port');
+
 console.log(`\nDiscovery test PASS (${checks} checks)`);

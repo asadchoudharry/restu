@@ -49,6 +49,13 @@ interface RawPnp {
   Class?: string;
   InstanceId?: string;
   PortName?: string;
+  /** DEVPKEY_Bluetooth_DeviceAddress of the port node (12 hex digits). */
+  BluetoothAddress?: string;
+  /** DEVPKEY_Device_Parent instance id (the DEV_<MAC> device node). */
+  Parent?: string;
+  /** PnP present flag; a disconnected Bluetooth SPP port is installed
+   *  but not present, and opening its COM port starts the link. */
+  Present?: boolean;
 }
 
 // Service/profile nodes are NOT devices: a paired printer also creates
@@ -144,7 +151,28 @@ export function parsePrinterDiscovery(raw: {
     const instanceId = String(d.InstanceId || '');
     const friendlyName = String(d.FriendlyName || '').trim();
     const isBt = /^BTHENUM/i.test(instanceId) || /bluetooth/i.test(friendlyName);
-    const mac = macOf(instanceId);
+    // A real SPP port node carries the service GUID in its InstanceId,
+    // not the device MAC address. The MAC identity comes from the
+    // DEVPKEY_Bluetooth_DeviceAddress property, or from the parent
+    // DEV_<MAC> device node; the InstanceId is only a fallback.
+    const mac = normalizeBluetoothAddress(d.BluetoothAddress)
+      || macOf(String(d.Parent || ''))
+      || macOf(instanceId);
+    // Field case (2026-12-21): Windows showed COM5 (JP80M_A6CF) and
+    // COM6 (JP80M_02DC) as outgoing ports in Bluetooth settings, but
+    // both printers were disconnected, so their SPP port nodes were
+    // installed yet not present and a present-only query hid them.
+    // The app then reported "paired but no serial port" for printers
+    // that had a port. A non-present Bluetooth port whose MAC address
+    // belongs to a paired device is the real outgoing assignment:
+    // opening that COM port is what starts the Bluetooth link. A
+    // non-present port with no paired owner is a stale leftover from
+    // a removed pairing or an unplugged adapter and stays hidden.
+    if (d.Present === false) {
+      const pairedOwner = isBt && mac && mac !== '000000000000'
+        && [...pairedByMac.values()].some((dev) => dev.mac === mac);
+      if (!pairedOwner) continue;
+    }
     let bluetoothName = '';
     const isIncomingBtPort = isBt && mac === '000000000000';
     if (isBt && !isIncomingBtPort) {
@@ -155,6 +183,10 @@ export function parsePrinterDiscovery(raw: {
         .find((dev) => friendlyName.toUpperCase().includes(dev.name.toUpperCase()));
       bluetoothName = byMac?.name || byName?.name || '';
     }
+    // A present entry for the same COM number wins over a
+    // non-present duplicate; the live node is the truth.
+    const existingPort = portMap.get(port);
+    if (existingPort && d.Present === false && existingPort.status === 'OK') continue;
     portMap.set(port, {
       port,
       friendlyName: friendlyName || port,
@@ -214,7 +246,15 @@ export function parsePrinterDiscovery(raw: {
 
 const PS_SCRIPT = [
   "$bt=@(Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | Select-Object FriendlyName,Status,Class,InstanceId)",
-  "$ports=@(Get-PnpDevice -PresentOnly -Class Ports -ErrorAction SilentlyContinue | ForEach-Object { $pn=''; try { $pn=[string](Get-ItemProperty -Path ('HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\'+$_.InstanceId+'\\Device Parameters') -Name PortName -ErrorAction Stop).PortName } catch {}; [pscustomobject]@{FriendlyName=$_.FriendlyName;Status=$_.Status;Class=$_.Class;InstanceId=$_.InstanceId;PortName=$pn} })",
+  // No -PresentOnly here: a disconnected Bluetooth printer's SPP port
+  // node is installed but not present, and hiding it made the app
+  // report "paired but no serial port" while Windows Bluetooth
+  // settings showed the outgoing COM port. The parser keeps a
+  // non-present port only when its Bluetooth address belongs to a
+  // paired device, so stale leftovers stay hidden. The SPP node
+  // InstanceId carries the service GUID, not the device MAC address,
+  // so the address and parent device node are read as properties.
+  "$ports=@(Get-PnpDevice -Class Ports -ErrorAction SilentlyContinue | ForEach-Object { $pn=''; try { $pn=[string](Get-ItemProperty -Path ('HKLM:\\SYSTEM\\CurrentControlSet\\Enum\\'+$_.InstanceId+'\\Device Parameters') -Name PortName -ErrorAction Stop).PortName } catch {}; $ba=''; try { $v=(Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Bluetooth_DeviceAddress' -ErrorAction Stop).Data; if ($v -is [byte[]]) { $ba=($v | ForEach-Object { $_.ToString('X2') }) -join '' } elseif ($v) { $ba=[string]$v } } catch {}; $par=''; try { $par=[string](Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName 'DEVPKEY_Device_Parent' -ErrorAction Stop).Data } catch {}; [pscustomobject]@{FriendlyName=$_.FriendlyName;Status=$_.Status;Class=$_.Class;InstanceId=$_.InstanceId;PortName=$pn;BluetoothAddress=$ba;Parent=$par;Present=[bool]$_.Present} })",
   "$printers=@(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.Class -eq 'Printer' -or $_.InstanceId -like 'USBPRINT*' } | Select-Object FriendlyName,Status,Class,InstanceId)",
   "$com=@([System.IO.Ports.SerialPort]::GetPortNames())",
   // BTHPORT Name is REG_BINARY (UTF-8 bytes) on most builds but can be a

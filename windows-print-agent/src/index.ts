@@ -69,6 +69,7 @@ import {
   planBluetoothSetup,
   printerIdentity,
   remapBluetoothPorts,
+  restoreBluetoothIdentity,
   setupGate,
   type ConnectorHealth,
   type TestPrintRecords,
@@ -106,7 +107,7 @@ export const AGENT_PUBLISHER = 'Rektrs (Private) Limited';
 /** Release version. package.json is the single source of truth: the
  *  installer derives its version and default exe path from it, and
  *  the update test fails if this constant drifts from package.json. */
-export const AGENT_VERSION = '1.5.0';
+export const AGENT_VERSION = '1.5.2';
 
 export interface StoredAgentConfig {
   cloudBaseUrl: string;
@@ -566,9 +567,17 @@ export function normalizePrinterSlots(printers: AgentPrinterDescriptor[]): Agent
   return (['BILL', 'KOT1', 'KOT2'] as AgentPrinterSlot[]).map((slot) => {
     const existing = bySlot.get(slot);
     if (existing) {
+      // A saved slot that still carries a Bluetooth MAC or Bluetooth
+      // name IS a Bluetooth assignment, even if an older save flipped
+      // its transport to USB/COM. Never let that flip erase the
+      // owner's assignment (v1.5.0 field screenshot: all slots USB).
+      const btIdentity = normalizeBluetoothAddress(existing.bluetoothAddress)
+        || (existing.bluetoothName || '').trim();
       return {
         ...existing,
-        bluetoothAddress: existing.transport === 'BLUETOOTH'
+        transport: btIdentity && existing.transport !== 'LAN_9100'
+          ? 'BLUETOOTH' as AgentTransportType : existing.transport,
+        bluetoothAddress: btIdentity
           ? normalizeBluetoothAddress(existing.bluetoothAddress) : '',
         stableHardwareId: `slot-${slot.toLowerCase()}`,
         displayName: SLOT_TITLES[slot],
@@ -595,7 +604,9 @@ function deviceLabel(printer: AgentPrinterDescriptor): string {
   if (printer.enabled === false) return 'Not set / turned off';
   if (printer.transport === 'LAN_9100') return `Network printer (${printer.lanHost || 'address not set'})`;
   if (printer.transport === 'BLUETOOTH') return printer.bluetoothName || printer.deviceName || 'Bluetooth printer';
-  return 'USB printer';
+  // Status truth: a named printer is shown by its name, never
+  // relabelled as a generic USB printer.
+  return printer.deviceName || 'USB printer';
 }
 
 class AgentRuntime implements GuiController {
@@ -732,7 +743,18 @@ class AgentRuntime implements GuiController {
     try {
       const discovery = await discoverPrinters(true);
       this.lastDiscovery = discovery;
-      const current = normalizePrinterSlots(this.config.printers);
+      // Preserve the owner assignment: slots flipped to USB while
+      // still carrying Bluetooth identity (or pointing at a Bluetooth
+      // serial port) return to Bluetooth before any other repair.
+      const restored = restoreBluetoothIdentity(
+        normalizePrinterSlots(this.config.printers), discovery);
+      const current = restored.printers;
+      if (restored.changes.length) {
+        this.config.printers = current;
+        this.persistConfig();
+        for (const printer of current) this.transports.registerPrinter(printer);
+        log(`Printer assignment restored to Bluetooth: ${restored.changes.map((c) => `${c.slot}=${c.name}`).join(', ')}.`);
+      }
       // Stale-slot auto-repair (2026-12-21): slots stuck on an old USB
       // COM port, paired Bluetooth printers connected in Windows, no
       // slot using them by name, nothing connected -> assign by name
@@ -1261,7 +1283,7 @@ bindHost: config.lanBindHost, port: config.lanPort || 18181,
       ok: !!st?.connected,
       message: st?.connected
         ? `${SLOT_TITLES[slot]} (${deviceLabel(printer)}) is connected.`
-        : `${SLOT_TITLES[slot]} (${deviceLabel(printer)}) is not connected — ${humanDisconnectReason(st?.disconnectReason)}. Check power, range and the saved connection. It will keep retrying automatically.`,
+        : `${SLOT_TITLES[slot]} (${deviceLabel(printer)}) is not connected — ${humanDisconnectReason(st?.disconnectReason)}. Check power and range, disconnect the printer from any laptop, phone or browser that may be holding it, and restart the printer. It will keep retrying automatically.`,
     };
   }
 
@@ -1384,7 +1406,7 @@ bindHost: config.lanBindHost, port: config.lanPort || 18181,
     for (const slot of ['BILL', 'KOT1', 'KOT2'] as AgentPrinterSlot[]) {
       const row = parsed.find((r) => String(r.slot) === slot) || {};
       const transportRaw = String(row.transport || (slot === 'BILL' ? 'USB' : 'BLUETOOTH')).toUpperCase();
-      const transport = (transportRaw === 'USB' ? 'COM' : transportRaw) as AgentTransportType;
+      let transport = (transportRaw === 'USB' ? 'COM' : transportRaw) as AgentTransportType;
       if (!transports.includes(transport)) {
         return { ok: false, message: `${SLOT_TITLES[slot]}: choose USB, Bluetooth or LAN.` };
       }
@@ -1392,6 +1414,16 @@ bindHost: config.lanBindHost, port: config.lanPort || 18181,
       let bluetoothAddress = normalizeBluetoothAddress(String(row.bluetoothAddress || ''));
       let comPort = String(row.comPort || '').trim().toUpperCase();
       const enabled = row.enabled === true || row.enabled === 'true';
+      // Preserve the owner assignment: a form whose transport fell
+      // back to USB while the slot still carries its Bluetooth
+      // name/MAC must not wipe the Bluetooth identity on save. An
+      // explicit USB device selection clears the name in the window,
+      // so a surviving name/MAC means Bluetooth. (v1.5.0 field
+      // screenshot: every slot flipped to "USB printer".)
+      if (transport === 'COM' && (bluetoothAddress
+        || (deviceName && resolveBluetoothDevice(discovery, { deviceName, comPort })))) {
+        transport = 'BLUETOOTH';
+      }
       if (transport === 'BLUETOOTH') {
         // The MAC address is the slot identity; the name is display
         // only and the COM port is resolved from the address. A legacy

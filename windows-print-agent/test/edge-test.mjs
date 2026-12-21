@@ -272,7 +272,7 @@ try {
 
   const guiToken = fs.readFileSync(path.join(dataDir, 'gui-token.txt'), 'utf8').trim();
   const guiStatus = await (await fetch(`http://127.0.0.1:${GUI_PORT}/api/status`, { headers: { 'x-zb-gui-token': guiToken } })).json();
-  ok(guiStatus.version === '1.5.0' && guiStatus.settings.printerFallbackEnabled === true && guiStatus.edge.available && guiStatus.edge.localOrders === 2
+  ok(guiStatus.version === '1.5.2' && guiStatus.settings.printerFallbackEnabled === true && guiStatus.edge.available && guiStatus.edge.localOrders === 2
     && !!guiStatus.edge.lastSyncAt && guiStatus.edge.lanAddress.includes(String(LAN_PORT))
     && guiStatus.edge.deviceToken === EDGE_TOKEN,
     'GUI Edge Hub status + device token copy ke liye', JSON.stringify({ ...guiStatus.edge, deviceToken: '<redacted>' }));

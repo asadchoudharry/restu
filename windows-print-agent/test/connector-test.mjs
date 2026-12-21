@@ -4,7 +4,7 @@
  * synchronous PowerShell calls.
  */
 import fs from 'node:fs';
-import { connectorHealth, remapBluetoothPorts, setupGate, printerIdentity, planBluetoothSetup, humanDisconnectReason, testPassedFor } from '../dist/connector-health.js';
+import { connectorHealth, remapBluetoothPorts, restoreBluetoothIdentity, setupGate, printerIdentity, planBluetoothSetup, humanDisconnectReason, testPassedFor } from '../dist/connector-health.js';
 import { parsePrinterDiscovery } from '../dist/printer-discovery.js';
 
 let checks = 0;
@@ -181,5 +181,37 @@ ok(offSlot.state === 'SLOT_OFF' && offSlot.testPassed === false, 'off slot par t
 const billDown = connectorHealth({ printer: { ...kot1, slot: 'BILL', deviceName: 'JP80M_02DC', bluetoothName: 'JP80M_02DC' }, connected: false, disconnectReason: null, discovery: noPort });
 gate = setupGate([billDown, kitchenReady, offSlot]);
 ok(!gate.complete && /1 printer slot still/.test(gate.message), 'setup count sirf asal pending slot ginay', gate.message);
+
+/* Field screenshot 2026-12-21 18:23 v1.5.0: teeno slots "USB printer"
+   Not connected, 0/3, halanke assignment Bluetooth thi (Bill
+   JP80M_02DC no serial port, Kitchen JP80M_A6CF, Kitchen 2 off).
+   USB par flip hue slots apni Bluetooth identity par wapas ayen,
+   enabled/kitchen preserve ho, asal USB slot na chhue. */
+const flippedDiscovery = parsePrinterDiscovery({
+  bluetooth: [
+    { FriendlyName: 'JP80M_02DC', Status: 'OK', InstanceId: 'BTHENUM\\DEV_AABBCCDDEE02\\8&1' },
+    { FriendlyName: 'JP80M_A6CF', Status: 'OK', InstanceId: 'BTHENUM\\DEV_AABBCCDDEE01\\8&1' },
+  ],
+  ports: [
+    { FriendlyName: 'Standard Serial over Bluetooth link (COM9)', Status: 'OK', InstanceId: 'BTHENUM\\DEV_AABBCCDDEE01\\8&3', PortName: 'COM9' },
+    { FriendlyName: 'USB Serial Port (COM4)', Status: 'OK', InstanceId: 'USB\\VID_1234&PID_5678\\1', PortName: 'COM4' },
+  ],
+  printers: [], comPorts: ['COM4', 'COM9'],
+});
+const flipped = [
+  { stableHardwareId: 'slot-bill', displayName: 'Bill Printer', transport: 'COM', purpose: 'BILL', slot: 'BILL', enabled: true, deviceName: 'JP80M_02DC', bluetoothName: '', bluetoothAddress: '', comPort: '', kitchenName: '' },
+  { stableHardwareId: 'slot-kot1', displayName: 'Kitchen 1 KOT Printer', transport: 'COM', purpose: 'KOT', slot: 'KOT1', enabled: true, deviceName: '', bluetoothName: '', bluetoothAddress: '', comPort: 'COM9', kitchenName: 'Kitchen 1' },
+  { stableHardwareId: 'slot-kot2', displayName: 'Kitchen 2 KOT Printer', transport: 'COM', purpose: 'KOT', slot: 'KOT2', enabled: false, deviceName: '', bluetoothName: '', bluetoothAddress: '', comPort: 'COM4', kitchenName: 'Kitchen 2' },
+];
+const restoredSlots = restoreBluetoothIdentity(flipped, flippedDiscovery);
+ok(restoredSlots.printers[0].transport === 'BLUETOOTH' && restoredSlots.printers[0].deviceName === 'JP80M_02DC' && restoredSlots.printers[0].enabled === true,
+  'Bill USB flip se Bluetooth JP80M_02DC wapas, enabled preserve', JSON.stringify(restoredSlots.printers[0]));
+ok(restoredSlots.printers[1].transport === 'BLUETOOTH' && restoredSlots.printers[1].deviceName === 'JP80M_A6CF' && restoredSlots.printers[1].kitchenName === 'Kitchen 1',
+  'Kitchen Bluetooth port se JP80M_A6CF identity wapas', JSON.stringify(restoredSlots.printers[1]));
+ok(restoredSlots.printers[2].transport === 'COM' && restoredSlots.printers[2].enabled === false,
+  'asal USB off slot nahi chhua, off preserve', JSON.stringify(restoredSlots.printers[2]));
+const billRestoredHealth = connectorHealth({ printer: restoredSlots.printers[0], connected: false, disconnectReason: 'EBUSY', discovery: flippedDiscovery });
+ok(billRestoredHealth.state === 'PAIRED_NO_PORT' && /JP80M_02DC/.test(billRestoredHealth.guidance),
+  'restored Bill par sach guidance: paired, no serial port', JSON.stringify(billRestoredHealth));
 
 console.log(`\nConnector P05 test PASS (${checks} checks)`);

@@ -489,6 +489,9 @@ function normalizeSlots(slots){
     var out={}; for(var k in def) out[k]=(found[k]===undefined||found[k]===null||found[k]==='')?def[k]:found[k];
     out.enabled=!!found.enabled;
     if(found.transport) out.transport=found.transport==='COM'?'USB':found.transport;
+    // A slot carrying a Bluetooth address is a Bluetooth assignment;
+    // the editor must never present (or save) it as USB.
+    if(found.bluetoothAddress && out.transport==='USB') out.transport='BLUETOOTH';
     return out;
   });
 }

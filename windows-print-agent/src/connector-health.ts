@@ -166,7 +166,9 @@ export function connectorHealth(input: {
   if (!connected) {
     return {
       slot, state: 'NOT_CONNECTED', testPassed, action: 'refresh-devices',
-      guidance: 'Printer is not answering. Check power and range, then press Connect / Reconnect.',
+      guidance: printer.transport === 'BLUETOOTH'
+        ? 'Printer is not answering. Check power and range, disconnect it from any laptop, phone or browser that may be holding it, restart the printer, then press Connect / Reconnect.'
+        : 'Printer is not answering. Check power and range, then press Connect / Reconnect.',
     };
   }
   if (!testPassed) {
@@ -261,6 +263,55 @@ export function remapBluetoothPorts(
       bluetoothAddress: mac,
       migrated,
     });
+    return next;
+  });
+  return { printers: out, changes };
+}
+
+/**
+ * Field case 2026-12-21 (v1.5.0 screenshot): all three slots showed
+ * "USB printer" although the owner assignment was Bluetooth
+ * (Bill JP80M_02DC, Kitchen JP80M_A6CF, Kitchen 2 off). A settings
+ * save whose form transport had fallen back to USB kept the hidden
+ * Bluetooth name/MAC but wiped the transport identity, so the cards
+ * lied and every slot reported a driver-held USB port. Restore the
+ * Bluetooth identity whenever the evidence is unambiguous: the slot
+ * still carries a Bluetooth MAC/name, or its saved COM port is a
+ * Bluetooth serial port belonging to a paired device. Enabled state
+ * and kitchen names are preserved exactly; a genuine USB slot (no
+ * Bluetooth identity, non-Bluetooth port) is never touched.
+ */
+export function restoreBluetoothIdentity(
+  printers: AgentPrinterDescriptor[],
+  discovery: PrinterDiscovery | null,
+): { printers: AgentPrinterDescriptor[]; changes: Array<{ slot: AgentPrinterSlot; name: string }> } {
+  const changes: Array<{ slot: AgentPrinterSlot; name: string }> = [];
+  const out = printers.map((printer) => {
+    if (printer.transport === 'BLUETOOTH' || printer.transport === 'LAN_9100') return printer;
+    const mac = bluetoothAddressOf(printer);
+    const name = (printer.bluetoothName || printer.deviceName || '').trim();
+    const port = (printer.comPort || '').toUpperCase();
+    const btPort = discovery?.comPorts.find(
+      (p) => p.port === port && p.kind === 'BLUETOOTH' && p.mac !== '000000000000',
+    );
+    const device = discovery ? resolveBluetoothDevice(discovery, {
+      bluetoothAddress: mac || btPort?.mac || '',
+      deviceName: name || btPort?.bluetoothName || '',
+      comPort: port,
+    }) : undefined;
+    if (!mac && !name && !btPort) return printer;
+    if (!device && !mac && !printer.bluetoothName && !btPort) return printer;
+    const displayName = device?.name || name || btPort?.bluetoothName || '';
+    const next: AgentPrinterDescriptor = {
+      ...printer,
+      transport: 'BLUETOOTH',
+      deviceName: displayName,
+      bluetoothName: displayName,
+      bluetoothAddress: normalizeBluetoothAddress(device?.mac) || mac
+        || normalizeBluetoothAddress(btPort?.mac),
+      comPort: device?.comPort || port,
+    };
+    changes.push({ slot: slotOfPrinter(printer) as AgentPrinterSlot, name: displayName });
     return next;
   });
   return { printers: out, changes };
