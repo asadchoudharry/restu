@@ -1,11 +1,10 @@
-# ZillBill Print Agent Watchdog v1.4.8 - Windows 10, PowerShell 5.1
+# ZillBill Print Agent Watchdog v1.5.0 - Windows 10, PowerShell 5.1
 # Background only: restarts the agent service if it died. It NEVER opens the
 # application window. The window opens only when the owner double-clicks the
 # desktop shortcut or the tray icon.
-# Hamesha connected (v1.4.8): watchdog kabhi haar nahi manta. Pehle
-# 5 restarts/hour ke baad ruk jata tha aur Edge Hub band rehta tha;
-# ab zyada restarts par sirf raftaar kam hoti hai (10 minute gap),
-# band kabhi nahi hota.
+# Always connected (v1.5.0): the watchdog never gives up. It previously
+# stopped after 5 restarts per hour and the Edge Hub stayed down; now
+# repeated restarts only slow down (10-minute gap) and never stop.
 $ErrorActionPreference = 'SilentlyContinue'
 $InstallDir = Join-Path $env:ProgramFiles 'ZillBillPrintAgent'
 $TargetExe = Join-Path $InstallDir 'zillbill-print-agent.exe'
@@ -22,8 +21,8 @@ function Write-WatchdogLog($msg) {
 
 if (-not (Test-Path $TargetExe)) { exit 0 }
 
-# Tray Quit: owner ne khud band kiya hai to watchdog dobara na uthaye.
-# Desktop shortcut / Restart se agent chalega aur flag khud saaf ho jayega.
+# Tray Quit: if the owner stopped the agent deliberately, the watchdog
+# must not restart it. Starting from the shortcut clears the flag.
 if (Test-Path (Join-Path $DataDir 'agent-quit.txt')) { exit 0 }
 
 # Only the installed exe counts. A stray old copy elsewhere is not the agent.
@@ -31,8 +30,8 @@ $running = Get-CimInstance Win32_Process -Filter "Name='zillbill-print-agent.exe
   Where-Object { $_.ExecutablePath -eq $TargetExe }
 
 if ($running) {
-  # Process zinda hai lekin hang ho sakta hai (GUI page/heartbeat band).
-  # Local GUI port probe karo: jawab aye (401 bhi) to healthy hai.
+  # The process may be alive but hung (GUI page and heartbeat down).
+  # Probe the local GUI port: any response, including 401, is healthy.
   $healthy = $false
   try {
     $req = [System.Net.WebRequest]::Create('http://127.0.0.1:18182/')

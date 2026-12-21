@@ -216,6 +216,7 @@ export class LocalLanIntakeServer {
   private readonly seenNonces = new Map<string, number>();
   private readonly rateLimiter: LanRateLimiter;
   private server: http.Server | null = null;
+  private loopbackServer: http.Server | null = null;
   private tlsServer: https.Server | null = null;
 
   constructor(config: LanServerConfig, queue: DurableDiskQueue, transports: PrinterTransportManager) {
@@ -820,14 +821,15 @@ export class LocalLanIntakeServer {
       const addr = this.server.address();
       if (addr && typeof addr === 'object') return { host: addr.address, port: addr.port };
     }
-    this.server = http.createServer((req, res) => {
+    const handler = (req: IncomingMessage, res: ServerResponse) => {
       void this.handleRequest(req, res).catch(() => {
         // A handler error must still produce a response, not leave the
       // waiter phone socket hanging.
         try { this.sendJson(res, 500, { error: 'LAN_INTERNAL_ERROR', message: 'Local hub error. Try again.' }); }
         catch { try { res.destroy(); } catch { /* already gone */ } }
       });
-    });
+    };
+    this.server = http.createServer(handler);
     // Slow or stalled LAN clients must not hold sockets open indefinitely.
     this.server.requestTimeout = 30_000;
     this.server.headersTimeout = 15_000;
@@ -843,6 +845,22 @@ export class LocalLanIntakeServer {
         }
       });
     });
+    // The cashier opens the local app on this PC as 127.0.0.1; binding
+    // only the LAN address refused that while status said running.
+    // Same handler and auth on loopback; never a wider bind.
+    if (this.config.bindHost !== '127.0.0.1' && !this.loopbackServer) {
+      const loopback = http.createServer(handler);
+      loopback.requestTimeout = 30_000;
+      loopback.headersTimeout = 15_000;
+      loopback.maxConnections = 50;
+      await new Promise<void>((resolve) => {
+        loopback.once('error', () => resolve());
+        loopback.listen(this.config.port, '127.0.0.1', () => {
+          this.loopbackServer = loopback;
+          resolve();
+        });
+      });
+    }
     if (this.config.tls && !this.tlsServer) {
       // Same handler, same auth — HTTPS is transport only. A bad
       // provisioned certificate must not stop LAN HTTP ordering.
@@ -862,6 +880,17 @@ export class LocalLanIntakeServer {
     return bound;
   }
 
+  /** True only while the HTTP server is actually accepting connections. */
+  isListening(): boolean {
+    return Boolean(this.server?.listening);
+  }
+
+  loopbackListening(): boolean {
+    return this.config.bindHost === '127.0.0.1'
+      ? Boolean(this.server?.listening)
+      : Boolean(this.loopbackServer?.listening);
+  }
+
   httpsActive(): boolean {
     return Boolean(this.tlsServer);
   }
@@ -876,6 +905,14 @@ export class LocalLanIntakeServer {
       await new Promise<void>((resolve) => {
         tls.close(() => resolve());
         (tls as unknown as { closeAllConnections?: () => void }).closeAllConnections?.();
+      });
+    }
+    if (this.loopbackServer) {
+      const loopback = this.loopbackServer;
+      this.loopbackServer = null;
+      await new Promise<void>((resolve) => {
+        loopback.close(() => resolve());
+        (loopback as unknown as { closeAllConnections?: () => void }).closeAllConnections?.();
       });
     }
     if (!this.server) return;

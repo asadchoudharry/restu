@@ -96,8 +96,10 @@ export function connectorHealth(input: {
   const name = (printer.deviceName || printer.bluetoothName || '').trim();
 
   if (printer.enabled === false) {
+    // An off slot never shows a test-print pass: the check mark belongs
+    // to an enabled slot that proved its own printer.
     return {
-      slot, state: 'SLOT_OFF', testPassed, action: 'printer-settings',
+      slot, state: 'SLOT_OFF', testPassed: false, action: 'printer-settings',
       guidance: 'This slot is off. Turn it on in Printer Settings and select a printer, then run a test print.',
     };
   }
@@ -109,7 +111,12 @@ export function connectorHealth(input: {
         guidance: 'No Bluetooth printer is selected for this slot. Select the paired printer by name in Printer Settings.',
       };
     }
-    if (discovery) {
+    if (discovery && !connected) {
+      // A live connection is the truth: discovery can lag behind it
+      // (paired device listed without its serial port while the slot
+      // is printing), and a connected slot must never carry a
+      // "no serial port" warning. Discovery guidance is only for a
+      // slot that is not connected.
       // Identity is the MAC address. A legacy name-only slot matches by
       // name until discovery migrates it; a same-name printer with a
       // different MAC address never counts as this slot's printer.

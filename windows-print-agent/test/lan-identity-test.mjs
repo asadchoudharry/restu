@@ -105,14 +105,20 @@ const health = await new Promise((resolve, reject) => {
 ok(health.status === 200 && JSON.parse(health.body).ok === true, 'HTTPS par wahi app jawab deta hai');
 const httpHealth = await (await fetch(`http://127.0.0.1:${bound.port}/local/health`)).json();
 ok(httpHealth.ok === true, 'HTTP LAN rasta barqarar (cert na ho to bhi)');
+ok(server.isListening() && server.loopbackListening(), 'listening truth: server chal raha hai to hi running');
+const appRes = await fetch(`http://127.0.0.1:${bound.port}/app`);
+ok(appRes.status === 200, '127.0.0.1 par local app khulta hai (refused nahi)');
 await server.stop();
-ok(!server.httpsActive(), 'stop par HTTPS bhi band');
+ok(!server.httpsActive() && !server.isListening(), 'stop par HTTPS + HTTP band, running claim khatam');
+const lanSrc = fs.readFileSync(new URL('../src/lan-server.ts', import.meta.url), 'utf8');
+ok(/loopback\.listen\(this\.config\.port, '127\.0\.0\.1'/.test(lanSrc),
+  'LAN bind ke sath loopback listener bhi (cashier PC par 127.0.0.1 refused nahi)');
 
 // GUI warnings + version
 const gui = fs.readFileSync(new URL('../src/gui.ts', import.meta.url), 'utf8');
 ok(/Stable local name/.test(gui) && /guest Wi-Fi/.test(gui) && /Never port-forward 18181 or 9100/.test(gui), 'GUI mein naam + guest/isolation/port-forward warning');
 const index = fs.readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8');
-ok(/AGENT_VERSION = '1\.4\.8'/.test(index) && /watchLanIp/.test(index) && /MdnsResponder/.test(index), 'version 1.4.8 + IP watch + mDNS wiring');
+ok(/AGENT_VERSION = '1\.5\.0'/.test(index) && /watchLanIp/.test(index) && /MdnsResponder/.test(index), 'version 1.5.0 + IP watch + mDNS wiring');
 ok(!/self-signed|generate.*cert/i.test(index.replace(/No self-signed[^\n]*/g, '')), 'self-signed cert nahi banaya jata');
 
 console.log(`\nP06 lan-identity: ${checks} checks PASS`);

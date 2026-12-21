@@ -1,4 +1,4 @@
-# ZillBill Print Agent - Windows 10 Installer v1.4.8 - Desktop Application
+# ZillBill Print Agent - Windows 10 Installer v1.5.0 - Desktop Application
 # Publisher: Rektrs (Private) Limited | Windows PowerShell 5.1 compatible.
 $ErrorActionPreference = 'Stop'
 
@@ -56,7 +56,7 @@ try {
   $ver = ''
   if (Test-Path $verOut) { $ver = (Get-Content $verOut -Raw).Trim() }
   if ($proc.ExitCode -ne 0) { throw "exit code $($proc.ExitCode) : $ver" }
-  if ($ver -notmatch 'ZillBill Print Agent v1.4.8') { throw "unexpected version output: $ver" }
+  if ($ver -notmatch 'ZillBill Print Agent v1.5.0') { throw "unexpected version output: $ver" }
   Write-Host "Exe OK: $ver"
 } catch {
   Write-Host ''
@@ -78,7 +78,7 @@ $cleanupScript = Join-Path $PSScriptRoot 'Cleanup-Old-ZillBill-Agent.ps1'
 if (-not (Test-Path $cleanupScript)) { Fail 'Missing Cleanup-Old-ZillBill-Agent.ps1. Extract the whole zip first, then run Install.bat.' }
 # Dot-sourcing binds the cleanup script's param() block in this scope;
 # pass explicit values and restore installer paths afterwards so its
-# empty parameter defaults can never overwrite them (v1.4.8 field
+# empty parameter defaults can never overwrite them (v1.5.0 field
 # failure: $DataDir became an empty string and New-Item failed).
 $savedInstallDir = $InstallDir
 $savedDataDir = $DataDir

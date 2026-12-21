@@ -699,7 +699,7 @@ async function refresh(){
         +(p.guidance&&p.connectorState!=='READY'?'<div class="pmeta" style="font-weight:600;color:var(--amb)">'+esc(friendlyText(p.guidance))+'</div>':'')
         +'</div>'
         +'<div class="pactions"><span class="pstate '+(p.connected?'on':'off')+'"'+(p.connectionState==='RECONNECTING'?' style="align-self:center;margin-right:4px;color:var(--amb)"':' style="align-self:center;margin-right:4px"')+'>'+st+'</span>'
-        +'<button class="lime" onclick="testPrint(\\''+p.role+'\\',this)">Test Print'+(p.testPassed?' \u2713':'')+'</button>'
+        +'<button class="lime" onclick="testPrint(\\''+p.role+'\\',this)">Test Print'+(p.testPassed&&p.connectorState!=='SLOT_OFF'?' \u2713':'')+'</button>'
         +'<button class="ghost" onclick="reconnect(\\''+p.role+'\\',this)">Reconnect</button></div></div>';
     }).join('');
     window._lastSlots=s.settings.slots;

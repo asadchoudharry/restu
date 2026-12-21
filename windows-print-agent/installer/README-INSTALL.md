@@ -1,4 +1,4 @@
-# ZillBill Print Agent - Windows 10 Desktop Application v1.4.8
+# ZillBill Print Agent - Windows 10 Desktop Application v1.5.0
 
 **Publisher:** Rektrs (Private) Limited
 **Product:** ZillBill Print Agent
@@ -60,7 +60,7 @@ again. If the same device is set on two slots, a warning is shown (saving
 is still allowed). If a slot's printer is off or disconnected, its jobs
 fall back to another connected printer (fallback is ON by default and can be turned off in Printer Settings).
 
-## What is new in v1.4.8
+## What is new in v1.5.0
 
 - Installer data-folder fix: removing old versions can no longer
   clear the installer's data folder path, so installation continues

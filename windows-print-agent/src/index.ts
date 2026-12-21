@@ -106,7 +106,7 @@ export const AGENT_PUBLISHER = 'Rektrs (Private) Limited';
 /** Release version. package.json is the single source of truth: the
  *  installer derives its version and default exe path from it, and
  *  the update test fails if this constant drifts from package.json. */
-export const AGENT_VERSION = '1.4.8';
+export const AGENT_VERSION = '1.5.0';
 
 export interface StoredAgentConfig {
   cloudBaseUrl: string;
@@ -868,7 +868,7 @@ class AgentRuntime implements GuiController {
     const lanSharedSecret = await unprotectSecretAsync(config.lanSharedSecretProtected);
     this.lanServer = new LocalLanIntakeServer(
       {
-        bindHost: config.lanBindHost, port: config.lanPort || 18181,
+bindHost: config.lanBindHost, port: config.lanPort || 18181,
         tenantId: config.tenantId, branchId: config.branchId, stationId: config.stationId,
         agentVersion: AGENT_VERSION, lanSharedSecret, agentToken,
         edgeHub: this.edgeHub,
@@ -1160,7 +1160,7 @@ class AgentRuntime implements GuiController {
       enrolled: !!this.config,
       running: this.running,
       cloud: this.cloudStatus.snapshot().state,
-      edge: deriveEdgeLocalState({ enrolled: !!this.config, available: !!this.edgeHub }),
+      edge: deriveEdgeLocalState({ enrolled: !!this.config, available: !!this.edgeHub && !!this.lanServer?.isListening() }),
       pendingSync: this.edgeHub?.stats().pendingSync || 0,
       printerStates: printerCards.map(
         (card) => (card.connectionState || 'NOT_CONNECTED') as
@@ -1203,7 +1203,7 @@ class AgentRuntime implements GuiController {
           kitchenName: printer.kitchenName || '',
         })),
       },
-      edge: this.edgeHub
+      edge: this.edgeHub && this.lanServer?.isListening()
         ? {
             available: true,
             ...(() => { const st = this.edgeHub!.stats(); return {
@@ -1231,7 +1231,7 @@ class AgentRuntime implements GuiController {
             available: false, localOrders: 0, openOrders: 0, pendingSync: 0,
             queuedPrintJobs: 0, lastSyncAt: null, lanAddress: '', deviceToken: '', localAppUrl: '', localAppQrSvg: '',
             localName: this.localName(), localNameUrl: '', httpsUrl: '', dhcp: this.config ? this.dhcpCheck() : null,
-            error: this.edgeError,
+            error: this.edgeError || (this.edgeHub ? 'Edge Hub local server is not listening. Restart the agent; if it stays down, send the install log for support.' : null),
           },
       jobs: (this.queue?.listJobs() || []).slice(-20).reverse().map((j) => ({
         id: j.id, documentType: j.documentType, origin: j.origin, state: j.state,

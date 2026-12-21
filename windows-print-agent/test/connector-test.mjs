@@ -169,4 +169,17 @@ ok(h.state === 'NOT_CONNECTED' && /old connection/.test(h.guidance), 'stale COM 
 ok(!/ECONNREFUSED|192\.168|COM4/.test(humanDisconnectReason('connect ECONNREFUSED 192.168.1.60:9100 COM4')),
   'raw OS message ke code/IP screen par nahi');
 
+/* Field screenshot 2026-12-21: Kitchen A6CF Connected yet carried the
+   "paired but no serial port" warning, Kitchen 2 Off showed a
+   test-print check, and the setup count said 2 slots. A live
+   connection is the truth and an off slot never shows a pass. */
+const kitchenReady = connectorHealth({ printer: remapped.printers[0], connected: true, disconnectReason: null, discovery: noPort, testRecords: records });
+ok(kitchenReady.state === 'READY' && !/no serial port/.test(kitchenReady.guidance),
+  'connected printer par no-serial-port warning nahi', JSON.stringify(kitchenReady));
+const offSlot = connectorHealth({ printer: { ...remapped.printers[0], slot: 'KOT2', enabled: false }, connected: false, disconnectReason: 'SLOT_OFF', discovery: noPort, testRecords: records });
+ok(offSlot.state === 'SLOT_OFF' && offSlot.testPassed === false, 'off slot par test print check nahi');
+const billDown = connectorHealth({ printer: { ...kot1, slot: 'BILL', deviceName: 'JP80M_02DC', bluetoothName: 'JP80M_02DC' }, connected: false, disconnectReason: null, discovery: noPort });
+gate = setupGate([billDown, kitchenReady, offSlot]);
+ok(!gate.complete && /1 printer slot still/.test(gate.message), 'setup count sirf asal pending slot ginay', gate.message);
+
 console.log(`\nConnector P05 test PASS (${checks} checks)`);
