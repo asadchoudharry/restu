@@ -512,11 +512,10 @@ const payload = Buffer.from('TEST PAYLOAD\n');
     'audit label mein Bluetooth MAC identity shamil');
 
   const driver = fakeDriver({ connected: ['BILL', 'KOT1'] });
-  const m = await manager(driver, { printers: [billMac, kotMacSamePort] });
-  const route = m.resolvePrintRoute('BILL');
-  ok(route.candidates.length === 1
-    && route.unavailable.some((u) => u.slot === 'KOT1' && u.reason === 'SAME_ENDPOINT_AS_EARLIER_SLOT'),
-    'ek endpoint doosra slot fallback nahi banta (record jhoota printer nahi dikhata)');
+  const m = await manager(driver, { printers: [billMac] });
+  const rejected = m.registerPrinter(kotMacSamePort);
+  ok(!rejected.ok && rejected.error === 'ENDPOINT_IDENTITY_CONFLICT',
+    'alag MAC same endpoint register reject, jhoota printer nahi banta');
   const r = await m.printWithFallback('BILL', payload);
   ok(r.printedDeviceKey === 'BT:AABBCCDDEE01'
     && r.attempts[0].deviceKey === 'BT:AABBCCDDEE01'

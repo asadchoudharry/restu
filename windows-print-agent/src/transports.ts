@@ -28,7 +28,11 @@
  */
 
 import net from 'node:net';
-import fs from 'node:fs';
+import {
+  ComWorkerHandle,
+  resolveComWorkerCommand,
+  type ComWorkerCommand,
+} from './com-worker.js';
 import {
   type AgentDocumentType,
   type AgentPrinterDescriptor,
@@ -108,6 +112,7 @@ const NOT_SENT_CODES = new Set([
   'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EADDRNOTAVAIL',
   'COM_PORT_NOT_CONFIGURED', 'WAN_9100_FORBIDDEN', 'PRINTER_NOT_CONNECTED',
   'LAN_9100_CONNECT_TIMEOUT', 'NO_PRINTER_AVAILABLE', 'COM_OPEN_TIMEOUT',
+  'CONNECTION_RELEASED', 'COM_WORKER_EXITED',
 ]);
 
 /**
@@ -145,6 +150,9 @@ const SAFE_ERROR_TEXT: Record<string, string> = {
   LAN_9100_WRITE_TIMEOUT: 'printer stopped accepting data during printing',
   WRITE_TIMEOUT: 'printing did not finish in time',
   CONNECTION_RELEASED: 'printer connection was closed during printing',
+  COM_WORKER_EXITED: 'printer connection ended before printing',
+  COM_WORKER_FAILED: 'printer connection failed',
+  COM_ALREADY_OPEN: 'printer connection is already open',
   EMPTY_PAYLOAD: 'print job was empty',
   PAYLOAD_TOO_LARGE: 'print job is too large',
   STALE_ASSIGNMENT: 'printer assignment changed before printing',
@@ -208,9 +216,30 @@ export function classifyWriteError(err: unknown): PrintWriteError {
  * to different printers run in parallel, writes to the SAME printer are
  * serialized per port so bytes never interleave.
  */
+/**
+ * One open COM port. In production the handle is a ComWorkerHandle:
+ * the persistent native handle lives in a dedicated child process
+ * (see com-worker.ts) so a blocked native open/write can be ended by
+ * terminating that process. The test seam may substitute an
+ * in-process fake handle with the same shape.
+ */
+export interface PortHandle {
+  write(buffer: Buffer, offset: number, length: number): Promise<{ bytesWritten: number }>;
+  close(): Promise<void>;
+  stat(): Promise<unknown>;
+  /** Whole-payload write with progress (worker handles only). */
+  writeAll?(
+    payload: Buffer,
+    stallTimeoutMs: number,
+    onProgress?: (bytesWritten: number) => void,
+  ): Promise<number>;
+  /** Terminate the owning worker process (worker handles only). */
+  killAndWait?(code?: string): Promise<void>;
+}
+
 interface PortConnection {
-  promise: Promise<fs.promises.FileHandle>;
-  handle: fs.promises.FileHandle | null;
+  promise: Promise<PortHandle>;
+  handle: PortHandle | null;
   /** OS error code of the last failed open (EBUSY/EACCES/...), so the
    *  GUI can say "another driver is holding this printer" instead of a
    *  generic not-connected. */
@@ -224,6 +253,8 @@ interface PortConnection {
   generation: number;
   released: boolean;
   lastVerifiedAt: number;
+  /** Ends an in-flight open at once (release during connecting). */
+  abortOpen: ((err: PrintWriteError) => void) | null;
 }
 const portConnections = new Map<string, PortConnection>();
 const portWriteChains = new Map<string, Promise<void>>();
@@ -241,15 +272,24 @@ let nextPortGeneration = 1;
  * either printer connects alone. So Bluetooth opens run one at a
  * time with a short settle gap; once open, both handles stay open
  * together and writes to different printers still run in parallel.
- * The wait is bounded so a printer that is off cannot block the
- * other printer's connection forever.
+ *
+ * The wait is genuinely bounded (v1.5.5): each physical open runs in
+ * its own worker process, and at the open deadline the parent
+ * terminates that worker and waits for it to exit before the next
+ * printer's open starts. A printer that is off therefore delays the
+ * next printer by at most the open deadline plus the settle gap,
+ * never indefinitely — the previous design awaited the uncancellable
+ * in-process native open, so one stalled open could block the second
+ * printer forever.
  */
 let bluetoothOpenChain: Promise<void> = Promise.resolve();
 const BLUETOOTH_OPEN_SETTLE_MS = 800;
-type PortHandle = Pick<fs.promises.FileHandle,'write'|'close'|'stat'>;
-let portOpener: (path:string)=>Promise<PortHandle> = (path)=>fs.promises.open(path,'r+');
+const DEFAULT_COM_OPEN_DEADLINE_MS = 15_000;
+let fakePortOpener: ((path: string) => Promise<PortHandle>) | null = null;
+let comWorkerCommand: ComWorkerCommand | undefined;
 let bluetoothSettleMs = BLUETOOTH_OPEN_SETTLE_MS;
 let staleVerifyMs = 45_000;
+let comOpenDeadlineMs = DEFAULT_COM_OPEN_DEADLINE_MS;
 
 function devicePathFor(portName: string): string {
   return process.platform === 'win32' ? `\\\\.\\${portName}` : portName;
@@ -261,48 +301,94 @@ function openPort(portName: string, bluetooth = false): PortConnection {
   if (conn && !conn.released) return conn;
   conn = {
     handle: null, lastErrorCode: '', generation: nextPortGeneration++,
-    released: false, lastVerifiedAt: 0, promise: null as unknown as Promise<fs.promises.FileHandle>,
+    released: false, lastVerifiedAt: 0, abortOpen: null,
+    promise: null as unknown as Promise<PortHandle>,
   };
   const closing = portClosing.get(key) ?? Promise.resolve();
   const previousBluetoothOpen = bluetooth ? bluetoothOpenChain : Promise.resolve();
-  conn.promise = (async () => {
+  const openDeadlineMs = comOpenDeadlineMs;
+  conn.promise = (async (): Promise<PortHandle> => {
     await closing;
     if (bluetooth) {
       // One Bluetooth connect at a time (see bluetoothOpenChain):
-      // wait for the previous printer's open to settle, bounded so
-      // an off printer cannot starve this one, then a settle gap
-      // for the adapter before this connect starts.
-      // Strict coordinator (v1.5.4): never abandon the wait on a
-      // timeout. The underlying Windows COM open cannot be cancelled,
-      // so the next physical Bluetooth open starts only after the
-      // previous open has actually settled, plus the settle gap.
+      // wait for the previous printer's open to settle — success,
+      // failure, or deadline kill — then a settle gap for the
+      // adapter before this connect starts.
       await previousBluetoothOpen;
       if (bluetoothSettleMs > 0) await new Promise((resolve) => setTimeout(resolve, bluetoothSettleMs));
     }
     if (conn!.released) {
       throw new PrintWriteError('CONNECTION_RELEASED', safeErrorMessage('CONNECTION_RELEASED'), 'NOT_SENT');
     }
-    return portOpener(devicePathFor(key));
-  })().then(
-    async (handle) => {
-      conn!.handle = handle as fs.promises.FileHandle;
-      conn!.lastVerifiedAt = Date.now();
-      if (conn!.released) {
-        // Released while opening: await the close before this promise
-        // settles, so neither a reopen nor the next Bluetooth open can
-        // race a handle that is still closing.
-        await handle.close().catch(() => undefined);
-        conn!.handle = null;
-        throw new PrintWriteError('CONNECTION_RELEASED', safeErrorMessage('CONNECTION_RELEASED'), 'NOT_SENT');
-      }
-      return handle as fs.promises.FileHandle;
-    },
-    (err) => {
-      conn!.lastErrorCode = safeErrorCode(err);
-      if (portConnections.get(key) === conn) portConnections.delete(key);
-      throw err;
-    },
-  );
+    // Start the physical open. Production opens run in a worker
+    // process that can be terminated at the deadline; the test seam
+    // substitutes an in-process fake, which can only be abandoned
+    // (its late handle is closed the moment it lands).
+    let worker: ComWorkerHandle | null = null;
+    let opened: Promise<PortHandle>;
+    if (fakePortOpener) {
+      opened = fakePortOpener(devicePathFor(key));
+    } else {
+      worker = new ComWorkerHandle(resolveComWorkerCommand(comWorkerCommand));
+      opened = worker.open(devicePathFor(key));
+    }
+    opened.catch(() => undefined);
+    const handle = await new Promise<PortHandle>((resolve, reject) => {
+      let settled = false;
+      const settle = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadlineTimer);
+        conn!.abortOpen = null;
+        fn();
+      };
+      const deadlineTimer = setTimeout(() => {
+        // Open deadline: nothing has been sent, so this is NOT_SENT
+        // and fallback-safe. Terminate the worker and wait for it to
+        // exit before settling, so the next Bluetooth open never
+        // races a still-dying connection attempt on the adapter.
+        void (async () => {
+          if (worker) await worker.killAndWait('COM_OPEN_TIMEOUT');
+          settle(() => reject(new PrintWriteError(
+            'COM_OPEN_TIMEOUT', safeErrorMessage('COM_OPEN_TIMEOUT'), 'NOT_SENT',
+          )));
+        })();
+      }, openDeadlineMs);
+      conn!.abortOpen = (err) => {
+        void (async () => {
+          if (worker) await worker.killAndWait(err.code);
+          settle(() => reject(err));
+        })();
+      };
+      opened.then(
+        (openedHandle) => {
+          if (settled) {
+            // Abandoned fake open that landed late: close it at once
+            // so it can never hold the port or print.
+            void openedHandle.close().catch(() => undefined);
+            return;
+          }
+          settle(() => resolve(openedHandle));
+        },
+        (err) => settle(() => reject(err)),
+      );
+    });
+    conn!.handle = handle;
+    conn!.lastVerifiedAt = Date.now();
+    if (conn!.released) {
+      // Released while opening: await the close before this promise
+      // settles, so neither a reopen nor the next Bluetooth open can
+      // race a handle that is still closing.
+      await handle.close().catch(() => undefined);
+      conn!.handle = null;
+      throw new PrintWriteError('CONNECTION_RELEASED', safeErrorMessage('CONNECTION_RELEASED'), 'NOT_SENT');
+    }
+    return handle;
+  })().catch((err) => {
+    conn!.lastErrorCode = safeErrorCode(err);
+    if (portConnections.get(key) === conn) portConnections.delete(key);
+    throw err;
+  });
   if (bluetooth) {
     bluetoothOpenChain = conn.promise.then(
       () => undefined,
@@ -324,13 +410,19 @@ async function releasePort(portName: string): Promise<void> {
     if (conn.handle) {
       const handle = conn.handle;
       conn.handle = null;
+      // Worker handles close with a grace period and then terminate,
+      // so a worker blocked in a native write cannot hang release.
       await handle.close().catch(() => undefined);
       return;
     }
-    // Still connecting (Bluetooth open can take tens of seconds): do
-    // not block agent stop / slot reassignment on it. openPort closes
-    // the handle the moment it lands; this promise only orders a
-    // later reopen after that close.
+    if (conn.abortOpen) {
+      // Still connecting: terminate the worker now instead of
+      // waiting out the open deadline, so slot reassignment, agent
+      // stop and the next Bluetooth open all proceed bounded.
+      conn.abortOpen(new PrintWriteError(
+        'CONNECTION_RELEASED', safeErrorMessage('CONNECTION_RELEASED'), 'NOT_SENT',
+      ));
+    }
     await conn.promise.then(
       () => undefined,
       () => undefined,
@@ -354,10 +446,14 @@ async function releasePort(portName: string): Promise<void> {
 /** Race a promise against a timeout; the loser can never reject unhandled. */
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | 'TIMEOUT'> {
   promise.catch(() => undefined);
-  return Promise.race([
-    promise,
-    new Promise<'TIMEOUT'>((resolve) => setTimeout(() => resolve('TIMEOUT'), ms)),
-  ]);
+  let timer: NodeJS.Timeout | null = null;
+  const timeout = new Promise<'TIMEOUT'>((resolve) => {
+    timer = setTimeout(() => resolve('TIMEOUT'), ms);
+    // Cleared on settle below, so a losing timer never lingers.
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 /** LAN writes also single-flight per endpoint at the driver level, so
@@ -412,15 +508,25 @@ export function createWindowsTransportDriver(options?: {
   probeTimeoutMs?: number;
   /** Max wait for a LAN connect before NOT_SENT. */
   lanConnectTimeoutMs?: number;
-  /** Test seam for driver-level Bluetooth timeout-race checks. */
-  openHandle?: (path: string) => Promise<PortHandle>;
+  /** Test seam: in-process fake opener instead of the worker process.
+   *  Pass null (or omit the option on a later driver) to restore the
+   *  production worker-process opener. */
+  openHandle?: ((path: string) => Promise<PortHandle>) | null;
+  /** Test seam: worker launch command (fixture worker in tests). */
+  comWorkerCommand?: ComWorkerCommand;
   bluetoothSettleMs?: number;
   staleVerifyMs?: number;
 }): LowLevelTransportDriver {
-  if (options?.openHandle) portOpener = options.openHandle;
-  if (options?.bluetoothSettleMs !== undefined) bluetoothSettleMs = options.bluetoothSettleMs;
-  if (options?.staleVerifyMs !== undefined) staleVerifyMs = options.staleVerifyMs;
-  const openTimeoutMs = options?.openTimeoutMs ?? 15000;
+  // Port connections are process-wide, so these settings are too.
+  // Every driver creation resets them from its own options (defaults
+  // when omitted) instead of leaking a previous driver's test seam
+  // or deadline into later opens.
+  fakePortOpener = options?.openHandle ?? null;
+  comWorkerCommand = options?.comWorkerCommand;
+  bluetoothSettleMs = options?.bluetoothSettleMs ?? BLUETOOTH_OPEN_SETTLE_MS;
+  staleVerifyMs = options?.staleVerifyMs ?? 45_000;
+  const openTimeoutMs = options?.openTimeoutMs ?? DEFAULT_COM_OPEN_DEADLINE_MS;
+  comOpenDeadlineMs = openTimeoutMs;
   const writeTimeoutMs = options?.writeTimeoutMs ?? 30000;
   const probeTimeoutMs = options?.probeTimeoutMs ?? 15000;
   const lanConnectTimeoutMs = options?.lanConnectTimeoutMs ?? 5000;
@@ -480,10 +586,15 @@ export function createWindowsTransportDriver(options?: {
       await releasePort(portName);
       return { connected: false, reason: 'STALE_CONNECTION' };
     }
+    let probeTimer: NodeJS.Timeout | null = null;
     const outcome = await Promise.race([
       conn.promise.then(() => 'connected' as const, () => 'failed' as const),
-      new Promise<'connecting'>((resolve) => setTimeout(() => resolve('connecting'), probeTimeoutMs)),
-    ]);
+      new Promise<'connecting'>((resolve) => {
+        probeTimer = setTimeout(() => resolve('connecting'), probeTimeoutMs);
+      }),
+    ]).finally(() => {
+      if (probeTimer) clearTimeout(probeTimer);
+    });
     if (conn.released || conn.generation !== generation) {
       // Released/reassigned while probing: this result belongs to a
       // dead generation and must not mark the new assignment connected.
@@ -579,14 +690,17 @@ export function createWindowsTransportDriver(options?: {
     try {
       const conn = openPort(key, printer.transport === 'BLUETOOTH');
       const generation = conn.generation;
-      let handle: fs.promises.FileHandle;
+      let handle: PortHandle;
       try {
-        // A Bluetooth open can block for a very long time when the
-        // printer is off; without a bound the whole queue lane (and
-        // Printer Fallback) waits behind it indefinitely. Nothing has been
-        // sent at open time, so a timeout is safely NOT_SENT. If the
-        // open lands later the handle simply stays connected.
-        const opened = await withTimeout(conn.promise, openTimeoutMs);
+        // The open itself is bounded by the worker deadline: at
+        // openTimeoutMs the worker owning a stalled native open is
+        // terminated and this promise rejects COM_OPEN_TIMEOUT
+        // (NOT_SENT, fallback-safe). This wait additionally allows
+        // for Bluetooth opens queued ahead of this printer in the
+        // coordinator, each bounded the same way, so the second
+        // printer still connects after the first one times out.
+        const coordinatorBoundMs = (openTimeoutMs + bluetoothSettleMs) * 4 + 5000;
+        const opened = await withTimeout(conn.promise, coordinatorBoundMs);
         if (opened === 'TIMEOUT') {
           throw new PrintWriteError('COM_OPEN_TIMEOUT', safeErrorMessage('COM_OPEN_TIMEOUT'), 'NOT_SENT');
         }
@@ -598,45 +712,63 @@ export function createWindowsTransportDriver(options?: {
       if (conn.released || conn.generation !== generation) {
         throw new PrintWriteError('CONNECTION_RELEASED', safeErrorMessage('CONNECTION_RELEASED'), 'NOT_SENT');
       }
+      let written = 0;
       try {
-        let written = 0;
-        while (written < payload.length) {
-          if (conn.released || conn.generation !== generation) {
-            // Released (slot reassigned / agent stopping) mid-write:
-            // bytes may already have printed, so UNKNOWN — never a
-            // silent continuation on a reopened handle.
-            throw new PrintWriteError(
-              'CONNECTION_RELEASED', safeErrorMessage('CONNECTION_RELEASED'),
-              written > 0 ? 'UNKNOWN' : 'NOT_SENT',
+        if (handle.writeAll) {
+          // Worker-process write: progress reports reset the stall
+          // deadline, and a stall terminates the worker so the
+          // blocked native write actually ends. Bytes may already
+          // have printed, so a stall is UNKNOWN and never resent.
+          written = await handle.writeAll(payload, writeTimeoutMs, (bytesWritten) => {
+            written = bytesWritten;
+          });
+        } else {
+          while (written < payload.length) {
+            if (conn.released || conn.generation !== generation) {
+              // Released (slot reassigned / agent stopping) mid-write:
+              // bytes may already have printed, so UNKNOWN — never a
+              // silent continuation on a reopened handle.
+              throw new PrintWriteError(
+                'CONNECTION_RELEASED', safeErrorMessage('CONNECTION_RELEASED'),
+                written > 0 ? 'UNKNOWN' : 'NOT_SENT',
+              );
+            }
+            const result = await withTimeout(
+              handle.write(payload, written, payload.length - written),
+              writeTimeoutMs,
             );
+            if (result === 'TIMEOUT') {
+              throw new PrintWriteError('COM_WRITE_TIMEOUT', safeErrorMessage('COM_WRITE_TIMEOUT'), 'UNKNOWN');
+            }
+            const { bytesWritten } = result;
+            if (bytesWritten <= 0) {
+              throw new PrintWriteError('COM_WRITE_STALLED', safeErrorMessage('COM_WRITE_STALLED'), 'UNKNOWN');
+            }
+            written += bytesWritten;
           }
-          // Printer off / out of paper / buffer full mid-job can stall
-          // a COM write indefinitely; bound it. Bytes may already have
-          // printed, so a stall is UNKNOWN and never auto-reprinted.
-          const result = await withTimeout(
-            handle.write(payload, written, payload.length - written),
-            writeTimeoutMs,
-          );
-          if (result === 'TIMEOUT') {
-            throw new PrintWriteError('COM_WRITE_TIMEOUT', safeErrorMessage('COM_WRITE_TIMEOUT'), 'UNKNOWN');
-          }
-          const { bytesWritten } = result;
-          if (bytesWritten <= 0) {
-            throw new PrintWriteError('COM_WRITE_STALLED', safeErrorMessage('COM_WRITE_STALLED'), 'UNKNOWN');
-          }
-          written += bytesWritten;
         }
         conn.lastVerifiedAt = Date.now();
         // Handle stays OPEN: the Bluetooth link stays connected for the
         // next job and does not disturb the other printer.
       } catch (err) {
-        // Write phase failed: drop the handle so the next probe/write
-        // reconnects cleanly instead of reusing a dead link. Not awaited:
-        // closing a handle with a stalled write pending can itself hang.
+        // Write phase failed: drop the connection so the next
+        // probe/write reconnects cleanly instead of reusing a dead
+        // link. Not awaited: release terminates a stalled worker
+        // within its own bounded grace period.
         void releasePort(key);
-        throw err instanceof PrintWriteError
-          ? err
-          : new PrintWriteError('COM_WRITE_FAILED', safeErrorMessage('COM_WRITE_FAILED'), 'UNKNOWN');
+        if (err instanceof PrintWriteError) throw err;
+        const code = safeErrorCode(err);
+        if (code === 'COM_WRITE_TIMEOUT' || code === 'COM_WRITE_STALLED') {
+          throw new PrintWriteError(code, safeErrorMessage(code), 'UNKNOWN');
+        }
+        if (code === 'CONNECTION_RELEASED') {
+          // Released before any byte was accepted is provably
+          // NOT_SENT; after progress it may have partially printed.
+          throw new PrintWriteError(
+            code, safeErrorMessage(code), written > 0 ? 'UNKNOWN' : 'NOT_SENT',
+          );
+        }
+        throw new PrintWriteError('COM_WRITE_FAILED', safeErrorMessage('COM_WRITE_FAILED'), 'UNKNOWN');
       }
     } finally {
       releaseChain();

@@ -1,4 +1,4 @@
-# ZillBill Print Agent - Windows 10 Desktop Application v1.5.4
+# ZillBill Print Agent - Windows 10 Desktop Application v1.5.5
 
 **Publisher:** Rektrs (Private) Limited
 **Product:** ZillBill Print Agent
@@ -59,6 +59,18 @@ refresh, after restart, after the PC restarts. Change it any time and save
 again. If the same device is set on two slots, a warning is shown (saving
 is still allowed). If a slot's printer is off or disconnected, its jobs
 fall back to another connected printer (fallback is ON by default and can be turned off in Printer Settings).
+
+## What is new in v1.5.5
+
+- A Bluetooth printer that is off or unreachable can no longer block
+  the other printer from connecting. Each printer connection now
+  runs in its own helper process; if a connection attempt stalls, it
+  is ended at its deadline and the next printer connects right
+  after. Both printers still stay connected together once open, and
+  printing still runs in parallel.
+- A print job that stalls part-way is ended at its deadline and
+  reported for paper verification instead of hanging the queue; it
+  is never resent in full to another printer.
 
 ## What is new in v1.5.4
 

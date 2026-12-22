@@ -1,4 +1,4 @@
-# ZillBill Print Agent Watchdog v1.5.4 - Windows 10, PowerShell 5.1
+# ZillBill Print Agent Watchdog v1.5.5 - Windows 10, PowerShell 5.1
 # Background only: restarts the agent service if it died. It NEVER opens the
 # application window. The window opens only when the owner double-clicks the
 # desktop shortcut or the tray icon.

@@ -241,7 +241,20 @@ export function remapBluetoothPorts(
     const mac = normalizeBluetoothAddress(device?.mac) || savedMac;
     const port = (device?.comPort || '')
       || (mac ? comPortForBluetoothAddress(discovery, mac) : '');
-    if (!device && !port) return printer;
+    if (!port) {
+      // Saved COM now belongs to a different MAC: never print to the
+      // stale endpoint. Clear it until discovery proves the right port.
+      const savedPort = (printer.comPort || '').toUpperCase();
+      const portMac = normalizeBluetoothAddress(
+        discovery.comPorts.find((p) => p.port === savedPort)?.mac);
+      if (savedMac && savedPort && portMac && portMac !== savedMac) {
+        changes.push({ slot: slotOfPrinter(printer) as AgentPrinterSlot,
+          name: printer.deviceName || printer.bluetoothName || '', from: savedPort,
+          to: '(none)', bluetoothAddress: savedMac, migrated: false });
+        return { ...printer, comPort: '' };
+      }
+      return printer;
+    }
     const displayName = device?.name || printer.deviceName || printer.bluetoothName || '';
     const migrated = !savedMac && !!mac;
     const next: AgentPrinterDescriptor = {

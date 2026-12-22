@@ -654,22 +654,30 @@ if (process.platform !== 'win32') {
     'MAC se bhi live present port resolve hota hai');
 }
 
-/* 20. v1.5.4 driver-level timeout race: a timed-out first Bluetooth
-   open must still block the second physical open until it settles. */
+/* 20. v1.5.5 bounded coordinator: a stalled first Bluetooth open is
+   ended at the open deadline (the production worker process is
+   terminated; this in-process fake can only be abandoned, and its
+   late handle must be closed), then the second printer connects.
+   Before the deadline the second physical open must not start. */
 {
-  const starts=[]; let releaseFirst;
+  const starts=[]; const closes=[]; let releaseFirst;
   const firstGate=new Promise(r=>{releaseFirst=r;});
-  const handle=()=>({async write(){return{bytesWritten:1};},async close(){},async stat(){return{};}});
-  const driver=createWindowsTransportDriver({probeTimeoutMs:20,bluetoothSettleMs:0,staleVerifyMs:0,
-    openHandle: async(path)=>{starts.push(path); if(starts.length===1) await firstGate; return handle();}});
+  const handle=(path)=>({async write(){return{bytesWritten:1};},
+    async close(){closes.push(path);},async stat(){return{};}});
+  const driver=createWindowsTransportDriver({probeTimeoutMs:20,openTimeoutMs:250,
+    bluetoothSettleMs:0,staleVerifyMs:0,
+    openHandle: async(path)=>{starts.push(path); if(starts.length===1) await firstGate; return handle(path);}});
   const a={...BILL_BT,comPort:'COM81',bluetoothAddress:'AA:BB:CC:DD:EE:01'};
   const b={...KOT1_BT,comPort:'COM82',bluetoothAddress:'AA:BB:CC:DD:EE:02'};
   const pa=driver.probe(a); const pb=driver.probe(b);
-  await sleep(60);
-  ok(starts.length===1,'timeout ke baad bhi dusra Bluetooth open start nahi hua',JSON.stringify(starts));
-  releaseFirst();
-  await Promise.all([pa,pb]); await sleep(30); const rb=await driver.probe(b);
-  ok(starts.length===2 && rb.connected,'pehla settle honay ke baad dusra connect hua');
+  await sleep(80);
+  ok(starts.length===1,'deadline se pehle dusra Bluetooth open start nahi hua',JSON.stringify(starts));
+  await Promise.all([pa,pb]); // both report CONNECTING at the probe timeout
+  let rb={connected:false};
+  for(let i=0;i<40 && !rb.connected;i++){ await sleep(50); rb=await driver.probe(b); }
+  ok(starts.length===2 && rb.connected,'stalled pehla open deadline par khatam, dusra connect hua');
+  releaseFirst(); await sleep(30);
+  ok(closes.length===1,'late land honay wala abandoned handle foran close hua',JSON.stringify(closes));
   await driver.release(a); await driver.release(b);
 }
 /* 21. Different MAC identities sharing one endpoint are rejected;

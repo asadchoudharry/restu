@@ -35,6 +35,7 @@ import {
   type AgentTransportType,
 } from './routing-policy.js';
 import { PrinterTransportManager, PrintWriteError } from './transports.js';
+import { COM_WORKER_FLAG, runComWorker } from './com-worker.js';
 import { GuiServer, type GuiController, type GuiStatus } from './gui.js';
 import { deriveEdgeDeviceToken, EdgeHubStore, EdgeSyncWorker } from './edge-hub.js';
 import { createRequire } from 'node:module';
@@ -107,7 +108,7 @@ export const AGENT_PUBLISHER = 'Rektrs (Private) Limited';
 /** Release version. package.json is the single source of truth: the
  *  installer derives its version and default exe path from it, and
  *  the update test fails if this constant drifts from package.json. */
-export const AGENT_VERSION = '1.5.4';
+export const AGENT_VERSION = '1.5.5';
 
 export interface StoredAgentConfig {
   cloudBaseUrl: string;
@@ -1794,12 +1795,19 @@ async function main(): Promise<void> {
 
 const entryName = (process.argv[1] || '').replace(/\\/g, '/').split('/').pop() || '';
 if (
+  process.argv.includes(COM_WORKER_FLAG) ||
   import.meta.url === `file://${process.argv[1]}` ||
   entryName === 'index.js' ||
   entryName === 'bundle.cjs' ||
   entryName.toLowerCase().startsWith('zillbill-print-agent')
 ) {
-  if (process.argv[2] === 'enroll') {
+  if (process.argv.includes(COM_WORKER_FLAG)) {
+    // COM worker child process (one per printer port): holds the
+    // persistent native handle so the parent can terminate a blocked
+    // open/write. It must never take the single-instance lock, open
+    // the application window, or start any service.
+    runComWorker();
+  } else if (process.argv[2] === 'enroll') {
     void enroll(process.argv.slice(3));
   } else {
     void main();
