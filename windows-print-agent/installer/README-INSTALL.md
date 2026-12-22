@@ -1,4 +1,4 @@
-# ZillBill Print Agent - Windows 10 Desktop Application v1.5.2
+# ZillBill Print Agent - Windows 10 Desktop Application v1.5.3
 
 **Publisher:** Rektrs (Private) Limited
 **Product:** ZillBill Print Agent
@@ -60,8 +60,14 @@ again. If the same device is set on two slots, a warning is shown (saving
 is still allowed). If a slot's printer is off or disconnected, its jobs
 fall back to another connected printer (fallback is ON by default and can be turned off in Printer Settings).
 
-## What is new in v1.5.2
+## What is new in v1.5.3
 
+- Two Bluetooth printers connect together: Bluetooth connections are
+  now established one printer at a time (both stay connected once
+  open, and printing still runs in parallel), so the second printer
+  no longer fails to connect while the first is connecting. After a
+  re-pair, the live COM port is preferred over a stale leftover port
+  for the same printer.
 - Bluetooth port mapping fix: a disconnected printer's outgoing COM
   port (for example COM5/COM6 in Windows Bluetooth settings) is now
   recognised by the printer's Bluetooth address even while the

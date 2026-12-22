@@ -581,3 +581,76 @@ if (process.platform !== 'win32') {
 }
 
 console.log(`\nMulti-Bluetooth test PASS (${checks} checks)`);
+
+/* 18. v1.5.3 field report: one Bluetooth printer connects, the second
+   does not; disconnecting the first lets the second connect. Probes
+   must run one printer at a time (no simultaneous Bluetooth opens),
+   and one printer connecting clears the other's backoff/circuit so
+   it retries immediately instead of waiting out a cooldown. */
+{
+  let activeProbes = 0;
+  let maxActiveProbes = 0;
+  let billUp = false;
+  const driver = {
+    async probe(printer) {
+      activeProbes += 1;
+      maxActiveProbes = Math.max(maxActiveProbes, activeProbes);
+      await sleep(40);
+      activeProbes -= 1;
+      return printer.slot === 'KOT1' || !billUp
+        ? { connected: false, reason: 'UNKNOWN_4094:COM7' }
+        : { connected: true };
+    },
+    async write() {},
+    async release() {},
+  };
+  const m = new PrinterTransportManager({
+    driver, fallbackEnabled: true,
+    reconnectBaseMs: 5000, reconnectMaxMs: 60000,
+    circuitFailureThreshold: 2, circuitCooldownMs: 120000,
+    random: () => 0.5,
+  });
+  m.registerPrinter({ ...BILL_BT });
+  m.registerPrinter({ ...KOT1_BT });
+  // Both fail twice: Kitchen circuit opens with a long cooldown.
+  await m.probeAll();
+  await m.probeAll();
+  let kot = m.getStatuses().find((x) => x.slot === 'KOT1');
+  ok(maxActiveProbes === 1, 'probes ek waqt mein ek printer, simultaneous Bluetooth open nahi',
+    `maxActiveProbes=${maxActiveProbes}`);
+  ok(kot.circuitState === 'OPEN' && kot.nextRetryAt !== null,
+    'lagataar fail par Kitchen circuit OPEN cooldown mein');
+  // Bill now connects: adapter proven, Kitchen cooldown must clear
+  // in the same round so the next automatic tick retries it at once.
+  billUp = true;
+  await m.probeAll();
+  kot = m.getStatuses().find((x) => x.slot === 'KOT1');
+  ok(m.getStatuses().find((x) => x.slot === 'BILL').connected, 'Bill connected');
+  ok(kot.circuitState === 'CLOSED'
+    && Date.parse(kot.nextRetryAt) - Date.now() < 10000,
+    'ek printer connect honay par doosre ka circuit clear, retry seconds mein (120s cooldown nahi)',
+    JSON.stringify({ circuit: kot.circuitState, next: kot.nextRetryAt }));
+}
+
+/* 19. Discovery after re-pair: two SPP nodes for one MAC address, the
+   present (live) COM port wins over the stale non-present leftover. */
+{
+  const d = parsePrinterDiscovery({
+    bluetooth: [
+      { FriendlyName: 'JP80M_A6CF', Status: 'OK', InstanceId: 'BTHENUM\\DEV_86677ADAA6CF\\8&2' },
+    ],
+    ports: [
+      { FriendlyName: 'Standard Serial over Bluetooth link (COM5)', Status: 'Unknown', Present: false,
+        InstanceId: 'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0000\\7&2&0&86677ADAA6CF_C00000000',
+        PortName: 'COM5', BluetoothAddress: '86677ADAA6CF' },
+      { FriendlyName: 'Standard Serial over Bluetooth link (COM7)', Status: 'OK', Present: true,
+        InstanceId: 'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0000\\7&9&0&86677ADAA6CF_C00000000',
+        PortName: 'COM7', BluetoothAddress: '86677ADAA6CF' },
+    ],
+    comPorts: ['COM7'],
+  });
+  ok(d.bluetoothDevices[0]?.comPort === 'COM7',
+    're-pair ke baad live COM7 chuna, stale COM5 nahi', JSON.stringify(d.bluetoothDevices));
+  ok(comPortForBluetoothAddress(d, '86677ADAA6CF') === 'COM7',
+    'MAC se bhi live present port resolve hota hai');
+}

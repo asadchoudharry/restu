@@ -21,6 +21,9 @@ export interface DiscoveredComPort {
   status: string;
   /** Bluetooth MAC identity from the instance id ('' when none / incoming port). */
   mac?: string;
+  /** PnP present flag: false = installed but not present (disconnected
+   *  Bluetooth SPP node, or a stale node from an earlier pairing). */
+  present?: boolean;
 }
 
 export interface DiscoveredBluetoothDevice {
@@ -194,6 +197,7 @@ export function parsePrinterDiscovery(raw: {
       bluetoothName,
       status: String(d.Status || ''),
       mac,
+      present: d.Present !== false,
     });
   }
   for (const port of serialNames) {
@@ -212,7 +216,15 @@ export function parsePrinterDiscovery(raw: {
   // (the usual one-kitchen-printer cashier PC).
   const claimedPorts = new Set<string>();
   const bluetoothDevices: DiscoveredBluetoothDevice[] = [...pairedByMac.values()].map((dev) => {
-    const btPorts = comPorts.filter((p) => p.kind === 'BLUETOOTH' && p.mac !== '000000000000' && !claimedPorts.has(p.port));
+    // Present ports first: after a re-pair Windows can leave two SPP
+    // nodes for one MAC address (the old pairing's stale COM number
+    // and the new live one). Picking the stale lower COM number sends
+    // every connect to a dead port while the printer sits on the new
+    // one, so a present node always wins over a non-present duplicate.
+    const btPorts = comPorts
+      .filter((p) => p.kind === 'BLUETOOTH' && p.mac !== '000000000000' && !claimedPorts.has(p.port))
+      .sort((a, b) => Number(b.present === true) - Number(a.present === true)
+        || Number(a.port.slice(3)) - Number(b.port.slice(3)));
     const mapped = (dev.mac ? btPorts.find((p) => p.mac === dev.mac) : undefined)
       || btPorts.find((p) => p.bluetoothName.toUpperCase() === dev.name.toUpperCase());
     if (mapped) claimedPorts.add(mapped.port);
@@ -328,7 +340,9 @@ export function comPortForBluetoothAddress(
   const mac = normalizeBluetoothAddress(address);
   if (!mac) return '';
   return bluetoothDeviceForAddress(discovery, mac)?.comPort
-    || discovery.comPorts.find((p) => p.kind === 'BLUETOOTH' && normalizeBluetoothAddress(p.mac) === mac)?.port
+    || discovery.comPorts
+      .filter((p) => p.kind === 'BLUETOOTH' && normalizeBluetoothAddress(p.mac) === mac)
+      .sort((a, b) => Number(b.present === true) - Number(a.present === true))[0]?.port
     || '';
 }
 

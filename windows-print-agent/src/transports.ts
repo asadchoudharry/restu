@@ -160,7 +160,16 @@ export function safeErrorMessage(code: string): string {
 export function safeErrorCode(err: unknown): string {
   if (err instanceof PrintWriteError) return err.code;
   const code = String((err as NodeJS.ErrnoException)?.code || '');
-  if (/^[A-Z][A-Z0-9_]{1,63}$/.test(code)) return code;
+  if (/^[A-Z][A-Z0-9_]{1,63}$/.test(code)) {
+    // Windows Bluetooth COM opens often fail as bare UNKNOWN; keep
+    // the numeric errno so the heartbeat shows which failure it was
+    // instead of an undiagnosable UNKNOWN:COMn.
+    const errno = Number((err as NodeJS.ErrnoException)?.errno);
+    if (code === 'UNKNOWN' && Number.isFinite(errno) && errno !== 0) {
+      return `UNKNOWN_${Math.abs(errno)}`;
+    }
+    return code;
+  }
   const message = String((err as Error)?.message || '');
   // Internal errors are thrown as bare codes (e.g. 'COM_OPEN_TIMEOUT:COM5'
   // from older paths); keep only the code-shaped prefix.
@@ -221,12 +230,28 @@ const portWriteChains = new Map<string, Promise<void>>();
  *  EBUSY when a COM port is reopened before its close completes). */
 const portClosing = new Map<string, Promise<void>>();
 let nextPortGeneration = 1;
+/**
+ * Bluetooth connection establishment is serialized across printers
+ * (v1.5.3, field report 2026-12-22: one printer connects, the second
+ * does not; disconnecting the first lets the second connect).
+ * Opening two Bluetooth SPP COM ports at the same instant makes the
+ * second RFCOMM connect fail on this Windows adapter / JP80M pair
+ * (heartbeat: Bill COM6 connected, Kitchen COM7 UNKNOWN:COM7), while
+ * either printer connects alone. So Bluetooth opens run one at a
+ * time with a short settle gap; once open, both handles stay open
+ * together and writes to different printers still run in parallel.
+ * The wait is bounded so a printer that is off cannot block the
+ * other printer's connection forever.
+ */
+let bluetoothOpenChain: Promise<void> = Promise.resolve();
+const BLUETOOTH_OPEN_SETTLE_MS = 800;
+const BLUETOOTH_OPEN_WAIT_MAX_MS = 30_000;
 
 function devicePathFor(portName: string): string {
   return process.platform === 'win32' ? `\\\\.\\${portName}` : portName;
 }
 
-function openPort(portName: string): PortConnection {
+function openPort(portName: string, bluetooth = false): PortConnection {
   const key = portName.trim().toUpperCase();
   let conn = portConnections.get(key);
   if (conn && !conn.released) return conn;
@@ -235,12 +260,22 @@ function openPort(portName: string): PortConnection {
     released: false, promise: null as unknown as Promise<fs.promises.FileHandle>,
   };
   const closing = portClosing.get(key) ?? Promise.resolve();
-  conn.promise = closing.then(() => {
+  const previousBluetoothOpen = bluetooth ? bluetoothOpenChain : Promise.resolve();
+  conn.promise = (async () => {
+    await closing;
+    if (bluetooth) {
+      // One Bluetooth connect at a time (see bluetoothOpenChain):
+      // wait for the previous printer's open to settle, bounded so
+      // an off printer cannot starve this one, then a settle gap
+      // for the adapter before this connect starts.
+      await withTimeout(previousBluetoothOpen, BLUETOOTH_OPEN_WAIT_MAX_MS);
+      await new Promise((resolve) => setTimeout(resolve, BLUETOOTH_OPEN_SETTLE_MS));
+    }
     if (conn!.released) {
       throw new PrintWriteError('CONNECTION_RELEASED', safeErrorMessage('CONNECTION_RELEASED'), 'NOT_SENT');
     }
     return fs.promises.open(devicePathFor(key), 'r+');
-  }).then(
+  })().then(
     (handle) => {
       conn!.handle = handle;
       if (conn!.released) {
@@ -257,6 +292,12 @@ function openPort(portName: string): PortConnection {
       throw err;
     },
   );
+  if (bluetooth) {
+    bluetoothOpenChain = conn.promise.then(
+      () => undefined,
+      () => undefined,
+    );
+  }
   portConnections.set(key, conn);
   return conn;
 }
@@ -363,7 +404,7 @@ export function createWindowsTransportDriver(options?: {
 }): LowLevelTransportDriver {
   const openTimeoutMs = options?.openTimeoutMs ?? 15000;
   const writeTimeoutMs = options?.writeTimeoutMs ?? 30000;
-  const probeTimeoutMs = options?.probeTimeoutMs ?? 6000;
+  const probeTimeoutMs = options?.probeTimeoutMs ?? 15000;
   const lanConnectTimeoutMs = options?.lanConnectTimeoutMs ?? 5000;
   return {
   async probe(printer: AgentPrinterDescriptor): Promise<{ connected: boolean; reason?: string }> {
@@ -405,7 +446,7 @@ export function createWindowsTransportDriver(options?: {
     } catch (err) {
       return { connected: false, reason: safeErrorCode(err) };
     }
-    const conn = openPort(portName);
+    const conn = openPort(portName, printer.transport === 'BLUETOOTH');
     const generation = conn.generation;
     if (conn.handle && !conn.released) return { connected: true };
     const outcome = await Promise.race([
@@ -505,7 +546,7 @@ export function createWindowsTransportDriver(options?: {
     portWriteChains.set(key, previous.then(() => mine));
     await previous;
     try {
-      const conn = openPort(key);
+      const conn = openPort(key, printer.transport === 'BLUETOOTH');
       const generation = conn.generation;
       let handle: fs.promises.FileHandle;
       try {
@@ -862,8 +903,15 @@ export class PrinterTransportManager {
     this.lastProbeAt = Date.now();
     const generation = this.managerGeneration;
     let changed = false;
-    await Promise.all(
-      Array.from(this.printers.entries()).map(async ([hwId, printer]) => {
+    // Probes run one printer at a time, in slot order (v1.5.3 field
+    // report: one Bluetooth printer connects, the second does not,
+    // and disconnecting the first lets the second connect). Parallel
+    // probes opened both Bluetooth COM ports at the same instant and
+    // the second RFCOMM connect failed; a connected printer's probe
+    // is instant (open handle), so sequencing costs nothing once
+    // both are connected, and writes still run in parallel.
+    for (const [hwId, printer] of Array.from(this.printers.entries())) {
+      await (async () => {
         const current = this.statuses.get(hwId)!;
         const prevConnected = current.connected;
         if (printer.enabled === false) {
@@ -900,9 +948,25 @@ export class PrinterTransportManager {
           if (res.connected) this.noteProbeSuccess(hwId, current);
           else this.noteProbeFailure(hwId, current, res.reason || 'DISCONNECTED');
         }
-        if (prevConnected !== current.connected) changed = true;
-      })
-    );
+        if (prevConnected !== current.connected) {
+          changed = true;
+          if (current.connected) {
+            // The Bluetooth adapter just proved it can connect: a
+            // disconnected printer's backoff/circuit cooldown (earned
+            // while connects were colliding) must not keep it waiting
+            // minutes more. It retries on the next loop tick.
+            for (const [otherId, other] of this.statuses.entries()) {
+              if (otherId !== hwId && !other.connected
+                && other.disconnectReason !== 'SLOT_OFF') {
+                this.reconnectState.delete(otherId);
+                other.nextRetryAt = null;
+                other.circuitState = 'CLOSED';
+              }
+            }
+          }
+        }
+      })();
+    }
     const list = this.getStatuses();
     if (changed && this.onStatusChange) {
       this.onStatusChange(list);
