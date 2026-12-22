@@ -1,4 +1,4 @@
-# ZillBill Print Agent - Windows 10 Desktop Application v1.5.3
+# ZillBill Print Agent - Windows 10 Desktop Application v1.5.4
 
 **Publisher:** Rektrs (Private) Limited
 **Product:** ZillBill Print Agent
@@ -60,7 +60,11 @@ again. If the same device is set on two slots, a warning is shown (saving
 is still allowed). If a slot's printer is off or disconnected, its jobs
 fall back to another connected printer (fallback is ON by default and can be turned off in Printer Settings).
 
-## What is new in v1.5.3
+## What is new in v1.5.4
+
+- Exclusive Bluetooth connection coordinator: only one Bluetooth
+  connection is established at a time, even after a timeout.
+- Stale connection verification and Bluetooth identity checks.
 
 - Two Bluetooth printers connect together: Bluetooth connections are
   now established one printer at a time (both stay connected once

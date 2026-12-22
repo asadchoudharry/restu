@@ -21,7 +21,7 @@ import { execFileSync } from 'node:child_process';
 import net from 'node:net';
 import { DurableDiskQueue } from '../dist/disk-queue.js';
 import { CloudRelayAndQueueWorker } from '../dist/cloud-poller.js';
-import { parsePrinterDiscovery, comPortForBluetoothName, comPortForBluetoothAddress } from '../dist/printer-discovery.js';
+import { parsePrinterDiscovery, comPortForBluetoothName, comPortForBluetoothAddress, bluetoothEndpointMatchesMac } from '../dist/printer-discovery.js';
 import { duplicateDeviceWarnings, printerDeviceKey } from '../dist/routing-policy.js';
 import { connectorHealth, planBluetoothSetup, printerIdentity, remapBluetoothPorts, testPassedFor } from '../dist/connector-health.js';
 
@@ -580,7 +580,6 @@ if (process.platform !== 'win32') {
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
-console.log(`\nMulti-Bluetooth test PASS (${checks} checks)`);
 
 /* 18. v1.5.3 field report: one Bluetooth printer connects, the second
    does not; disconnecting the first lets the second connect. Probes
@@ -654,3 +653,40 @@ console.log(`\nMulti-Bluetooth test PASS (${checks} checks)`);
   ok(comPortForBluetoothAddress(d, '86677ADAA6CF') === 'COM7',
     'MAC se bhi live present port resolve hota hai');
 }
+
+/* 20. v1.5.4 driver-level timeout race: a timed-out first Bluetooth
+   open must still block the second physical open until it settles. */
+{
+  const starts=[]; let releaseFirst;
+  const firstGate=new Promise(r=>{releaseFirst=r;});
+  const handle=()=>({async write(){return{bytesWritten:1};},async close(){},async stat(){return{};}});
+  const driver=createWindowsTransportDriver({probeTimeoutMs:20,bluetoothSettleMs:0,staleVerifyMs:0,
+    openHandle: async(path)=>{starts.push(path); if(starts.length===1) await firstGate; return handle();}});
+  const a={...BILL_BT,comPort:'COM81',bluetoothAddress:'AA:BB:CC:DD:EE:01'};
+  const b={...KOT1_BT,comPort:'COM82',bluetoothAddress:'AA:BB:CC:DD:EE:02'};
+  const pa=driver.probe(a); const pb=driver.probe(b);
+  await sleep(60);
+  ok(starts.length===1,'timeout ke baad bhi dusra Bluetooth open start nahi hua',JSON.stringify(starts));
+  releaseFirst();
+  await Promise.all([pa,pb]); await sleep(30); const rb=await driver.probe(b);
+  ok(starts.length===2 && rb.connected,'pehla settle honay ke baad dusra connect hua');
+  await driver.release(a); await driver.release(b);
+}
+/* 21. Different MAC identities sharing one endpoint are rejected;
+   same printer on multiple slots remains allowed. */
+{
+  const m=new PrinterTransportManager({driver:fakeDriver()});
+  ok(m.registerPrinter({...BILL_BT,comPort:'COM83',bluetoothAddress:'AA:BB:CC:DD:EE:01'}).ok,'pehla MAC COM83 register');
+  const bad=m.registerPrinter({...KOT1_BT,comPort:'COM83',bluetoothAddress:'AA:BB:CC:DD:EE:02'});
+  ok(!bad.ok && bad.error==='ENDPOINT_IDENTITY_CONFLICT','dusra MAC same endpoint reject');
+  ok(m.registerPrinter({...KOT1_BT,comPort:'COM83',bluetoothAddress:'AA:BB:CC:DD:EE:01'}).ok,'same printer multiple slots allowed');
+}
+/* 22. Stale COM belonging to another MAC is cleared, not used. */
+{
+  const discovery=parsePrinterDiscovery({bluetooth:[{FriendlyName:'JP80M_A6CF',Status:'OK',InstanceId:'BTHENUM\\DEV_86677ADAA6CF\\8&2'}],
+    ports:[{FriendlyName:'Standard Serial over Bluetooth link (COM84)',Status:'OK',Present:true,InstanceId:'BTHENUM\\{00001101-0000-1000-8000-00805F9B34FB}_LOCALMFG&0000\\7&2&0&112233445566_C00000000',PortName:'COM84',BluetoothAddress:'112233445566'}],comPorts:['COM84']});
+  ok(!bluetoothEndpointMatchesMac(discovery,'86677ADAA6CF','COM84'),'stale COM MAC mismatch proof');
+  const out=remapBluetoothPorts([{...KOT1_BT,comPort:'COM84',bluetoothAddress:'86:67:7A:DA:A6:CF'}],discovery);
+  ok(out.printers[0].comPort==='' ,'stale COM clear, wrong printer par print nahi');
+}
+console.log(`\nMulti-Bluetooth test PASS (${checks} checks)`);

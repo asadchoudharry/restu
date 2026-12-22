@@ -1,6 +1,6 @@
 {
   "name": "zillbill-windows-print-agent",
-  "version": "1.5.3",
+  "version": "1.5.4",
   "private": true,
   "type": "module",
   "description": "Zill Bill Windows Desktop Print Agent + Edge Hub - three owner-set printer slots always (Bill, Kitchen 1 KOT, Kitchen 2 KOT; USB/Bluetooth/LAN), system-fetched device dropdowns with paired Bluetooth by name and Select Automatically, select-to-connect, Printer Fallback default ON (owner slot first, then another available printer, clearly marked; never reprints a possibly-partial job), offline local Wi-Fi order intake with SQLite store, Held/Open, KOT, cash payment and cloud sync, outbound cloud relay.",

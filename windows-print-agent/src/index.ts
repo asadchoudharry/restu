@@ -107,7 +107,7 @@ export const AGENT_PUBLISHER = 'Rektrs (Private) Limited';
 /** Release version. package.json is the single source of truth: the
  *  installer derives its version and default exe path from it, and
  *  the update test fails if this constant drifts from package.json. */
-export const AGENT_VERSION = '1.5.2';
+export const AGENT_VERSION = '1.5.4';
 
 export interface StoredAgentConfig {
   cloudBaseUrl: string;

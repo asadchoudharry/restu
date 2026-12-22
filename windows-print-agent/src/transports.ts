@@ -223,6 +223,7 @@ interface PortConnection {
    */
   generation: number;
   released: boolean;
+  lastVerifiedAt: number;
 }
 const portConnections = new Map<string, PortConnection>();
 const portWriteChains = new Map<string, Promise<void>>();
@@ -245,7 +246,10 @@ let nextPortGeneration = 1;
  */
 let bluetoothOpenChain: Promise<void> = Promise.resolve();
 const BLUETOOTH_OPEN_SETTLE_MS = 800;
-const BLUETOOTH_OPEN_WAIT_MAX_MS = 30_000;
+type PortHandle = Pick<fs.promises.FileHandle,'write'|'close'|'stat'>;
+let portOpener: (path:string)=>Promise<PortHandle> = (path)=>fs.promises.open(path,'r+');
+let bluetoothSettleMs = BLUETOOTH_OPEN_SETTLE_MS;
+let staleVerifyMs = 45_000;
 
 function devicePathFor(portName: string): string {
   return process.platform === 'win32' ? `\\\\.\\${portName}` : portName;
@@ -257,7 +261,7 @@ function openPort(portName: string, bluetooth = false): PortConnection {
   if (conn && !conn.released) return conn;
   conn = {
     handle: null, lastErrorCode: '', generation: nextPortGeneration++,
-    released: false, promise: null as unknown as Promise<fs.promises.FileHandle>,
+    released: false, lastVerifiedAt: 0, promise: null as unknown as Promise<fs.promises.FileHandle>,
   };
   const closing = portClosing.get(key) ?? Promise.resolve();
   const previousBluetoothOpen = bluetooth ? bluetoothOpenChain : Promise.resolve();
@@ -268,23 +272,30 @@ function openPort(portName: string, bluetooth = false): PortConnection {
       // wait for the previous printer's open to settle, bounded so
       // an off printer cannot starve this one, then a settle gap
       // for the adapter before this connect starts.
-      await withTimeout(previousBluetoothOpen, BLUETOOTH_OPEN_WAIT_MAX_MS);
-      await new Promise((resolve) => setTimeout(resolve, BLUETOOTH_OPEN_SETTLE_MS));
+      // Strict coordinator (v1.5.4): never abandon the wait on a
+      // timeout. The underlying Windows COM open cannot be cancelled,
+      // so the next physical Bluetooth open starts only after the
+      // previous open has actually settled, plus the settle gap.
+      await previousBluetoothOpen;
+      if (bluetoothSettleMs > 0) await new Promise((resolve) => setTimeout(resolve, bluetoothSettleMs));
     }
     if (conn!.released) {
       throw new PrintWriteError('CONNECTION_RELEASED', safeErrorMessage('CONNECTION_RELEASED'), 'NOT_SENT');
     }
-    return fs.promises.open(devicePathFor(key), 'r+');
+    return portOpener(devicePathFor(key));
   })().then(
-    (handle) => {
-      conn!.handle = handle;
+    async (handle) => {
+      conn!.handle = handle as fs.promises.FileHandle;
+      conn!.lastVerifiedAt = Date.now();
       if (conn!.released) {
-        // Released while the open was in flight: close the handle the
-        // moment it lands so it cannot hold the printer afterwards.
-        void handle.close().catch(() => undefined);
+        // Released while opening: await the close before this promise
+        // settles, so neither a reopen nor the next Bluetooth open can
+        // race a handle that is still closing.
+        await handle.close().catch(() => undefined);
+        conn!.handle = null;
         throw new PrintWriteError('CONNECTION_RELEASED', safeErrorMessage('CONNECTION_RELEASED'), 'NOT_SENT');
       }
-      return handle;
+      return handle as fs.promises.FileHandle;
     },
     (err) => {
       conn!.lastErrorCode = safeErrorCode(err);
@@ -401,7 +412,14 @@ export function createWindowsTransportDriver(options?: {
   probeTimeoutMs?: number;
   /** Max wait for a LAN connect before NOT_SENT. */
   lanConnectTimeoutMs?: number;
+  /** Test seam for driver-level Bluetooth timeout-race checks. */
+  openHandle?: (path: string) => Promise<PortHandle>;
+  bluetoothSettleMs?: number;
+  staleVerifyMs?: number;
 }): LowLevelTransportDriver {
+  if (options?.openHandle) portOpener = options.openHandle;
+  if (options?.bluetoothSettleMs !== undefined) bluetoothSettleMs = options.bluetoothSettleMs;
+  if (options?.staleVerifyMs !== undefined) staleVerifyMs = options.staleVerifyMs;
   const openTimeoutMs = options?.openTimeoutMs ?? 15000;
   const writeTimeoutMs = options?.writeTimeoutMs ?? 30000;
   const probeTimeoutMs = options?.probeTimeoutMs ?? 15000;
@@ -448,7 +466,20 @@ export function createWindowsTransportDriver(options?: {
     }
     const conn = openPort(portName, printer.transport === 'BLUETOOTH');
     const generation = conn.generation;
-    if (conn.handle && !conn.released) return { connected: true };
+    if (conn.handle && !conn.released) {
+      if (Date.now() - conn.lastVerifiedAt <= staleVerifyMs) return { connected: true };
+      // An open handle is not proof the Bluetooth link is still alive.
+      // After the verification window, check the handle; a failed or
+      // timed-out check drops it instead of showing stale Connected.
+      const verified = await withTimeout(conn.handle.stat(), 3000).then(
+        (r) => r !== 'TIMEOUT', () => false);
+      if (verified && !conn.released && conn.generation === generation) {
+        conn.lastVerifiedAt = Date.now();
+        return { connected: true };
+      }
+      await releasePort(portName);
+      return { connected: false, reason: 'STALE_CONNECTION' };
+    }
     const outcome = await Promise.race([
       conn.promise.then(() => 'connected' as const, () => 'failed' as const),
       new Promise<'connecting'>((resolve) => setTimeout(() => resolve('connecting'), probeTimeoutMs)),
@@ -595,6 +626,7 @@ export function createWindowsTransportDriver(options?: {
           }
           written += bytesWritten;
         }
+        conn.lastVerifiedAt = Date.now();
         // Handle stays OPEN: the Bluetooth link stays connected for the
         // next job and does not disturb the other printer.
       } catch (err) {
@@ -748,6 +780,17 @@ export class PrinterTransportManager {
     // that releaseAll closed for stopping.
     this.closed = false;
     const previousPrinter = this.printers.get(printer.stableHardwareId);
+    if (printer.transport === 'BLUETOOTH' && printer.comPort) {
+      const mac = normalizeBluetoothAddress(printer.bluetoothAddress);
+      const conflict = [...this.printers.values()].find((other) =>
+        other.stableHardwareId !== printer.stableHardwareId
+        && other.transport === 'BLUETOOTH'
+        && (other.comPort || '').toUpperCase() === printer.comPort!.toUpperCase()
+        && mac && normalizeBluetoothAddress(other.bluetoothAddress)
+        && normalizeBluetoothAddress(other.bluetoothAddress) !== mac);
+      if (conflict) return { ok: false, error: 'ENDPOINT_IDENTITY_CONFLICT',
+        message: 'Two different Bluetooth printers cannot use the same connection. Refresh Devices and select each printer again.' };
+    }
     // A slot changes device when its MAC identity changes, and changes
     // endpoint when the same printer moves to another COM port. Either
     // way the old connected badge must not carry over unprobed, the

@@ -400,3 +400,15 @@ export function resolveBluetoothDevice(
   }
   return undefined;
 }
+
+/** True only when discovery proves this COM port belongs to this MAC. */
+export function bluetoothEndpointMatchesMac(
+  discovery: PrinterDiscovery, address: string | undefined | null, comPort: string | undefined | null,
+): boolean {
+  const mac = normalizeBluetoothAddress(address);
+  const port = String(comPort || '').trim().toUpperCase();
+  if (!mac || !port) return false;
+  return comPortForBluetoothAddress(discovery, mac) === port
+    || discovery.comPorts.some((p) => p.port === port
+      && normalizeBluetoothAddress(p.mac) === mac);
+}
